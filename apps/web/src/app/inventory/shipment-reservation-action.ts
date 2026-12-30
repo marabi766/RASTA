@@ -146,24 +146,26 @@ export async function submitShipmentReservation(
   };
 }
 
-// Free stock changes when the order is reserved. Compare the selected hold itself
-// against the signed receipt, both when offering the action and at confirmation.
-async function activeSelection(
+// Free stock changes when the order is reserved, so compare the hold with its signed receipt.
+async function matchingSelection(
   session: WebSession,
   stamp: z.infer<typeof selection>,
+  step: 'review' | 'issue' | 'retry',
 ): Promise<StockReservation | null> {
   if (!(await readOrigin(session, stamp))) return null;
   const current = await fetchReservation(session, stamp.id);
   if (current.kind !== 'OK') return null;
   const row = current.data;
-  return row.status === 'ACTIVE' &&
+  const active = row.status === 'ACTIVE' && row.version === stamp.version;
+  const consumed =
+    step === 'retry' && row.status === 'CONSUMED' && row.version === stamp.version + 1;
+  return (active || consumed) &&
     row.orderReference === stamp.orderId &&
     row.warehouseId === stamp.warehouseId &&
     row.stockItemId === stamp.stockItemId &&
     row.quantity === stamp.quantity &&
     row.createdAt === stamp.createdAt &&
-    row.expiresAt === stamp.expiresAt &&
-    row.version === stamp.version
+    row.expiresAt === stamp.expiresAt
     ? row
     : null;
 }
@@ -173,7 +175,7 @@ export async function reviewShipmentReservation(form: FormData): Promise<Shipmen
   if (!session) return issueRefused;
   const stamp = verifyPayload(session, SHIPMENT_SELECTION, form.get(REPLAY_FIELD), selection);
   if (!stamp) return issueRefused;
-  const reservation = await activeSelection(session, stamp);
+  const reservation = await matchingSelection(session, stamp, 'review');
   if (!reservation) return issueRefused;
   const submission = mintReservationSubmission(session, { action: 'issue', reservation });
   if (!submission) return issueRefused;
@@ -188,13 +190,22 @@ export async function reviewShipmentReservation(form: FormData): Promise<Shipmen
   };
 }
 
-export async function issueShipmentReservation(form: FormData): Promise<ShipmentIssueResult> {
+export async function issueShipmentReservation(
+  form: FormData,
+  step: 'issue' | 'retry' = 'issue',
+): Promise<ShipmentIssueResult> {
   const session = await formSession(form);
-  if (!session) return issueRefused;
+  if (!session || (step !== 'issue' && step !== 'retry')) return issueRefused;
   const stamp = verifyPayload(session, SHIPMENT_ISSUE, form.get(REPLAY_FIELD), issue);
-  if (!stamp || !(await activeSelection(session, stamp))) return issueRefused;
+  if (!stamp) return issueRefused;
+  const reservation = await matchingSelection(session, stamp, step);
+  if (!reservation) return issueRefused;
+  // A consumed hold could belong to another command. Only the original signed
+  // submission can retrieve its own receipt from the idempotent issue endpoint.
   const result = await issueReservation(session, stamp.submission);
   if (result.kind !== 'CREATED') return failure(result, issueRefused);
+  if (reservation.status === 'CONSUMED' && result.data.endedAt !== reservation.endedAt)
+    return { kind: 'UNCONFIRMED' };
   revalidatePath('/inventory');
   return { kind: 'ISSUED' };
 }

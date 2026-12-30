@@ -85,12 +85,13 @@ async function sendIssue(
     packet = new FormData();
     packet.set(CSRF_FIELD, csrfToken);
     packet.set(REPLAY_FIELD, result.replay);
-  } else packet = retryPacket(previous, step);
+  } else if (result?.kind === 'UNCONFIRMED') packet = retryPacket(previous, step);
   if (!packet) return previous;
-  const outcome = await issueShipmentReservation(packet).catch((): ShipmentIssueResult => ({
-    kind: 'UNCONFIRMED',
-  }));
-  if (step !== 'issue' && outcome.kind === 'REFUSED') return { result: { kind: 'UNCONFIRMED' } };
+  const attempt = step === 'issue' ? 'issue' : 'retry';
+  const outcome = await issueShipmentReservation(packet, attempt).catch(
+    (): ShipmentIssueResult => ({ kind: 'UNCONFIRMED' }),
+  );
+  if (attempt === 'retry' && outcome.kind === 'REFUSED') return { result: { kind: 'UNCONFIRMED' } };
   return outcome.kind === 'UNCONFIRMED' ? { result: outcome, retry: packet } : { result: outcome };
 }
 

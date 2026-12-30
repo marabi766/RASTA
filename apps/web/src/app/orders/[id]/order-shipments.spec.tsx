@@ -1429,6 +1429,10 @@ describe('reserving confirmed order stock from the selected warehouse', () => {
     const confirm = { name: 'تأیید خروج از انبار' };
     const retry = { name: 'پیگیری همان درخواست خروج' };
 
+    beforeEach(() => {
+      write.mockReset();
+    });
+
     function readHold(data: object): void {
       gateway.mockImplementation(async (request) => {
         const correlationId = 'test-hold';
@@ -1558,17 +1562,116 @@ describe('reserving confirmed order stock from the selected warehouse', () => {
       expect(write.mock.calls[2]![0].idempotencyKey).toBe(write.mock.calls[1]![0].idempotencyKey);
     });
 
-    it('does not reissue or claim success when a lost reply is followed by a consumed hold', async () => {
+    it.each([
+      ['a gateway timeout', new GatewayRequestError(504, 'lost')],
+      ['an interrupted response', new Error('Connection lost')],
+    ] as const)(
+      'recovers the original issue receipt after %s with one stock movement',
+      async (_, loss) => {
+        const { selected, row, session } = await receipt();
+        const movements = new Map<string, typeof consumed>();
+        const issueOnce = async ({ idempotencyKey }: Parameters<typeof callGatewayWrite>[0]) => {
+          if (!idempotencyKey) throw new Error('Missing issue key');
+          const stored = movements.get(idempotencyKey);
+          if (stored) return { data: stored, correlationId: 'replayed' };
+          movements.set(idempotencyKey, consumed);
+          readHold(consumed);
+          throw loss;
+        };
+        expectedWrites = 3;
+        write.mockImplementationOnce(issueOnce).mockImplementationOnce(issueOnce);
+        fireEvent.click(row.getByRole('button', review));
+        fireEvent.click(await row.findByRole('button', confirm));
+        const again = await row.findByRole('button', retry);
+        expect(row.getByText(/نتیجهٔ خروج مشخص نیست/)).toBeVisible();
+        expect(selected.queryByText(/از انبار ثبت شد/)).toBeNull();
+        expect(row.queryByRole('button', confirm)).toBeNull();
+        expect(write).toHaveBeenCalledTimes(2);
+        gateway.mockClear();
+        act(() => {
+          fireEvent.click(again);
+          fireEvent.click(again);
+        });
+        expect(await selected.findByText('خروج ۲۰ واحد از انبار ثبت شد.')).toBeVisible();
+        expect(selected.queryByRole('group', { name: `خروج رزرو ${held.id}` })).toBeNull();
+        expect(selected.queryByRole('button', retry)).toBeNull();
+        expect(gateway.mock.calls.map(([r]) => r.path)).toEqual([orderPath, originPath, path]);
+        expect(movements.size).toBe(1);
+        const original = write.mock.calls[1]![0];
+        expect(original).toMatchObject({
+          path: `${path}/issue`,
+          method: 'POST',
+          body: { expectedVersion: held.version },
+          idempotencyKey: expect.any(String),
+          replayDeadline: expect.any(Number),
+        });
+        expect(credentialHeaders(original.credential)).toEqual({
+          authorization: `Bearer ${session.accessToken}`,
+          'x-organization-id': SUPPLIER,
+        });
+        expect(write.mock.calls[2]![0]).toEqual(original);
+      },
+    );
+
+    it.each([
+      ['a stale version', { ...consumed, version: consumed.version + 1 }],
+      ['a different reservation', { ...consumed, id: first.id }],
+      ['a changed creation time', { ...consumed, createdAt: '2021-02-01T00:00:00.000Z' }],
+      ['a changed expiry', { ...consumed, expiresAt: '2099-12-31T00:00:00.000Z' }],
+      ['a changed quantity', { ...consumed, quantity: first.quantity }],
+      ['another tenant', { ...consumed, organizationId: STRANGER, holderOrganizationId: STRANGER }],
+      ['another holder', { ...consumed, holderOrganizationId: STRANGER }],
+      ['another order', { ...consumed, orderReference: 'ORD_01J0000000000000000000000B' }],
+      ['another warehouse', { ...consumed, warehouseId: otherWarehouse }],
+      ['another item', { ...consumed, stockItemId: first.stockItemId }],
+      ['a released hold', { ...consumed, status: 'RELEASED' }],
+    ] as const)(
+      'does not reissue or claim success when a lost reply is followed by %s',
+      async (_, changed) => {
+        const { row } = await receipt();
+        expectedWrites = 2;
+        write.mockResolvedValueOnce({ data: null, correlationId: 'lost' });
+        fireEvent.click(row.getByRole('button', review));
+        fireEvent.click(await row.findByRole('button', confirm));
+        const again = await row.findByRole('button', retry);
+        readHold(changed);
+        fireEvent.click(again);
+        expect(await row.findByText(/پیگیری از این فرم دیگر ممکن نیست/)).toBeVisible();
+        expect(row.queryByRole('button')).toBeNull();
+        expect(row.queryByText(/از انبار ثبت شد/)).toBeNull();
+      },
+    );
+
+    it('does not claim a consumed hold on a conflicting receipt or a refused replay', async () => {
       const { row } = await receipt();
-      expectedWrites = 2;
-      write.mockResolvedValueOnce({ data: null, correlationId: 'lost' });
+      expectedWrites = 4;
+      write
+        .mockResolvedValueOnce({ data: null, correlationId: 'lost' })
+        .mockResolvedValueOnce({
+          data: { ...consumed, endedAt: '2026-10-10T00:00:00.000Z' },
+          correlationId: 'conflict',
+        })
+        .mockRejectedValueOnce(
+          new GatewayRequestError(409, 'closed', {
+            code: 'REPLAY_WINDOW_CLOSED',
+            message: 'private',
+          }),
+        );
       fireEvent.click(row.getByRole('button', review));
       fireEvent.click(await row.findByRole('button', confirm));
       const again = await row.findByRole('button', retry);
       readHold(consumed);
-      fireEvent.click(again);
+      await act(async () => {
+        fireEvent.click(again);
+      });
+      expect(row.queryByText(/از انبار ثبت شد/)).toBeNull();
+      fireEvent.click(row.getByRole('button', retry));
       expect(await row.findByText(/پیگیری از این فرم دیگر ممکن نیست/)).toBeVisible();
       expect(row.queryByRole('button')).toBeNull();
+      expect(row.queryByText(/از انبار ثبت شد|private/)).toBeNull();
+      const original = write.mock.calls[1]![0];
+      expect(write.mock.calls[2]![0]).toEqual(original);
+      expect(write.mock.calls[3]![0]).toEqual(original);
     });
 
     async function signedActions() {
@@ -1612,24 +1715,31 @@ describe('reserving confirmed order stock from the selected warehouse', () => {
       expect(await issueShipmentReservation(confirmation)).toMatchObject({ kind: 'REFUSED' });
     });
 
-    it('requires the original eligible order and warehouse before reading the hold again', async () => {
-      const { confirmation } = await signedActions();
-      gateway.mockResolvedValueOnce({
-        data: { ...supplier.current, availableActions: [] },
-        correlationId: 'changed',
-      });
-      expect(await issueShipmentReservation(confirmation)).toMatchObject({ kind: 'REFUSED' });
-      expect(gateway.mock.calls.map(([r]) => r.path)).toEqual([orderPath]);
-      gateway.mockClear();
-      gateway
-        .mockResolvedValueOnce({ data: supplier.current, correlationId: 'order' })
-        .mockResolvedValueOnce({
-          data: { ...origin, organizationId: STRANGER },
-          correlationId: 'other',
+    it.each(['issue', 'retry'] as const)(
+      'requires the original eligible order and warehouse before reading the hold again on %s',
+      async (step) => {
+        const { confirmation } = await signedActions();
+        gateway.mockResolvedValueOnce({
+          data: { ...supplier.current, availableActions: [] },
+          correlationId: 'changed',
         });
-      expect(await issueShipmentReservation(confirmation)).toMatchObject({ kind: 'REFUSED' });
-      expect(gateway.mock.calls.map(([r]) => r.path)).toEqual([orderPath, originPath]);
-    });
+        expect(await issueShipmentReservation(confirmation, step)).toMatchObject({
+          kind: 'REFUSED',
+        });
+        expect(gateway.mock.calls.map(([r]) => r.path)).toEqual([orderPath]);
+        gateway.mockClear();
+        gateway
+          .mockResolvedValueOnce({ data: supplier.current, correlationId: 'order' })
+          .mockResolvedValueOnce({
+            data: { ...origin, organizationId: STRANGER },
+            correlationId: 'other',
+          });
+        expect(await issueShipmentReservation(confirmation, step)).toMatchObject({
+          kind: 'REFUSED',
+        });
+        expect(gateway.mock.calls.map(([r]) => r.path)).toEqual([orderPath, originPath]);
+      },
+    );
 
     it('rejects an expired selection and confirmation before any new reads', async () => {
       const { selection, confirmation } = await signedActions();
@@ -1637,6 +1747,9 @@ describe('reserving confirmed order stock from the selected warehouse', () => {
       try {
         expect(await reviewShipmentReservation(selection)).toMatchObject({ kind: 'REFUSED' });
         expect(await issueShipmentReservation(confirmation)).toMatchObject({ kind: 'REFUSED' });
+        expect(await issueShipmentReservation(confirmation, 'retry')).toMatchObject({
+          kind: 'REFUSED',
+        });
         expect(gateway).not.toHaveBeenCalled();
       } finally {
         clock.mockRestore();
@@ -1646,10 +1759,12 @@ describe('reserving confirmed order stock from the selected warehouse', () => {
     it('rejects switched purposes, added inputs, bad CSRF and lost authority before reads', async () => {
       const { selection, confirmation, session } = await signedActions();
       expect(await issueShipmentReservation(selection)).toMatchObject({ kind: 'REFUSED' });
+      expect(await issueShipmentReservation(selection, 'retry')).toMatchObject({ kind: 'REFUSED' });
       expect(await reviewShipmentReservation(confirmation)).toMatchObject({ kind: 'REFUSED' });
       for (const [action, fields] of [
         [reviewShipmentReservation, selection],
         [issueShipmentReservation, confirmation],
+        [(form: FormData) => issueShipmentReservation(form, 'retry'), confirmation],
       ] as const) {
         for (const name of ['csrf', 'replay']) {
           const value = String(fields.get(name));
