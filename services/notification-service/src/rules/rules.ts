@@ -11,6 +11,7 @@ import {
   organizationIdSchema,
   plainText,
   prefixedIdSchema,
+  PROCUREMENT_RFQ_EVENTS,
   referenceId,
   RETURN_REQUEST_AGGREGATE,
   RETURN_REQUEST_EVENTS,
@@ -22,6 +23,8 @@ import {
   returnRejectedPayloadSchema,
   returnRequestedPayloadSchema,
   returnResolvedPayloadSchema,
+  RFQ_AGGREGATE,
+  rfqIssuedPayloadSchema,
   type ReturnAuthorizedPayload,
   type ReturnCancelledPayload,
   type ReturnInspectedPayload,
@@ -66,6 +69,7 @@ export const SOURCE_TOPICS = {
   maintenance: 'rasta.maintenance.v1',
   marketplace: 'rasta.marketplace.v1',
   supplier: 'rasta.supplier.v1',
+  procurement: 'rasta.procurement.v1',
 } as const;
 
 // The consumer declaration scanner checks every possible topic across profiles.
@@ -121,6 +125,8 @@ export interface NotificationRule<TPayload = unknown> {
   organizationId(payload: TPayload): string | null;
   /** Only a strictly identified source can address another party. */
   recipientOrganizationId?(payload: TPayload): string;
+  /** A validated set of recipients replaces the originating tenant entirely. */
+  recipientOrganizationIds?(payload: TPayload): readonly string[];
   /** A second receipt based on the same validated payload and source identity. */
   readonly additionalRecipient?: AdditionalRecipient<TPayload>;
   readonly subjectType: string;
@@ -938,6 +944,66 @@ const supplierReceipt = {
   recipientRoles: ['ORGANIZATION_ADMIN', 'SUPPLIER'],
   excludedRoles: ['AUDITOR'],
 } as const;
+
+// Validate the full event before projecting only the fields needed for routing.
+const rfqInvitationEnvelope = z
+  .object({
+    actor: z.object({ type: z.literal('USER'), id: userIdSchema }),
+    anonymous: z.never().optional(),
+    payload: rfqIssuedPayloadSchema,
+  })
+  .refine(({ actor, payload }) => actor.id === payload.issuedBy, { path: ['actor'] })
+  .transform(
+    ({ payload: { organizationId, rfqId, rfqVersion, invitedSupplierOrganizationIds } }) => ({
+      organizationId,
+      rfqId,
+      rfqVersion,
+      invitedSupplierOrganizationIds,
+    }),
+  )
+  .pipe(
+    rfqIssuedPayloadSchema
+      .pick({
+        organizationId: true,
+        rfqId: true,
+        rfqVersion: true,
+        invitedSupplierOrganizationIds: true,
+      })
+      .refine(
+        ({ organizationId, invitedSupplierOrganizationIds }) =>
+          !invitedSupplierOrganizationIds.includes(organizationId),
+        { path: ['invitedSupplierOrganizationIds'] },
+      ),
+  );
+
+/** ADR-070 § 3. Only invited suppliers may learn that an RFQ was issued. */
+export const RFQ_ISSUED_RULE: NotificationRule<z.infer<typeof rfqInvitationEnvelope>> = {
+  ...supplierReceipt,
+  ruleKey: 'rfq.invited',
+  eventName: PROCUREMENT_RFQ_EVENTS.RFQ_ISSUED,
+  eventVersion: 1,
+  topic: SOURCE_TOPICS.procurement,
+  subjectProducer: 'procurement-service',
+  schemaInput: 'envelope',
+  payloadSchema: rfqInvitationEnvelope,
+  organizationId: ({ organizationId }) => organizationId,
+  recipientOrganizationIds: ({ invitedSupplierOrganizationIds }) => invitedSupplierOrganizationIds,
+  sourceIdentity: ({ rfqId }) => ({ aggregateId: rfqId, streamKey: rfqId, requireSequence: true }),
+  subjectType: RFQ_AGGREGATE,
+  subjectId: ({ rfqId }) => rfqId,
+  dedupeBucket: ({ rfqVersion }) => String(rfqVersion),
+  contextAllowlist: [],
+  recipientRoles: ['SUPPLIER'],
+  excludedRoles: ['AUDITOR', 'SYSTEM_ADMIN', 'UNION_ADMIN'],
+  template: {
+    key: 'rfq.invited.in-app',
+    version: TEMPLATE_CATALOGUE_VERSION,
+    requiredVariables: [],
+    title: 'دعوت به استعلام قیمت محرمانه',
+    body: 'سازمان شما برای ارائهٔ پیشنهاد قیمت دعوت شده است. جزئیات و مهلت ارسال را در «دعوت‌های تأمین‌کننده» ببینید.',
+    actionPath: '/procurement/discovery?view=supplier',
+  },
+};
 
 const offerReceipt = {
   ...supplierReceipt,
@@ -2889,6 +2955,7 @@ export const RULES_BY_EVENT: ReadonlyMap<string, NotificationRule> = new Map<
   [SUPPLIER_REJECTED_RULE.eventName, SUPPLIER_REJECTED_RULE as NotificationRule],
   [SUPPLIER_SUSPENDED_RULE.eventName, SUPPLIER_SUSPENDED_RULE as NotificationRule],
   [SUPPLIER_REINSTATED_RULE.eventName, SUPPLIER_REINSTATED_RULE as NotificationRule],
+  [RFQ_ISSUED_RULE.eventName, RFQ_ISSUED_RULE as NotificationRule],
 ]);
 
 export type ActiveRules = ReadonlyMap<string, NotificationRule>;
@@ -2910,6 +2977,7 @@ export function rulesForProfile(profile: ProvinceProfile = loadProvinceProfile()
         event === INSPECTION_EXPIRING_RULE.eventName ||
         (rule.topic === SOURCE_TOPICS.marketplace && profile.modules.includes('parts')) ||
         (rule.topic === SOURCE_TOPICS.supplier && services.has('supplier')) ||
+        (rule.topic === SOURCE_TOPICS.procurement && profile.modules.includes('rfq')) ||
         (rule.category === 'FINANCE' &&
           (rewardEvents.has(event)
             ? profile.modules.includes('rewards')

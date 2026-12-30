@@ -2,6 +2,7 @@ import { legacyParse, ULID_REGEX } from '@rasta/contracts';
 import type { EventEnvelope } from '@rasta/contracts';
 import { originalDelivery, type EventDelivery } from '@rasta/nest-common';
 import { ulid } from 'ulid';
+import { organizationReceiptId } from '../recipients/organization-receipts';
 import { dedupeKeyFor } from '../rules/dedupe';
 import { sanitiseContext, type ContextData } from '../rules/context-sanitiser';
 import {
@@ -16,7 +17,7 @@ import {
  * Turns one delivered envelope into the intents the consumer will try to write,
  * or into a reason not to. Pure: no I/O, no clock beyond the envelope's own.
  *
- * Three outcomes, and they are answered in this order:
+ * Outcomes:
  *
  *   IGNORED   no matching rule for this event variant.
  *             `MAINTENANCE_CREATED` and other events on subscribed topics are simply
@@ -25,7 +26,8 @@ import {
  *             schema, or the payload's organization disagrees with the
  *             envelope's. Retrying changes nothing, so the error is thrown for
  *             the shared consumer to dead-letter (ADR-054 § 7, `POISON`).
- *   INTENT    validated receipts, each ready for its own tenant transaction.
+ *   INTENT    a primary receipt and optionally a second receipt.
+ *   BATCH     one receipt per invited tenant, with no receipt for the source.
  */
 
 export const ID_PREFIX = {
@@ -90,6 +92,7 @@ export interface RoutedIntent {
 
 export type IntakeDecision =
   | { readonly kind: 'IGNORED' }
+  | { readonly kind: 'BATCH'; readonly intents: readonly RoutedIntent[] }
   | (RoutedIntent & { readonly kind: 'INTENT'; readonly additional?: RoutedIntent });
 
 export function decideIntake(
@@ -146,8 +149,8 @@ export function decideIntake(
   const sourceTopic = originalDelivery(delivery).topic;
   if (
     sourceTopic !== rule.topic ||
-    (candidate && !ULID_REGEX.test(envelope.eventId)) ||
-    ((rule.recipientOrganizationId || additional) &&
+    ((candidate || rule.recipientOrganizationIds) && !ULID_REGEX.test(envelope.eventId)) ||
+    ((rule.recipientOrganizationId || rule.recipientOrganizationIds || additional) &&
       (!rule.subjectProducer ||
         !rule.eventVersion ||
         !source?.requireSequence ||
@@ -170,8 +173,11 @@ export function decideIntake(
   }
   if (rule.matches && !rule.matches(payload)) return { kind: 'IGNORED' };
   // Route only after the originating tenant, aggregate and stream agree.
-  const forRecipient = (recipient: NotificationRule, sourceEventId: string): RoutedIntent => {
-    const organizationId = recipient.recipientOrganizationId?.(payload) ?? sourceTenant;
+  const forRecipient = (
+    recipient: NotificationRule,
+    sourceEventId: string,
+    organizationId = recipient.recipientOrganizationId?.(payload) ?? sourceTenant,
+  ): RoutedIntent => {
     // Financial inbox subjects are private to each recipient organization.
     const subjectId = recipient === rule ? sourceSubjectId : recipient.subjectId(payload);
     const bucket = recipient.dedupeBucket(payload, envelope.streamSeq);
@@ -214,6 +220,21 @@ export function decideIntake(
       },
     };
   };
+
+  if (rule.recipientOrganizationIds) {
+    return {
+      kind: 'BATCH',
+      intents: rule
+        .recipientOrganizationIds(payload)
+        .map((organizationId) =>
+          forRecipient(
+            rule,
+            organizationReceiptId(envelope.eventId, rule.ruleKey, organizationId),
+            organizationId,
+          ),
+        ),
+    };
+  }
 
   const primary = forRecipient(rule, envelope.eventId);
   if (!additional) return { kind: 'INTENT', ...primary };

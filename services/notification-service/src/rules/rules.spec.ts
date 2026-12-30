@@ -74,6 +74,7 @@ import {
   RETURN_RESOLVED_RULE,
   RETURN_RESOLVED_SUPPLIER_RULE,
   REVIEW_SUBMITTED_RULE,
+  RFQ_ISSUED_RULE,
   REWARD_GRANTED_RULE,
   REWARD_LEVEL_CHANGED_RULE,
   REWARD_RULE_CHANGED_RULE,
@@ -194,6 +195,7 @@ const RULES = [
   RETURN_RESOLVED_RULE,
   RETURN_RESOLVED_SUPPLIER_RULE,
   REVIEW_SUBMITTED_RULE,
+  RFQ_ISSUED_RULE,
   REWARD_GRANTED_RULE,
   REWARD_LEVEL_CHANGED_RULE,
   REWARD_RULE_CHANGED_RULE,
@@ -256,6 +258,7 @@ describe('rule catalogue', () => {
     RETURN_INSPECTED_SUPPLIER_RULE,
     RETURN_RESOLVED_SUPPLIER_RULE,
     REVIEW_SUBMITTED_RULE,
+    RFQ_ISSUED_RULE,
     REWARD_GRANTED_RULE,
     REWARD_LEVEL_CHANGED_RULE,
     REWARD_RULE_CHANGED_RULE,
@@ -615,6 +618,7 @@ describe('rule catalogue', () => {
       'REWARD_GRANTED',
       'REWARD_LEVEL_CHANGED',
       'REWARD_RULE_CHANGED',
+      'RFQ_ISSUED',
       'SETTLEMENT_COMPLETED',
       'SETTLEMENT_REFUSED',
       'SUPPLIER_QUALIFIED',
@@ -659,7 +663,10 @@ describe('rule catalogue', () => {
         ...supplierEvents,
       ],
     },
-    { modules: ['procurement', 'rfq'], events: [...financeEvents, ...supplierEvents] },
+    {
+      modules: ['procurement', 'rfq'],
+      events: [...financeEvents, ...supplierEvents, 'RFQ_ISSUED'],
+    },
     {
       modules: ['rewards'],
       events: [
@@ -757,6 +764,7 @@ describe('rule catalogue', () => {
     if (modules.includes('parts')) topics.push('rasta.marketplace.v1');
     if (modules.includes('parts') || modules.includes('procurement'))
       topics.push('rasta.supplier.v1');
+    if (modules.includes('rfq')) topics.push('rasta.procurement.v1');
     expect(subscribedTopics(rules)).toEqual(topics);
     expect(ruleForKey('maintenance.due')).toBe(MAINTENANCE_DUE_RULE);
   });

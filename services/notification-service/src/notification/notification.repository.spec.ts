@@ -17,6 +17,7 @@ import { insuranceRecorded } from '../../test/insurance-recorded';
 import { offerPublished, offerUpdated } from '../../test/offer-published';
 import { reviewSubmitted } from '../../test/review-submitted';
 import { paymentAuthorized } from '../../test/payment-authorized';
+import { procurementDelivery, rfqIssued } from '../../test/rfq-issued';
 import { policyWorker } from '../../test/policy-worker';
 import {
   disputeResolutions,
@@ -746,6 +747,97 @@ describe('notification dedupe window', () => {
         expect(await ingest(next)).toBe('CREATED');
         expect(await ingest({ ...next, eventId: ulid() })).toBe('DEDUPED');
         expect(create).toHaveBeenCalledTimes(2);
+      }
+    } finally {
+      db.close();
+    }
+  });
+
+  it('deduplicates RFQ receipts and checks each supplier’s consent in its own organization', async () => {
+    const db = new DatabaseSync(':memory:');
+    try {
+      const buyer = 'ORG_' + ulid();
+      const first = 'ORG_' + ulid();
+      const second = 'ORG_' + ulid();
+      const event = rfqIssued(buyer, [first, second]);
+      const issued = { ...procurementDelivery, key: event.aggregateId };
+      const retry = { ...issued, topic: issued.topic + '.retry' };
+      const rows: Prisma.NotificationIntentCreateInput[] = [];
+      const { repository } = dedupeRepository(
+        db,
+        () => start,
+        (row) => {
+          expect(getOrganizationId()).toBe(row.organizationId);
+          rows.push(row);
+          return row;
+        },
+      );
+      const consumer = new DispatcherConsumer(
+        () => {
+          throw new Error('Unexpected broker access');
+        },
+        repository,
+        1,
+        { info: jest.fn(), warn: jest.fn(), debug: jest.fn(), error: jest.fn() },
+        rulesForProfile(
+          parseProvinceProfile({ provinceId: 'example', modules: ['procurement', 'rfq'] }),
+        ),
+      );
+      const source = createSystemContext({
+        organizationId: buyer,
+        callerService: event.producer,
+        correlationId: event.correlationId,
+      });
+      await runWithContext(source, async () => {
+        await expect(consumer.handle(event, issued)).resolves.toBeUndefined();
+        await expect(consumer.handle(event, retry)).resolves.toBe('SKIPPED');
+        await expect(consumer.handle({ ...event, eventId: ulid() }, retry)).resolves.toBe(
+          'SKIPPED',
+        );
+      });
+      expect(rows.map((row) => row.organizationId)).toEqual([first, second]);
+      for (const row of rows) {
+        const { organizationId } = row;
+        const allowed = organizationId === first ? 'one' : 'two';
+        const blocked = organizationId === first ? 'two' : 'one';
+        const h = dispatchFixtures().fixture({ module: 'rfq' });
+        Object.assign(h.intent, row);
+        for (const recipient of h.recipients) recipient.role = 'SUPPLIER';
+        const optIn = {
+          scope: 'CATEGORY',
+          scopeKey: 'SUPPLIERS',
+          channel: 'IN_APP',
+          enabled: true,
+        };
+        h.preferences.length = 0;
+        h.preferences.push(
+          { ...optIn, userId: allowed },
+          { ...optIn, userId: allowed, channel: 'EMAIL' },
+          { ...optIn, userId: blocked },
+          { ...optIn, userId: blocked, scope: 'RULE', scopeKey: row.ruleKey, enabled: false },
+          { ...optIn, userId: 'three', scope: 'GLOBAL', scopeKey: null },
+        );
+        await h.run();
+        expect(h.findPreferences).toHaveBeenCalledWith(
+          expect.objectContaining({
+            where: { organizationId, userId: { in: ['one', 'two', 'three'] } },
+          }),
+        );
+        expect(h.inbox).toHaveBeenCalledTimes(1);
+        expect(h.inbox).toHaveBeenCalledWith({
+          data: [
+            expect.objectContaining({
+              organizationId,
+              userId: allowed,
+              ruleKey: 'rfq.invited',
+              subjectId: event.aggregateId,
+            }),
+          ],
+        });
+        expect(h.writes.deliveryAttempt).toBe(1);
+        expect(h.commit).toHaveBeenCalledWith(
+          expect.objectContaining({ inApp: 1, emailQueued: 0, emailDeferred: 0 }),
+        );
       }
     } finally {
       db.close();
@@ -1581,7 +1673,7 @@ function dispatchFixtures() {
     options: {
       shortWrite?: Batch;
       suppressAll?: boolean;
-      module?: 'insurance' | 'parts' | 'rewards';
+      module?: 'insurance' | 'parts' | 'rewards' | 'rfq';
     } = {},
   ) {
     const now = new Date('2026-01-01T00:00:00Z');
@@ -1664,7 +1756,7 @@ function dispatchFixtures() {
     const prisma = { client: tx, transaction } as unknown as PrismaService;
     const profile = parseProvinceProfile({
       provinceId: 'example',
-      modules: [options.module ?? 'parts'],
+      modules: options.module === 'rfq' ? ['procurement', 'rfq'] : [options.module ?? 'parts'],
     });
     const repository = new NotificationRepository(prisma, rulesForProfile(profile));
     const logger = { info: jest.fn(), warn: jest.fn(), error: jest.fn(), debug: jest.fn() };

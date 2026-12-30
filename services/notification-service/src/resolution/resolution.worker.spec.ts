@@ -7,6 +7,7 @@ import {
   orderReceiptConfirmed,
 } from '../../test/order-fulfilled';
 import { reviewSubmitted } from '../../test/review-submitted';
+import { procurementDelivery, rfqIssued } from '../../test/rfq-issued';
 import { randomBytes } from 'node:crypto';
 import { registry } from '@rasta/observability';
 import { InternalTokenService, tryGetContext } from '@rasta/nest-common';
@@ -292,6 +293,51 @@ describe('policy recording at dispatch', () => {
     expect(repo.suppressed).toEqual([]);
     expect(repo.deferred).toMatchObject([{ errorClass: reason }]);
     expect(logger.lines.join(' ')).not.toContain('private upstream content');
+  });
+});
+
+describe('confidential RFQ invitation recipients', () => {
+  it('resolves each invited organization freshly and vetoes mixed oversight roles', async () => {
+    const suppliers = ['ORG-FIRST', 'ORG-SECOND'];
+    const event = rfqIssued('ORG-BUYER', suppliers);
+    const decision = decideIntake(event, procurementDelivery, RULES_BY_EVENT);
+    if (decision.kind !== 'BATCH') throw new Error('Expected RFQ invitations');
+    const repo = fakeRepository(decision.intents.map(({ intent: input }) => intent(input)));
+    const oversight = ['AUDITOR', 'SYSTEM_ADMIN', 'UNION_ADMIN'];
+    const directory = port(async ({ organizationId }) => ({
+      recipients: [
+        { userId: 'USR-' + organizationId, role: 'SUPPLIER', email: 'synthetic@example.invalid' },
+        { userId: 'USR-ADMIN', role: 'ORGANIZATION_ADMIN', email: null },
+        ...oversight.flatMap((role) => [
+          { userId: role, role, email: null },
+          { userId: role, role: 'SUPPLIER', email: null },
+        ]),
+      ],
+      truncated: false,
+    }));
+    await new ResolutionWorker(repo.repository, directory, options, silent()).tick();
+    expect(repo.contextsSeen).toEqual(suppliers);
+    expect(directory.queries).toMatchObject(
+      suppliers.map((organizationId) => ({
+        organizationId,
+        roles: ['SUPPLIER'],
+        excludedRoles: oversight,
+        fresh: true,
+      })),
+    );
+    expect(repo.dispatched).toMatchObject(
+      suppliers.map((organizationId) => ({
+        intent: { organizationId, contextData: {} },
+        recipients: [{ userId: 'USR-' + organizationId, role: 'SUPPLIER', email: null }],
+        emailTemplate: null,
+        rule: { requiresScopedOptIn: true, category: 'SUPPLIERS' },
+        rendered: {
+          title: 'دعوت به استعلام قیمت محرمانه',
+          body: expect.stringContaining('دعوت‌های تأمین‌کننده'),
+          actionPath: '/procurement/discovery?view=supplier',
+        },
+      })),
+    );
   });
 });
 

@@ -104,8 +104,9 @@ export class DispatcherConsumer implements OnApplicationShutdown {
     try {
       decision = decideIntake(envelope, delivery, this.rules);
       if (
-        decision.kind === 'INTENT' &&
-        (decision.rule.recipientOrganizationId || decision.additional)
+        decision.kind === 'BATCH' ||
+        (decision.kind === 'INTENT' &&
+          (decision.rule.recipientOrganizationId || decision.additional))
       ) {
         const source = tryGetContext();
         if (
@@ -133,6 +134,17 @@ export class DispatcherConsumer implements OnApplicationShutdown {
 
     if (decision.kind === 'IGNORED') return 'SKIPPED';
 
+    if (decision.kind === 'BATCH') {
+      // Earlier tenants may already have committed. Keep going past duplicates,
+      // with only one transaction in flight even at the contract's invitee cap.
+      let outcome: HandlerOutcome = 'SKIPPED';
+      for (const receipt of decision.intents) {
+        if ((await this.ingest(envelope, receipt)) !== 'SKIPPED') outcome = undefined;
+        delivery.heartbeat?.();
+      }
+      return outcome;
+    }
+
     const primary = await this.ingest(envelope, decision);
     if (!decision.additional) return primary;
 
@@ -155,16 +167,17 @@ export class DispatcherConsumer implements OnApplicationShutdown {
     // Keep the tenant guard active for the supplier write and restore the
     // originating consumer context as soon as the transaction returns.
     const ingest = () => this.repository.ingest(intent, this.dedupeRetentionDays);
-    const outcome = rule.recipientOrganizationId
-      ? await runWithContext(
-          createSystemContext({
-            correlationId: intent.correlationId,
-            organizationId: intent.organizationId,
-            callerService: SERVICE_NAME,
-          }),
-          ingest,
-        )
-      : await ingest();
+    const outcome =
+      rule.recipientOrganizationId || rule.recipientOrganizationIds
+        ? await runWithContext(
+            createSystemContext({
+              correlationId: intent.correlationId,
+              organizationId: intent.organizationId,
+              callerService: SERVICE_NAME,
+            }),
+            ingest,
+          )
+        : await ingest();
 
     switch (outcome.kind) {
       case 'CREATED':
