@@ -35,6 +35,7 @@ import { PURPOSE_TYPE } from '../ledger/accounts';
 import { isUniqueViolation } from '../ledger/ledger.repository';
 import { LedgerService } from '../ledger/ledger.service';
 import { CommissionService } from '../commission/commission.service';
+import { settlementTransactionEvidence } from '../settlement/settlement-evidence';
 import { ECONOMIC_EVENTS } from '../events/events';
 import { financialTransactionDuration, transactionsCreatedTotal } from '../observability/metrics';
 import { canonicalText } from '../shared/canonical';
@@ -931,6 +932,50 @@ export class TransactionService {
    */
   async assertMayReplay(transactionId: string, act: TransactionAct): Promise<void> {
     await this.authorisedReplayTransaction(transactionId, act);
+  }
+
+  /** Authorise and project the same party-scoped record on a retained dispute key. */
+  async disputeReplayEvidence(
+    transactionId: string,
+    command: 'DISPUTE' | 'RESOLVE_DISPUTE',
+  ): Promise<ReplayTransaction & { heldProven: boolean; resolvedToPending: boolean }> {
+    const transaction = await this.authorisedReplayTransaction(transactionId, command);
+    const heldProven =
+      transaction.status === 'HELD' &&
+      (await this.repository.heldProven([transactionId])).has(transactionId);
+    return {
+      ...transaction,
+      heldProven,
+      resolvedToPending: command === 'RESOLVE_DISPUTE' && this.provesPendingResolution(transaction),
+    };
+  }
+
+  /**
+   * Without a bound receipt, SETTLED alone cannot tell HELD from PENDING_SETTLEMENT
+   * (D-083). Require the recorded decision for this dispute, authority already in
+   * force when it opened, and the matching settlement. Never infer identity from
+   * the text or the clock, or assert historical proof of a hold from a release.
+   */
+  private provesPendingResolution(row: ReplayTransaction): boolean {
+    const { settlement, settlementAuthorisedAt } = row;
+    return (
+      row.status === 'SETTLED' &&
+      !!row.disputeId &&
+      row.resolvedDisputeId === row.disputeId &&
+      !!row.disputedAt &&
+      !!row.disputeResolvedAt &&
+      !!settlementAuthorisedAt &&
+      !!row.settlementAuthorisedBy &&
+      settlementAuthorisedAt < row.disputedAt &&
+      row.disputedAt <= row.disputeResolvedAt &&
+      (row.settlementAuthorisedService === null
+        ? row.settlementAuthorisationKey === null
+        : !!row.settlementAuthorisedService && !!row.settlementAuthorisationKey) &&
+      !!row.settledAt &&
+      row.disputeResolvedAt <= row.settledAt &&
+      !!settlement &&
+      settlementTransactionEvidence(settlement, row) !== null
+    );
   }
 
   /** Even a settled or cancelled creation contradicts a "nothing held" answer. */

@@ -242,8 +242,7 @@ export class TransactionController {
     await this.transactions.assertMayReplay(id, command);
     return {
       mayReplay: async (body: TransactionDetailView | undefined) => {
-        await this.transactions.assertMayReplay(id, command);
-        const transaction = detailRow(await this.transactions.get(id));
+        const transaction = await this.transactions.disputeReplayEvidence(id, command);
         const actor = command === 'DISPUTE' ? body?.disputedBy : body?.disputeResolvedBy;
         if (typeof actor !== 'string' || !actor || transaction.id !== id) {
           throw RastaError.internal('Inconsistent dispute attribution');
@@ -348,6 +347,8 @@ export class TransactionController {
       'escrowed and no authorisation is recorded — an order’s obligation disputed before its ' +
       'buyer confirmed receipt waits for that receipt again (D-083). Releasing the money stays ' +
       'a separate, deliberate act. ' +
+      'A retry with the retained key returns the original resolution, even after settlement, ' +
+      'when the receipt or the recorded evidence for the named dispute proves that outcome. ' +
       'Reachable by marketplace-service, whose order saga mirrors a dispute onto the ' +
       'transaction and must be able to mirror the resolution back — otherwise a dispute ' +
       'decided in the supplier’s favour could never settle. The decision itself is still a ' +
@@ -458,7 +459,7 @@ export class TransactionController {
 }
 
 interface DisputeEvidence {
-  transaction: Parameters<typeof toTransactionDetailView>[0];
+  transaction: Awaited<ReturnType<TransactionService['disputeReplayEvidence']>>;
   actor: string;
 }
 
