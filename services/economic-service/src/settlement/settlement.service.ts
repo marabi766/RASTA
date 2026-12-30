@@ -6,7 +6,7 @@ import { withFinancialSpan } from '@rasta/observability';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { PURPOSE_TYPE } from '../ledger/accounts';
 import { LedgerService } from '../ledger/ledger.service';
-import { WalletService } from '../wallet/wallet.service';
+import { HOLD_NOT_FUNDED, WalletService } from '../wallet/wallet.service';
 import { WalletRepository } from '../wallet/wallet.repository';
 import {
   TransactionRepository,
@@ -616,6 +616,9 @@ export class SettlementService {
       throw RastaError.businessRule('The held currency does not match the transaction currency', {
         transactionId,
       });
+    } else if (!(await this.walletRepository.isHoldFunded(tx, hold.id))) {
+      // Other holds can account for the entire escrow balance (D-130).
+      throw RastaError.businessRule(HOLD_NOT_FUNDED, { holdId: hold.id });
     }
 
     // What was decided when the source fact was recorded (docs/23 D-057);

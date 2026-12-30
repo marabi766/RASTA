@@ -1,6 +1,7 @@
 import { runUnscoped } from '@rasta/nest-common';
 import { ECONOMIC_EVENTS } from '../src/events/events';
 import { PrismaClient } from '../src/generated/prisma';
+import { HOLD_NOT_FUNDED } from '../src/wallet/wallet.service';
 import {
   asActor,
   cleanup,
@@ -194,7 +195,7 @@ describe('settlement atomicity (real database)', () => {
     await cleanup(prisma, [payer]);
   });
 
-  it('keeps escrow intact on a lookup miss or currency mismatch and settles once', async () => {
+  it('keeps escrow intact on a lookup miss, currency mismatch or unproven funding and settles once', async () => {
     const payer = `${org.a}-ESCROW`;
     const gross = 1_000_000n;
     const transaction = await readyToSettle(payer, gross.toString());
@@ -264,7 +265,8 @@ describe('settlement atomicity (real database)', () => {
     const lookup = jest
       .spyOn(wiring.walletRepository, 'findActiveHold')
       .mockResolvedValueOnce(null)
-      .mockResolvedValueOnce({ ...held, currency: 'USD' });
+      .mockResolvedValueOnce({ ...held, currency: 'USD' })
+      .mockResolvedValueOnce({ ...held, id: `${held.id}-missing` });
     try {
       await expect(settle()).rejects.toMatchObject({
         code: 'BUSINESS_RULE_VIOLATION',
@@ -274,6 +276,12 @@ describe('settlement atomicity (real database)', () => {
       await expect(settle()).rejects.toMatchObject({
         code: 'BUSINESS_RULE_VIOLATION',
         message: 'The held currency does not match the transaction currency',
+      });
+      expect(await snapshot()).toEqual(before);
+      // Matching terms and sufficient escrow cannot fund a different hold ID.
+      await expect(settle()).rejects.toMatchObject({
+        code: 'BUSINESS_RULE_VIOLATION',
+        message: HOLD_NOT_FUNDED,
       });
     } finally {
       lookup.mockRestore();

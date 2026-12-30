@@ -6,7 +6,8 @@ import { SettlementController } from '../settlement/settlement.controller';
 import { SettlementService, type SettlementRow } from '../settlement/settlement.service';
 import { IdempotencyStore } from '../shared/idempotency';
 import { toTransactionDetailView } from '../shared/views';
-import { WalletService } from '../wallet/wallet.service';
+import { WalletRepository } from '../wallet/wallet.repository';
+import { HOLD_NOT_FUNDED, WalletService } from '../wallet/wallet.service';
 import { createTransactionSchema } from './dto';
 import { TransactionController } from './transaction.controller';
 import { TransactionRepository } from './transaction.repository';
@@ -111,11 +112,13 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
     amountMinor: row.grossAmountMinor,
     currency: wallet.currency,
   };
+  const proofs = new WalletRepository(prisma);
   const walletRepository = {
     findByOrganizationUnscoped: jest.fn().mockResolvedValue(wallet),
     recomputeFromLedger: jest.fn(),
     lock: jest.fn().mockResolvedValue([wallet]),
     findActiveHold: jest.fn().mockResolvedValue(hold),
+    isHoldFunded: jest.fn(proofs.isHoldFunded.bind(proofs)),
   };
   const wallets = {
     getOrOpen: jest.fn(),
@@ -1287,6 +1290,7 @@ describe('settlement receipt', () => {
     const recipient = { id: 'WAL_2', organizationId: payee };
     wallets.resolveCounterpartyWallet.mockResolvedValue(recipient);
     walletRepository.lock.mockResolvedValue([setup.wallet, recipient]);
+    tx.$queryRaw.mockResolvedValue([{ funded: true }]);
     commissions.chargeFor.mockResolvedValue({
       matched: true,
       outcome: 'RULE_APPLIED',
@@ -1343,6 +1347,47 @@ describe('settlement receipt', () => {
     expectNoSettlementEffects(setup);
   });
 
+  it.each([
+    { evidence: 'missing', rows: [], fundsHeld: true },
+    { evidence: 'negative', rows: [{ funded: false }], fundsHeld: true },
+    { evidence: 'null', rows: [{ funded: null }], fundsHeld: true },
+    { evidence: 'malformed', rows: [{ funded: 'true' }], fundsHeld: true },
+    { evidence: 'negative', rows: [{ funded: false }], fundsHeld: false },
+  ])(
+    'refuses a matched hold with $evidence funding evidence (fundsHeld=$fundsHeld)',
+    async ({ rows, fundsHeld }) => {
+      const { setup, transaction } = freshSettlement();
+      const { tx, walletRepository, hold } = setup;
+      transaction.fundsHeld = fundsHeld;
+      tx.$queryRaw.mockResolvedValueOnce(rows);
+      await expect(runWithContext(saga, setup.settle)).rejects.toMatchObject({
+        code: 'BUSINESS_RULE_VIOLATION',
+        message: HOLD_NOT_FUNDED,
+        internalContext: { holdId: hold.id },
+      });
+      expect(walletRepository.isHoldFunded).toHaveBeenCalledWith(tx, hold.id);
+      expectNoSettlementEffects(setup);
+    },
+  );
+
+  it('stops before any settlement effect if the funding query fails', async () => {
+    const { setup } = freshSettlement();
+    const failure = new Error('Funding query unavailable');
+    setup.tx.$queryRaw.mockRejectedValueOnce(failure);
+    await expect(runWithContext(saga, setup.settle)).rejects.toBe(failure);
+    expectNoSettlementEffects(setup);
+  });
+
+  it('checks authority before funding even when only the active hold identifies escrow', async () => {
+    const { setup, transaction } = freshSettlement();
+    Object.assign(transaction, { fundsHeld: false, settlementAuthorised: false });
+    await expect(runWithContext(saga, setup.settle)).rejects.toMatchObject({
+      code: 'INVALID_STATE_TRANSITION',
+    });
+    expect(setup.walletRepository.isHoldFunded).not.toHaveBeenCalled();
+    expectNoSettlementEffects(setup);
+  });
+
   it.each([true, false])(
     'rejects equal amounts in different escrow currencies then settles once on retry (fundsHeld=%s)',
     async (fundsHeld) => {
@@ -1356,6 +1401,7 @@ describe('settlement receipt', () => {
         code: 'BUSINESS_RULE_VIOLATION',
         message: 'The held currency does not match the transaction currency',
       });
+      expect(walletRepository.isHoldFunded).not.toHaveBeenCalled();
       expectNoSettlementEffects(setup);
 
       // The same key can be claimed again once the lookup returns matching escrow.
@@ -1376,6 +1422,7 @@ describe('settlement receipt', () => {
       );
       expect(walletRepository.recomputeFromLedger).toHaveBeenCalledTimes(2);
       for (const effect of [
+        walletRepository.isHoldFunded,
         commissions.chargeFor,
         commissions.record,
         wallets.markHoldReleased,
@@ -1427,6 +1474,7 @@ describe('settlement receipt', () => {
     const { setup, transaction } = settlementWithoutPayerHold();
     transaction.fundsHeld = false;
     await runWithContext(saga, setup.settle);
+    expect(setup.walletRepository.isHoldFunded).not.toHaveBeenCalled();
     expect(setup.ledger.post).toHaveBeenCalledTimes(1);
     expect(setup.ledger.post.mock.calls[0]![1].entries[0]).toMatchObject({
       accountId: 'WALLET',
@@ -1437,10 +1485,24 @@ describe('settlement receipt', () => {
     expect(setup.wallets.markHoldReleased).not.toHaveBeenCalled();
   });
 
-  it('settles a matching payer hold with one escrow debit and one release', async () => {
+  it('checks funding under lock and settles with one escrow debit and one release', async () => {
     const { setup, transaction, journal } = freshSettlement();
-    const { ledger, wallets, tx, hold } = setup;
+    const { ledger, wallets, tx, hold, walletRepository, repository } = setup;
+    const { lock, isHoldFunded } = walletRepository;
     await runWithContext(saga, setup.settle);
+    expect(repository.lockForUpdate).toHaveBeenCalledWith(tx, id);
+    expect(lock).toHaveBeenCalledWith(tx, [hold.walletId, 'WAL_2']);
+    expect(isHoldFunded).toHaveBeenCalledTimes(1);
+    expect(isHoldFunded).toHaveBeenCalledWith(tx, hold.id);
+    expect(repository.lockForUpdate.mock.invocationCallOrder[0]).toBeLessThan(
+      lock.mock.invocationCallOrder[0]!,
+    );
+    expect(lock.mock.invocationCallOrder[0]).toBeLessThan(
+      isHoldFunded.mock.invocationCallOrder[0]!,
+    );
+    expect(isHoldFunded.mock.invocationCallOrder[0]).toBeLessThan(
+      ledger.post.mock.invocationCallOrder[0]!,
+    );
     expect(ledger.post).toHaveBeenCalledTimes(1);
     expect(ledger.post.mock.calls[0]![1].entries[0]).toMatchObject({
       accountId: 'ESCROW',
