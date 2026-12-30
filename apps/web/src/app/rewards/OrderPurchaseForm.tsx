@@ -10,10 +10,12 @@ export function OrderPurchaseForm({
   csrfToken,
   submissionId,
   orderId,
+  orderProof,
 }: {
   csrfToken: string;
   submissionId: string;
   orderId: string;
+  orderProof: string;
 }): React.JSX.Element {
   const [state, action, pending] = useActionState(submitOrderPurchaseLookup, { kind: 'READY' });
   const stale = state.kind === 'stale' || state.kind === 'UNCONFIRMED';
@@ -22,9 +24,13 @@ export function OrderPurchaseForm({
       <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
       <input type="hidden" name={SUBMISSION_FIELD} value={submissionId} />
       <input type="hidden" name="orderId" value={orderId} />
+      <input type="hidden" name="orderProof" value={orderProof} />
       <p className="text-sm text-content-muted">تکمیل سفارش، ثبت امتیاز را تضمین نمی‌کند.</p>
       {state.kind === 'REFUSED' && !pending && (
         <p role="alert">{SESSION_REFUSAL_MESSAGES[state.reason]}</p>
+      )}
+      {state.kind === 'ORDER_UNAVAILABLE' && !pending && (
+        <p role="alert">بررسی سفارش موقتاً ممکن نیست. دوباره تلاش کنید.</p>
       )}
       {stale && <p role="alert">برای جست‌وجوی امتیاز خرید، صفحهٔ سفارش را تازه کنید.</p>}
       <Button type="submit" tone="secondary" disabled={pending || stale}>

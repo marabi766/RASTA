@@ -48,6 +48,24 @@ const order = {
   buyerOrganizationId: owner.organizationId,
   supplierOrganizationId: 'ORG-S',
 };
+const otherOrderId = 'ORD_' + '3'.repeat(26);
+const completedOrder = {
+  ...order,
+  createdAt: '2026-01-01T00:00:00Z',
+  totalAmountMinor: '25000',
+  currency: 'IRR',
+  lines: [
+    {
+      offerId: 'offer',
+      productId: 'product',
+      productName: 'فیلتر',
+      quantity: 1,
+      unitPriceMinor: '25000',
+      lineTotalMinor: '25000',
+      currency: 'IRR',
+    },
+  ],
+};
 
 function member(roles = ['DRIVER'], organizationId = owner.organizationId): WebSession {
   return {
@@ -89,6 +107,7 @@ function renderedForm(): { html: string; form: FormData } {
   expect(element?.type).toBe(OrderPurchaseForm);
   expect(element?.props).toEqual({
     orderId: order.id,
+    orderProof: expect.any(String),
     csrfToken: buyer.csrfToken,
     submissionId: expect.any(String),
   });
@@ -137,23 +156,40 @@ it('renders a fresh protected form without displaying the reference or claiming 
     owner.organizationId,
     order.supplierOrganizationId,
   ]);
-  expect([...form.keys()].sort()).toEqual([CSRF_FIELD, SUBMISSION_FIELD, 'orderId'].sort());
+  expect([...form.keys()].sort()).toEqual(
+    [CSRF_FIELD, SUBMISSION_FIELD, 'orderId', 'orderProof'].sort(),
+  );
   expect(form.get('orderId')).toBe(order.id);
   expect(form.get(CSRF_FIELD)).toBe(buyer.csrfToken);
   expect(isBoundSubmissionId(form.get(SUBMISSION_FIELD), buyer)).toBe(true);
-  expect(renderedForm().form.get(SUBMISSION_FIELD)).not.toBe(form.get(SUBMISSION_FIELD));
+  const next = renderedForm().form;
+  expect(next.get(SUBMISSION_FIELD)).not.toBe(form.get(SUBMISSION_FIELD));
+  expect(next.get('orderProof')).not.toBe(form.get('orderProof'));
   expect(gateway).not.toHaveBeenCalled();
 });
+
+function expectOrderRead(index: number, session: WebSession): void {
+  const request = gateway.mock.calls[index];
+  expect(String(request?.[0])).toBe('http://gateway.test:3000/v1/orders/' + order.id);
+  expect(request?.[1].method).toBe('GET');
+  expect(request?.[1].body).toBeUndefined();
+  const headers = new Headers(request?.[1].headers);
+  expect(headers.get('authorization')).toBe('Bearer ' + session.accessToken);
+  expect(headers.get('x-organization-id')).toBe(owner.organizationId);
+  expect(headers.has('idempotency-key')).toBe(false);
+}
 
 it('retries the same form with the refreshed session and opens a signed detail for its owner', async () => {
   const { form } = renderedForm();
   const previous = await unavailable(form);
   const refreshed = member(['OPERATOR']);
   jest.mocked(currentSession).mockResolvedValueOnce(refreshed);
+  gateway.mockResolvedValueOnce(Response.json(completedOrder));
   gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId }));
   const url = await submit(form, previous);
-  expect(gateway).toHaveBeenCalledTimes(1);
-  const request = gateway.mock.calls[0];
+  expect(gateway).toHaveBeenCalledTimes(2);
+  expectOrderRead(0, refreshed);
+  const request = gateway.mock.calls[1];
   expect(String(request?.[0])).toBe(
     'http://gateway.test:3000/v1/rewards/me/purchase/lookup?includeReservedPoints=true',
   );
@@ -184,15 +220,19 @@ it('retries the same form with the refreshed session and opens a signed detail f
   ]);
 });
 
-it.each([
+const ineligibleOrders = [
   ['awaiting receipt', { status: 'AWAITING_RECEIPT_CONFIRMATION' }],
   ['cancelled', { status: 'CANCELLED' }],
   ['foreign buyer', { buyerOrganizationId: 'ORG-B' }],
   ['seller', { buyerOrganizationId: 'ORG-B', supplierOrganizationId: owner.organizationId }],
   ['ambiguous parties', { supplierOrganizationId: owner.organizationId }],
   ['missing seller', { supplierOrganizationId: '' }],
+  ['blank seller', { supplierOrganizationId: '  ' }],
+  ['padded buyer as seller', { supplierOrganizationId: ` ${owner.organizationId} ` }],
   ['malformed reference', { id: 'ORD_INVALID' }],
-] as const)('omits the form for an ineligible order (%s)', (_, changes) => {
+] as const;
+
+it.each(ineligibleOrders)('omits the form for an ineligible order (%s)', (_, changes) => {
   expect(OrderPurchaseLookup({ session: buyer, order: { ...order, ...changes } })).toBeNull();
 });
 
@@ -239,7 +279,7 @@ it('rejects a retry across organizations even with the same login and CSRF token
   expect(gateway).not.toHaveBeenCalled();
 });
 
-it.each([CSRF_FIELD, SUBMISSION_FIELD])(
+it.each([CSRF_FIELD, SUBMISSION_FIELD, 'orderProof'])(
   'refuses a tampered %s before the gateway',
   async (field) => {
     const { form } = renderedForm();
@@ -249,7 +289,7 @@ it.each([CSRF_FIELD, SUBMISSION_FIELD])(
   },
 );
 
-it.each([CSRF_FIELD, SUBMISSION_FIELD, 'orderId'])(
+it.each([CSRF_FIELD, SUBMISSION_FIELD, 'orderId', 'orderProof'])(
   'rejects duplicate %s before the gateway',
   async (field) => {
     const { form } = renderedForm();
@@ -267,7 +307,117 @@ it.each(['recheck', 'purchaseReturn'])('rejects an injected %s on retry', async 
   expect(gateway).not.toHaveBeenCalled();
 });
 
+it('rejects a substituted well-formed order before either gateway read', async () => {
+  const { form } = renderedForm();
+  form.set('orderId', otherOrderId);
+  gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId }));
+  const url = await submit(form);
+  expect(gateway).not.toHaveBeenCalled();
+  expect(url.searchParams.get('lookup')).toBe('stale');
+  expectNotDisclosed(url.href, [order.id, otherOrderId, grantId]);
+});
+
+it('rejects a proof from a different render even for the same order', async () => {
+  const { form } = renderedForm();
+  form.set('orderProof', String(renderedForm().form.get('orderProof')));
+  expect((await submit(form)).searchParams.get('lookup')).toBe('stale');
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it('expires the order proof even when the session is still valid', async () => {
+  const { form } = renderedForm();
+  const afterExpiry = Date.now() + 60 * 60 * 1000 + 1;
+  const now = jest.spyOn(Date, 'now').mockReturnValue(afterExpiry);
+  try {
+    expect((await submit(form)).searchParams.get('lookup')).toBe('stale');
+    expect(gateway).not.toHaveBeenCalled();
+  } finally {
+    now.mockRestore();
+  }
+});
+
+it('rejects a changed actor with the same login, role, organization and CSRF token', async () => {
+  const { form } = renderedForm();
+  jest.mocked(currentSession).mockResolvedValueOnce({
+    ...buyer,
+    accessToken: actingAccessToken(owner.organizationId, ['DRIVER'], {
+      sub: buyer.subject,
+      rasta_uid: 'USR-B',
+    }),
+  });
+  expect((await submit(form)).searchParams.get('lookup')).toBe('stale');
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it.each([
+  ...ineligibleOrders,
+  ['another order', { id: otherOrderId }],
+  ['different supplier', { supplierOrganizationId: 'ORG-C' }],
+  ['inconsistent total', { totalAmountMinor: '25001' }],
+] as const)('withholds rewards after reloading the order (%s)', async (_, changes) => {
+  const { form } = renderedForm();
+  const admin = member(['UNION_ADMIN']);
+  jest.mocked(currentSession).mockResolvedValueOnce(admin);
+  gateway.mockResolvedValueOnce(Response.json({ ...completedOrder, ...changes }));
+  const url = await submit(form);
+  expect(gateway).toHaveBeenCalledTimes(1);
+  expectOrderRead(0, admin);
+  expect(Object.fromEntries(url.searchParams)).toEqual({
+    ctx: pageContext(admin),
+    history: 'purchases',
+    lookup: 'unavailable',
+  });
+  expectNotDisclosed(url.href, [
+    order.id,
+    otherOrderId,
+    order.supplierOrganizationId,
+    'ORG-B',
+    'ORG-C',
+  ]);
+});
+
+it.each([401, 403, 404])('does not disclose or retry a denied order read (%s)', async (status) => {
+  gateway.mockResolvedValueOnce(Response.json({ grantId }, { status }));
+  const url = await submit(renderedForm().form);
+  expect(gateway).toHaveBeenCalledTimes(1);
+  expectOrderRead(0, buyer);
+  expect(url.searchParams.get('lookup')).toBe('unavailable');
+  expectNotDisclosed(url.href, [order.id, grantId]);
+});
+
+it('checks the order again after a temporary outage before opening personal evidence', async () => {
+  const { form } = renderedForm();
+  gateway.mockResolvedValueOnce(Response.json({ grantId }, { status: 503 }));
+  const previous = await submitOrderPurchaseLookup(ready, form);
+  expect(previous).toEqual({ kind: 'ORDER_UNAVAILABLE' });
+  expect(gateway).toHaveBeenCalledTimes(1);
+  expectOrderRead(0, buyer);
+
+  gateway.mockResolvedValueOnce(Response.json(completedOrder));
+  gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId }));
+  const url = await submit(form, previous);
+  expect(gateway).toHaveBeenCalledTimes(3);
+  expectOrderRead(1, buyer);
+  expect(gateway.mock.calls[2]?.[1].body).toBe(JSON.stringify({ orderId: order.id }));
+  expect(url.searchParams.has('detail')).toBe(true);
+  expectNotDisclosed(url.href, [grantId, order.id, owner.userId]);
+});
+
+it('stops before another order read if membership is lost during a transport outage', async () => {
+  const { form } = renderedForm();
+  gateway.mockRejectedValueOnce(new Error('transport failed'));
+  const previous = await submitOrderPurchaseLookup(ready, form);
+  expect(previous).toEqual({ kind: 'ORDER_UNAVAILABLE' });
+  jest
+    .mocked(currentSession)
+    .mockResolvedValueOnce({ ...buyer, accessToken: switched.accessToken });
+  await expect(submitOrderPurchaseLookup(previous, form)).rejects.toThrow(new Error('not found'));
+  expect(gateway).toHaveBeenCalledTimes(1);
+  expectOrderRead(0, buyer);
+});
+
 it('returns no detail for a completed order with no award', async () => {
+  gateway.mockResolvedValueOnce(Response.json(completedOrder));
   gateway.mockResolvedValueOnce(Response.json({ ...owner, grantId: null }));
   const url = await submit(renderedForm().form);
   expect(Object.fromEntries(url.searchParams)).toEqual({
@@ -283,9 +433,11 @@ it.each([
 ])('withholds a result belonging to another owner (%j)', async (foreign) => {
   const { form } = renderedForm();
   const previous = await unavailable(form);
+  gateway.mockResolvedValueOnce(Response.json(completedOrder));
   gateway.mockResolvedValueOnce(Response.json({ ...foreign, grantId }));
   const url = await submit(form, previous);
-  expect(gateway).toHaveBeenCalledTimes(1);
+  expect(gateway).toHaveBeenCalledTimes(2);
+  expectOrderRead(0, buyer);
   expect(Object.fromEntries(url.searchParams)).toEqual({
     ctx: pageContext(buyer),
     history: 'purchases',
