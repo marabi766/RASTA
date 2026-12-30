@@ -1,5 +1,6 @@
 'use client';
 
+import { useRouter } from 'next/navigation';
 import { startTransition, useActionState, useEffect, useState, type ReactElement } from 'react';
 
 import { CSRF_FIELD, REPLAY_FIELD } from '@/lib/form-fields';
@@ -49,7 +50,12 @@ const MS_PER_SECOND = 1000;
 
 // A read has its own warehouse signature. Never replace the saved write with
 // the lookup or with fresh command tokens returned for a still-active hold.
-async function reconcile(pending: Pending, csrfToken: string, lookup: string): Promise<PanelState> {
+async function reconcile(
+  pending: Pending,
+  csrfToken: string,
+  lookup: string,
+  refresh: () => void,
+): Promise<PanelState> {
   const { target } = pending;
   if (!target) return pending;
   const form = new FormData();
@@ -66,6 +72,7 @@ async function reconcile(pending: Pending, csrfToken: string, lookup: string): P
     row.status !== target.expected
   )
     return pending;
+  refresh();
   return { result: row, lastId: row.id, reconciled: true };
 }
 
@@ -74,11 +81,12 @@ async function reconcile(pending: Pending, csrfToken: string, lookup: string): P
 async function send(
   csrfToken: string,
   lookup: string,
+  refresh: () => void,
   previous: PanelState,
   request: FormData | 'check' | 'retry' | 'change-item',
 ): Promise<PanelState> {
   if (request === 'check')
-    return previous?.retry ? reconcile(previous, csrfToken, lookup) : previous;
+    return previous?.retry ? reconcile(previous, csrfToken, lookup, refresh) : previous;
   if (previous?.retry && request !== 'retry') return previous;
   if (request === 'change-item') return null;
   const packet = request === 'retry' ? previous?.retry : request;
@@ -100,9 +108,12 @@ async function send(
       ? { kind: 'REFUSED', message: 'بررسی رزرو ممکن نشد. دوباره تلاش کنید.' }
       : { kind: 'UNCONFIRMED' },
   );
-  if (result.kind === 'CONFIRMED') return { result, lastId: result.id };
+  if (result.kind === 'CONFIRMED') {
+    if (action === 'reserve' || action === 'issue' || action === 'release') refresh();
+    return { result, lastId: result.id };
+  }
   if (result.kind === 'UNCONFIRMED')
-    return reconcile({ result, retry: packet, target }, csrfToken, lookup);
+    return reconcile({ result, retry: packet, target }, csrfToken, lookup, refresh);
   if (previous?.retry) return previous;
   return { result, lastId: action === 'reserve' ? undefined : previous?.lastId };
 }
@@ -271,7 +282,11 @@ export function ReservationPanel({
   csrfToken: string;
   forms: ReservationPanelForms;
 }): ReactElement {
-  const [state, submit, pending] = useActionState(send.bind(null, csrfToken, forms.lookup), null);
+  const router = useRouter();
+  const [state, submit, pending] = useActionState(
+    send.bind(null, csrfToken, forms.lookup, () => router.refresh()),
+    null,
+  );
   const result = state?.result;
   const csrf = <input type="hidden" name={CSRF_FIELD} value={csrfToken} />;
   const row = result?.kind === 'CONFIRMED' ? result : null;
@@ -316,9 +331,7 @@ export function ReservationPanel({
                   ? 'مهلت یا مجوز تغییر این رزرو معتبر نیست.'
                   : STATUS[row.status]}
               </p>
-              {state?.reconciled ? (
-                <p>وضعیت رزرو از انبار خوانده شد. برای دیدن موجودی به‌روز، صفحه را تازه کنید.</p>
-              ) : null}
+              {state?.reconciled ? <p>وضعیت رزرو از انبار خوانده شد.</p> : null}
               {row.ends ? (
                 <div className="flex flex-wrap gap-2">
                   {(['issue', 'release'] as const).map((action) => (

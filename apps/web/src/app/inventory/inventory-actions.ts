@@ -1,6 +1,5 @@
 'use server';
 
-import { revalidatePath } from 'next/cache';
 import { redirect } from 'next/navigation';
 import { z } from 'zod';
 
@@ -439,7 +438,6 @@ export async function submitStockReservation(form: FormData): Promise<StockReser
     const end = action === 'issue' ? issueReservation : releaseReservation;
     const result = await end(session, token);
     if (result.kind !== 'CREATED') return reservationFailure(result);
-    revalidatePath('/inventory');
     return reservationView(session, result.data);
   }
 
@@ -470,7 +468,6 @@ export async function submitStockReservation(form: FormData): Promise<StockReser
   if (result.kind !== 'CREATED') return reservationFailure(result);
   const [receipt] = result.data.reservations;
   if (!receipt || receipt.warehouseId !== warehouseId) return { kind: 'UNCONFIRMED' };
-  revalidatePath('/inventory');
 
   // A replay gives the original receipt. Keep its id if the current read fails,
   // but never mint an issue/release from that potentially stale receipt.
