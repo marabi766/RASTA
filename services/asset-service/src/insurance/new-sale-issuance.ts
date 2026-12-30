@@ -170,6 +170,8 @@ export type PreparedSimulation = {
   beforeDispatch: () => Promise<void>;
 };
 
+type PreparedAttempt = PreparedSimulation | { request: AttemptKey; savedOnly: true };
+
 export abstract class FixtureIssuanceAdapter<
   TInsurance extends Pick<InsuranceService, 'compareQuotes'> = Pick<
     InsuranceService,
@@ -200,21 +202,29 @@ export abstract class FixtureIssuanceAdapter<
     return this.runPrepared(await this.prepare(input, 'lookup'), 'lookup');
   }
 
-  protected abstract prepare(input: unknown, operation: Operation): Promise<PreparedSimulation>;
+  protected abstract prepare(input: unknown, operation: Operation): Promise<PreparedAttempt>;
 
   protected async runPrepared(
-    prepared: PreparedSimulation,
+    prepared: PreparedAttempt,
     operation: Operation,
   ): Promise<Simulation> {
-    const flight = operation + prepared.request.requestHash;
-    let pending = this.inFlight.get(flight);
-    if (!pending) {
-      pending = this.resolveAttempt(prepared, operation).finally(() =>
-        this.inFlight.delete(flight),
-      );
-      this.inFlight.set(flight, pending);
-    }
     try {
+      // A retired simulator can only replay owner evidence. Never join a
+      // running dispatch or reconcile an unresolved claim through a fallback.
+      if ('savedOnly' in prepared) {
+        const receipt = await this.attempts.savedReceipt(prepared.request);
+        if (!receipt) throw RastaError.businessRule('Insurance offer changed or unavailable');
+        await recheckAccess(prepared.request);
+        return receipt;
+      }
+      const flight = operation + prepared.request.requestHash;
+      let pending = this.inFlight.get(flight);
+      if (!pending) {
+        pending = this.resolveAttempt(prepared, operation).finally(() =>
+          this.inFlight.delete(flight),
+        );
+        this.inFlight.set(flight, pending);
+      }
       const result = await pending;
       // Share the durable outcome, never the caller's authorization. A transfer
       // can happen during provider I/O, the completion write or a replay read.
@@ -364,6 +374,27 @@ function matchesSaleWindow(selection: NewSaleSelection, createdAt: Date): boolea
   return hashRequest(fixtureSaleWindow(createdAt)) === hashRequest(selection.window);
 }
 
+// Both an explicit attempt reference and an exact keyed replay must prove
+// the original adapter, actor, ownership history, overlap, price and UTC day.
+function savedSaleRequest(
+  key: string,
+  userId: string,
+  assetId: string,
+  selection: NewSaleSelection,
+  ownershipBinding: string,
+  recheckNewSale: () => Promise<void>,
+): AttemptKey {
+  const requestHash = newSaleHash(key, userId, assetId, selection, ownershipBinding);
+  return {
+    key,
+    requestHash,
+    recoveryTag: recoveryTag(key, userId, assetId, ownershipBinding),
+    offer: offerProtection('newSale', selection.offer, ownershipBinding, requestHash),
+    matchesSaleWindow: (createdAt) => matchesSaleWindow(selection, createdAt),
+    recheckNewSale,
+  };
+}
+
 // Only the two rial amounts vary outside the closed set of review candidates.
 // Keep them opaque in the claim and bind them to the live ownership context
 // and this exact request. Access checks and the full review hash still apply.
@@ -475,19 +506,10 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
       if (current.ownershipBinding !== ownershipBinding)
         throw RastaError.notFound('Asset', assetId);
     };
-    const readSealed = (key: string, selection: NewSaleSelection): Promise<Receipt | null> => {
-      // The exact hash binds the original adapter, actor, ownership history,
-      // overlap and terms. Never prepare a dispatch or reconcile this read.
-      const requestHash = newSaleHash(key, userId, assetId, selection, ownershipBinding);
-      return this.attempts.savedReceipt({
-        key,
-        requestHash,
-        recoveryTag: recoveryTag(key, userId, assetId, ownershipBinding),
-        offer: offerProtection('newSale', selection.offer, ownershipBinding, requestHash),
-        matchesSaleWindow: (createdAt) => matchesSaleWindow(selection, createdAt),
-        recheckNewSale,
-      });
-    };
+    const readSealed = (key: string, selection: NewSaleSelection): Promise<Receipt | null> =>
+      this.attempts.savedReceipt(
+        savedSaleRequest(key, userId, assetId, selection, ownershipBinding, recheckNewSale),
+      );
     if (target.data?.attemptReference) {
       const { selection, attemptReference: key } = target.data;
       if (!selection.adapterBinding) return unverified;
@@ -610,7 +632,7 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     };
   }
 
-  protected async prepare(input: unknown, operation: Operation): Promise<PreparedSimulation> {
+  protected async prepare(input: unknown, operation: Operation): Promise<PreparedAttempt> {
     const { organizationId, userId, authType } = getContext();
     if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
     const { data } = newSaleCommand.safeParse(input);
@@ -633,20 +655,22 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     selection: NewSaleSelection,
     operation: Operation,
     expectedOwnership?: string,
-  ): Promise<PreparedSimulation> {
+  ): Promise<PreparedAttempt> {
     // Both issue and status can replay a durable receipt after the quote expires.
     const { ownershipBinding, ownershipGeneration, saleBindings } =
       await this.insurance.newSaleStatusAccess(assetId, expectedOwnership);
     if (!ownershipBinding || !ownershipBindingSchema.safeParse(ownershipBinding).success) {
       throw RastaError.notFound('Asset', assetId);
     }
-    const provider = simulationProvider(this.saleAdapters, selection.sample);
     const legacy = this.saleAdapters === undefined && selection.adapterBinding === undefined;
-    const expected = saleAdapterBinding(ownershipBinding, selection.sample, provider);
+    const expected = saleAdapterBinding(
+      ownershipBinding,
+      selection.sample,
+      this.saleAdapters?.[selection.sample],
+    );
     const matchesAdapter = (bindings: InsuranceQuoteResponse['saleBindings']): boolean =>
-      (legacy || selection.adapterBinding === expected) &&
       readSaleBindings(bindings, saleCapabilities(this.saleAdapters))?.[selection.sample] ===
-        expected;
+      expected;
     if (!matchesAdapter(saleBindings)) {
       throw RastaError.businessRule('Insurance offer changed or unavailable');
     }
@@ -661,6 +685,25 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
         throw RastaError.businessRule('Insurance sale receipt unavailable');
       }
     };
+    if (!legacy && selection.adapterBinding !== expected) {
+      // A different live simulator still requires a new review. When the
+      // original is retired, only the bound, sealed request can be replayed.
+      if (selection.adapterBinding && (expected === COMPARISON_ONLY || !this.saleAdapters)) {
+        return {
+          savedOnly: true,
+          request: savedSaleRequest(
+            scope,
+            userId,
+            assetId,
+            selection,
+            ownershipBinding,
+            recheckReceipt,
+          ),
+        };
+      }
+      throw RastaError.businessRule('Insurance offer changed or unavailable');
+    }
+    const provider = simulationProvider(this.saleAdapters, selection.sample);
     // Check both price and coverage on each side of the durable claim. A
     // completed receipt still belongs to the review that authorized dispatch.
     const validateTerms = async (): Promise<void> => {

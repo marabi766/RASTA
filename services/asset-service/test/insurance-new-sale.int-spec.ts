@@ -488,6 +488,48 @@ describe('durable fixture issuance', () => {
     await expect(
       asActor(actor, () => retired.simulateNewSale(assetId, key, reviewed)),
     ).rejects.toMatchObject({ status: 422 });
+    const comparisonOnly = saleServices(restarted, undefined, {
+      sampleA,
+      sampleB: {
+        adapterId: sampleB.adapterId,
+        quote: sampleB.quote,
+        capability: 'COMPARISON_ONLY',
+      },
+    }).service;
+    const status = () => comparisonOnly.simulateNewSale(assetId, key, reviewed, 'NEW_SALE_STATUS');
+    const otherActor = { ...actor, userId: id('USR') };
+    await expect(asActor(otherActor, status)).rejects.toMatchObject({ status: 422 });
+    const repriced = {
+      ...reviewed,
+      offer: { ...reviewed.offer, premiumMinor: '9007199254740992' },
+    };
+    await expect(
+      asActor(actor, () => comparisonOnly.simulateNewSale(assetId, key, repriced)),
+    ).rejects.toMatchObject({ status: 422 });
+    await expect(
+      asActor(actor, () => comparisonOnly.simulateNewSale(assetId, randomUUID(), reviewed)),
+    ).rejects.toMatchObject({ status: 422 });
+    await expect(asActor(actor, status)).resolves.toEqual(receipt);
+    await expect(
+      asActor(actor, () => comparisonOnly.simulateNewSale(assetId, key, reviewed)),
+    ).resolves.toEqual(receipt);
+    const recover = (target = review) => comparisonOnly.recoverNewSale(assetId, target);
+    const unknown = { status: 'UNVERIFIED' };
+    await expect(asActor(otherActor, () => recover())).resolves.toEqual(unknown);
+    await expect(
+      asActor(actor, () => recover({ ...review, selection: repriced })),
+    ).resolves.toEqual(unknown);
+    await expect(
+      asActor(actor, () =>
+        recover({ ...review, attemptReference: hashRequest({ ...where, key: randomUUID() }) }),
+      ),
+    ).resolves.toEqual(unknown);
+    await expect(asActor(actor, () => recover())).resolves.toEqual({
+      status: 'RECOVERED',
+      reference: receipt.reference,
+      selection: reviewed,
+      ownershipBinding,
+    });
     expect(sampleB.simulate.mock.calls).toEqual([[requestHash]]);
     expect(sampleA.simulate).not.toHaveBeenCalled();
     for (const local of [sampleA, sampleB]) {

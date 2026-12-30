@@ -289,6 +289,20 @@ async function pairedSale() {
   return { ...fixture, adapters, input, compare };
 }
 
+function retireSaleSimulator(
+  { adapters: { sampleA, sampleB }, idempotencyKey }: Awaited<ReturnType<typeof pairedSale>>,
+  mode: 'COMPARISON_ONLY' | 'REMOVED',
+) {
+  const adapters =
+    mode === 'REMOVED'
+      ? undefined
+      : {
+          sampleA: { adapterId: sampleA.adapterId, quote: sampleA.quote, capability: mode },
+          sampleB,
+        };
+  return setup(undefined, undefined, adapters, idempotencyKey);
+}
+
 async function timedOutSale() {
   const fixture = setup();
   const record = jest.spyOn(fixture.insurance, 'recordPolicy');
@@ -315,6 +329,109 @@ describe('isolated new-sale simulation', () => {
   });
   afterEach(() => {
     jest.useRealTimers();
+  });
+
+  it.each(['COMPARISON_ONLY', 'REMOVED'] as const)(
+    'reads only the sealed sale after simulator retirement (%s) and UTC rollover',
+    async (mode) => {
+      const original = await pairedSale();
+      const { input, adapters, idempotencyKey } = original;
+      const receipt = await original.issue(input);
+      expect(receipt.status).toBe('SIMULATED');
+      jest.setSystemTime(new Date(input.selection.window.validFrom));
+      const retired = retireSaleSimulator(original, mode);
+      const reads = jest.spyOn(idempotencyKey, 'findFirst');
+      const claim = jest.spyOn(idempotencyKey, 'createMany');
+      const complete = jest.spyOn(idempotencyKey, 'updateMany');
+      const compare = jest.spyOn(retired.insurance, 'compareQuotes');
+      for (const replay of [retired.status, retired.issue]) {
+        await expect(replay(input)).resolves.toEqual(receipt);
+        expect(reads).toHaveBeenLastCalledWith({
+          where: {
+            organizationId: actor.organizationId,
+            endpoint: 'insurance:new-sale:fixture:v1',
+            key: hashRequest({ organizationId: actor.organizationId, key: input.idempotencyKey }),
+            requestHash: expect.any(String),
+          },
+        });
+        for (const changed of [
+          { ...input.selection, offer: offers.sampleB },
+          { ...input.selection, window: fixtureSaleWindow(new Date()) },
+          { ...input.selection, coverageOverlap: true },
+          { ...input.selection, adapterBinding: 'a'.repeat(43) },
+        ]) {
+          await expect(replay({ ...input, selection: changed })).rejects.toMatchObject({
+            status: 422,
+          });
+        }
+        await expect(replay(input, { userId: 'USR-OTHER' })).rejects.toMatchObject({ status: 422 });
+        await expect(replay({ ...input, idempotencyKey: 'missing-key' })).rejects.toMatchObject({
+          status: 422,
+        });
+      }
+      expect(compare).not.toHaveBeenCalled();
+      expect(claim).not.toHaveBeenCalled();
+      expect(complete).not.toHaveBeenCalled();
+      expect(adapters.sampleA.simulate).toHaveBeenCalledTimes(1);
+      expect(adapters.sampleA.lookup).not.toHaveBeenCalled();
+      for (const provider of [adapters.sampleB, retired]) {
+        expect(provider.simulate).not.toHaveBeenCalled();
+        expect(provider.lookup).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it('withholds a retired sale across a transfer during the owner read', async () => {
+    const original = await pairedSale();
+    await expect(original.issue(original.input)).resolves.toMatchObject({ status: 'SIMULATED' });
+    const retired = retireSaleSimulator(original, 'COMPARISON_ONLY');
+    retired.findFirst.mockResolvedValueOnce(originalAsset).mockResolvedValueOnce(returnedAsset);
+    await expect(retired.status(original.input)).rejects.toMatchObject({ status: 404 });
+  });
+
+  it('rejects a substituted receipt and a claim outside the original UTC day after retirement', async () => {
+    const original = await pairedSale();
+    const { input, idempotencyKey } = original;
+    await expect(original.issue(input)).resolves.toMatchObject({ status: 'SIMULATED' });
+    const [saved] = await idempotencyKey.findMany({
+      where: {
+        organizationId: originalAsset.organizationId,
+        endpoint: 'insurance:new-sale:fixture:v1',
+      },
+      take: 1,
+    });
+    if (!saved) throw new Error('Missing sale attempt');
+    const retired = retireSaleSimulator(original, 'COMPARISON_ONLY');
+    const read = jest.spyOn(idempotencyKey, 'findFirst');
+    const complete = jest.spyOn(idempotencyKey, 'updateMany');
+    read.mockResolvedValueOnce({
+      ...saved,
+      responseBody: { status: 'SIMULATED', reference: 'SIM-' + randomUUID() },
+    });
+    await expect(retired.status(input)).rejects.toMatchObject({ status: 500 });
+    read.mockResolvedValueOnce({ ...saved, createdAt: new Date(input.selection.window.validFrom) });
+    await expect(retired.issue(input)).rejects.toMatchObject({ status: 422 });
+    expect(complete).not.toHaveBeenCalled();
+    expect(retired.simulate).not.toHaveBeenCalled();
+    expect(retired.lookup).not.toHaveBeenCalled();
+  });
+
+  it('never reconciles an unresolved sale after simulator retirement', async () => {
+    const original = await pairedSale();
+    const { input, adapters } = original;
+    adapters.sampleA.simulate.mockRejectedValueOnce(new Error('lost reply'));
+    await expect(original.issue(input)).resolves.toEqual({ status: 'UNVERIFIED' });
+    const retired = retireSaleSimulator(original, 'COMPARISON_ONLY');
+    const complete = jest.spyOn(original.idempotencyKey, 'updateMany');
+    await expect(retired.status(input)).rejects.toMatchObject({ status: 422 });
+    await expect(retired.issue(input)).rejects.toMatchObject({ status: 422 });
+    expect(complete).not.toHaveBeenCalled();
+    expect(adapters.sampleA.simulate).toHaveBeenCalledTimes(1);
+    expect(adapters.sampleA.lookup).not.toHaveBeenCalled();
+    for (const provider of [adapters.sampleB, retired]) {
+      expect(provider.simulate).not.toHaveBeenCalled();
+      expect(provider.lookup).not.toHaveBeenCalled();
+    }
   });
 
   it('refuses malformed binding pairs before sale, lookup or recovery can fall back', async () => {
