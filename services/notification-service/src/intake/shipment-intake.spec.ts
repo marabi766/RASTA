@@ -11,7 +11,7 @@ import {
 } from '@rasta/contracts';
 import { createSystemContext } from '@rasta/nest-common';
 import { ulid } from 'ulid';
-import { SOURCE_TOPICS } from '../rules/rules';
+import { RULES_BY_EVENT } from '../rules/rules';
 import { decideIntake, POISON_REASONS, PoisonEventError } from './intake';
 import { decideShipmentIntake, type ShipmentCursor, type ShipmentScope } from './shipment-intake';
 import {
@@ -98,10 +98,11 @@ describe('isolated shipment intake', () => {
     const stages = [created, dispatched, delivered];
     for (const stage of stages) {
       cursor = accept(stage, cursor);
+      // Stock rules share the topic. No profile may bypass the shipment cursor.
+      expect(RULES_BY_EVENT.has(stage.eventName)).toBe(false);
       expect(decideIntake(stage, delivery)).toEqual({ kind: 'IGNORED' });
       expect(decideShipmentIntake(stage, delivery, source, cursor)).toEqual({ kind: 'DUPLICATE' });
     }
-    expect(Object.values(SOURCE_TOPICS)).not.toContain(delivery.topic);
     expect(cursor).toStrictEqual({
       organizationId: facts.organizationId,
       shipmentId: facts.shipmentId,
