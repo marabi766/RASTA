@@ -9,6 +9,8 @@ import {
 
 import { parseProcurementProfile } from '@rasta/contracts/dist/common/procurement-profile';
 
+import { provinceApiAvailable } from '@/lib/province-api';
+
 // RFQ discovery must reject invalid or absent opt-in without enabling defaults.
 export function procurementSelection() {
   return parseProcurementProfile(process.env.RASTA_PROVINCE_PROFILE);
@@ -51,35 +53,9 @@ function serviceEnabled(service: ProvinceService): boolean {
   return (services ??= provinceServices(provinceProfile())).has(service);
 }
 
-/** A shared service does not grant its module-specific operations, e.g. parts returns. */
+/** Live requests always use the validated deployment, never a planner selection. */
 export function provinceApiEnabled(pathname: string): boolean {
-  if (!moduleEnabled(provinceApiModule(pathname))) return false;
-  // A slash may belong to an ID or expose a gated operation. Check both readings
-  // without decoding other escapes twice or changing the path sent upstream.
-  const separated = pathname.replace(/%2f/gi, '/');
-  if (separated !== pathname && !moduleEnabled(provinceApiModule(separated))) return false;
-
-  let path: string;
-  try {
-    path = decodeURIComponent(pathname).toLowerCase();
-  } catch {
-    return false;
-  }
-  const [version, resource] = path.split('/').filter(Boolean);
-  if (version !== 'v1') return true;
-  switch (resource) {
-    case 'suppliers':
-      return serviceEnabled('supplier');
-    case 'settlements':
-    case 'wallets':
-    case 'transactions':
-    case 'payment-intents':
-    case 'commissions':
-    case 'ledger':
-      return serviceEnabled('economic');
-    default:
-      return true;
-  }
+  return provinceApiAvailable(pathname, moduleEnabled, serviceEnabled);
 }
 
 type DiscoveryView = 'aggregations' | 'buyer' | 'supplier' | 'detail';

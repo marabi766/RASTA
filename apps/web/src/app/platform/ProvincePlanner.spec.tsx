@@ -5,6 +5,7 @@ import { join, resolve } from 'node:path';
 import {
   loadProvinceProfile,
   parseProvinceProfile,
+  provinceServices,
   type ProvinceModule,
   type ProvinceProfile,
 } from '@rasta/config';
@@ -14,13 +15,25 @@ import { provinceProfile } from '@/server/province';
 import activation from '../../../../../packages/config/province-activation.fixture.json';
 import { MAX_LIST_BYTES } from './province-backup';
 import { ProvinceConfiguration } from './ProvinceConfiguration';
-import { ProvincePlanner } from './ProvincePlanner';
+import { ProvincePlanner, type ModuleOption } from './ProvincePlanner';
 
 jest.mock('@/server/province', () => ({ provinceProfile: jest.fn() }));
 afterEach(() => {
   jest.restoreAllMocks();
 });
 const provinceId = 'test-only-organization-setting';
+// The synthetic graphs vary prerequisites and deliberately share display labels.
+function catalogWithServices(items: readonly Omit<ModuleOption, 'services'>[]): ModuleOption[] {
+  const shared = provinceServices({ provinceId, modules: [] });
+  return items.map((item) => ({
+    ...item,
+    services: [...provinceServices({ provinceId, modules: [item.id] })].map((service) => ({
+      service,
+      label: shared.has(service) ? service : 'مشترک',
+    })),
+  }));
+}
+
 function boot(modules: ProvinceModule[]) {
   jest.mocked(provinceProfile).mockReturnValue(parseProvinceProfile({ provinceId, modules }));
   const view = render(<ProvinceConfiguration />);
@@ -252,6 +265,114 @@ it('binds the unchanged planner download to its source before exporting a depend
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+it('reviews insurance operations even when removing insurance retires no service', async () => {
+  const modules: ProvinceModule[] = ['parts', 'procurement', 'rfq', 'insurance'];
+  boot(modules);
+  const running = provinceProfile();
+  const group = { name: 'اثر طرح بر عملیات استان' };
+  await expectLocalOnly(async () => {
+    toggle('بیمه');
+    expect(screen.getByText('سرویس‌های موردنیاز تغییری نمی‌کنند.')).toBeInTheDocument();
+    const review = within(screen.getByRole('group', group));
+    const blocked = review.getByText('عملیاتی که مسدود می‌شوند').nextElementSibling;
+    expect(blocked).toHaveTextContent('فهرست بیمه‌نامه‌ها، بیمه‌نامه‌های دارایی');
+    expect(blocked).toHaveTextContent('پیگیری خسارت بیمه');
+    const retained = review.getByText('عملیاتی که فعال می‌مانند').nextElementSibling;
+    expect(retained).toHaveTextContent('مشاهدهٔ مشخصات دارایی');
+    expect(retained).toHaveTextContent('ثبت سفارش مستقیم قطعات');
+    expect(retained).toHaveTextContent('تجمیع نیازهای خرید گروهی');
+    expect(retained).toHaveTextContent('بررسی استعلام محرمانهٔ قیمت');
+    expect(JSON.parse(download())).toEqual({
+      format: 'province-change-v1',
+      source: createHash('sha256')
+        .update(JSON.stringify([provinceId, [...modules].sort()]))
+        .digest('hex'),
+      modules: ['parts', 'procurement', 'rfq'],
+    });
+
+    toggle('تجمیع تقاضاها');
+    expect(screen.queryByRole('group', group)).toBeNull();
+    expect(getPlan()).toBeNull();
+    fireEvent.click(confirmRemoval());
+    const revised = within(screen.getByRole('group', group));
+    expect(revised.getByText('عملیاتی که مسدود می‌شوند').nextElementSibling).toHaveTextContent(
+      'تجمیع نیازهای خرید گروهی، بررسی استعلام محرمانهٔ قیمت',
+    );
+    expect(JSON.parse(download()).modules).toEqual(['parts']);
+    reset();
+    expect(screen.queryByRole('group', group)).toBeNull();
+    expect(getPlan()).toBeNull();
+    expect(provinceProfile()).toBe(running);
+    expect(running.modules).toEqual(modules);
+  });
+});
+
+it('distinguishes services with the same display label when adding parts to grouped demands', () => {
+  const options = catalogWithServices([
+    { id: 'procurement', selected: true, requires: [], label: 'تقاضا' },
+    { id: 'parts', selected: false, requires: [], label: 'قطعات' },
+  ]);
+  const source = createHash('sha256')
+    .update(JSON.stringify([provinceId, ['procurement']]))
+    .digest('hex');
+  render(
+    <ProvincePlanner source={source} options={options}>
+      وضعیت فعلی
+    </ProvincePlanner>,
+  );
+  fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+  toggle('قطعات');
+  expect(screen.getByText('سرویس‌های موردنیاز جدید').nextElementSibling).toHaveTextContent(
+    /^مشترک$/,
+  );
+  const review = within(screen.getByRole('group', { name: 'اثر طرح بر عملیات استان' }));
+  const added = review.getByText('عملیاتی که فعال می‌شوند').nextElementSibling;
+  expect(added).toHaveTextContent('ثبت سفارش مستقیم قطعات');
+  expect(added).toHaveTextContent('مشاهدهٔ کیف پول');
+  expect(added).not.toHaveTextContent('پاداش');
+  expect(review.getByText('عملیاتی که فعال می‌مانند').nextElementSibling).toHaveTextContent(
+    'مشاهدهٔ فهرست تأمین‌کنندگان',
+  );
+  expect(JSON.parse(download()).modules).toEqual(['parts', 'procurement']);
+});
+
+it.each(['missing', 'substituted', 'duplicate'] as const)(
+  'blocks export with a %s supplier dependency even when procurement provides it',
+  (defect) => {
+    const options = catalogWithServices([
+      { id: 'insurance', selected: true, requires: [], label: 'بیمه' },
+      { id: 'parts', selected: false, requires: [], label: 'قطعات' },
+      { id: 'procurement', selected: false, requires: [], label: 'تقاضا' },
+    ]);
+    const inconsistent = options.map((item): ModuleOption => {
+      if (item.id !== 'parts') return item;
+      const services = item.services.filter(({ service }) => service !== 'supplier');
+      if (defect !== 'missing') {
+        services.push({
+          service: defect === 'substituted' ? 'procurement' : 'economic',
+          label: 'مشترک',
+        });
+      }
+      return { ...item, services };
+    });
+    render(
+      <ProvincePlanner source={plan.source} options={inconsistent}>
+        وضعیت فعلی
+      </ProvincePlanner>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+    toggle('تقاضا');
+    expect(getPlan()).toBeInTheDocument();
+    toggle('قطعات');
+    expect(screen.getByText('وابستگی سرویس‌ها با دسترسی عملیات سازگار نیست.')).toBeInTheDocument();
+    expect(screen.queryByRole('group', { name: 'اثر طرح بر عملیات استان' })).toBeNull();
+    expect(getPlan()).toBeNull();
+    expect(screen.queryByRole('link', { name: 'دریافت فایل طرح بازگشت' })).toBeNull();
+    toggle('قطعات');
+    expect(JSON.parse(download()).modules).toEqual(['insurance', 'procurement']);
+  },
+);
 
 it('keeps the original selection, prevents an empty plan and makes removal impact explicit', () => {
   boot(['parts', 'inventory']);
@@ -487,19 +608,18 @@ it('lists only selected transitive dependents once, regardless of registry order
   render(
     <ProvincePlanner
       source={plan.source}
-      options={[
-        { id: 'rfq', label: 'پایانی', selected: true, requires: ['procurement'], services: [] },
+      options={catalogWithServices([
+        { id: 'rfq', label: 'پایانی', selected: true, requires: ['procurement'] },
         {
           id: 'inventory',
           label: 'انتخاب‌نشده',
           selected: false,
           requires: ['parts'],
-          services: [],
         },
-        { id: 'procurement', label: 'میانی', selected: true, requires: ['parts'], services: [] },
-        { id: 'parts', label: 'پایه', selected: true, requires: [], services: [] },
-        { id: 'insurance', label: 'مستقل', selected: true, requires: [], services: [] },
-      ]}
+        { id: 'procurement', label: 'میانی', selected: true, requires: ['parts'] },
+        { id: 'parts', label: 'پایه', selected: true, requires: [] },
+        { id: 'insurance', label: 'مستقل', selected: true, requires: [] },
+      ])}
     >
       وضعیت فعلی
     </ProvincePlanner>,
@@ -1334,6 +1454,40 @@ describe('staging changes from a verified comparison', () => {
     return within(draftEvidence()).findByRole('link', { name: reverseLabel });
   }
 
+  it('keeps both downloads blocked when only the active module has a missing service', async () => {
+    const source = createHash('sha256')
+      .update(JSON.stringify([provinceId, [...originalModules].sort()]))
+      .digest('hex');
+    const options = catalogWithServices([
+      { id: 'parts', selected: true, requires: [], label: 'قطعات' },
+      { id: 'inventory', selected: true, requires: [], label: 'مدیریت موجودی انبار' },
+      { id: 'procurement', selected: false, requires: [], label: 'تجمیع تقاضاها' },
+      { id: 'rfq', selected: false, requires: ['procurement'], label: 'استعلام محرمانهٔ قیمت' },
+    ]).map((item) => ({
+      ...item,
+      services: item.services.filter(({ service }) => service !== 'inventory'),
+    }));
+    render(
+      <ProvincePlanner
+        source={source}
+        options={options}
+        navigation={[{ label: 'انبارها', providers: ['inventory'] }]}
+      >
+        وضعیت فعلی
+      </ProvincePlanner>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+    draftTarget();
+    expect(getPlan()).toBeNull();
+    pick(file(exportedEvidence));
+    await screen.findByLabelText(targetLabel);
+    chooseTarget();
+    await within(draftEvidence()).findByText(/مقصد طرح با استان فعلی مطابقت دارد/);
+    expect(screen.getByText('وابستگی سرویس‌ها با دسترسی عملیات سازگار نیست.')).toBeInTheDocument();
+    expect(getPlan()).toBeNull();
+    expect(reverseLink()).toBeNull();
+  });
+
   it('exports the exact CLI reverse selection from the verified target back to the active modules', async () => {
     const { container } = boot(originalModules);
     await expectLocalOnly(async () => {
@@ -2037,20 +2191,19 @@ describe('staging changes from a verified comparison', () => {
     return (
       <ProvincePlanner
         source={source}
-        options={[
-          { id: 'parts', label: 'قطعات', selected: true, requires: [], services: [] },
-          { id: 'procurement', label: 'تقاضا', selected: true, requires: [], services: [] },
-          { id: 'inventory', label: 'انبار', selected: true, requires: [], services: [] },
-          { id: 'rfq', label: 'میانی', selected: false, requires, services: [] },
+        options={catalogWithServices([
+          { id: 'parts', label: 'قطعات', selected: true, requires: [] },
+          { id: 'procurement', label: 'تقاضا', selected: true, requires: [] },
+          { id: 'inventory', label: 'انبار', selected: true, requires: [] },
+          { id: 'rfq', label: 'میانی', selected: false, requires },
           {
             id: 'return-shipments',
             label: 'وابسته',
             selected: false,
             requires: ['rfq'],
-            services: [],
           },
-          { id: 'insurance', label: 'بیمه', selected: false, requires: [], services: [] },
-        ]}
+          { id: 'insurance', label: 'بیمه', selected: false, requires: [] },
+        ])}
       >
         وضعیت فعلی
       </ProvincePlanner>
@@ -3874,19 +4027,18 @@ function openTransitivePlanner(): void {
   render(
     <ProvincePlanner
       source={plan.source}
-      options={[
-        { id: 'parts', label: 'پایه', selected: false, requires: [], services: ['مشترک'] },
+      options={catalogWithServices([
+        { id: 'parts', label: 'پایه', selected: false, requires: [] },
         {
           id: 'procurement',
           label: 'میانی',
           selected: false,
           requires: ['parts'],
-          services: ['مشترک'],
         },
-        { id: 'rfq', label: 'اول', selected: false, requires: ['procurement'], services: [] },
-        { id: 'inventory', label: 'دوم', selected: false, requires: ['procurement'], services: [] },
-        { id: 'insurance', label: 'مستقل', selected: true, requires: [], services: [] },
-      ]}
+        { id: 'rfq', label: 'اول', selected: false, requires: ['procurement'] },
+        { id: 'inventory', label: 'دوم', selected: false, requires: ['procurement'] },
+        { id: 'insurance', label: 'مستقل', selected: true, requires: [] },
+      ])}
     >
       وضعیت فعلی
     </ProvincePlanner>,
@@ -4499,25 +4651,23 @@ function openIncompleteCatalog(): void {
   render(
     <ProvincePlanner
       source={plan.source}
-      options={[
-        { id: 'insurance', label: 'بیمه', selected: true, requires: [], services: [] },
-        { id: 'parts', label: 'سفارش مستقیم قطعات', selected: false, requires: [], services: [] },
-        { id: 'inventory', label: 'وابسته', selected: false, requires: ['rfq'], services: [] },
+      options={catalogWithServices([
+        { id: 'insurance', label: 'بیمه', selected: true, requires: [] },
+        { id: 'parts', label: 'سفارش مستقیم قطعات', selected: false, requires: [] },
+        { id: 'inventory', label: 'وابسته', selected: false, requires: ['rfq'] },
         {
           id: 'return-shipments',
           label: 'مجزا',
           selected: false,
           requires: ['parts'],
-          services: [],
         },
         {
           id: 'rfq',
           label: 'استعلام محرمانهٔ قیمت',
           selected: false,
           requires: ['procurement'],
-          services: [],
         },
-      ]}
+      ])}
     >
       وضعیت فعلی
     </ProvincePlanner>,

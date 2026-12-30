@@ -1,10 +1,11 @@
 /** @jest-environment node */
 import { randomBytes } from 'node:crypto';
-import type { ProvinceModule } from '@rasta/config';
+import { provinceServices, type ProvinceModule } from '@rasta/config';
 import { NextRequest } from 'next/server';
 import { z } from 'zod';
 
 import { REPLAY_FIELD } from '@/lib/form-fields';
+import { provinceApiAvailable } from '@/lib/province-api';
 import { CSRF_FIELD } from '@/server/csrf';
 import { DEMAND_SUBMIT_UNRESOLVED, mintDemandStamp } from '@/server/demand-replay';
 import { SESSION_COOKIE, sealSession, type WebSession } from '@/server/session';
@@ -46,6 +47,49 @@ function restart(...modules: ProvinceModule[]): void {
 }
 
 afterEach(() => jest.restoreAllMocks());
+
+it('evaluates a reviewed selection without replacing the live profile or its shared asset service', async () => {
+  restart('parts', 'procurement', 'rfq', 'insurance');
+  const { provinceApiEnabled, provinceProfile, transactionScope } =
+    await import('./server/province');
+  const running = provinceProfile();
+  const scope = transactionScope();
+  const selected = running.modules.filter((id) => id !== 'insurance');
+  const services = provinceServices({ ...running, modules: selected });
+  expect(services).toEqual(provinceServices(running));
+  const preview = (path: string): boolean =>
+    provinceApiAvailable(
+      path,
+      (id) => id === undefined || selected.some((item) => item === id),
+      (service) => services.has(service),
+    );
+  const policies = [
+    '/v1/insurance-policies',
+    '/v1/assets/A1/insurance-policies',
+    '/v1/assets/A1%2Finsurance-policies',
+    '/v1/assets/A1/insurance-claims',
+    '/v1/assets/A1/insurance-quotes',
+    '/v1/assets/A1/insurance-simulations',
+  ];
+  for (const path of policies) {
+    expect(provinceApiEnabled(path)).toBe(true);
+    expect(preview(path)).toBe(false);
+    expect(provinceApiEnabled(path)).toBe(true);
+  }
+  for (const path of [
+    '/v1/assets/A1',
+    '/v1/orders',
+    '/v1/aggregations',
+    '/v1/rfqs',
+    '/v1/wallets',
+  ]) {
+    expect(preview(path)).toBe(true);
+    expect(provinceApiEnabled(path)).toBe(true);
+  }
+  expect(preview('/v1/assets/%')).toBe(false);
+  expect(provinceProfile()).toBe(running);
+  expect(transactionScope()).toEqual(scope);
+});
 
 describe('anonymous orders', () => {
   const tag = 'abcdefghijklmnop';

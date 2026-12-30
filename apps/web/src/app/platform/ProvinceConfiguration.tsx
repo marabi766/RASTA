@@ -62,6 +62,10 @@ export function ProvinceConfiguration({
   const source = createHash('sha256')
     .update(JSON.stringify([profile.provinceId, [...enabled].sort()]))
     .digest('hex');
+  // Only the validated deployment can supply companions. The installation marker
+  // and province identifier never cross the server/client boundary.
+  const explicit = provinceServices({ provinceId: profile.provinceId, modules: profile.modules });
+  const companions = [...provinceServices(profile)].filter((service) => !explicit.has(service));
   const dependencies = groups.flatMap(({ modules }) =>
     modules.map((id) => ({ id, services: provinceServices({ ...profile, modules: [id] }) })),
   );
@@ -70,7 +74,7 @@ export function ProvinceConfiguration({
     label: labels[id],
     selected: enabled.has(id),
     requires: PROVINCE_MODULE_REGISTRY[id],
-    services: [...services].map((service) => serviceLabels[service]),
+    services: [...services].map((service) => ({ service, label: serviceLabels[service] })),
   }));
   // Only project the already visible sidebar. Contextual URLs and role data stay on the server.
   const scoped: NavigationFunction[] = [];
@@ -84,7 +88,13 @@ export function ProvinceConfiguration({
     });
   }
   return (
-    <ProvincePlanner options={options} navigation={scoped} source={source} key={source}>
+    <ProvincePlanner
+      options={options}
+      companions={companions}
+      navigation={scoped}
+      source={source}
+      key={source}
+    >
       <p className="text-sm text-content-muted">
         این وضعیت‌ها از تنظیمات وب خوانده می‌شوند. دسترسی هر کاربر به نقش و مجوزهای او بستگی دارد.
       </p>
