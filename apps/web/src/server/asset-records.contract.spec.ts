@@ -363,6 +363,12 @@ describe('the field mappings', () => {
 });
 
 describe('what the service says, pinned to where it says it', () => {
+  it('distinguishes a refused new sale from a receipt withheld after dispatch', () => {
+    const issuance = read('services', 'asset-service', 'src', 'insurance', 'new-sale-issuance.ts');
+    expect(issuance).toContain("RastaError.businessRule('Insurance offer changed or unavailable')");
+    expect(issuance).toContain("RastaError.businessRule('Insurance sale receipt unavailable')");
+  });
+
   it('still refuses an expired policy with the sentence the portal translates', () => {
     expect(insuranceSource).toContain(
       "'This policy has already expired. Record the current policy instead.'",

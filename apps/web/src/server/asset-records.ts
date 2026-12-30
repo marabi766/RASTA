@@ -505,6 +505,11 @@ async function readInsuranceQuotes(
 
 const HTTP_UNAUTHORIZED = 401;
 const HTTP_UNPROCESSABLE_ENTITY = 422;
+// new-sale-issuance refuses a stale offer even after the portal's final read.
+const STALE_SALE_OFFER = 'Insurance offer changed or unavailable';
+const STALE_SALE_REFUSAL = 'شرایط پیشنهاد تغییر کرده یا دیگر در دسترس نیست.';
+const WITHHELD_SALE_RECEIPT = 'Insurance sale receipt unavailable';
+const SALE_RECEIPT_RETRY = 'نتیجهٔ شبیه‌سازی را دوباره پیگیری کنید.';
 const REVIEW_PURPOSE = 'insurance-fixture-review';
 const SIMULATION_PURPOSE = 'insurance-fixture-simulation';
 const RECEIPT_POLICIES_PURPOSE = 'insurance-receipt-policies';
@@ -1829,7 +1834,20 @@ export async function fetchInsuranceQuotes(
       },
     };
   }
-  const result = await readInsuranceQuotes(session, assetId, renewal);
+  return presentInsuranceQuotes(
+    session,
+    assetId,
+    await readInsuranceQuotes(session, assetId, renewal),
+    renewal,
+  );
+}
+
+function presentInsuranceQuotes(
+  session: WebSession,
+  assetId: string,
+  result: ReadResult<InsuranceQuoteResponse> | undefined,
+  renewal?: InsurancePolicySummary,
+): InsuranceQuoteRead | undefined {
   if (
     !result ||
     result.kind === 'FORBIDDEN' ||
@@ -1875,6 +1893,7 @@ type ReviewFailure =
   | { kind: 'UNAVAILABLE' }
   | {
       kind: 'CHANGED';
+      replacement?: FreshComparison;
       restartToken?: string;
       repricing?: { sample: Sample; original: SampleAmounts; fresh: SampleAmounts };
     };
@@ -1980,20 +1999,32 @@ async function freshReviewContext(
   return { kind: 'OK', renewal };
 }
 
+type FreshComparison = {
+  kind: 'COMPARISON';
+  quote: InsuranceQuoteView;
+  tokens: InsuranceReviewForm['tokens'];
+  current?: ReturnType<typeof currentTerms>;
+};
+
+function comparisonForReview(
+  result: InsuranceQuoteRead | undefined,
+  renewal?: InsurancePolicySummary,
+): FreshComparison | undefined {
+  if (result?.kind !== 'OK' || !result.review) return undefined;
+  return {
+    kind: 'COMPARISON',
+    quote: result.data,
+    tokens: result.review.tokens,
+    ...(renewal && { current: currentTerms(renewal) }),
+  };
+}
+
 export async function freshInsuranceComparison(
   session: WebSession,
   assetId: string,
   renewalPolicyId: string | null,
   recoveryKey: string,
-): Promise<
-  | {
-      kind: 'COMPARISON';
-      quote: z.infer<typeof publicQuoteSchema>;
-      tokens: InsuranceReviewForm['tokens'];
-      current?: ReturnType<typeof currentTerms>;
-    }
-  | undefined
-> {
+): Promise<FreshComparison | undefined> {
   // An expired selection cannot authorize a read. Bind the open form to its
   // original scope, then check current access and renewal eligibility again.
   if (
@@ -2007,13 +2038,7 @@ export async function freshInsuranceComparison(
   const context = await freshReviewContext(session, assetId, renewalPolicyId);
   if (context?.kind !== 'OK') return undefined;
   const result = await fetchInsuranceQuotes(session, assetId, context.renewal);
-  if (result?.kind !== 'OK' || !result.review) return undefined;
-  return {
-    kind: 'COMPARISON',
-    quote: result.data,
-    tokens: result.review.tokens,
-    ...(context.renewal && { current: currentTerms(context.renewal) }),
-  };
+  return comparisonForReview(result, context.renewal);
 }
 
 export async function reviewInsuranceQuote(
@@ -2321,6 +2346,20 @@ async function recoverInsuranceReceipt(
   return verifiedReceipt(session, assetId, fresh.renewal, { sample, window, offer });
 }
 
+async function comparisonAfterSaleRefusal(
+  session: WebSession,
+  selection: z.infer<typeof simulationSelection>,
+): Promise<ReviewFailure> {
+  const { assetId } = selection;
+  // Only a new, scoped quote can replace the refused selection. A repeated
+  // snapshot or a failed read must not revive its confirmation.
+  const quotes = await readInsuranceQuotes(session, assetId);
+  if (quotes?.kind !== 'OK' || matchesReview(session, selection, quotes.data))
+    return { kind: 'UNAVAILABLE' };
+  const replacement = comparisonForReview(presentInsuranceQuotes(session, assetId, quotes));
+  return replacement ? { kind: 'CHANGED', replacement } : { kind: 'UNAVAILABLE' };
+}
+
 export async function confirmInsuranceSimulation(
   session: WebSession,
   assetId: string,
@@ -2446,7 +2485,13 @@ export async function confirmInsuranceSimulation(
     // A refusal at submission or bound lookup must keep the original status reference.
     unresolvedOn422: !!renewal && (operation === 'CONFIRM' || !!restored),
     schema: simulationReceipt,
-    mapping: { paths: {} },
+    mapping: {
+      paths: {},
+      messages: {
+        [STALE_SALE_OFFER]: STALE_SALE_REFUSAL,
+        [WITHHELD_SALE_RECEIPT]: SALE_RECEIPT_RETRY,
+      },
+    },
   });
   switch (result.kind) {
     case 'CREATED': {
@@ -2483,6 +2528,13 @@ export async function confirmInsuranceSimulation(
     case 'NOT_FOUND':
       return undefined;
     case 'INVALID':
+      // Only a proven refusal of this confirmation permits a new selection.
+      // A lookup cannot establish that an earlier dispatch never happened.
+      if (operation === 'CONFIRM' && !renewal) {
+        if (result.message === SALE_RECEIPT_RETRY) return retry;
+        if (result.message === STALE_SALE_REFUSAL)
+          return comparisonAfterSaleRefusal(session, selection);
+      }
       return { kind: 'UNAVAILABLE' };
     case 'UNAVAILABLE':
       return result.replayWindowClosed ? { kind: 'UNAVAILABLE' } : retry;
