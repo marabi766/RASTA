@@ -15,6 +15,8 @@ import {
 import {
   approveQualificationSchema,
   listQualifiedForQuerySchema,
+  qualificationLookupSchema,
+  qualificationReceiptSchema,
   qualificationViewSchema,
   registerSupplierSchema,
   reinstateSupplierSchema,
@@ -67,10 +69,10 @@ const reviewQueueEntrySchema = qualificationViewSchema.extend({
  * The status is written down beside the schema rather than derived from the
  * method, because deriving it is exactly how document-service published a `201`
  * for an endpoint that answers `200` (commit cb8d435). Two of the POSTs here
- * create something and answer `201`; the other five act on something that
- * already exists and answer `200`.
+ * create something and answer `201`. The others answer `200`.
  */
 const PERFORMANCE_ROUTE = 'GET /v1/suppliers/{id}/performance';
+const QUALIFICATION_LOOKUP_ROUTE = 'POST /v1/suppliers/{id}/qualifications/lookup';
 const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.ZodTypeAny }> = {
   'POST /v1/suppliers': { status: '201', schema: supplierDetailViewSchema },
   'GET /v1/suppliers/{id}': { status: '200', schema: supplierDetailViewSchema },
@@ -98,6 +100,7 @@ const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.ZodType
     schema: standingOfSchema,
   },
   'POST /v1/suppliers/{id}/qualifications': { status: '201', schema: qualificationViewSchema },
+  [QUALIFICATION_LOOKUP_ROUTE]: { status: '200', schema: qualificationReceiptSchema },
   'POST /v1/suppliers/{id}/qualifications/{qualificationId}/approve': {
     status: '200',
     schema: qualificationViewSchema,
@@ -111,6 +114,7 @@ const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.ZodType
 const REQUEST_BODIES: Record<string, z.ZodTypeAny> = {
   'POST /v1/suppliers': registerSupplierSchema,
   'POST /v1/suppliers/{id}/qualifications': submitQualificationSchema,
+  [QUALIFICATION_LOOKUP_ROUTE]: qualificationLookupSchema,
   'POST /v1/suppliers/{id}/qualifications/{qualificationId}/approve': approveQualificationSchema,
   'POST /v1/suppliers/{id}/qualifications/{qualificationId}/reject': rejectQualificationSchema,
   'POST /v1/suppliers/{id}/suspend': suspendSupplierSchema,
@@ -198,7 +202,7 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
         operation.responses ??= {};
         operation.responses[response.status] = {
           description: 'Success',
-          ...(key === PERFORMANCE_ROUTE
+          ...(key === PERFORMANCE_ROUTE || key === QUALIFICATION_LOOKUP_ROUTE
             ? {
                 headers: {
                   'Cache-Control': { schema: { type: 'string', enum: ['private, no-store'] } },
