@@ -1,19 +1,22 @@
 import { redirect } from 'next/navigation';
+import type { ReactElement, ReactNode } from 'react';
 
 import { AppShell, PageHeader, TopBar } from '@/ui';
 import { currentSession } from '@/server/current-session';
-import { fetchSuppliers } from '@/server/suppliers';
+import type { WebSession } from '@/server/session';
+import { fetchSuppliers, type SupplierPage } from '@/server/suppliers';
 import { mintSubmissionId } from '@/server/submission';
-import { canRegisterSupplier, supplierActor } from '@/server/supplier-commands';
+import { canActAsSupplier, canRegisterSupplier, supplierActor } from '@/server/supplier-commands';
 import { supplierWriteScope } from '@/server/supplier-unresolved';
 import { readUnresolved } from '@/server/unresolved-request';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
+import { ownSupplierPath } from '@/app/marketplace/offers/SellerOffersView';
 
 import { RegisterSupplierForm } from './SupplierForms';
 import { SuppliersScreen } from './SuppliersScreen';
-import { supplierDirectoryParams } from './supplier-directory';
-import { supplierRecordScope } from './supplier-record-link';
+import { supplierDirectoryParams, type SupplierDirectoryQuery } from './supplier-directory';
+import { supplierRecordScope, type SupplierRecordScope } from './supplier-record-link';
 import { actingScope } from '@/server/session-organization';
 import { SupplierPendingNotices } from './UnresolvedSupplierNotice';
 import { pageContext, pageParams } from '@/server/page-context';
@@ -31,11 +34,37 @@ import { pageContext, pageParams } from '@/server/page-context';
  */
 export const dynamic = 'force-dynamic';
 
+// Two rows suffice to detect ambiguity. The detail page alone reads private performance.
+const SUPPLIER_MATCH_LIMIT = 2;
+
+async function offPageSupplierPath(
+  session: WebSession,
+  owner: { organizationId: string; scope: SupplierRecordScope },
+  query: SupplierDirectoryQuery,
+  page: SupplierPage,
+): Promise<string | null> {
+  if (!query.status && !query.capability && !query.cursor && !page.hasMore) return null;
+  if (page.items.some((row) => row.organizationId === owner.organizationId)) return null;
+
+  // Use only the acting organization, independent of the directory filters and cursor.
+  const result = await fetchSuppliers(session, {
+    organizationIds: [owner.organizationId],
+    limit: SUPPLIER_MATCH_LIMIT,
+  }).catch(() => undefined);
+  if (result?.kind !== 'OK') return null;
+  const { items, hasMore, nextCursor } = result.data;
+  if (hasMore || nextCursor !== null || items.length !== 1) return null;
+  const supplier = items[0];
+  if (!supplier?.displayName.trim() || page.items.some((row) => row.id === supplier.id))
+    return null;
+  return ownSupplierPath(owner, supplier);
+}
+
 export default async function SuppliersPage({
   searchParams,
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
-}) {
+}): Promise<ReactElement<{ children: ReactNode }>> {
   const session = await currentSession();
   if (!session) redirect('/login?returnTo=/suppliers');
 
@@ -48,6 +77,19 @@ export default async function SuppliersPage({
     readUnresolved(session, supplierWriteScope(null)),
   ]);
   const actor = supplierActor(session);
+  const scope = supplierRecordScope(session);
+  const ownerPath =
+    result.kind === 'OK' &&
+    scope &&
+    actor?.organizationId &&
+    canActAsSupplier(actor, actor.organizationId)
+      ? await offPageSupplierPath(
+          session,
+          { organizationId: actor.organizationId, scope },
+          query,
+          result.data,
+        )
+      : null;
 
   return (
     <AppShell
@@ -69,7 +111,8 @@ export default async function SuppliersPage({
           result={result}
           query={{ ...query, context: pageContext(session) }}
           ownOrganizationId={actor?.organizationId ?? null}
-          supplierScope={supplierRecordScope(session)}
+          supplierScope={scope}
+          ownerPath={ownerPath}
           register={
             actor && canRegisterSupplier(actor) ? (
               <div className="flex flex-col gap-4">

@@ -645,6 +645,8 @@ describe('supplier reads from the response to the page', () => {
     const history = 'ACTIVE.WORKSHOP_SERVICE.SUP_prev-1.SUP_next-2';
     const thirdPosition = `${thirdPage}&history=${history}`;
     const directoryPath = '/v1/suppliers?limit=20';
+    const ownerLookupPath = '/v1/suppliers?limit=2&organizationId=ORG_OWNER';
+    const ownerLinkLabel = 'پرونده و عملکرد تأمین‌کنندهٔ سازمان شما';
     const selectedDirectoryPath = `${directoryPath}&${selection}`;
     const junk = '&returnTo=//invalid.test&flash=ignored&limit=1&organizationId=ORG_OTHER';
     const returnLabel = 'بازگشت به فهرست تأمین‌کنندگان';
@@ -1136,6 +1138,141 @@ describe('supplier reads from the response to the page', () => {
       return view;
     }
 
+    describe('owner outside the directory page', () => {
+      const other = {
+        ...SUPPLIER,
+        id: 'SUP_OTHER',
+        organizationId: switched.organizationId,
+        displayName: 'تعمیرگاه دیگر',
+      };
+      function selectedHref(): string {
+        return `/suppliers?${selection}&ctx=${pageContext(owner)}`;
+      }
+
+      it('keeps the filtered empty state when only the separate owner lookup matches', async () => {
+        queueDirectory([]);
+        queueDirectory([SUPPLIER]);
+        const state = `status=SUSPENDED&ctx=${pageContext(owner)}`;
+        render(await readDirectory(`/suppliers?${state}`));
+        expect(screen.getByText('تأمین‌کننده‌ای با این فیلتر یافت نشد.')).toBeInTheDocument();
+        expect(screen.getByRole('link', { name: ownerLinkLabel })).toHaveAttribute(
+          'href',
+          `/suppliers/SUP_1?${state}#supplier-performance`,
+        );
+        expectOwnerReads(`${directoryPath}&status=SUSPENDED`, ownerLookupPath);
+      });
+
+      it.each([
+        ['a buyer', ['PROCUREMENT_USER']],
+        ['an auditor with a seller role', ['AUDITOR', 'SUPPLIER']],
+        ['a platform administrator', ['UNION_ADMIN']],
+      ] as const)('skips the owner lookup for %s', async (_reason, roles) => {
+        const viewer = { ...owner, accessToken: actingAccessToken(owner.organizationId, roles) };
+        queueDirectory([], 'SUP_next');
+        render(await readDirectory('/suppliers', viewer));
+        expect(screen.queryByRole('link', { name: ownerLinkLabel })).toBeNull();
+        expectOwnerReads(directoryPath);
+      });
+
+      it.each(['MEASURED', 'UNAVAILABLE'] as const)(
+        'opens %s performance and retains the filtered return position without adding a row',
+        async (status) => {
+          const position = `${thirdPosition}&ctx=${pageContext(owner)}`;
+          const directory = `/suppliers?${position}`;
+          queueDirectory([other]);
+          queueDirectory([SUPPLIER]);
+          const view = render(await readDirectory(directory + junk));
+          const link = screen.getByRole<HTMLAnchorElement>('link', { name: ownerLinkLabel });
+          expect(link).toHaveAttribute('href', `/suppliers/SUP_1?${position}#supplier-performance`);
+          expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+          expect(link.closest('form')).toBeNull();
+          expect(screen.getByText('۱ تأمین‌کننده در این صفحه')).toBeInTheDocument();
+          expect(screen.getByText(other.displayName)).toBeInTheDocument();
+          expect(screen.queryByRole('link', { name: other.displayName })).toBeNull();
+          expect(document.body).not.toHaveTextContent(SUPPLIER.displayName);
+          expect(screen.queryByRole('region', { name: 'عملکرد تأمین‌کننده' })).toBeNull();
+          const directoryRead = `${directoryPath}&${thirdPage}`;
+          expectOwnerReads(directoryRead, ownerLookupPath);
+          view.unmount();
+
+          await expectRecoveredDetail(link.href, status);
+          expect(screen.getByRole('heading', { name: 'عملکرد تأمین‌کننده' })).toHaveAttribute(
+            'id',
+            'supplier-performance',
+          );
+          expect(screen.getByRole('link', { name: returnLabel })).toHaveAttribute(
+            'href',
+            directory,
+          );
+          expectOwnerReads(directoryRead, ownerLookupPath, detailPath, performancePath);
+        },
+      );
+
+      it('binds a first-page shortcut to the session before following it after an organization switch', async () => {
+        queueDirectory([other], 'SUP_next');
+        queueDirectory([SUPPLIER]);
+        const view = render(await readDirectory('/suppliers'));
+        const link = screen.getByRole<HTMLAnchorElement>('link', { name: ownerLinkLabel });
+        expect(link).toHaveAttribute(
+          'href',
+          `/suppliers/SUP_1?ctx=${pageContext(owner)}#supplier-performance`,
+        );
+        view.unmount();
+        mockReadUnresolved.mockClear();
+        render(await readPage(link.href, switched));
+        expectNoPrivateRecord();
+        expect(mockReadUnresolved).not.toHaveBeenCalled();
+        expectOwnerReads(directoryPath, ownerLookupPath);
+      });
+
+      it('never promotes a foreign match to owner even for a supplier with platform access', async () => {
+        const viewer = {
+          ...owner,
+          accessToken: actingAccessToken(owner.organizationId, ['SUPPLIER', 'UNION_ADMIN']),
+        };
+        queueDirectory([]);
+        queueDirectory([other]);
+        render(
+          await readDirectory(`/suppliers?${selection}&ctx=${pageContext(viewer)}${junk}`, viewer),
+        );
+        expect(screen.queryByRole('link', { name: ownerLinkLabel })).toBeNull();
+        expect(document.body).not.toHaveTextContent(other.displayName);
+        expect(document.querySelector('a[href^="/suppliers/"]')).toBeNull();
+        expectOwnerReads(selectedDirectoryPath, ownerLookupPath);
+      });
+
+      it.each([
+        { items: [], hasMore: false, nextCursor: null },
+        { items: [other], hasMore: false, nextCursor: null },
+        { items: [SUPPLIER, SUSPENDED_SUPPLIER], hasMore: false, nextCursor: null },
+        { items: [SUPPLIER], hasMore: true, nextCursor: null },
+        { items: [SUPPLIER], hasMore: false, nextCursor: 'SUP_next' },
+        { items: [{ ...SUPPLIER, id: other.id }], hasMore: false, nextCursor: null },
+        { items: [{ ...SUPPLIER, id: 'SUP_../other' }], hasMore: false, nextCursor: null },
+        { items: [{ ...SUPPLIER, displayName: ' ' }], hasMore: false, nextCursor: null },
+      ])('keeps the public row and omits the shortcut for unverified match %#', async (data) => {
+        queueDirectory([other]);
+        mockCallGateway.mockResolvedValueOnce({ data });
+        render(await readDirectory(selectedHref()));
+        expect(screen.getByText(other.displayName)).toBeInTheDocument();
+        expect(screen.queryByRole('link', { name: ownerLinkLabel })).toBeNull();
+        expect(document.querySelector('a[href^="/suppliers/"]')).toBeNull();
+        expectOwnerReads(selectedDirectoryPath, ownerLookupPath);
+      });
+
+      it.each([403, 503])(
+        'preserves the directory when owner lookup returns %i',
+        async (status) => {
+          queueDirectory([other]);
+          mockCallGateway.mockRejectedValueOnce(new GatewayRequestError(status, 'corr-lookup'));
+          render(await readDirectory(selectedHref()));
+          expect(screen.getByText(other.displayName)).toBeInTheDocument();
+          expect(screen.queryByRole('link', { name: ownerLinkLabel })).toBeNull();
+          expectOwnerReads(selectedDirectoryPath, ownerLookupPath);
+        },
+      );
+    });
+
     it.each(['MEASURED', 'UNAVAILABLE'] as const)(
       'walks three filtered pages and returns from %s performance through both previous pages',
       async (status) => {
@@ -1160,13 +1297,19 @@ describe('supplier reads from the response to the page', () => {
         }
 
         queueDirectory([firstRow], 'SUP_prev-1');
+        queueDirectory([SUPPLIER]);
         const first = render(await readDirectory(firstHref));
+        expect(link(ownerLinkLabel)).toHaveAttribute(
+          'href',
+          `/suppliers/SUP_1?${filters}&${ctx}#supplier-performance`,
+        );
         expect(screen.queryByRole('link', { name: previous })).toBeNull();
         const secondLink = link(next);
         expect(secondLink).toHaveAttribute('href', `/suppliers?${selection}&${ctx}`);
         first.unmount();
 
         queueDirectory([secondRow], 'SUP_next-2');
+        queueDirectory([SUPPLIER]);
         const second = render(await readDirectory(secondLink.href));
         expect(link(previous)).toHaveAttribute('href', firstHref);
         const thirdLink = link(next);
@@ -1175,6 +1318,7 @@ describe('supplier reads from the response to the page', () => {
 
         queueDirectory([SUPPLIER]);
         const third = render(await readDirectory(thirdLink.href + junk));
+        expect(screen.queryByRole('link', { name: ownerLinkLabel })).toBeNull();
         expect(screen.queryByRole('link', { name: next })).toBeNull();
         expect(link(previous).href).toBe(secondLink.href);
         const record = link(SUPPLIER.displayName);
@@ -1196,6 +1340,7 @@ describe('supplier reads from the response to the page', () => {
         restored.unmount();
 
         queueDirectory([secondRow], 'SUP_next-2');
+        queueDirectory([SUPPLIER]);
         const middle = render(await readDirectory(backToSecond.href));
         expect(screen.getByText(secondRow.displayName)).toBeInTheDocument();
         expect(link(next).href).toBe(thirdLink.href);
@@ -1204,6 +1349,7 @@ describe('supplier reads from the response to the page', () => {
         middle.unmount();
 
         queueDirectory([firstRow], 'SUP_prev-1');
+        queueDirectory([SUPPLIER]);
         render(await readDirectory(backToFirst.href));
         expect(screen.getByText(firstRow.displayName)).toBeInTheDocument();
         expect(screen.queryByRole('link', { name: previous })).toBeNull();
@@ -1211,13 +1357,17 @@ describe('supplier reads from the response to the page', () => {
         const last = `${directoryPath}&${thirdPage}`;
         expectOwnerReads(
           start,
+          ownerLookupPath,
           selectedDirectoryPath,
+          ownerLookupPath,
           last,
           detailPath,
           performancePath,
           last,
           selectedDirectoryPath,
+          ownerLookupPath,
           start,
+          ownerLookupPath,
         );
       },
     );
@@ -1243,6 +1393,7 @@ describe('supplier reads from the response to the page', () => {
     it('skips an empty page on the way back while retaining the last nonempty result', async () => {
       const ctx = `ctx=${pageContext(owner)}`;
       queueDirectory([], 'SUP_after');
+      queueDirectory([]);
       const empty = render(await readDirectory(`/suppliers?${thirdPosition}&${ctx}`));
       expect(screen.getByRole('link', { name: 'بازگشت به صفحهٔ اول' })).toHaveAttribute(
         'href',
@@ -1259,6 +1410,7 @@ describe('supplier reads from the response to the page', () => {
       );
       expectOwnerReads(
         `${directoryPath}&${thirdPage}`,
+        ownerLookupPath,
         `${directoryPath}&${filters}&cursor=SUP_after`,
       );
     });
