@@ -7,10 +7,29 @@ import {
 } from '@rasta/config';
 import { fireEvent, render, screen } from '@testing-library/react';
 
+import { prospectivePortalNavigation } from '@/app/PortalSidebar';
+import { currentSession } from '@/server/current-session';
+import { callGateway } from '@/server/gateway';
 import { provinceProfile } from '@/server/province';
+import { actingAccessToken } from '@/test/session-token';
 
+import PlatformPage from './page';
 import { ProvinceConfiguration } from './ProvinceConfiguration';
 
+jest.mock('@/app/PortalSidebar', () => ({
+  PortalSidebar: () => null,
+  prospectivePortalNavigation: jest.fn(),
+}));
+jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/env', () => {
+  const key = jest.requireActual<typeof import('node:crypto')>('node:crypto').randomBytes(32);
+  return { webServerEnv: () => ({ WEB_SESSION_SECRET: key.toString('hex') }) };
+});
+jest.mock('@/server/gateway', () => ({ callGateway: jest.fn() }));
+jest.mock('@/server/province-overview', () => ({
+  fetchProvinceAdministration: async () => ({ board: null, canViewConfiguration: true }),
+}));
 jest.mock('@/server/province', () => ({
   ...jest.requireActual<typeof import('@/server/province')>('@/server/province'),
   provinceProfile: jest.fn(),
@@ -81,6 +100,107 @@ describe('planner scope within the same province and modules', () => {
     expect(screen.getByRole('checkbox', rfq)).toBeChecked();
     expect(screen.queryByRole('link', download)).toBeNull();
   }
+
+  function administrator(subject: string, id: string, tokenId = 'initial'): void {
+    const organizationId = 'ORG-TEST-A';
+    jest.mocked(currentSession).mockResolvedValue({
+      subject,
+      username: 'same-login',
+      organizationId,
+      accessToken: actingAccessToken(organizationId, ['ORGANIZATION_ADMIN'], {
+        sub: subject,
+        jti: tokenId,
+        realm_access: { roles: ['SYSTEM_ADMIN'] },
+      }),
+      accessTokenExpiresAt: 2_000_000_000,
+      issuedAt: 1_900_000_000,
+      refreshToken: 'test-refresh',
+      csrfToken: 'test-csrf',
+    });
+    jest.mocked(callGateway).mockResolvedValue({
+      correlationId: 'test-profile',
+      data: { id, username: 'same-login', status: 'ACTIVE' },
+    });
+  }
+
+  it.each([
+    [' ', 'user-a'],
+    ['subject-a', ' '],
+  ])('withholds the planner without a nonblank operator identity (%#)', async (subject, id) => {
+    jest.mocked(prospectivePortalNavigation).mockClear();
+    administrator(subject, id);
+    render(await PlatformPage());
+    expect(screen.queryByRole('button', { name: 'بررسی تغییر ماژول‌ها' })).toBeNull();
+    expect(prospectivePortalNavigation).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['subject-b', 'user-b'],
+    ['subject-a', 'user-b'],
+    ['subject-b', 'user-a'],
+  ])(
+    'isolates drafts and imported evidence for equally authorized admins (%#)',
+    async (subject, id) => {
+      jest.mocked(provinceProfile).mockReturnValue(parseProvinceProfile(profile));
+      jest.mocked(prospectivePortalNavigation).mockReturnValue([orders, buyer]);
+      administrator('subject-a', 'user-a');
+      const { container, rerender } = render(await PlatformPage());
+      const href = draftWithoutRfq();
+      const modules = ['inventory', 'parts', 'procurement'];
+      const targetDigest = createHash('sha256')
+        .update(JSON.stringify([provinceId, modules]))
+        .digest('hex');
+      const evidence = JSON.stringify({
+        format: 'province-change-evidence-v1',
+        targetDigest,
+        modules,
+      });
+      fireEvent.change(screen.getByLabelText('انتخاب فایل طرح'), {
+        target: { files: [new File([evidence], 'private.json', { type: 'application/json' })] },
+      });
+      const review = { name: 'مقایسهٔ پیش‌نویس با مقصد طرح' };
+      expect(await screen.findByRole('region', review)).toHaveTextContent(
+        'فهرست ماژول‌های پیش‌نویس با مقصد طرح یکسان است.',
+      );
+
+      jest
+        .mocked(provinceProfile)
+        .mockReturnValue(
+          parseProvinceProfile({ ...profile, modules: [...profile.modules].reverse() }),
+        );
+      jest.mocked(prospectivePortalNavigation).mockReturnValue([buyer, orders]);
+      administrator('subject-a', 'user-a', 'refreshed');
+      rerender(await PlatformPage());
+      expect(screen.getByRole('checkbox', rfq)).not.toBeChecked();
+      expect(screen.getByRole('link', download)).toHaveAttribute('href', href);
+      expect(screen.getByRole('region', review)).toBeInTheDocument();
+      expect(container.innerHTML).not.toMatch(/subject-a|user-a|same-login|private\.json/);
+
+      administrator(subject, id, 'refreshed');
+      rerender(await PlatformPage());
+      expectFreshPlanner();
+      expect(screen.queryByRole('region', review)).toBeNull();
+      expect(screen.queryByLabelText('انتخاب نمایهٔ مقصد طرح')).toBeNull();
+      expect(screen.queryByRole('button', { name: 'کنار گذاشتن فایل' })).toBeNull();
+      fireEvent.click(screen.getByRole('checkbox', rfq));
+      expect(screen.getByRole('link', download)).toHaveAttribute('href', href);
+    },
+  );
+
+  it('keeps the operator scope out of the client props and the exported source', () => {
+    jest.mocked(provinceProfile).mockReturnValue(parseProvinceProfile(profile));
+    const first = ProvinceConfiguration({ operatorScope: 'first-operator' });
+    const second = ProvinceConfiguration({ operatorScope: 'second-operator' });
+    expect(first.key).toMatch(/^[a-f0-9]{64}$/);
+    expect(first.key).not.toEqual(second.key);
+    expect(first.props).not.toHaveProperty('operatorScope');
+    expect(first.props).toHaveProperty(
+      'source',
+      createHash('sha256')
+        .update(JSON.stringify([provinceId, [...profile.modules].sort()]))
+        .digest('hex'),
+    );
+  });
 
   it('discards the export when buyer access is revoked while orders remain permitted', () => {
     jest.mocked(provinceProfile).mockReturnValue(parseProvinceProfile(profile));
