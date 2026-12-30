@@ -26,6 +26,7 @@ import {
 } from '../access/access';
 import { OrganizationHierarchy } from '../organization/organization-hierarchy';
 import { formatMinor, parseMinor } from '../shared/money';
+import { PURPOSE_TYPE } from '../ledger/accounts';
 import { isUniqueViolation } from '../ledger/ledger.repository';
 import { LedgerService } from '../ledger/ledger.service';
 import { CommissionService } from '../commission/commission.service';
@@ -972,7 +973,131 @@ export class TransactionService {
     ) {
       throw RastaError.internal('Inconsistent terminal transaction evidence');
     }
+    if (refund) await this.verifyRefundReplay(transaction, actor);
     return { transaction, actor };
+  }
+
+  private async verifyRefundReplay(transaction: ReplayTransaction, actor: string): Promise<void> {
+    const { id: transactionId, organizationId, currency, grossAmountMinor } = transaction;
+    const invalid = (): RastaError =>
+      RastaError.internal('Inconsistent transaction refund evidence');
+    const legCount = 2;
+    // The authorised caller can be the payee or the order saga. Both records belong
+    // to the payer. Read one past each expected count to catch ambiguous evidence.
+    const [holds, journals] = await runUnscoped(
+      'verify the authorised transaction’s payer hold and refund journal on replay',
+      () =>
+        Promise.all([
+          this.prisma.client.walletHold.findMany({
+            where: {
+              organizationId,
+              wallet: { organizationId },
+              reference: transactionId,
+              referenceType: 'TRANSACTION',
+            },
+            take: 2,
+            select: {
+              id: true,
+              organizationId: true,
+              reference: true,
+              referenceType: true,
+              walletId: true,
+              wallet: { select: { id: true, organizationId: true, currency: true } },
+              status: true,
+              amountMinor: true,
+              currency: true,
+              resolvedJournalId: true,
+              resolvedAt: true,
+              resolvedBy: true,
+              resolutionNote: true,
+            },
+          }),
+          this.prisma.client.journal.findMany({
+            where: { organizationId, transactionId, journalType: 'FUNDS_REFUNDED' },
+            take: 2,
+            select: {
+              id: true,
+              organizationId: true,
+              transactionId: true,
+              journalType: true,
+              postedBy: true,
+              postedAt: true,
+              reversesId: true,
+              reversedBy: { select: { id: true } },
+              entries: {
+                take: legCount + 1,
+                select: {
+                  organizationId: true,
+                  direction: true,
+                  amountMinor: true,
+                  currency: true,
+                  account: {
+                    select: {
+                      organizationId: true,
+                      currency: true,
+                      purpose: true,
+                      accountType: true,
+                    },
+                  },
+                },
+              },
+            },
+          }),
+        ]),
+    );
+
+    // A refund without escrow moves no funds. A resolved hold is no longer
+    // ACTIVE, but heldAt survives the transition and rules out that shortcut.
+    if (transaction.heldAt === null && holds.length === 0 && journals.length === 0) return;
+    const [hold] = holds;
+    const [journal] = journals;
+    if (
+      holds.length !== 1 ||
+      !hold?.id ||
+      hold.organizationId !== organizationId ||
+      hold.reference !== transactionId ||
+      hold.referenceType !== 'TRANSACTION' ||
+      !hold.walletId ||
+      hold.wallet?.id !== hold.walletId ||
+      hold.wallet.organizationId !== organizationId ||
+      hold.wallet.currency !== currency ||
+      hold.status !== 'REFUNDED' ||
+      grossAmountMinor <= 0n ||
+      hold.amountMinor !== grossAmountMinor ||
+      hold.currency !== currency ||
+      !hold.resolvedJournalId ||
+      !hold.resolvedAt ||
+      hold.resolvedBy !== actor ||
+      canonicalText(hold.resolutionNote) !== canonicalText(transaction.failureReason)
+    )
+      throw invalid();
+    if (
+      journals.length !== 1 ||
+      journal?.id !== hold.resolvedJournalId ||
+      journal.organizationId !== organizationId ||
+      journal.transactionId !== transactionId ||
+      journal.journalType !== 'FUNDS_REFUNDED' ||
+      !journal.postedAt ||
+      journal.postedBy !== actor ||
+      journal.reversesId !== null ||
+      journal.reversedBy !== null ||
+      journal.entries?.length !== legCount
+    )
+      throw invalid();
+
+    const hasLeg = (direction: 'DEBIT' | 'CREDIT', purpose: 'ESCROW' | 'WALLET'): boolean =>
+      journal.entries.some(
+        (entry) =>
+          entry.direction === direction &&
+          entry.organizationId === organizationId &&
+          entry.currency === currency &&
+          entry.amountMinor === grossAmountMinor &&
+          entry.account?.purpose === purpose &&
+          entry.account.accountType === PURPOSE_TYPE[purpose] &&
+          entry.account.organizationId === organizationId &&
+          entry.account.currency === currency,
+      );
+    if (!hasLeg('DEBIT', 'ESCROW') || !hasLeg('CREDIT', 'WALLET')) throw invalid();
   }
 
   /** Permanent evidence of the original confirmation, even after settlement or dispute (D-053). */

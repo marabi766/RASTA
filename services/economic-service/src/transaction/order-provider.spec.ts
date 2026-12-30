@@ -75,7 +75,7 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
     currency: 'IRR',
     counterpartyOrganizationId: payee,
   };
-  const journal = { findFirst: jest.fn() };
+  const journal = { findFirst: jest.fn(), findMany: jest.fn() };
   const walletHold = { findMany: jest.fn() };
   const commissions = { pricingOf: jest.fn(), chargeFor: jest.fn(), record: jest.fn() };
   const tx = {
@@ -1829,11 +1829,43 @@ describe('transaction command replay', () => {
     return { controller, record, idempotencyKey };
   }
 
+  function refundEvidence(setup: ReturnType<typeof confirmation>, actor: string) {
+    const { currency } = setup.row;
+    const hold = {
+      ...setup.hold,
+      wallet: { ...setup.wallet },
+      status: 'REFUNDED',
+      resolvedJournalId: 'JRN_REFUND',
+      resolvedAt: later,
+      resolvedBy: actor,
+      resolutionNote: 'requested',
+    };
+    const entry = { organizationId: payer, currency, amountMinor: gross };
+    const account = { organizationId: payer, currency, accountType: 'LIABILITY' };
+    const debit = { ...entry, direction: 'DEBIT', account: { ...account, purpose: 'ESCROW' } };
+    const credit = { ...entry, direction: 'CREDIT', account: { ...account, purpose: 'WALLET' } };
+    const journal = {
+      id: hold.resolvedJournalId,
+      organizationId: payer,
+      transactionId: id,
+      journalType: 'FUNDS_REFUNDED',
+      postedAt: later,
+      postedBy: actor,
+      reversesId: null,
+      reversedBy: null,
+      entries: [credit, debit],
+    };
+    setup.walletHold.findMany.mockResolvedValue([hold]);
+    setup.journal.findMany.mockResolvedValue([journal]);
+    return { hold, journal, debit, credit };
+  }
+
   it('refunds the exact locked gross once across payee replays, even above the safe integer range', async () => {
     const setup = confirmation(true);
     const { row, hold, ledger, tx } = setup;
     Object.assign(row, {
       status: 'HELD',
+      heldAt: authorisedAt,
       settlementAuthorisedAt: null,
       settlementAuthorisedBy: null,
       settlementAuthorisationKey: null,
@@ -1851,7 +1883,23 @@ describe('transaction command replay', () => {
       );
     const receipt = await issue();
     expect(receipt.status).toBe('REFUNDED');
+    refundEvidence(setup, admin(payee).userId);
     await expect(issue()).resolves.toStrictEqual(receipt);
+    expect(setup.walletHold.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          organizationId: payer,
+          wallet: { organizationId: payer },
+          reference: id,
+          referenceType: 'TRANSACTION',
+        },
+      }),
+    );
+    expect(setup.journal.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { organizationId: payer, transactionId: id, journalType: 'FUNDS_REFUNDED' },
+      }),
+    );
     expect(ledger.post).toHaveBeenCalledTimes(1);
     const entry = { organizationId: payer, amountMinor: gross, currency: row.currency };
     expect(ledger.post).toHaveBeenCalledWith(
@@ -1878,34 +1926,158 @@ describe('transaction command replay', () => {
     expect(ledger.enqueue).toHaveBeenCalledTimes(2);
   });
 
+  const noAuthority = {
+    settlementAuthorisedAt: null,
+    settlementAuthorisedBy: null,
+    settlementAuthorisedService: null,
+    settlementAuthorisationKey: null,
+  };
+  function terminalReplay(command: 'refund' | 'cancel', heldAt: Date | null = null) {
+    const setup = confirmation();
+    const { row } = setup;
+    const refund = command === 'refund';
+    Object.assign(row, {
+      status: refund ? 'REFUNDED' : 'CANCELLED',
+      heldAt,
+      fundsHeld: false,
+      failureReason: 'requested',
+      refundedAt: refund ? later : null,
+      refundedBy: refund ? 'economic-service' : null,
+      cancelledAt: refund ? null : later,
+      cancelledBy: refund ? null : 'economic-service',
+      ...(!refund && noAuthority),
+    });
+    setup.walletHold.findMany.mockResolvedValue([]);
+    setup.journal.findMany.mockResolvedValue([]);
+    const replay = (body: unknown, status: number | null = 200) => {
+      setup.claim.mockResolvedValue({ kind: 'REPLAY', status, body });
+      return runWithContext(saga, () => setup.issue(command));
+    };
+    return { ...setup, row, replay, body: toTransactionDetailView(row) };
+  }
+
+  describe('held refund replay', () => {
+    function heldRefund() {
+      const setup = terminalReplay('refund', authorisedAt);
+      const proof = refundEvidence(setup, 'economic-service');
+      return { ...setup, proof };
+    }
+
+    async function expectRejected(setup: ReturnType<typeof terminalReplay>): Promise<void> {
+      const result = setup.replay(setup.body);
+      await expect(result).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      await expect(result).rejects.not.toThrow(/private|ORG-FOREIGN|TX_B|JRN_|HOLD_|9007199/);
+      setup.expectReadOnly();
+    }
+
+    it('replays the original saga response with the two payer legs in either order', async () => {
+      const { replay, body, expectReadOnly } = heldRefund();
+      await expect(replay(body)).resolves.toStrictEqual(body);
+      expectReadOnly();
+    });
+
+    it('cannot treat missing evidence as an unheld refund once the row claimed escrow', async () => {
+      await expectRejected(terminalReplay('refund', authorisedAt));
+    });
+
+    it('rejects a refund journal without its hold even if the row never said HELD', async () => {
+      const setup = terminalReplay('refund');
+      refundEvidence(setup, 'economic-service');
+      setup.walletHold.findMany.mockResolvedValue([]);
+      await expectRejected(setup);
+    });
+
+    it.each(['missing hold', 'missing journal', 'extra hold', 'extra journal'])(
+      'rejects a %s',
+      async (fault) => {
+        const setup = heldRefund();
+        const { hold, journal } = setup.proof;
+        if (fault === 'missing hold') setup.walletHold.findMany.mockResolvedValue([]);
+        if (fault === 'missing journal') setup.journal.findMany.mockResolvedValue([]);
+        if (fault === 'extra hold')
+          setup.walletHold.findMany.mockResolvedValue([hold, { ...hold, id: 'HOLD_2' }]);
+        if (fault === 'extra journal')
+          setup.journal.findMany.mockResolvedValue([journal, { ...journal, id: 'JRN_2' }]);
+        await expectRejected(setup);
+      },
+    );
+
+    it.each([
+      ['hold', { organizationId: foreign }],
+      ['hold', { reference: 'TX_B' }],
+      ['hold', { referenceType: 'ORDER' }],
+      ['hold', { walletId: 'WAL_2' }],
+      ['hold', { status: 'ACTIVE' }],
+      ['hold', { status: 'RELEASED' }],
+      ['hold', { currency: 'USD' }],
+      ['hold', { amountMinor: gross - 1n }],
+      ['hold', { resolvedBy: foreign }],
+      ['hold', { resolvedAt: null }],
+      ['hold', { resolutionNote: 'private' }],
+      ['hold', { resolvedJournalId: null }],
+      ['hold', { resolvedJournalId: 'JRN_2' }],
+      ['wallet', { organizationId: foreign }],
+      ['wallet', { currency: 'USD' }],
+      ['journal', { organizationId: foreign }],
+      ['journal', { transactionId: 'TX_B' }],
+      ['journal', { journalType: 'SETTLEMENT' }],
+      ['journal', { postedAt: null }],
+      ['journal', { postedBy: foreign }],
+      ['journal', { reversesId: 'JRN_2' }],
+      ['journal', { reversedBy: { id: 'JRN_2' } }],
+      ['debit', { amountMinor: gross - 1n }],
+      ['credit', { amountMinor: gross + 1n }],
+      ['debit', { direction: 'CREDIT' }],
+      ['credit', { direction: 'DEBIT' }],
+      ['debit', { organizationId: foreign }],
+      ['credit', { currency: 'USD' }],
+      ['escrow', { purpose: 'WALLET' }],
+      ['walletAccount', { purpose: 'ESCROW' }],
+      ['escrow', { accountType: 'ASSET' }],
+      ['walletAccount', { organizationId: foreign }],
+      ['escrow', { currency: 'USD' }],
+    ] as const)('rejects mismatched %s evidence %#', async (part, patch) => {
+      const setup = heldRefund();
+      const { hold, journal, debit, credit } = setup.proof;
+      const records = {
+        hold,
+        wallet: hold.wallet,
+        journal,
+        debit,
+        credit,
+        escrow: debit.account,
+        walletAccount: credit.account,
+      };
+      Object.assign(records[part], patch);
+      await expectRejected(setup);
+    });
+
+    it.each(['missing', 'extra', 'balanced but short'])(
+      'rejects %s journal legs',
+      async (fault) => {
+        const setup = heldRefund();
+        const { journal, debit, credit } = setup.proof;
+        if (fault === 'missing') journal.entries = [debit];
+        if (fault === 'extra') journal.entries.push(credit);
+        if (fault === 'balanced but short') debit.amountMinor = credit.amountMinor = gross - 1n;
+        await expectRejected(setup);
+      },
+    );
+  });
+
   describe.each(['refund', 'cancel'] as const)('%s replay', (command) => {
     const refund = command === 'refund';
     const actorField = refund ? 'refundedBy' : 'cancelledBy';
     const timeField = refund ? 'refundedAt' : 'cancelledAt';
-    const noAuthority = {
-      settlementAuthorisedAt: null,
-      settlementAuthorisedBy: null,
-      settlementAuthorisedService: null,
-      settlementAuthorisationKey: null,
-    };
-    function terminal() {
-      const setup = confirmation();
-      const { row } = setup;
-      Object.assign(row, {
-        status: refund ? 'REFUNDED' : 'CANCELLED',
-        failureReason: 'requested',
-        refundedAt: refund ? later : null,
-        refundedBy: refund ? 'economic-service' : null,
-        cancelledAt: refund ? null : later,
-        cancelledBy: refund ? null : 'economic-service',
-        ...(!refund && noAuthority),
-      });
-      const replay = (body: unknown, status: number | null = 200) => {
-        setup.claim.mockResolvedValue({ kind: 'REPLAY', status, body });
-        return runWithContext(saga, () => setup.issue(command));
-      };
-      return { ...setup, row, replay, body: toTransactionDetailView(row) };
-    }
+    const terminal = () => terminalReplay(command);
+
+    it('replays an unheld transaction without requiring a posting', async () => {
+      const { body, replay, walletHold, journal, expectReadOnly } = terminal();
+      await expect(replay(body)).resolves.toStrictEqual(body);
+      expect(walletHold.findMany).toHaveBeenCalledTimes(refund ? 1 : 0);
+      expect(journal.findMany).toHaveBeenCalledTimes(refund ? 1 : 0);
+      expectReadOnly();
+    });
 
     it.each([201, null, 409])('refuses recorded HTTP %s', async (status) => {
       const { body, replay, expectReadOnly } = terminal();
@@ -1982,9 +2154,11 @@ describe('transaction command replay', () => {
     });
 
     it('rechecks party access after reading the key', async () => {
-      const { row, repository, body, replay, expectReadOnly } = terminal();
+      const { row, repository, body, replay, walletHold, journal, expectReadOnly } = terminal();
       repository.findByIdForParty.mockResolvedValueOnce(row).mockResolvedValueOnce(null);
       await expect(replay(body)).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expect(walletHold.findMany).not.toHaveBeenCalled();
+      expect(journal.findMany).not.toHaveBeenCalled();
       expectReadOnly();
     });
 
@@ -1993,6 +2167,7 @@ describe('transaction command replay', () => {
       const { row, ledger, wallets, repository } = setup;
       Object.assign(row, {
         status: refund ? 'HELD' : 'CREATED',
+        heldAt: refund ? authorisedAt : null,
         fundsHeld: refund,
         ...noAuthority,
       });
@@ -2003,6 +2178,7 @@ describe('transaction command replay', () => {
         runWithContext(actor, () => controller[command](id, key, { reason: 'requested' }));
       const original = await issue();
       expect(original).toStrictEqual(toTransactionDetailView(row));
+      if (refund) refundEvidence(setup, caller.userId);
       await expect(issue({ ...caller, userId: 'subject' })).resolves.toStrictEqual(original);
       await expect(issue({ ...caller, subject: 'other' })).rejects.toMatchObject({
         code: 'IDEMPOTENCY_KEY_REUSED',
