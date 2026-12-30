@@ -3279,7 +3279,7 @@ export function recordClaimFormValues(form: FormData): ClaimFormValues {
   return { ...draft, claimDocument: claimDocumentSelection.safeParse(document).data ?? '' };
 }
 
-const claimFiling = z.object({
+export const claimFiling = z.object({
   selection: z.string().regex(/^policy-[\w-]{43}$/, formMessage('بیمه‌نامه را انتخاب کنید.')),
   claimDocument: claimDocumentSelection.optional(),
   incidentAt: z
@@ -3309,7 +3309,10 @@ const claimFiling = z.object({
     .pipe(documentNumber('شمارهٔ پرونده', 1, 64).optional()),
   claimedAmountMinor: optionalRials('مبلغ درخواستی'),
 });
-const claimAttachment = z.object({ selection: claimDocumentToken });
+export const claimAttachment = z.object({ selection: claimDocumentToken });
+export const claimDecisionAmount = z.object({
+  approvedAmountMinor: optionalRials('مبلغ تأییدشده'),
+});
 type ClaimCommand =
   | (z.output<typeof claimFiling> & { claimAnchor: null; baseline: string })
   | (z.output<typeof claimAttachment> & {
@@ -3485,14 +3488,18 @@ function parseReviewCommand(
   const raw = String(form.get('approvedAmountMinor'));
   if (decision === 'REJECTED' && raw.trim())
     return { message: 'برای رد خسارت، مبلغ تأییدشده را خالی بگذارید.' };
-  const amount = optionalRials('مبلغ تأییدشده').safeParse(raw);
-  if (!amount.success) return { message: amount.error.issues[0]?.message ?? 'مبلغ معتبر نیست.' };
+  const amount = legacyParse(claimDecisionAmount, { approvedAmountMinor: raw });
+  if (!amount.success) {
+    const errors = firstIssuePerField(amount.refusal, ['approvedAmountMinor'] as const);
+    return { message: errors.approvedAmountMinor ?? 'مبلغ معتبر نیست.' };
+  }
+  const { approvedAmountMinor } = amount.data;
   return {
     operation: 'decision',
     body: {
       decision,
       ...body,
-      ...(amount.data === undefined ? {} : { approvedAmountMinor: amount.data }),
+      ...(approvedAmountMinor === undefined ? {} : { approvedAmountMinor }),
     },
   };
 }
