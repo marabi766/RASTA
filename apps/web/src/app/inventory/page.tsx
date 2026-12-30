@@ -54,6 +54,7 @@ import {
 } from './InventoryScreen';
 import { ShipmentReservation } from './ShipmentReservation';
 import { mintPreparedShipment, readShipmentPreparation } from './shipment-preparation';
+import { shipmentReservationRetry } from './shipment-reservation-retry';
 import { mintShipmentReservation, readShipmentStock, type ShipmentStock } from './shipment-stock';
 import { shipmentNavigation } from './shipment-navigation';
 import { actingScope } from '@/server/session-organization';
@@ -294,7 +295,8 @@ async function prepareShipment(
   }
 
   const products = await readShipmentStock(session, chosen, order.lines);
-  const reservation = mintShipmentReservation(session, order, chosen, products);
+  const { pending, marker } = await shipmentReservationRetry(session, order.id, chosen);
+  const reservation = pending?.replay ?? mintShipmentReservation(session, order, chosen, products);
   const binding = submissionBinding(session);
   const scope = { kind: 'WAREHOUSE', warehouseId: chosen } as const;
   const shipmentOrder = {
@@ -321,7 +323,9 @@ async function prepareShipment(
           <ShipmentReservation
             key={`${order.id}.${chosen}.${shipmentContext}`}
             csrfToken={session.csrfToken}
+            marker={marker}
             replay={reservation}
+            retryAfterSeconds={pending?.retryAfterSeconds}
             warehouseHref={shipmentOrder.warehouseHref}
           />
         }

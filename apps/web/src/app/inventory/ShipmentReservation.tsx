@@ -16,6 +16,7 @@ import {
 
 const MS_PER_SECOND = 1000;
 const RESERVE_LABEL = 'رزرو همهٔ اقلام سفارش';
+const SENT = '1';
 
 type Result = ShipmentReservationResult | ShipmentIssueResult;
 type State<R extends Result> = { result: R; retry?: FormData } | null;
@@ -27,13 +28,35 @@ function retryPacket(previous: State<Result>, request: Retry): FormData | undefi
   return previous?.result === request.retryOf ? previous.retry : undefined;
 }
 
+// If the browser loses the entire HTTP response, it also loses the server's
+// proof. This opaque flag can only block a fresh send, never authorize a retry.
+function tabGuard(marker: string, start: boolean): State<ShipmentReservationResult> {
+  try {
+    if (window.sessionStorage.getItem(marker) !== null) return { result: { kind: 'UNCONFIRMED' } };
+    if (start) window.sessionStorage.setItem(marker, SENT);
+    return null;
+  } catch {
+    return {
+      result: {
+        kind: 'REFUSED',
+        message: 'ذخیرهٔ وضعیت درخواست در مرورگر ممکن نیست. درخواست رزرو ارسال نشد.',
+      },
+    };
+  }
+}
+
 async function send(
+  marker: string,
   previous: State<ShipmentReservationResult>,
   request: FormData | Retry,
 ): Promise<State<ShipmentReservationResult>> {
   if (previous && request instanceof FormData) return previous;
   const packet = request instanceof FormData ? request : retryPacket(previous, request);
   if (!packet) return previous;
+  if (!previous) {
+    const blocked = tabGuard(marker, true);
+    if (blocked) return blocked;
+  }
   const result = await submitShipmentReservation(packet, 'selectable').catch(
     (): ShipmentReservationResult => ({
       kind: 'UNCONFIRMED',
@@ -41,7 +64,13 @@ async function send(
   );
   // A later refusal says nothing about whether the original request committed.
   if (previous && result.kind === 'REFUSED') return { result: { kind: 'UNCONFIRMED' } };
-  return result.kind === 'UNCONFIRMED' ? { result, retry: packet } : { result };
+  if (result.kind === 'UNCONFIRMED') return { result, retry: packet };
+  try {
+    window.sessionStorage.removeItem(marker);
+  } catch {
+    // A storage error must not hide a confirmed receipt.
+  }
+  return { result };
 }
 
 function useRetryDelay(result: Result | undefined): boolean {
@@ -159,14 +188,26 @@ export function IssueReservation({
 
 export function ShipmentReservation({
   csrfToken,
+  marker,
   replay,
+  retryAfterSeconds,
   warehouseHref,
 }: {
   csrfToken: string;
+  marker: string;
   replay: string | null;
+  retryAfterSeconds?: number;
   warehouseHref: string;
 }): ReactElement {
-  const [state, submit, pending] = useActionState(send, null);
+  // A reload may restore the original request, never dispatch it automatically.
+  const [restored] = useState<State<ShipmentReservationResult>>(() => {
+    if (!replay || retryAfterSeconds === undefined) return tabGuard(marker, false);
+    const retry = new FormData();
+    retry.set(CSRF_FIELD, csrfToken);
+    retry.set(REPLAY_FIELD, replay);
+    return { result: { kind: 'UNCONFIRMED', retryAfterSeconds }, retry };
+  });
+  const [state, submit, pending] = useActionState(send.bind(null, marker), restored);
   const result = state?.result;
   const waiting = useRetryDelay(result);
   const review = (

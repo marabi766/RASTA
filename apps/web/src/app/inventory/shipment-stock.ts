@@ -78,11 +78,13 @@ export function reservationLines(
   products: ShipmentStock | null,
 ): {
   lines: ReserveStockInput['lines'];
-  stockTag: string;
+  stockTag: string | null;
+  balanceTag: string;
+  heldTag: string;
 } | null {
   if (!products?.size) return null;
-  const balances = new Map<string, StockItemSummary>();
-  const lines: ReserveStockInput['lines'] = [];
+  const balances = new Map<string, { balance: StockItemSummary; required: number }>();
+  let sufficient = true;
   for (const [productId, { required, balance }] of products) {
     if (
       !balance ||
@@ -90,18 +92,39 @@ export function reservationLines(
       balance.productId !== productId ||
       !STOCK_ITEM_ID_PATTERN.test(balance.id) ||
       balances.has(balance.id) ||
-      balance.onHandQuantity - balance.reservedQuantity !== balance.availableQuantity ||
-      balance.availableQuantity < required
+      balance.onHandQuantity - balance.reservedQuantity !== balance.availableQuantity
     )
       return null;
-    balances.set(balance.id, balance);
-    lines.push({ stockItemId: balance.id, quantity: required });
+    if (balance.availableQuantity < required) sufficient = false;
+    balances.set(balance.id, { balance, required });
   }
-  const stockTag = contextTagFor(
-    webServerEnv().WEB_SESSION_SECRET,
-    JSON.stringify([SHIPMENT_RESERVATION, warehouseId, ...balances.values()]),
-  );
-  return { lines, stockTag };
+  const entries = [...balances.values()];
+  const tag = (values: unknown[]): string =>
+    contextTagFor(
+      webServerEnv().WEB_SESSION_SECRET,
+      JSON.stringify([SHIPMENT_RESERVATION, warehouseId, ...values]),
+    );
+  // Only the write timestamp is unknowable after the hold. Bind each product
+  // to its stock id, full request quantity and both independent balances.
+  const projection = (held: boolean): string =>
+    tag(
+      entries.map(({ balance, required }) => [
+        balance.productId,
+        balance.id,
+        required,
+        balance.onHandQuantity,
+        balance.reservedQuantity + (held ? required : 0),
+      ]),
+    );
+  return {
+    lines: entries.map(({ balance, required }) => ({
+      stockItemId: balance.id,
+      quantity: required,
+    })),
+    stockTag: sufficient ? tag(entries.map(({ balance }) => balance)) : null,
+    balanceTag: projection(false),
+    heldTag: projection(true),
+  };
 }
 
 export function mintShipmentReservation(
@@ -111,7 +134,7 @@ export function mintShipmentReservation(
   products: ShipmentStock | null,
 ): string | null {
   const snapshot = reservationLines(warehouseId, products);
-  if (!snapshot) return null;
+  if (!snapshot?.stockTag) return null;
   const submission = mintReservationSubmission(session, { action: 'reserve' });
   if (!submission) return null;
   return signPayload(
