@@ -657,6 +657,30 @@ describe('isolated purchase posting simulation', () => {
       expect(db.$executeRaw).not.toHaveBeenCalled();
     }));
 
+  it('rechecks a retained partial refund when a completion replay sees stale clearance', () =>
+    runWithContext(principal, async () => {
+      const { handler, store, purchase, db, full, settled, state, read } = await postedSettlement();
+      full.status = 'PARTIALLY_REVERSED';
+      full.fullyReversed = false;
+      expect(await handler().compensate(organizationId, caseId)).toBeNull();
+      const observed = store.checkpoint(purchase);
+      expect(observed?.partialRefunds).toHaveLength(1);
+
+      state.mockImplementation(clear);
+      db.$queryRaw.mockRejectedValueOnce(new Error('unavailable'));
+      expect(await handler().deliver(settled)).toBeNull();
+      expect(await handler().deliver(settled)).toBeNull();
+      expect(store.checkpoint(purchase)).toStrictEqual(observed);
+
+      full.status = 'REVERSED';
+      full.fullyReversed = true;
+      for (const signal of [settled, { ...settled, eventId: 'test-replay' }]) {
+        expect(await handler().deliver(signal)).toEqual({ addedPoints: 0 });
+        expect(store.checkpoint(purchase)?.offsets).toHaveLength(1);
+      }
+      expect(read).toHaveBeenCalledTimes(1);
+    }));
+
   it('keeps the posted grant reference through partial evidence, full compensation and recovery', () =>
     runWithContext(principal, async () => {
       const { handler, store, purchase, db, full, grant } = await postedSettlement();
@@ -682,7 +706,20 @@ describe('isolated purchase posting simulation', () => {
       full.fullyReversed = false;
       expect(await handler().compensate(organizationId, caseId)).toBeNull();
       expect(breakdown(store)).toStrictEqual(opening);
-      expect(store.checkpoint(purchase)).toStrictEqual(checkpoint);
+      const observed = store.checkpoint(purchase);
+      expect(observed).toStrictEqual({
+        ...checkpoint,
+        partialRefunds: [
+          { reversalId: caseId, receiptRef: expect.stringMatching(/^[a-f0-9]{64}$/) },
+        ],
+      });
+      const tenant = { organizationId };
+      const partial = { ...tenant, postings: [observed] };
+      const initial = PurchasePostingFixtureStore.restore(db, purchase, checkpoint);
+      expect(initial?.checkpointTenant(tenant, partial)).toBeNull();
+      expect(
+        store.checkpointTenant(tenant, { ...tenant, postings: [checkpoint] }, 'partial-only'),
+      ).toStrictEqual(partial);
 
       full.status = 'REVERSED';
       full.fullyReversed = true;
@@ -691,6 +728,10 @@ describe('isolated purchase posting simulation', () => {
         expect(await handler().compensate(organizationId, caseId)).toBe(added);
         expect(breakdown(store)).toStrictEqual({ ...offset, lines: [{ ...offset, lineRef }] });
       }
+      expect(store.checkpointTenant(tenant, partial, 'partial-only')).toBeNull();
+      expect(store.checkpointTenant(tenant, partial)?.postings[0]?.partialRefunds).toStrictEqual(
+        observed?.partialRefunds,
+      );
       const restored = PurchasePostingFixtureStore.restore(
         db,
         purchase,

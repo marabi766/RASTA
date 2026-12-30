@@ -1769,6 +1769,10 @@ describe('durable retained delivery and bounded compensation', () => {
         deferredPurchases: { limit: 1 },
       });
       const current = reopenHistories(fixture);
+      const partialReceipts = current.purchases.reversal(first)?.partialRefundReceipts(first);
+      expect(partialReceipts).toStrictEqual([
+        { reversalId: rows[0].reversalId, receiptRef: expect.stringMatching(/^[a-f0-9]{64}$/) },
+      ]);
       const recovery = new RewardFixtureRecovery(current.purchases, current.issuances);
       expect(recovery.restore({ organizationId: 'ORG-OTHER' }, checkpoint)).toBeNull();
       expect(
@@ -1795,6 +1799,10 @@ describe('durable retained delivery and bounded compensation', () => {
       partial.clear();
       expect((await resume(2)).stopReason).toBe('EXHAUSTED');
       const restored = reopenHistories(fixture);
+      expect(restored.purchases.reversal(first)?.partialRefundReceipts(first)).toStrictEqual(
+        partialReceipts,
+      );
+      expect(restored.purchases.reversal(second)?.partialRefundReceipts(second)).toBeNull();
       expect(receipt(first.orderId)).not.toBeNull();
       expect(receipt(first.orderId)?.receiptRef).not.toBe(ready?.receiptRef);
       expect(receipt(second.orderId)).toEqual(ready);
@@ -2272,6 +2280,86 @@ describe('durable retained delivery and bounded compensation', () => {
       expect(await journal().dispatchPurchase(second.purchases[0], purchaseFixture)).toStrictEqual({
         addedPoints: points,
       });
+    }));
+
+  it('commits only a verified partial receipt on direct retry and preserves it through one offset', () =>
+    runWithContext(system, async () => {
+      const [{ purchase, reversalId }] = rows;
+      const partial = new Set([purchase.orderId]);
+      const fixture = missedAwards(partial);
+      const { batch, purchaseFixture, query } = fixture;
+      const refund = {
+        eventId: 'test-partial-refund',
+        eventName: 'SETTLEMENT_REVERSAL_APPLIED',
+        eventVersion: 1,
+        producer: 'economic-service',
+        aggregateType: 'SettlementReversal',
+        aggregateId: reversalId,
+        tenantId: organizationId,
+        correlationId: system.correlationId,
+        occurredAt: asOf.toISOString(),
+        actor: { type: 'USER', id: userId },
+        payload: { reversalId, status: 'APPLIED' },
+      };
+      const store = open();
+      const savePurchase = jest.fn(store.savePurchase);
+      const journal = () => new RewardFixtureJournal({ ...store, savePurchase }, env);
+      const checkpoint = () => fixture.reopenPurchases(journal()).checkpoint(purchase);
+      const dispatch = (event: unknown) => journal().dispatchPurchase(event, purchaseFixture);
+      expect(await dispatch(batch.purchases[0])).toStrictEqual({ addedPoints: points });
+      const original = checkpoint();
+      savePurchase.mockClear();
+      query.mockRejectedValueOnce(new Error('unavailable'));
+      expect(await dispatch(refund)).toStrictEqual({
+        status: 'REFUSED',
+        reason: 'UPSTREAM_UNAVAILABLE',
+      });
+      query.mockResolvedValueOnce([]);
+      expect(await dispatch(refund)).toStrictEqual({
+        status: 'REFUSED',
+        reason: 'SOURCE_UNCONFIRMED',
+      });
+      expect(savePurchase).not.toHaveBeenCalled();
+      savePurchase.mockReturnValueOnce(false);
+      expect(await dispatch(refund)).toBeNull();
+      expect(savePurchase).toHaveBeenCalledTimes(1);
+      expect(checkpoint()).toStrictEqual(original);
+      expect(await dispatch(refund)).toBeNull();
+      const saved = checkpoint();
+      expect(saved).toStrictEqual({
+        ...original,
+        partialRefunds: [{ reversalId, receiptRef: expect.stringMatching(/^[a-f0-9]{64}$/) }],
+      });
+      expect(await dispatch({ ...refund, eventId: 'test-duplicate' })).toBeNull();
+      expect(await dispatch(batch.purchases[0])).toBeNull();
+      expect(savePurchase).toHaveBeenCalledTimes(2);
+      expect(checkpoint()).toStrictEqual(saved);
+      expect(await dispatch(batch.purchases[1])).toStrictEqual({ addedPoints: points });
+      const { purchase: other } = rows[1];
+      const sibling = fixture.reopenPurchases(journal()).checkpoint(other);
+      const retargeted = [
+        { reversalId, orderId: other.orderId, settlementId: other.settlementId, status: 'APPLIED' },
+      ];
+      partial.add(other.orderId);
+      query.mockResolvedValueOnce(retargeted).mockResolvedValueOnce(retargeted);
+      expect(await dispatch({ ...refund, eventId: 'test-conflict' })).toBeNull();
+      expect(fixture.reopenPurchases(journal()).checkpoint(other)).toStrictEqual(sibling);
+      expect(savePurchase).toHaveBeenCalledTimes(3);
+      partial.clear();
+      expect(await dispatch(refund)).toStrictEqual({ compensatedGrants: 1 });
+      const closed = checkpoint();
+      expect(closed?.partialRefunds).toStrictEqual(saved?.partialRefunds);
+      expect(closed?.offsets).toStrictEqual([
+        { grantId: original?.grants[0].id, points: String(-points) },
+      ]);
+      expect(await dispatch(refund)).toStrictEqual({ compensatedGrants: 0 });
+      query.mockRejectedValueOnce(new Error('unavailable'));
+      expect(await dispatch(refund)).toStrictEqual({
+        status: 'REFUSED',
+        reason: 'UPSTREAM_UNAVAILABLE',
+      });
+      expect(checkpoint()).toStrictEqual(closed);
+      expect(savePurchase).toHaveBeenCalledTimes(4);
     }));
 
   it('checks owner evidence on exact direct replay while rejecting a reused completed event', () =>

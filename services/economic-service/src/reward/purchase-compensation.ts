@@ -31,6 +31,9 @@ const grantSchema = z.object({
 });
 type Grant = z.output<typeof grantSchema>;
 export type PurchaseCompensationRequest = z.output<typeof compensationRequest>;
+export type VerifiedPartialRefund = PurchaseCompensationRequest & {
+  status: 'PARTIALLY_APPLIED';
+};
 type Plan = PurchaseCompensationRequest & {
   orderId: string;
   settlementId: string;
@@ -73,7 +76,7 @@ export async function lockPurchaseCompensation(
   tx: ExtendedPrismaClient,
   { organizationId, reversalId }: PurchaseCompensationRequest,
   platformOrganizationId: string | undefined,
-): Promise<Plan | NoChange> {
+): Promise<Plan | VerifiedPartialRefund | NoChange> {
   if (!canAccessPurchaseReservation(organizationId) || typeof tx.$transaction === 'function')
     return 'SOURCE_UNCONFIRMED';
   await lockRewardConfiguration(tx, 'read');
@@ -104,8 +107,11 @@ export async function lockPurchaseCompensation(
     orderId,
     platformOrganizationId,
   );
-  if (snapshot?.status === 'PARTIALLY_APPLIED') return 'PARTIALLY_APPLIED';
-  if (snapshot?.status !== 'APPLIED' || snapshot.hasPendingCase) return 'SOURCE_UNCONFIRMED';
+  const partial = snapshot?.status === 'PARTIALLY_APPLIED';
+  if (!snapshot || (!partial && snapshot.status !== 'APPLIED')) return 'SOURCE_UNCONFIRMED';
+  // Keep incomplete coverage deferred. Only attest to a settled case with
+  // verified, uncompensated grants and no outstanding sibling decision.
+  if (snapshot.hasPendingCase) return partial ? 'PARTIALLY_APPLIED' : 'SOURCE_UNCONFIRMED';
 
   // Start with ALL order grants. An ineligible row omitted by the points-only
   // reader, a changed owner, or a stale period must block the whole correction.
@@ -131,7 +137,7 @@ export async function lockPurchaseCompensation(
   const byId = new Map(links.map((link) => [link.id, link]));
   if (links.length !== snapshot.grants.length || byId.size !== links.length)
     return 'SOURCE_UNCONFIRMED';
-  if (!links.length) return 'NO_GRANTS';
+  if (!links.length) return partial ? 'PARTIALLY_APPLIED' : 'NO_GRANTS';
 
   const evaluation = snapshot.evaluation;
   if (!evaluation || !userIdSchema.safeParse(evaluation.userId).success)
@@ -160,13 +166,14 @@ export async function lockPurchaseCompensation(
       frozen.get(grant.data.ruleId) !== grant.data.points
     )
       return 'SOURCE_UNCONFIRMED';
-    if (link.compensationPoints === -grant.data.points) continue;
+    if (!partial && link.compensationPoints === -grant.data.points) continue;
     if (link.compensationPoints !== null) return 'SOURCE_UNCONFIRMED';
     grants.push(grant.data);
     points += grant.data.points;
   }
   if (!grants.length) return 'ALREADY_COMPENSATED';
   if (!Number.isSafeInteger(points)) return 'SOURCE_UNCONFIRMED';
+  if (partial) return { organizationId, reversalId, status: 'PARTIALLY_APPLIED' };
   return {
     organizationId,
     reversalId,

@@ -1357,8 +1357,26 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
             await expect(readAppliedPurchaseReversals(tx, buyer)).resolves.toMatchObject({
               items: [{ orderId, settlementId, status: 'PARTIALLY_APPLIED' }],
             });
+            const scopedOutbox = { organizationId: buyer, correlationId: event.correlationId };
+            const receiptKey = `${buyer}:PurchaseRewardPartialRefund:${partial}`;
+            const partialStream = () =>
+              tx.outboxStreamSequence.findUnique({
+                where: {
+                  topic_partitionKey: { topic: AUDIT_TRAIL_TOPIC, partitionKey: receiptKey },
+                },
+                select: { nextSeq: true },
+              });
+            await tx.$executeRaw`SAVEPOINT before_partial_receipt`;
+            await expect(apply(partial)).resolves.toBe('PARTIALLY_APPLIED');
+            await expect(partialStream()).resolves.toEqual({ nextSeq: 2n });
+            expect(await tx.outboxMessage.count({ where: scopedOutbox })).toBe(1);
+            await tx.$executeRaw`ROLLBACK TO SAVEPOINT before_partial_receipt`;
+            await expect(partialStream()).resolves.toBeNull();
+            expect(await tx.outboxMessage.count({ where: scopedOutbox })).toBe(0);
             await expect(apply(partial)).resolves.toBe('PARTIALLY_APPLIED');
             await expect(apply(partial)).resolves.toBe('PARTIALLY_APPLIED');
+            await expect(partialStream()).resolves.toEqual({ nextSeq: 2n });
+            expect(await tx.outboxMessage.count({ where: scopedOutbox })).toBe(1);
             await expect(inspect()).resolves.toBe('SOURCE_UNCONFIRMED');
             await expectStanding(15, high);
 
@@ -1372,7 +1390,6 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
             await expect(readAppliedPurchaseReversals(tx, buyer)).resolves.toMatchObject({
               items: [{ orderId, settlementId, status: 'APPLIED' }],
             });
-            const scopedOutbox = { organizationId: buyer, correlationId: event.correlationId };
             const offsets = (): Promise<unknown[]> => tx.$queryRaw`
               SELECT rule_id, reserved_points, compensation_points FROM reward_purchase_reservation_compensation_detail
                 WHERE organization_id = ${buyer} AND trigger_event = ${event.eventName} AND source_reference = ${orderId}
@@ -1383,7 +1400,7 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
               await expect(apply(full)).resolves.toBe('SOURCE_UNCONFIRMED');
               expect(await offsets()).toEqual([]);
               await expectStanding(15, high);
-              expect(await tx.outboxMessage.count({ where: scopedOutbox })).toBe(0);
+              expect(await tx.outboxMessage.count({ where: scopedOutbox })).toBe(1);
             });
             await checkInvalidPostings(tx, async () => {
               await expect(readAppliedPurchaseReversals(tx, buyer)).resolves.toMatchObject({
@@ -1397,7 +1414,7 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
               expect(
                 await tx.rewardBalance.findUnique({ where: { organizationId_userId: member } }),
               ).toMatchObject({ totalPoints: 15, levelId: high });
-              expect(await tx.outboxMessage.count({ where: scopedOutbox })).toBe(0);
+              expect(await tx.outboxMessage.count({ where: scopedOutbox })).toBe(1);
             });
             const moneyRows = (): Promise<number[]> =>
               Promise.all([
@@ -1419,11 +1436,11 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
             await expect(apply(full)).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
             await expectStanding(0, low);
             expect(await offsets()).toHaveLength(1);
-            expect(await tx.outboxMessage.count({ where: scopedOutbox })).toBe(1);
+            expect(await tx.outboxMessage.count({ where: scopedOutbox })).toBe(2);
             await tx.$executeRaw`ROLLBACK TO SAVEPOINT before_compensation`;
             await expectStanding(15, high);
             expect(await offsets()).toEqual([]);
-            expect(await tx.outboxMessage.count({ where: scopedOutbox })).toBe(0);
+            expect(await tx.outboxMessage.count({ where: scopedOutbox })).toBe(1);
 
             await expect(apply(full)).resolves.toBe('COMPENSATED');
             await tx.$executeRaw`SAVEPOINT missing_refund_on_replay`;
@@ -1442,14 +1459,29 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
             expect(await moneyRows()).toEqual(moneyBefore);
             const messages = await tx.outboxMessage.findMany({
               where: scopedOutbox,
-              select: { eventName: true, topic: true, payload: true },
+              select: { eventName: true, topic: true, partitionKey: true, payload: true },
             });
             expect(messages.map((row) => row.eventName).sort()).toEqual([
               AUDIT_EVENT_RECORDED,
+              AUDIT_EVENT_RECORDED,
               'REWARD_LEVEL_CHANGED',
             ]);
-            expect(messages.find((row) => row.topic === AUDIT_TRAIL_TOPIC)).toMatchObject({
+            expect(messages.find((row) => row.partitionKey === receiptKey)).toMatchObject({
               eventName: AUDIT_EVENT_RECORDED,
+              topic: AUDIT_TRAIL_TOPIC,
+              payload: {
+                tenantId: buyer,
+                payload: {
+                  action: 'reward.purchase.observe_partial_refund',
+                  resourceId: partial,
+                },
+              },
+            });
+            expect(
+              messages.find((row) => row.partitionKey === `${buyer}:${orderId}`),
+            ).toMatchObject({
+              eventName: AUDIT_EVENT_RECORDED,
+              topic: AUDIT_TRAIL_TOPIC,
               payload: {
                 tenantId: buyer,
                 payload: {

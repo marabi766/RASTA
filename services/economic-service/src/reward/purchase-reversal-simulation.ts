@@ -19,6 +19,7 @@ import {
   readAppliedPurchaseReversalCases,
   readPurchaseReversalCase,
   readPurchaseReversalGrants,
+  reversalIdSchema,
 } from './purchase-reversal';
 import { purchaseSettlementReader } from './purchase-settlement';
 
@@ -40,6 +41,15 @@ const savedOffsets = z.array(
   z.strictObject({ grantId: purchaseFixtureGrant.shape.id, points: z.string() }),
 );
 const compensationReferenceVersion = 'purchase-compensation-v1';
+const partialRefundReferenceVersion = 'purchase-partial-refund-v1';
+export const partialRefundReceipts = z
+  .array(
+    z.strictObject({
+      reversalId: reversalIdSchema,
+      receiptRef: z.string().regex(/^[a-f0-9]{64}$/),
+    }),
+  )
+  .nonempty();
 type Scope = z.infer<typeof scopeSchema>;
 type Grant = z.infer<typeof purchaseFixtureGrant>;
 export type ReversalReader = Pick<Prisma.TransactionClient, '$queryRaw'> & {
@@ -131,6 +141,7 @@ export class PurchaseReversalSimulation {
   // their coverage and can only offset the entire original posting once.
   // Legacy checkpoints can contain exact offsets without a receipt.
   private compensation: { receiptRef: string | null; lines: readonly PointLine[] } | null = null;
+  private readonly partialRefunds = new Map<string, string>();
 
   private constructor(
     private readonly db: ReversalReader,
@@ -171,9 +182,19 @@ export class PurchaseReversalSimulation {
     offsets: unknown,
     reservations: readonly z.infer<typeof reservedRule>[] = grants,
     compensationRef?: string,
+    partialRefunds?: unknown,
   ): PurchaseReversalSimulation | null {
     const seed = this.seed(db, scope, grants, reservations);
     if (!seed) return null;
+    if (partialRefunds !== undefined) {
+      const receipts = partialRefundReceipts.safeParse(partialRefunds).data;
+      if (!receipts) return null;
+      for (const { reversalId, receiptRef } of receipts) {
+        if (seed.partialRefunds.has(reversalId) || seed.partialReference(reversalId) !== receiptRef)
+          return null;
+        seed.partialRefunds.set(reversalId, receiptRef);
+      }
+    }
     const saved = savedOffsets.safeParse(offsets).data;
     if (!saved) return null;
     if (!saved.length) return compensationRef === undefined ? seed : null;
@@ -228,6 +249,38 @@ export class PurchaseReversalSimulation {
 
   compensationReference(scope: Scope): string | null {
     return this.permits(scope) ? (this.compensation?.receiptRef ?? null) : null;
+  }
+
+  // One observation per applied case. Neither replay nor recovery can use
+  // these references to infer the amount reversed or authorize an offset.
+  private partialReference(reversalId: string): string {
+    const { organizationId, userId, orderId, settlementId } = this.purchase;
+    const grants = this.grants
+      .map(({ id, ruleId, points }) => [id, ruleId, points] as const)
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    const rules = [...this.reservations].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+    return createHash('sha256')
+      .update(
+        JSON.stringify([
+          partialRefundReferenceVersion,
+          organizationId,
+          userId,
+          orderId,
+          settlementId,
+          reversalId,
+          grants,
+          rules,
+        ]),
+      )
+      .digest('hex');
+  }
+
+  partialRefundReceipts(scope: Scope): z.infer<typeof partialRefundReceipts> | null {
+    if (!this.permits(scope) || !this.partialRefunds.size) return null;
+    return Array.from(this.partialRefunds, ([reversalId, receiptRef]) => ({
+      reversalId,
+      receiptRef,
+    }));
   }
 
   /** Detached rows for the fixture's grant projection, including the original IDs. */
@@ -306,13 +359,12 @@ export class PurchaseReversalSimulation {
     });
     if (!matches) return false;
     if (snapshot.status === 'PARTIALLY_APPLIED') {
+      if (this.compensation || !this.permits(this.purchase)) return null;
+      assertWorkerActive();
+      if (!this.partialRefunds.has(reversalId))
+        this.partialRefunds.set(reversalId, this.partialReference(reversalId));
       const page = coverage.getStore();
-      if (
-        page?.organizationId === organizationId &&
-        !this.compensation &&
-        this.permits(this.purchase)
-      )
-        page.partial?.add(orderId);
+      if (page?.organizationId === organizationId) page.partial?.add(orderId);
       return null;
     }
     return snapshot.status === 'APPLIED';
@@ -354,7 +406,7 @@ export class PurchaseReversalSimulation {
       if (!candidate) {
         const clear = await this.confirmedClear();
         if (!this.permits(this.purchase)) return null;
-        return clear && !this.compensation
+        return clear && !this.compensation && !this.partialRefunds.size
           ? { status: 'NO_APPLIED_REVERSAL', compensatedGrants: 0 }
           : unresolved;
       }

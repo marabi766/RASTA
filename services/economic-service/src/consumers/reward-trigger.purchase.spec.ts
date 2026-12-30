@@ -1072,16 +1072,24 @@ describe('reward trigger local purchase delivery', () => {
       const f = fixture(directory, missedAwards(partial));
       const { consumer, store } = f.restart();
       await consumer.handlePurchase(completed);
-      f.restored();
-      const before = store.readPurchases(organizationId);
+      const before = f.restored().checkpoint(purchase);
       await expect(consumer.handlePurchase(refund)).rejects.toMatchObject(uncommitted);
-      expect(store.readPurchases(organizationId)).toBe(before);
       const pending = f.restored();
+      expect(pending.checkpoint(purchase)).toStrictEqual({
+        ...before,
+        partialRefunds: [{ reversalId, receiptRef: expect.stringMatching(/^[a-f0-9]{64}$/) }],
+      });
+      const observed = store.readPurchases(organizationId);
+      await expect(f.restart().consumer.handlePurchase(refund)).rejects.toMatchObject(uncommitted);
+      expect(store.readPurchases(organizationId)).toBe(observed);
       expect(runWithContext(owner, () => pending.myStatement(orderId))).toEqual(credited);
       expect(runWithContext(owner, () => pending.myCompensationReceipt(orderId))).toBeNull();
       partial.clear();
       await expect(f.restart().consumer.handlePurchase(refund)).resolves.toBeUndefined();
       const saved = f.restored();
+      expect(saved.checkpoint(purchase)?.partialRefunds).toStrictEqual(
+        pending.checkpoint(purchase)?.partialRefunds,
+      );
       expect(runWithContext(owner, () => saved.myStatement(orderId))).toEqual(offset);
     }));
 
@@ -1105,10 +1113,14 @@ describe('reward trigger local purchase delivery', () => {
         await initial.consumer.stop();
         const grant = f.restored().checkpoint(purchase)?.grants[0];
         if (!grant) throw new Error('Missing frozen purchase grant');
-        const opening = initial.store.readPurchases(organizationId);
         await expect(f.restart().consumer.handlePurchase(refund)).rejects.toMatchObject(
           uncommitted,
         );
+        const opening = initial.store.readPurchases(organizationId);
+        const partialRefunds = f.restored().checkpoint(purchase)?.partialRefunds;
+        expect(partialRefunds).toStrictEqual([
+          { reversalId, receiptRef: expect.stringMatching(/^[a-f0-9]{64}$/) },
+        ]);
         const stale = f.facts.purchaseFixture.readReversal(purchase);
         expect(stale?.status).toBe('PARTIALLY_REVERSED');
         jest.spyOn(f.facts.purchaseFixture, 'readReversal').mockReturnValue(stale);
@@ -1161,7 +1173,12 @@ describe('reward trigger local purchase delivery', () => {
         expect(f.readFixture).toHaveBeenCalledTimes(1);
         expect(initial.store.readPurchases(organizationId)).toBe(committed);
         expect(f.restored().checkpointTenant({ organizationId })?.postings).toMatchObject([
-          { purchase, grants: [grant], offsets: [{ grantId: grant.id, points: String(-points) }] },
+          {
+            purchase,
+            grants: [grant],
+            partialRefunds,
+            offsets: [{ grantId: grant.id, points: String(-points) }],
+          },
         ]);
 
         const other = rows[1].purchase.orderId;
