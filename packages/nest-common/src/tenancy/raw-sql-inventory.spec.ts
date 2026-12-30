@@ -856,7 +856,7 @@ describe('interpolated SQL fragments and compensation guards', () => {
         compensationRequest: '362c4fe992b47244b128c10ad553e2a934b7bd38cb1aaab696e4a9af20d8f0c9',
         grantSchema: 'f33222e3b4be3e834323d89db41e8a99546beb23310f9c93f530edb8add351f1',
         'lockPurchaseCompensation()':
-          'dfb9d0401e6bebe22eebcb08ac904f1f49b48bdf6c44d88f0ee9e40e155154dd',
+          'e57240ea5db79f1145268562963009adaebc6df34ac8b284a896aedbd066dbd2',
       },
     ],
     [
@@ -923,7 +923,15 @@ describe('interpolated SQL fragments and compensation guards', () => {
         'frozenRuleIssue()': '6064464cd29272b3cd96e0d07958073148f1d0f0b852eda29158dc58c9757357',
         'originalPurchaseFunding()':
           'a55aca25a24ba2c910f0a3eff7660ccd4454de45beb323c8177b0fb1f291dd3a',
-        'verifiedPurchases()': 'e7275e786d761db33c2bc45106092618d4d986aab7738464c4e95b4ec1d22b1a',
+        // A compensation may only use the current tenant's locked purchase.
+        // Resolve platform ownership from configuration and require all posted
+        // legs of each refund in the same snapshot as the original awards.
+        'readPurchaseCompensationGrants()':
+          'ed3f37548b00c299d34fe03525275fc948b967ff0b9c124a57709d5c1c094e2a',
+        'readPurchaseReversalSnapshot()':
+          'bba164f443b000d031b66ba3a2793d28d1955404d251890b620a2f1ad74abd95',
+        'postedRefund()': '04cd652c5cbe37f70c198a8cce53b5ad6201472fffba71eba964833a28e3718e',
+        'verifiedPurchases()': 'd5b280adfdffe6c425dbd08016f5979df6c4dff5d801742b6a7eda0c83416d23',
       },
     ],
     [
@@ -952,7 +960,7 @@ describe('interpolated SQL fragments and compensation guards', () => {
         'reconcilePurchaseReversal()':
           'f56883a7fbaece90cee819ffc8490aa6fbece59bc3a7d30dab9debcc634937f0',
         'offsetPurchaseGrants()':
-          'fd3c7e25085fb526c760ec1edb3722d62e377417d52261919f2e97dd58600ae4',
+          'f433a6102c3b550da62f1815f9749ac42be98404674dbdee177d1812b3d75651',
         'auditPurchaseCompensation()':
           '4fdbe02de0fb4ab5c216241286f1696d87fd0b5878dc56b60a55f6e8f1aa3768',
         frozenDetails: '2e20068d1149fc3fa18846ee004b99b751901b004237066f746a8ddd3b12cea5',
@@ -1082,6 +1090,32 @@ describe('interpolated SQL fragments and compensation guards', () => {
     ['originalPurchaseFunding()', 'placement.transaction_id = t.id', 'TRUE'],
     ['noOtherSettlement()', 'other.organization_id = ${organizationId}', 'TRUE'],
     ['noOtherSettlement()', 'other.source_reference = t.source_reference', 'TRUE'],
+    ['readPurchaseCompensationGrants()', '!canReviewPurchases(organizationId)', 'false'],
+    [
+      'readPurchaseCompensationGrants()',
+      'platformOrganizationId?.trim() ? platformOrganizationId : null',
+      'organizationId',
+    ],
+    ['readPurchaseReversalSnapshot()', 'getOrganizationId() !== organizationId', 'false'],
+    ['readPurchaseReversalSnapshot()', 'rows.length !== 1', 'false'],
+    [
+      'verifiedPurchases()',
+      '${postedRefund(organizationId, lookup.platformOrganizationId)}',
+      'TRUE',
+    ],
+    ['postedRefund()', 'j.organization_id = ${organizationId}', 'TRUE'],
+    ['postedRefund()', 'e.journal_id = j.id', 'TRUE'],
+    ['postedRefund()', 'j.reverses_id IS NULL', 'TRUE'],
+    ['postedRefund()', 'COUNT(*) = 1 + CASE', 'COUNT(*) >= 1 + CASE'],
+    ['postedRefund()', 'e.amount_minor = r.gross_minor', 'TRUE'],
+    ['postedRefund()', 'e.amount_minor = r.net_minor', 'TRUE'],
+    ['postedRefund()', 'e.amount_minor = r.commission_minor', 'TRUE'],
+    ['postedRefund()', 'a.organization_id = ${platform}', 'TRUE'],
+    ['postedRefund()', 'a.organization_id = t.payee_organization_id', 'TRUE'],
+    ['postedRefund()', 'a.organization_id = ${organizationId}', 'TRUE'],
+    ['postedRefund()', 'a.organization_id = e.organization_id', 'TRUE'],
+    ['postedRefund()', 'e.currency = t.currency', 'TRUE'],
+    ['postedRefund()', 'e.posted_at = j.posted_at', 'TRUE'],
     ['verifiedPurchases()', 't.organization_id = ${organizationId}', 'TRUE'],
     ['verifiedPurchases()', 'r.organization_id = ${organizationId}', 'TRUE'],
     ['verifiedPurchases()', 'r.matches = 1 AND ${validCaseAmounts}', '${validCaseAmounts}'],
