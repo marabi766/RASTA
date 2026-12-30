@@ -4725,6 +4725,211 @@ describe('reading', () => {
           );
         });
 
+        const staleSale = {
+          code: 'BUSINESS_RULE_VIOLATION',
+          message: 'Insurance offer changed or unavailable',
+        };
+
+        it('replaces a refused sale with scoped offers and only sends the newly confirmed terms', async () => {
+          const obsolete = await selection();
+          const form = await confirmationForm();
+          const changedBinding = 'C'.repeat(43);
+          const current = {
+            ...repricedSale,
+            saleBindings: { ...saleBindings, sampleB: changedBinding },
+          };
+          const calls: string[] = [];
+          const posts: { key: string | null; body: unknown }[] = [];
+          const gateway: typeof fetch = async (url, init) => {
+            const headers = new Headers(init?.headers);
+            expect(headers.get('Authorization')).toBe(`Bearer ${manager.accessToken}`);
+            expect(headers.get('X-Organization-Id')).toBe(manager.organizationId);
+            calls.push(`${init?.method} ${String(url).slice(endpoint.length)}`);
+            if (init?.method === 'GET')
+              return answering(posts.length ? current : paired).impl(url, init);
+            posts.push({
+              key: headers.get('Idempotency-Key'),
+              body: JSON.parse(String(init?.body)),
+            });
+            return (
+              posts.length === 1 ? answering(staleSale, 422) : answering({ status: 'UNVERIFIED' })
+            ).impl(url, init);
+          };
+          await withFetch(gateway, async () => {
+            const refused = await submit(form);
+            expect(calls).toEqual([
+              'GET /insurance-quotes?includeOverlap=true',
+              'POST /insurance-simulations',
+              'GET /insurance-quotes?includeOverlap=true',
+            ]);
+            expect(refused).toEqual({
+              kind: 'CHANGED',
+              comparisonHref: expect.any(String),
+              replacement: {
+                kind: 'COMPARISON',
+                quote: repriced,
+                tokens: { sampleA: expect.any(String), sampleB: expect.any(String) },
+              },
+            });
+            if (refused.kind !== 'CHANGED' || !refused.replacement?.tokens.sampleB)
+              throw new Error('Missing replacement selection');
+            const token = refused.replacement.tokens.sampleB;
+            expect(token).not.toEqual(obsolete.get(BASELINE_FIELD));
+            const visible = JSON.stringify(refused);
+            for (const secret of [
+              changedBinding,
+              saleBindings.sampleB,
+              form.recoveryReference,
+              manager.accessToken,
+            ])
+              expect(visible).not.toContain(secret);
+            expect(await submit(obsolete)).toMatchObject({ kind: 'CHANGED' });
+            expect(await submit(form)).toMatchObject({ kind: 'CHANGED' });
+            const freshForm = new FormData();
+            freshForm.set(CSRF_FIELD, manager.csrfToken);
+            freshForm.set(SUBMISSION_FIELD, token);
+            expect(await submit(freshForm)).toEqual({ kind: 'UNAVAILABLE' });
+            freshForm.delete(SUBMISSION_FIELD);
+            freshForm.set(BASELINE_FIELD, token);
+            async function rejectOutOfScope(): Promise<void> {
+              const before = calls.length;
+              jest.mocked(currentSession).mockResolvedValueOnce({
+                ...manager,
+                organizationId: 'ORG_2',
+                accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+              });
+              expect(await submit(freshForm)).toEqual({ kind: 'UNAVAILABLE' });
+              jest.mocked(currentSession).mockResolvedValueOnce(SESSION);
+              expect(await submit(freshForm)).toEqual({ kind: 'UNAVAILABLE' });
+              freshForm.set(CSRF_FIELD, 'wrong');
+              expect(await submit(freshForm)).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+              freshForm.set(CSRF_FIELD, manager.csrfToken);
+              expect(calls).toHaveLength(before);
+            }
+            await rejectOutOfScope();
+            const reviewed = await submit(freshForm);
+            expect(reviewed).toMatchObject({
+              kind: 'REVIEWED',
+              sample: 'sampleB',
+              offer: current.offers.sampleB,
+            });
+            if (
+              reviewed.kind !== 'REVIEWED' ||
+              !reviewed.confirmation ||
+              !reviewed.recoveryReference
+            )
+              throw new Error('Missing fresh confirmation');
+            expect(reviewed.confirmation).not.toBe(form.get(SUBMISSION_FIELD));
+            expect(reviewed.recoveryReference).not.toBe(form.recoveryReference);
+            expect(posts).toHaveLength(1);
+            freshForm.delete(BASELINE_FIELD);
+            freshForm.set(SUBMISSION_FIELD, reviewed.confirmation);
+            await rejectOutOfScope();
+            expect(await submit(freshForm)).toEqual({
+              kind: 'UNVERIFIED',
+              confirmation: reviewed.confirmation,
+            });
+            expect(posts).toHaveLength(2);
+            expect(posts[1]?.key).not.toBe(posts[0]?.key);
+            expect(posts[1]).toEqual({
+              key: expect.any(String),
+              body: {
+                selection: {
+                  kind: 'REVIEWED',
+                  sample: 'sampleB',
+                  window: current.window,
+                  offer: current.offers.sampleB,
+                  adapterBinding: changedBinding,
+                },
+                receipt: 'BOUND_V1',
+              },
+            });
+          });
+        });
+
+        it('retires expired terms at UTC rollover and only signs the remaining offer', async () => {
+          const form = await confirmationForm();
+          const tomorrow = {
+            ...comparison,
+            window: {
+              ...comparison.window,
+              validFrom: '2027-01-12T00:00:00Z',
+              validTo: '2028-01-12T00:00:00Z',
+            },
+          };
+          const methods: (string | undefined)[] = [];
+          const result = await withFetch(
+            async (url, init) => {
+              methods.push(init?.method);
+              if (init?.method === 'GET')
+                return answering(
+                  methods.length === 1 ? paired : { ...tomorrow, saleBindings },
+                ).impl(url, init);
+              jest.setSystemTime(new Date('2027-01-11T00:00:00Z'));
+              return answering(staleSale, 422).impl(url, init);
+            },
+            () => submit(form),
+          );
+          expect(methods).toEqual(['GET', 'POST', 'GET']);
+          expect(result).toEqual({
+            kind: 'CHANGED',
+            comparisonHref: expect.any(String),
+            replacement: {
+              kind: 'COMPARISON',
+              quote: tomorrow,
+              tokens: { sampleA: expect.any(String) },
+            },
+          });
+        });
+
+        it.each([403, 404, 503])(
+          'withholds replacement terms after a scoped read returns %i',
+          async (status) => {
+            const form = await confirmationForm();
+            const calls: (string | undefined)[] = [];
+            const result = await withFetch(
+              async (url, init) => {
+                calls.push(init?.method);
+                if (init?.method === 'POST') return answering(staleSale, 422).impl(url, init);
+                return (
+                  calls.length === 1 ? answering(paired) : answering(repricedSale, status)
+                ).impl(url, init);
+              },
+              () => submit(form),
+            );
+            expect(calls).toEqual(['GET', 'POST', 'GET']);
+            expectRecovery(result, 'UNAVAILABLE');
+          },
+        );
+
+        it.each([
+          [503, staleSale],
+          [422, { ...staleSale, message: 'Insurance sale receipt unavailable' }],
+          [422, { ...staleSale, code: 'INTERNAL_ERROR' }],
+        ] as const)(
+          'keeps status only after an uncertain dispatch (%i, %j) or a refused lookup',
+          async (status, problem) => {
+            const form = await confirmationForm();
+            const methods: (string | undefined)[] = [];
+            const gateway: typeof fetch = async (url, init) => {
+              methods.push(init?.method);
+              if (init?.method === 'GET') return answering(paired).impl(url, init);
+              return (
+                methods.length === 2 ? answering(problem, status) : answering(staleSale, 422)
+              ).impl(url, init);
+            };
+            expect(await withFetch(gateway, () => submit(form))).toEqual({
+              kind: 'RETRY',
+              confirmation: form.get(SUBMISSION_FIELD),
+            });
+            expect(methods).toEqual(['GET', 'POST']);
+            form.delete(SUBMISSION_FIELD);
+            form.set(NEW_SALE_STATUS_FIELD, form.recoveryReference);
+            expectRecovery(await withFetch(gateway, () => submit(form)), 'UNAVAILABLE');
+            expect(methods).toEqual(['GET', 'POST', 'POST']);
+          },
+        );
+
         it('preserves the unverified confirmation for lookup and requires fresh review on a last-moment refusal', async () => {
           const confirm = async (reply: typeof fetch): Promise<InsuranceReviewState> => {
             const form = await confirmationForm();

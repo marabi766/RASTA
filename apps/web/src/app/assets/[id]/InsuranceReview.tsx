@@ -258,7 +258,11 @@ type RefreshRequest =
       savedChoice?: SavedChoice;
       requestedAlternative?: AlternativeRequest;
     };
-type RefreshedComparison = RefreshRequest & { result: ComparisonState };
+type RefreshedComparison = RefreshRequest & { result: ComparisonState; afterRefusal?: true };
+type RefreshOffers = (
+  request: RefreshRequest,
+  replacement?: Extract<ComparisonState, { kind: 'COMPARISON' }>,
+) => Promise<void>;
 type SavedChoice = {
   references: string[];
   label: string;
@@ -859,7 +863,7 @@ function OfferSession({
     setRead({ ...loading, result: { kind: 'UNAVAILABLE' } });
     select(EMPTY_LIMITS);
   }
-  async function refreshOffers(request: RefreshRequest): Promise<void> {
+  const refreshOffers: RefreshOffers = async (request, replacement) => {
     const { renewalPolicyId, recoveryKey } = props.review;
     if (!isReference(recoveryKey) || loading || (request.origin === 'RENEWAL' && !renewalWindow))
       return;
@@ -873,6 +877,17 @@ function OfferSession({
     select(undefined);
     const existing = restore(slot);
     if (existing.kind !== 'IDLE' && existing.kind !== 'SAVED_RECEIPT') return;
+    // The failed confirmation already read the replacement under the active session.
+    // Discard the whole previous form, even when just one offer remains.
+    if (
+      replacement &&
+      request.origin === 'REVIEW' &&
+      renewalPolicyId === null &&
+      !replacement.current
+    ) {
+      setRead({ ...request, result: replacement, afterRefusal: true });
+      return;
+    }
     setRead(request);
     let result: ComparisonState;
     try {
@@ -905,7 +920,7 @@ function OfferSession({
         ? { ...request, previous: displayedTerms(request.previous) }
         : request;
     setRead((current) => (current === request ? { ...next, result } : current));
-  }
+  };
 
   if (savedChoice && refreshed?.result.kind === 'REFUSED') {
     return (
@@ -4512,6 +4527,7 @@ async function submitWithRecovery(
   slot: string | undefined,
   isActive: () => boolean,
   refreshedQuote: Quote | undefined,
+  refreshOffers: RefreshOffers,
   previous: OfferReviewState,
   form: FormData | RenewalReceiptChoice,
 ): Promise<OfferReviewState> {
@@ -4542,7 +4558,13 @@ async function submitWithRecovery(
     const sample = restart
       ? previous.restartToken === baseline && previous.repricing?.sample
       : SAMPLES.find((id) => review.tokens[id] === baseline);
-    if (!sample || sending || form.has(NEW_SALE_STATUS_FIELD) || form.has(RENEWAL_STATUS_FIELD))
+    if (
+      !sample ||
+      form.getAll(BASELINE_FIELD).length !== 1 ||
+      sending ||
+      form.has(NEW_SALE_STATUS_FIELD) ||
+      form.has(RENEWAL_STATUS_FIELD)
+    )
       return { kind: 'UNAVAILABLE' };
     try {
       const result = await submit();
@@ -4567,6 +4589,17 @@ async function submitWithRecovery(
     }
   }
   if (!slot) return { kind: 'STORAGE_FAILED' };
+  // An obsolete form must never dispatch under the new review's recovery reference.
+  if (
+    sending &&
+    ((previous.kind !== 'REVIEWED' && !(previous.kind === 'RETRY' && previous.retryConfirmation)) ||
+      !previous.confirmation ||
+      form.getAll(SUBMISSION_FIELD).length !== 1 ||
+      form.get(SUBMISSION_FIELD) !== previous.confirmation ||
+      form.has(NEW_SALE_STATUS_FIELD) ||
+      form.has(RENEWAL_STATUS_FIELD))
+  )
+    return previous;
   if (previous.kind === 'SAVED_RECEIPT' || previous.kind === 'RECEIPT_RETRY')
     return reopenReceipt(review, slot, previous.reference, isActive);
   const reference = sending
@@ -4613,9 +4646,13 @@ async function submitWithRecovery(
     return { kind: 'RETRY', confirmation: reference, statusRetry: !sending };
   if (result.kind === 'UNVERIFIED' || result.kind === 'STATUS_TERMS_CHANGED')
     return { ...result, confirmation: reference };
+  const replacement =
+    sending && review.renewalPolicyId === null && result.kind === 'CHANGED' && result.replacement;
   try {
-    finishPending(slot, reference, result.kind === 'SIMULATED');
+    const finished = finishPending(slot, reference, result.kind === 'SIMULATED');
+    if (replacement && !finished) return restore(slot);
   } catch {
+    if (replacement) return restore(slot);
     // A surviving reference can only repeat a status check.
   }
   // A pending reference discovered at confirmation may belong to a different offer.
@@ -4628,6 +4665,8 @@ async function submitWithRecovery(
       : previous.kind === 'RETRY' && previous.retryConfirmation
         ? previous.previousTerms
         : undefined;
+  if (replacement && previousTerms && isActive())
+    await refreshOffers({ origin: 'REVIEW', previous: previousTerms }, replacement);
   if (sending && previousTerms && (result.kind === 'CHANGED' || result.kind === 'UNAVAILABLE'))
     return { ...result, previousTerms };
   if (result.kind === 'RETRY')
@@ -4670,7 +4709,7 @@ function OfferReview({
   Selection & {
     saleQuote: Quote | undefined;
     refreshed: RefreshedComparison | undefined;
-    refreshOffers: (request: RefreshRequest) => Promise<void>;
+    refreshOffers: RefreshOffers;
     recordedPremium: string | null;
     select: (change: SelectionChange) => void;
   }): ReactElement | null {
@@ -4685,7 +4724,7 @@ function OfferReview({
   const [state, action, pending] = useActionState<
     OfferReviewState,
     FormData | RenewalReceiptChoice
-  >(submitWithRecovery.bind(null, review, slot, isActive, refreshedQuote), initial);
+  >(submitWithRecovery.bind(null, review, slot, isActive, refreshedQuote, refreshOffers), initial);
   const groupId = useId();
   // Once superseded, even a reference that returns to its position needs a fresh status check.
   const [invalidated, setInvalidated] = useState(false);
@@ -4998,6 +5037,14 @@ function OfferReview({
     !recovering &&
     (choosing || reviewed || expired) ? (
       <div dir="rtl" className="flex flex-col gap-2">
+        {choosing && refreshed?.afterRefusal && (
+          <Alert tone="info">
+            پیشنهاد هنگام تأیید تغییر کرد یا دیگر در دسترس نبود.{' '}
+            {choices.length
+              ? 'برای شبیه‌سازی، پیشنهاد تازه‌ای انتخاب کنید و پس از بررسی دوباره تأیید کنید.'
+              : 'فعلاً پیشنهادی برای انتخاب نیست. می‌توانید پیشنهادها را دوباره دریافت کنید.'}
+          </Alert>
+        )}
         {(choosing || reviewed) && refreshed?.previous && (
           <PreviousComparison
             previous={refreshed.previous}

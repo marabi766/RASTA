@@ -768,6 +768,64 @@ describe('isolated new-sale simulation', () => {
     expect(cold.simulate).not.toHaveBeenCalled();
   });
 
+  it('persists only the reselected terms after refusing a stale sale before claim', async () => {
+    const { issue, insurance, input, idempotencyKey, adapters, simulate } = await pairedSale();
+    const record = jest.spyOn(insurance, 'recordPolicy');
+    const history = () =>
+      idempotencyKey.findMany({
+        where: {
+          organizationId: originalAsset.organizationId,
+          endpoint: 'insurance:new-sale:fixture:v1',
+        },
+        take: 3,
+      });
+    const offer = {
+      ...offers.sampleA,
+      premiumMinor: '9007199254740993',
+      deductibleMinor: '2000001',
+    };
+    adapters.sampleA.quote.mockResolvedValue({ window, offer });
+    adapters.sampleB.quote.mockRejectedValue(new Error('Pricing is offline'));
+    const refusal = {
+      status: 422,
+      code: 'BUSINESS_RULE_VIOLATION',
+      message: 'Insurance offer changed or unavailable',
+    };
+    await expect(issue(input)).rejects.toMatchObject(refusal);
+    expect(await history()).toHaveLength(0);
+    expect(adapters.sampleA.simulate).not.toHaveBeenCalled();
+
+    const current = await runWithContext(actor, () =>
+      insurance.compareQuotes(command.assetId, undefined, undefined, true),
+    );
+    expect(current.offers).toEqual({ sampleA: offer, sampleB: { status: 'UNAVAILABLE' } });
+    if (!current.saleBindings) throw new Error('Missing refreshed adapter bindings');
+    const reselected = {
+      ...command,
+      idempotencyKey: 'reselected-key',
+      selection: {
+        ...selection,
+        window: current.window,
+        offer: current.offers.sampleA,
+        adapterBinding: current.saleBindings.sampleA,
+      },
+    };
+    const [receipt, duplicate] = await Promise.all([issue(reselected), issue(reselected)]);
+    expect(receipt).toEqual({ status: 'SIMULATED', reference: expect.stringMatching(/^SIM-/) });
+    expect(duplicate).toEqual(receipt);
+    await expect(issue(input)).rejects.toMatchObject(refusal);
+    const restarted = setup(undefined, undefined, adapters, idempotencyKey);
+    const replayRecord = jest.spyOn(restarted.insurance, 'recordPolicy');
+    await expect(restarted.status(reselected)).resolves.toEqual(receipt);
+    await expect(restarted.issue(reselected)).resolves.toEqual(receipt);
+    expect(await history()).toHaveLength(1);
+    expect(adapters.sampleA.simulate).toHaveBeenCalledTimes(1);
+    expect(adapters.sampleB.simulate).not.toHaveBeenCalled();
+    expect(simulate).not.toHaveBeenCalled();
+    expect(record).not.toHaveBeenCalled();
+    expect(replayRecord).not.toHaveBeenCalled();
+  });
+
   it('seals a changed deductible after claim even when the unselected quote drops out', async () => {
     const { issue, status, insurance, input, store, adapters, simulate } = await pairedSale();
     const record = jest.spyOn(insurance, 'recordPolicy');
@@ -1105,7 +1163,14 @@ describe('isolated new-sale simulation', () => {
         invalidate();
         return { source: 'FIXTURE', binding, reference };
       });
-      const error = { status: change === 'owner' ? 404 : 422 };
+      const error =
+        change === 'owner'
+          ? { status: 404 }
+          : {
+              status: 422,
+              code: 'BUSINESS_RULE_VIOLATION',
+              message: 'Insurance sale receipt unavailable',
+            };
       await expect(issue(input)).rejects.toMatchObject(error);
       const delay = gate();
       delayRead(store, delay.wait);

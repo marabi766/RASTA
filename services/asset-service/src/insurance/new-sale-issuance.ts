@@ -519,22 +519,23 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     const provider = simulationProvider(this.saleAdapters, selection.sample);
     const legacy = this.saleAdapters === undefined && selection.adapterBinding === undefined;
     const expected = saleAdapterBinding(ownershipBinding, selection.sample, provider);
-    const checkAdapter = (bindings: InsuranceQuoteResponse['saleBindings']): void => {
-      if (
-        (!legacy && selection.adapterBinding !== expected) ||
-        readSaleBindings(bindings, saleCapabilities(this.saleAdapters))?.[selection.sample] !==
-          expected
-      ) {
-        throw RastaError.businessRule('Insurance offer changed or unavailable');
-      }
-    };
-    checkAdapter(saleBindings);
+    const matchesAdapter = (bindings: InsuranceQuoteResponse['saleBindings']): boolean =>
+      (legacy || selection.adapterBinding === expected) &&
+      readSaleBindings(bindings, saleCapabilities(this.saleAdapters))?.[selection.sample] ===
+        expected;
+    if (!matchesAdapter(saleBindings)) {
+      throw RastaError.businessRule('Insurance offer changed or unavailable');
+    }
 
     const recheckReceipt = async (): Promise<void> => {
       const current = await this.insurance.newSaleStatusAccess(assetId, ownershipBinding);
       if (current.ownershipBinding !== ownershipBinding)
         throw RastaError.notFound('Asset', assetId);
-      checkAdapter(current.saleBindings);
+      // The command can already be durable. A withheld receipt must never
+      // tell the caller it is safe to start a new sale.
+      if (!matchesAdapter(current.saleBindings)) {
+        throw RastaError.businessRule('Insurance sale receipt unavailable');
+      }
     };
     // Check both price and coverage on each side of the durable claim. A
     // completed receipt still belongs to the review that authorized dispatch.
@@ -554,8 +555,7 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
         coverageOverlap,
         ...comparison
       } = current;
-      checkAdapter(bindings);
-      if (coverageOverlap !== selection.coverageOverlap) {
+      if (!matchesAdapter(bindings) || coverageOverlap !== selection.coverageOverlap) {
         throw RastaError.businessRule('Insurance offer changed or unavailable');
       }
       this.assertFresh(comparison, selection);

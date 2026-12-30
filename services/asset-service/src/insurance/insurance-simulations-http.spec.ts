@@ -2059,6 +2059,7 @@ describe('POST insurance-simulations', () => {
       expect(interrupted.offers).toEqual({ sampleA: first, sampleB: { status: 'UNAVAILABLE' } });
       const refused = await caller().send(body).expect(422);
       expect(refused.body).toHaveProperty('code', ERROR_CODES.BUSINESS_RULE_VIOLATION);
+      expect(refused.body).toHaveProperty('message', 'Insurance offer changed or unavailable');
       expectSaleAudit('FAILED');
       expect(attempts.createMany).not.toHaveBeenCalled();
       expect(replacement.quote).not.toHaveBeenCalled();
@@ -2122,6 +2123,45 @@ describe('POST insurance-simulations', () => {
       expectRevalidation(sale, refused.body);
       expect(sale.selected.simulate).not.toHaveBeenCalled();
       expect(replacement.simulate).not.toHaveBeenCalled();
+    });
+
+    it('distinguishes a withheld receipt from a stale offer and recovers it without another sale', async () => {
+      const sale = await reviewSale('sampleB', false);
+      const { body, selected, sibling } = sale;
+      const quotes = insurance['quotes'];
+      const pinned = quotes?.newSaleAdapters;
+      if (!quotes || !pinned) throw new Error('Missing fixture quotes');
+      const replacement = offline('offline-c');
+      const reference = randomUUID();
+      selected.simulate.mockImplementationOnce(async (binding) => {
+        jest.replaceProperty(quotes, 'newSaleAdapters', { ...pinned, sampleB: replacement });
+        return { source: 'FIXTURE', binding, reference };
+      });
+
+      const withheld = await caller().send(body).expect(422);
+      expect(withheld.body).toMatchObject({
+        code: ERROR_CODES.BUSINESS_RULE_VIOLATION,
+        message: 'Insurance sale receipt unavailable',
+      });
+      expectSaleAudit('FAILED');
+      expectNotDisclosed([withheld.body, audit.mock.calls], [reference, replacement.adapterId]);
+
+      await restart(
+        service(enabled, undefined, { quotes: { sampleA: sibling, sampleB: selected } }),
+      );
+      const recovered = await caller()
+        .send({ ...body, operation: 'NEW_SALE_STATUS' })
+        .expect(200);
+      expect(recovered.body).toMatchObject({
+        status: 'SIMULATED',
+        reference: `SIM-${reference}`,
+        receiptProof: expectedProof(token, `SIM-${reference}`, body),
+      });
+      expectRevalidation(sale, withheld.body);
+      expect(selected.simulate).toHaveBeenCalledTimes(1);
+      expect(replacement.simulate).not.toHaveBeenCalled();
+      expect(writePolicy).not.toHaveBeenCalled();
+      expect(publish).not.toHaveBeenCalled();
     });
 
     it.each(['sampleA', 'sampleB'] as const)(
@@ -2190,6 +2230,7 @@ describe('POST insurance-simulations', () => {
           .mockResolvedValue({ window, offer: changed });
         const rejected = await caller().send(body).expect(422);
         expect(rejected.body).toHaveProperty('code', ERROR_CODES.BUSINESS_RULE_VIOLATION);
+        expect(rejected.body).toHaveProperty('message', 'Insurance offer changed or unavailable');
         expectSaleAudit('FAILED');
         const outcome = { status: 'UNVERIFIED' };
         expect(attempts.updateMany).toHaveBeenCalledWith({
