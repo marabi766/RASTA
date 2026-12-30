@@ -19,6 +19,7 @@ import { KafkaEventPublisher } from '../src/outbox/kafka.publisher';
 import { PaymentReconciliationSweeper } from '../src/payment/payment-reconciliation.sweeper';
 import { PrismaService } from '../src/prisma/prisma.service';
 import { LocalIssuanceDispatcher } from '../src/reward/issuance-dispatcher';
+import { IssuanceFixtureBatch } from '../src/reward/issuance-fixture-batch';
 import {
   type IssuanceFixtureDatabase,
   IssuanceFixtureRecovery,
@@ -815,6 +816,24 @@ it('recovers a missed issuance revocation from PostgreSQL with one linked fixtur
           expect(await recover()).toStrictEqual(refused);
         }
         expect(await recover()).toStrictEqual(replay);
+
+        // A fresh worker must reconfirm the owner even when this grant already has an offset.
+        const page = { organizationId: tenant };
+        const openBatch = (client: IssuanceFixtureDatabase) =>
+          IssuanceFixtureBatch.open(restart(client), [target]);
+        readIssuance.mockClear().mockRejectedValueOnce(new Error('Unavailable'));
+        const interrupted = await openBatch(peer)?.reconcileTenant(page, asOf);
+        expect(interrupted).toStrictEqual({
+          items: [{ issuanceId, ...unavailable }],
+          retryPage: { limit: 1 },
+        });
+        expect(
+          await openBatch(db)?.reconcileTenant({ ...page, ...interrupted?.retryPage }, asOf),
+        ).toStrictEqual({ items: [{ issuanceId, ...replay }] });
+        expect(readIssuance.mock.calls).toStrictEqual([
+          [tenant, issuanceId],
+          [tenant, issuanceId],
+        ]);
         expect(await db.reward.findMany({ where })).toStrictEqual(before);
         const persisted = await offsets();
         expect(persisted).toStrictEqual(linked);
