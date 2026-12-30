@@ -1,10 +1,10 @@
 // @ts-check
-// Private, synthetic input for the rollback CLI. No paths or backup bytes from
-// the operator. The transport interprets only the fixture adapter's operations.
+// The rollback CLI imports the synthetic fixture adapter. Running this file
+// directly only checks a local review and exports the previous profile.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes } from 'node:crypto';
-import { mkdirSync, readdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { lstatSync, mkdirSync, readdirSync, realpathSync, writeFileSync } from 'node:fs';
+import { join, resolve, sep } from 'node:path';
 import { gunzipSync, gzipSync } from 'node:zlib';
 import { DATABASES_SQL, readRegularFile } from './backup-restore-drill-lib.mjs';
 import { prepareBundle } from './province-bundle-plan.mjs';
@@ -1154,4 +1154,153 @@ export async function offlineRecovery(root, profile, revision) {
       };
     },
   };
+}
+
+// Use the planner's two sets of trusted manifests and dumps, plus
+// RASTA_PROVINCE_REVERSE_REVIEW pointing to rasta-province-reverse-review.txt.
+// RASTA_PROVINCE_CHANGE_OUTPUT=previous node scripts/province-offline-recovery.mjs < rasta-province-reverse.json
+// A local comparison supplies no authorization, proof of origin or restore.
+const REVIEW_LIMIT = 4096;
+const REVIEW_DUMP_LIMIT = 32 * 1024 * 1024;
+const REVIEW_FORMAT = 'rasta-province-reverse-review-v1';
+const REVIEW_PLAN_LINE = 4;
+const GROUP_OR_OTHER_WRITE = 0o022;
+const READ_REVIEW = {
+  maxBytes: REVIEW_LIMIT,
+  noFollow: true,
+  /** @param {import('node:fs').Stats} stat */
+  inspect(stat) {
+    READ_ROWS.inspect(stat);
+    if ((stat.uid !== 0 && stat.uid !== process.getuid?.()) || stat.mode & GROUP_OR_OTHER_WRITE)
+      throw new Error();
+  },
+};
+const REVIEW_ERROR =
+  'Previous profile withheld. Recheck the exact reverse plan and destination backup against the local review.';
+
+/**
+ * Keep the files used for the report stable across both planner checks.
+ * @param {string} path
+ * @param {number} [maxBytes]
+ */
+function pinReviewInput(path, maxBytes) {
+  if (path.split(sep).includes('..') || realpathSync(path) !== resolve(path)) throw new Error();
+  const before = lstatSync(path, { bigint: true });
+  if (maxBytes === undefined ? !before.isDirectory() : !before.isFile() || before.size > maxBytes)
+    throw new Error();
+  return () => {
+    const now = lstatSync(path, { bigint: true });
+    return (
+      now.dev === before.dev &&
+      now.ino === before.ino &&
+      now.ctimeNs === before.ctimeNs &&
+      now.size === before.size
+    );
+  };
+}
+
+/**
+ * Reproduce ProvinceBackup's entire v1 companion, including its limitations.
+ * @param {string} planDigest
+ * @param {{database: string, bytes: number, sha256: string}[]} dumps
+ */
+function destinationReview(planDigest, dumps) {
+  const rows = dumps.map(({ database, bytes, sha256 }) => [database, bytes, sha256]);
+  rows.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+  const reference = digest(JSON.stringify([REVIEW_FORMAT, planDigest, rows]));
+  const total = dumps.reduce((sum, dump) => sum + BigInt(dump.bytes), 0n);
+  const fa = new Intl.NumberFormat('fa-IR');
+  return [
+    'گزارش تطبیق پشتیبان مقصد با طرح بازگشت رستا — نسخهٔ ۱',
+    'اندازه و اثر انگشت همهٔ فایل‌های انتخابی با فهرست پشتیبان مقصد هم‌خوان است.',
+    `حجم کل ${fa.format(dumps.length)} فایل بررسی‌شده ${fa.format(total)} بایت است.`,
+    'اثر انگشت فایل طرح بازگشت (SHA-256)',
+    planDigest,
+    'شناسهٔ تطبیق طرح و مجموعهٔ پشتیبان مقصد (SHA-256)',
+    reference,
+    'برای مقایسه، طرح و همهٔ فایل‌ها را دوباره بررسی کنید. این گزارش اصالت یا تازگی فایل‌ها را ثابت نمی‌کند.',
+    'این بررسی محلی موفقیت بازیابی، مجوز بازگشت یا فعال‌سازی ماژول‌ها را تأیید نمی‌کند.',
+  ].join('\n');
+}
+
+/**
+ * @param {string} raw
+ * @param {NodeJS.ProcessEnv} source
+ * @returns {Promise<{profile: string} | {error: string}>}
+ */
+export async function createReviewedPreviousProfile(raw, source) {
+  const refused = { error: REVIEW_ERROR };
+  try {
+    if (typeof raw !== 'string' || Buffer.byteLength(raw) > REVIEW_LIMIT || raw !== raw.trim())
+      return refused;
+    const review = source.RASTA_PROVINCE_REVERSE_REVIEW;
+    const trusted = source.RASTA_PROVINCE_TRUSTED_MANIFESTS;
+    const directory = source.RASTA_PROVINCE_DUMPS;
+    if (!review?.trim() || !trusted?.trim() || !directory?.trim()) return refused;
+    const settings = {
+      RASTA_PROVINCE_PROFILE: source.RASTA_PROVINCE_PROFILE,
+      RASTA_PROVINCE_TRUSTED_MANIFESTS: trusted,
+      RASTA_PROVINCE_DUMPS: directory,
+      RASTA_PROVINCE_ORIGINAL_TRUSTED_MANIFESTS: source.RASTA_PROVINCE_ORIGINAL_TRUSTED_MANIFESTS,
+      RASTA_PROVINCE_ORIGINAL_DUMPS: source.RASTA_PROVINCE_ORIGINAL_DUMPS,
+    };
+    const active = await prepareBundle({ RASTA_PROVINCE_PROFILE: settings.RASTA_PROVINCE_PROFILE });
+    if ('error' in active) return refused;
+    const manifest = join(trusted, 'dump-manifest.json');
+    const unchanged = [
+      pinReviewInput(review, REVIEW_LIMIT),
+      pinReviewInput(trusted),
+      pinReviewInput(manifest, MAX_ROWS_BYTES),
+      pinReviewInput(join(trusted, 'restore-manifest.json'), MAX_ROWS_BYTES),
+      pinReviewInput(directory),
+      ...active.plan.services.map((service) =>
+        pinReviewInput(
+          join(directory, 'rasta_' + service.replaceAll('-', '_') + '.dump'),
+          REVIEW_DUMP_LIMIT,
+        ),
+      ),
+    ];
+    const report = readRegularFile(review, READ_REVIEW);
+    const planDigest = digest(raw);
+    if (report.split('\n')[REVIEW_PLAN_LINE] !== planDigest) return refused;
+
+    // The planner streams and hashes every destination dump against these
+    // exact manifest rows, then independently verifies the original backup.
+    const { createPreviousProfile } = await import('./province-change-plan.mjs');
+    const previous = await createPreviousProfile(raw, settings);
+    if ('error' in previous) return previous;
+    const verified = readRegularFile(manifest, READ_ROWS);
+    if (!unchanged.every((check) => check())) return refused;
+    /** @type {{dumps: Parameters<typeof destinationReview>[1]}} */
+    const { dumps } = JSON.parse(verified);
+    if (report !== destinationReview(planDigest, dumps)) return refused;
+    return previous;
+  } catch {
+    return refused;
+  }
+}
+
+async function reviewedExport() {
+  if (
+    process.argv.length !== 2 ||
+    process.stdin.isTTY ||
+    process.env.RASTA_PROVINCE_CHANGE_OUTPUT !== 'previous'
+  )
+    return { error: REVIEW_ERROR };
+  const input = Buffer.alloc(REVIEW_LIMIT);
+  let bytes = 0;
+  for await (const chunk of process.stdin) {
+    bytes += chunk.length;
+    if (bytes > REVIEW_LIMIT) return { error: REVIEW_ERROR };
+    input.set(chunk, bytes - chunk.length);
+  }
+  return createReviewedPreviousProfile(input.toString('utf8', 0, bytes), process.env);
+}
+
+if (import.meta.main) {
+  const result = await reviewedExport().catch(() => ({ error: REVIEW_ERROR }));
+  if ('error' in result) {
+    process.stderr.write(result.error + '\n');
+    process.exitCode = 1;
+  } else process.stdout.write(result.profile + '\n');
 }
