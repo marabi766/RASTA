@@ -17,7 +17,7 @@ They cannot establish PostgreSQL locking, rollback or migration safety.
 
 Keep the isolated module out of `AppModule`. Its `POLICY_STORAGE_READY` flag remains
 false and no policy write controller is registered there. Keep the published API
-unchanged until the storage checks below pass.
+unchanged until the activation checks below pass.
 
 The organization list filters by workflow, permitted author or buyer and optional
 status before fetching one extra row. Even a platform administrator selects an
@@ -96,31 +96,44 @@ re-reads hierarchy with the union's signed scope and compares the row under lock
 Temporary failures and conflicts defer the check to the next pass. Neither the
 handler nor the sweep can approve a policy or issue an order.
 
-## Blockers to enabling PR 11
+## What isolated tests establish
 
-1. Organization-service must authorize procurement for `GET /v1/organizations/{id}`.
-   Its provider tests must cover signed self and descendant lookups, foreign scope,
-   and denial. Require the exact buyer ID, hierarchy version and correlation header on success.
-2. The Prisma models still need a separately authorized reversible migration. Enforce
-   immutable steps and author evidence, monotonic versions, active marker consistency,
-   append-only audit and its tenant/workflow/policy foreign key in PostgreSQL. Verify
-   migration round trips, concurrent approvals, tenant isolation and rollback on a real
-   test database. The command unit tests use an in-memory transaction double.
-3. Procurement has no RUN-006 consumer grant. Register and authorize the group,
-   topic, dead-letter topic and monitoring before binding an `EventConsumer` on
-   `rasta.organization.v1` to `PolicyReconciliation.handle`. Verify real delivery,
-   replay, recovery and buyer enrollment. The handler currently has no Kafka binding.
-4. Bind the five command routes and enable the three read routes. Preserve authentication,
-   CSRF, object checks, validated DTOs, idempotency and refusal audit. Verify isolation,
-   retry and concurrent replacement against storage in API tests before promoting the
-   planned contract.
+- Organization-service admits signed `procurement-service` requests on
+  `GET /v1/organizations/{id}`. The [provider contract](../../../organization-service/test/construction-hierarchy-contract.int-spec.ts)
+  checks the signed organization, descendants, foreign and upward lookups, the
+  correlation header and denial on unrelated routes. The [consumer tests](policy-hierarchy.client.spec.ts)
+  check how the client handles incomplete or conflicting evidence.
+- [Policy storage](../../prisma/migrations/20261217090000_approval_policy),
+  [approval requests](../../prisma/migrations/20261219170000_purchase_order_approval_request)
+  and [purchase order evidence](../../prisma/migrations/20261229150000_purchase_order_evidence)
+  each include forward and reverse SQL. The [PostgreSQL tests](../../test/approval-policy.int-spec.ts)
+  exercise tenant isolation, immutable terms, audit references, competing replacements
+  and transaction rollback. Rehearse reversal in reverse dependency order on a
+  disposable, empty database, using one transaction per reverse script. Reapply the
+  migrations and compare the schema. Preserve all history when a reversal is refused.
+
+## Activation checks for PR 11
+
+1. Verify the signed lookup between deployed services and confirm the buyer ID,
+   hierarchy version and correlation ID. Confirm the storage rollout and recovery
+   plan with the owner before enrolling any buyer.
+2. Register and authorize the RUN-006 group, topic, dead-letter topic and monitoring
+   before binding an `EventConsumer` on `rasta.organization.v1` to
+   `PolicyReconciliation.handle`. Verify delivery, replay and recovery independently
+   of the scheduled sweep.
+3. Check all five commands (including retirement) and three reads against the
+   planned contract before registering them in `AppModule`. Verify authentication,
+   CSRF, object checks, DTO validation, idempotency, refusal audit, isolation,
+   retries and concurrent replacement over HTTP with PostgreSQL.
 
 ## Separate issuance gates
 
-Require completed evaluation and a human choice of one qualified whole-order winner.
-Bind independent approval to the RFQ version, quotation, rank, required justification,
-matrix digest, exact sealed amount and policy snapshot. Check each step's live role,
-organization, distinct person and conflicts. Before locking, verify supplier standing,
-identity membership and audit receipt chain with their owners. Under lock, compare all
-inputs and consume the approved request exactly once with issuance. Until those checks
-and persistence exist, no policy result authorizes an order or financial effect.
+The [isolated approval module](../purchase-order/isolated-approval.module.ts) exercises
+the purchase order flow separately. Require completed evaluation and a human choice
+of one qualified whole-order winner. Bind independent approval to the RFQ version,
+quotation, rank, required justification, matrix digest, exact sealed amount and
+policy snapshot. Check each step's live role, organization, distinct person and
+conflicts. Before locking, verify supplier standing, identity membership and audit
+receipts with their owners. Under lock, compare all inputs and consume the
+approved request exactly once with issuance. A policy decision alone cannot
+authorize an order or financial effect.
