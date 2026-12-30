@@ -463,22 +463,31 @@ export async function submitIssuanceLookup(form: FormData): Promise<IssuanceLook
   );
 }
 
+type PurchaseLookupRefusal = { kind: 'REFUSED'; reason: 'SESSION_UNAVAILABLE' };
+export type PurchaseLookupActionResult = PurchaseLookupResult | PurchaseLookupRefusal;
+
 export async function findPurchasePoints(
   form: FormData,
   intent: PurchaseStatementIntent,
-): Promise<PurchaseStatementResult>;
+): Promise<PurchaseStatementResult | PurchaseLookupRefusal>;
 export async function findPurchasePoints(
   form: FormData,
   intent: PurchaseLookupIntent,
-): Promise<PurchaseLookupResult>;
+): Promise<PurchaseLookupActionResult>;
 export async function findPurchasePoints(form: FormData): Promise<void>;
 export async function findPurchasePoints(
   form: FormData,
   intent?: PurchaseLookupIntent,
-): Promise<void | PurchaseLookupResult> {
+): Promise<void | PurchaseLookupActionResult> {
   if (!rewardsEnabled()) notFound();
   const session = await currentSession();
-  if (!session) redirect('/login?returnTo=/rewards');
+  if (!session) {
+    if (intent !== undefined) {
+      const reason = await missingSessionReason();
+      if (reason === 'SESSION_UNAVAILABLE') return { kind: 'REFUSED', reason };
+    }
+    redirect('/login?returnTo=/rewards');
+  }
   if (!sessionOrganization(session)) notFound();
   const history = PURCHASE_HISTORY;
   const returns = form instanceof FormData ? form.getAll('purchaseReturn') : [];
