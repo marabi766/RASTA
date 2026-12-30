@@ -1,4 +1,5 @@
 import {
+  type EventEnvelope,
   eventEnvelopeSchema,
   INVENTORY_SHIPMENT_EVENTS,
   INVENTORY_SHIPMENT_EVENT_SCHEMAS,
@@ -34,7 +35,13 @@ type ShipmentUnchanged =
 export type ShipmentIntakeDecision = ShipmentAdvance | ShipmentUnchanged;
 export type ShipmentScope = Pick<ShipmentCursor, 'organizationId' | 'shipmentId'>;
 
+export type ShipmentProvenance = Pick<
+  EventEnvelope,
+  'eventName' | 'occurredAt' | 'correlationId' | 'causationId'
+>;
+
 interface PreparedShipmentIntake {
+  readonly provenance: ShipmentProvenance;
   readonly scope: ShipmentScope;
   decide(
     previous: ShipmentCursor | null,
@@ -164,6 +171,12 @@ export function decideShipmentIntake(
   const original = { topic: INVENTORY_TOPIC, key: shipmentId, partition: delivery.partition };
   return {
     scope: { organizationId, shipmentId },
+    provenance: {
+      eventName: name,
+      occurredAt: envelope.occurredAt,
+      correlationId: envelope.correlationId,
+      causationId: envelope.causationId,
+    },
     decide(current) {
       const decision = transition(current);
       if (decision.kind !== 'ACCEPTED') return decision;

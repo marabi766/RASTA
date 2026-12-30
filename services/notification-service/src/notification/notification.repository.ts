@@ -1,5 +1,11 @@
 import { Injectable } from '@nestjs/common';
-import { getOrganizationId, RastaError, runUnscoped } from '@rasta/nest-common';
+import {
+  createSystemContext,
+  getOrganizationId,
+  RastaError,
+  runUnscoped,
+  runWithContext,
+} from '@rasta/nest-common';
 import { Prisma, type NotificationIntent } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import {
@@ -7,6 +13,9 @@ import {
   DISPATCH_TRANSACTION_MAX_WAIT_MS,
   INGEST_TRANSACTION_TIMEOUT_MS,
 } from '../config/operation-budgets';
+import { SERVICE_NAME } from '../config/env';
+import type { ShipmentCursorStore } from '../intake/shipment-intake-caller';
+import { SHIPMENT_CURSOR_REASON, withShipmentCursor } from './shipment-cursor';
 import { newId, type IntentInput } from '../intake/intake';
 import { rulesByKey, rulesForProfile, type ActiveRules } from '../rules/rules';
 import type { RenderedInApp } from '../rules/render';
@@ -183,6 +192,41 @@ export class NotificationRepository {
   // Ingest — the consumer's write
   // =========================================================================
 
+  /** ADR-056 § 6. The owner cursor and any consignee notice commit together. */
+  shipmentCursors(dedupeRetentionDays: number): ShipmentCursorStore {
+    return {
+      transaction: (scope, work) =>
+        this.prisma.transaction(
+          (tx) =>
+            withShipmentCursor(tx, scope, work, async (audit, dispatch) => {
+              // A single marker for the original event, including dispatch
+              // where the owner audit has its own derived receipt ID.
+              if (!(await this.markProcessed(tx, dispatch?.sourceEventId ?? audit.sourceEventId))) {
+                throw RastaError.internal('Shipment event receipt conflict');
+              }
+              await this.createIntent(tx, audit, 'SUPPRESSED');
+              if (!dispatch) return;
+              const outcome = await runWithContext(
+                createSystemContext({
+                  organizationId: dispatch.organizationId,
+                  correlationId: dispatch.correlationId,
+                  callerService: SERVICE_NAME,
+                }),
+                // Ordering was checked under the owner lock. An unrelated owner
+                // can dispatch the same shipment ID to this consignee.
+                () => this.insertPending(tx, dispatch, dedupeRetentionDays),
+              );
+              // An accepted transition has no previous dispatch. Never advance
+              // its cursor if an unrelated event or receipt collided.
+              if (outcome.kind !== 'CREATED') {
+                throw RastaError.internal('Shipment dispatch receipt conflict');
+              }
+            }),
+          INGEST_TRANSACTION,
+        ),
+    };
+  }
+
   /**
    * Runs inside the recipient tenant context established by the dispatcher,
    * so every model write below is scoped by the guard and the raw
@@ -190,55 +234,66 @@ export class NotificationRepository {
    */
   async ingest(intent: IntentInput, dedupeRetentionDays: number): Promise<IngestOutcome> {
     return this.prisma.transaction(async (tx) => {
-      // Layer 1 — this exact message. ON CONFLICT rather than a catch: a
-      // unique-violation aborts the whole transaction in PostgreSQL, and the
-      // consumer needs "already done" to be a result, not an exception.
-      const marked = await tx.$queryRaw<{ event_id: string }[]>`
-        INSERT INTO "processed_event" ("event_id", "consumer_name")
-        VALUES (${intent.sourceEventId}, ${DISPATCHER_CONSUMER})
-        ON CONFLICT DO NOTHING
-        RETURNING "event_id"
-      `;
-      if (marked.length === 0) return { kind: 'DUPLICATE_EVENT' };
+      if (!(await this.markProcessed(tx, intent.sourceEventId))) return { kind: 'DUPLICATE_EVENT' };
 
-      // Staleness guard (ADR-054 § 8). Cheap, and it needs no stream table:
-      // if a later position on the same stream already produced an intent for
-      // this subject, this event describes an older state of it.
+      // Staleness guard (ADR-054 § 8). If a later position on the same
+      // stream already produced an intent, this is an older state of it.
       if (intent.sourceStreamSeq !== null && (await this.isStale(tx, intent))) {
         await this.createIntent(tx, intent, 'DISCARDED');
         return { kind: 'DISCARDED_STALE' };
       }
+      return this.insertPending(tx, intent, dedupeRetentionDays);
+    }, INGEST_TRANSACTION);
+  }
 
-      // Layer 2 — the same fact. One statement decides "fresh window or
-      // repeat" and, when the window has expired, reopens it for this intent.
-      // The foreign key to the intent is deferred to commit, which is what
-      // lets this run before the intent row exists.
-      // `last_seen_at` is written as a running maximum, not as a bare `now()`.
-      //
-      // `now()` is `transaction_timestamp()`: fixed when the transaction
-      // began, constant for its whole life, and unrelated to when this
-      // statement actually runs. Conflicting ingests serialize on
-      // `dedupe_key` in commit order, which is not the order they began in,
-      // so a transaction that began earlier can reach `DO UPDATE` after a
-      // later one has already inserted the row — writing a `last_seen_at`
-      // that precedes the `first_seen_at` beside it and tripping
-      // `ck_dedupe_window_ordered` (SQLSTATE 23514).
-      //
-      // `GREATEST` makes the invariant hold by construction in both branches,
-      // without assuming the clock moves forward:
-      //   repeat  `first_seen_at` is unchanged, and the stored
-      //           `last_seen_at` already dominates it, so the maximum does too.
-      //   reopen  `first_seen_at` becomes `now()`, which the maximum
-      //           dominates by definition.
-      // That independence from clock monotonicity is why this is preferred to
-      // `clock_timestamp()`, which would also be re-evaluated separately in
-      // each of the four window tests below and could decide them
-      // inconsistently.
-      //
-      // Start expiry from the same transaction time as first_seen_at on
-      // insert and reopen (EXCLUDED.expires_at). A fixed 24 hours keeps
-      // retention independent of daylight-saving changes in the session zone.
-      const decided = await tx.$queryRaw<{ fresh: boolean; seen_count: number }[]>`
+  private async markProcessed(tx: ExtendedPrismaClient, eventId: string): Promise<boolean> {
+    // Layer 1 — this exact message. ON CONFLICT rather than a catch: a
+    // unique-violation aborts the whole transaction in PostgreSQL, and the
+    // consumer needs "already done" to be a result, not an exception.
+    const marked = await tx.$queryRaw<{ event_id: string }[]>`
+        INSERT INTO "processed_event" ("event_id", "consumer_name")
+        VALUES (${eventId}, ${DISPATCHER_CONSUMER})
+        ON CONFLICT DO NOTHING
+        RETURNING "event_id"
+      `;
+    return marked.length === 1;
+  }
+
+  private async insertPending(
+    tx: ExtendedPrismaClient,
+    intent: IntentInput,
+    dedupeRetentionDays: number,
+  ): Promise<IngestOutcome> {
+    // Layer 2 — the same fact. One statement decides "fresh window or
+    // repeat" and, when the window has expired, reopens it for this intent.
+    // The foreign key to the intent is deferred to commit, which is what
+    // lets this run before the intent row exists.
+    // `last_seen_at` is written as a running maximum, not as a bare `now()`.
+    //
+    // `now()` is `transaction_timestamp()`: fixed when the transaction
+    // began, constant for its whole life, and unrelated to when this
+    // statement actually runs. Conflicting ingests serialize on
+    // `dedupe_key` in commit order, which is not the order they began in,
+    // so a transaction that began earlier can reach `DO UPDATE` after a
+    // later one has already inserted the row — writing a `last_seen_at`
+    // that precedes the `first_seen_at` beside it and tripping
+    // `ck_dedupe_window_ordered` (SQLSTATE 23514).
+    //
+    // `GREATEST` makes the invariant hold by construction in both branches,
+    // without assuming the clock moves forward:
+    //   repeat  `first_seen_at` is unchanged, and the stored
+    //           `last_seen_at` already dominates it, so the maximum does too.
+    //   reopen  `first_seen_at` becomes `now()`, which the maximum
+    //           dominates by definition.
+    // That independence from clock monotonicity is why this is preferred to
+    // `clock_timestamp()`, which would also be re-evaluated separately in
+    // each of the four window tests below and could decide them
+    // inconsistently.
+    //
+    // Start expiry from the same transaction time as first_seen_at on
+    // insert and reopen (EXCLUDED.expires_at). A fixed 24 hours keeps
+    // retention independent of daylight-saving changes in the session zone.
+    const decided = await tx.$queryRaw<{ fresh: boolean; seen_count: number }[]>`
         INSERT INTO "notification_dedupe"
           ("dedupe_key", "organization_id", "intent_id", "first_seen_at", "last_seen_at", "seen_count", "expires_at")
         VALUES
@@ -259,28 +314,32 @@ export class NotificationRepository {
         RETURNING ("intent_id" = ${intent.id}) AS "fresh", "seen_count"
       `;
 
-      const decision = decided[0];
-      if (!decision) {
-        // A cross-tenant collision skips the update and RETURNING. Roll back the event marker too.
-        throw RastaError.internal(
-          'Notification dedupe window did not match the incoming organization',
-        );
-      }
-      if (!decision.fresh) {
-        return { kind: 'DEDUPED', seenCount: decision.seen_count };
-      }
+    const decision = decided[0];
+    if (!decision) {
+      // A cross-tenant collision skips the update and RETURNING. Roll back the event marker too.
+      throw RastaError.internal(
+        'Notification dedupe window did not match the incoming organization',
+      );
+    }
+    if (!decision.fresh) {
+      return { kind: 'DEDUPED', seenCount: decision.seen_count };
+    }
 
-      await this.createIntent(tx, intent, 'PENDING');
-      return { kind: 'CREATED' };
-    }, INGEST_TRANSACTION);
+    await this.createIntent(tx, intent, 'PENDING');
+    return { kind: 'CREATED' };
   }
 
   private async createIntent(
     tx: ExtendedPrismaClient,
     intent: IntentInput,
-    status: 'PENDING' | 'DISCARDED',
+    status: 'PENDING' | 'DISCARDED' | 'SUPPRESSED',
   ): Promise<void> {
-    const terminalReason = status === 'DISCARDED' ? DISCARD_REASONS.STALE_STREAM_SEQ : null;
+    const terminalReason =
+      status === 'SUPPRESSED'
+        ? SHIPMENT_CURSOR_REASON
+        : status === 'DISCARDED'
+          ? DISCARD_REASONS.STALE_STREAM_SEQ
+          : null;
     const created = await tx.notificationIntent.create({
       data: {
         ...toIntentRow(intent),

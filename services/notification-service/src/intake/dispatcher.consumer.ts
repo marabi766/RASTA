@@ -1,5 +1,5 @@
 import { Injectable, type OnApplicationShutdown } from '@nestjs/common';
-import type { EventEnvelope } from '@rasta/contracts';
+import { ERROR_CODES, INVENTORY_SHIPMENT_EVENTS, type EventEnvelope } from '@rasta/contracts';
 import {
   createSystemContext,
   runWithContext,
@@ -14,7 +14,13 @@ import { SERVICE_NAME } from '../config/env';
 // `app.module.ts`, so no constructor parameter doubles as an injection token.
 import type { NotificationRepository } from '../notification/notification.repository';
 import type { ScrubbedLogger } from '../logging/scrub';
-import { rulesForProfile, type ActiveRules } from '../rules/rules';
+import {
+  rulesForProfile,
+  SHIPMENT_DISPATCHED_RULE,
+  shipmentIntakeEnabled,
+  type ActiveRules,
+} from '../rules/rules';
+import { ShipmentIntakeCaller } from './shipment-intake-caller';
 import {
   decideIntake,
   POISON_REASONS,
@@ -30,6 +36,8 @@ import {
   notificationPoisonEventsTotal,
   DISCARD_REASONS,
 } from '../observability/metrics';
+
+const SHIPMENT_EVENTS = new Set<string>(Object.values(INVENTORY_SHIPMENT_EVENTS));
 
 /** Builds the platform consumer this dispatcher runs on. */
 export type ConsumerFactory = (
@@ -102,6 +110,11 @@ export class DispatcherConsumer implements OnApplicationShutdown {
   async handle(envelope: EventEnvelope, delivery: EventDelivery): Promise<HandlerOutcome> {
     let decision: IntakeDecision;
     try {
+      // Only the locked owner stream may authorize a consignee dispatch.
+      if (SHIPMENT_EVENTS.has(envelope.eventName)) {
+        if (!shipmentIntakeEnabled(this.rules)) return 'SKIPPED';
+        return await this.handleShipment(envelope, delivery);
+      }
       decision = decideIntake(envelope, delivery, this.rules);
       if (
         decision.kind === 'BATCH' ||
@@ -151,6 +164,29 @@ export class DispatcherConsumer implements OnApplicationShutdown {
     // A previous attempt may have committed only the buyer's receipt.
     const additional = await this.ingest(envelope, decision.additional);
     return primary === 'SKIPPED' && additional === 'SKIPPED' ? 'SKIPPED' : undefined;
+  }
+
+  private async handleShipment(
+    envelope: EventEnvelope,
+    delivery: EventDelivery,
+  ): Promise<HandlerOutcome> {
+    const caller = new ShipmentIntakeCaller(
+      this.repository.shipmentCursors(this.dedupeRetentionDays),
+    );
+    const outcome = await caller.handle(envelope, delivery, tryGetContext());
+    if (outcome.kind === 'DUPLICATE') return 'SKIPPED';
+    if (outcome.kind === 'GAP') {
+      // No marker. Use the consumer's retry/DLQ path so replay can fill the gap.
+      throw new Error(`${ERROR_CODES.CONFLICT}: Shipment sequence gap for ${envelope.eventId}`);
+    }
+    if (envelope.eventName === SHIPMENT_DISPATCHED_RULE.eventName) {
+      notificationIntentsTotal.inc({
+        event_name: envelope.eventName,
+        rule_key: SHIPMENT_DISPATCHED_RULE.ruleKey,
+      });
+    }
+    this.logger.info(`Accepted ${envelope.eventName} ${envelope.eventId} in shipment order`);
+    return undefined;
   }
 
   private async ingest(

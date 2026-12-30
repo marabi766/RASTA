@@ -1,16 +1,13 @@
 import {
   ERROR_CODES,
-  INVENTORY_SHIPMENT_EVENTS,
   retryTopicFor,
   SHIPMENT_AGGREGATE,
   topicFor,
   type EventEnvelope,
-  type ShipmentCreatedPayload,
-  type ShipmentDeliveredPayload,
-  type ShipmentDispatchedPayload,
 } from '@rasta/contracts';
 import { createSystemContext } from '@rasta/nest-common';
 import { ulid } from 'ulid';
+import { shipmentStream } from '../../test/shipment';
 import { inventoryConsigneeReaderRoles } from '../config/inventory-roles';
 import { CHANNEL_DEFAULTS } from '../preferences/defaults';
 import { resolvePreference, type PreferenceRow } from '../preferences/precedence';
@@ -25,69 +22,13 @@ import {
   type ShipmentCursorTransaction,
 } from './shipment-intake-caller';
 
-const facts = {
-  shipmentId: 'SHP_' + ulid(),
-  organizationId: 'ORG_' + ulid(),
-  consigneeOrganizationId: 'ORG_' + ulid(),
-  originWarehouseId: 'WHS_' + ulid(),
-  orderReference: 'PO_' + ulid(),
-};
-const envelope = {
-  eventVersion: 1,
-  producer: 'inventory-service',
-  producerVersion: '1.0.0',
-  tenantId: facts.organizationId,
-  aggregateType: SHIPMENT_AGGREGATE,
-  aggregateId: facts.shipmentId,
-  streamKey: facts.shipmentId,
-  correlationId: ulid(),
-  occurredAt: '2026-10-14T08:00:00.000Z',
-};
-const created = {
-  ...envelope,
-  eventId: ulid(),
-  eventName: INVENTORY_SHIPMENT_EVENTS.SHIPMENT_CREATED,
-  streamSeq: 1,
-  payload: {
-    ...facts,
-    shipmentVersion: 1,
-    trackingEventId: 'TRK_' + ulid(),
-    legCount: 2,
-    createdBy: 'USR_' + ulid(),
-    createdAt: envelope.occurredAt,
-  },
-} satisfies EventEnvelope<ShipmentCreatedPayload>;
-const dispatched = {
-  ...envelope,
-  eventId: ulid(),
-  eventName: INVENTORY_SHIPMENT_EVENTS.SHIPMENT_DISPATCHED,
-  streamSeq: 2,
-  payload: {
-    ...facts,
-    shipmentVersion: 2,
-    trackingEventId: 'TRK_' + ulid(),
-    dispatchedBy: 'USR_' + ulid(),
-    dispatchedAt: envelope.occurredAt,
-  },
-} satisfies EventEnvelope<ShipmentDispatchedPayload>;
-const delivered = {
-  ...envelope,
-  eventId: ulid(),
-  eventName: INVENTORY_SHIPMENT_EVENTS.SHIPMENT_DELIVERED,
-  streamSeq: 3,
-  payload: {
-    ...facts,
-    shipmentVersion: 3,
-    trackingEventId: 'TRK_' + ulid(),
-    deliveredBy: 'USR_' + ulid(),
-    deliveredAt: envelope.occurredAt,
-  },
-} satisfies EventEnvelope<ShipmentDeliveredPayload>;
+const { created, dispatched, delivered } = shipmentStream('ORG_' + ulid(), 'ORG_' + ulid());
+const facts = created.payload;
 const delivery = { topic: topicFor('inventory'), partition: 0, key: facts.shipmentId };
 const source = createSystemContext({
   organizationId: facts.organizationId,
-  callerService: envelope.producer,
-  correlationId: envelope.correlationId,
+  callerService: created.producer,
+  correlationId: created.correlationId,
 });
 
 function accept(event: EventEnvelope, previous: ShipmentCursor | null): ShipmentCursor {
@@ -145,7 +86,7 @@ describe('isolated shipment intake', () => {
 
   it.each([
     ['absent', undefined],
-    ['unscoped', createSystemContext({ correlationId: ulid(), callerService: envelope.producer })],
+    ['unscoped', createSystemContext({ correlationId: ulid(), callerService: created.producer })],
     ['consignee', { ...source, organizationId: facts.consigneeOrganizationId }],
     ['user', { ...source, authType: 'USER' as const }],
     ['wrong service', { ...source, callerService: 'supplier-service' }],
