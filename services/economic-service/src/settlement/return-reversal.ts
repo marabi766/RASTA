@@ -1,11 +1,17 @@
 import { RastaError } from '@rasta/nest-common';
 import { ORDER_OBLIGATION_TYPE } from '../access/access';
 import type { ProvinceProfileInput } from '../config/province-profile';
+import type { Journal } from '../generated/prisma';
 import type { ExtendedPrismaClient } from '../prisma/prisma.service';
 import { ORDER_SOURCE_TYPE } from '../transaction/recorded-sources';
 import { assertOrderProvider, type ProviderMode } from '../transaction/order-provider';
 import { reversedStatus } from '../transaction/state-machine';
 import { returnReversalSchema, settlementReversalIdSchema, type ReturnReversal } from './dto';
+
+type OriginalPosting = Pick<
+  Journal,
+  'id' | 'organizationId' | 'transactionId' | 'journalType' | 'reversesId' | 'postedAt' | 'postedBy'
+> & { quarantined: boolean };
 
 /**
  * Q-76 / ADR-048. Read only the payer's independently authorised case. The
@@ -34,6 +40,8 @@ export async function readReturnReversal(
         !settlement ||
         settlement.currency !== 'IRR' ||
         settlement.grossAmountMinor <= 0n ||
+        settlement.commissionAmountMinor < 0n ||
+        settlement.netAmountMinor < 0n ||
         settlement.grossAmountMinor !== settlement.commissionAmountMinor + settlement.netAmountMinor
       )
         return absent();
@@ -52,14 +60,16 @@ export async function readReturnReversal(
           organizationId,
           counterpartyOrganizationId: payeeOrganizationId,
           transactionType: ORDER_OBLIGATION_TYPE,
+          businessLine: 'PARTS',
           sourceType: ORDER_SOURCE_TYPE,
+          sourceQuarantine: null,
           grossAmountMinor,
           commissionAmountMinor,
           netAmountMinor,
           currency,
           status: { in: ['SETTLED', 'PARTIALLY_REVERSED', 'REVERSED'] },
         },
-        select: { sourceReference: true, status: true },
+        select: { sourceReference: true, status: true, settledAt: true },
       });
       if (!transaction?.sourceReference) return absent();
       const scope = { organizationId, transactionId, settlementId };
@@ -84,6 +94,11 @@ export async function readReturnReversal(
         if (
           !settlementReversalIdSchema.safeParse(reversalId).success ||
           !journalId ||
+          !settlement.journalId ||
+          settlement.journalId === journalId ||
+          !settlement.settledBy ||
+          !settlement.settledAt ||
+          transaction.settledAt?.getTime() !== settlement.settledAt.getTime() ||
           grossMinor === null ||
           grossMinor <= 0n ||
           commissionMinor === null ||
@@ -124,7 +139,33 @@ export async function readReturnReversal(
           },
           select: { id: true },
         });
-        if (!journal) return absent();
+        if (journal?.id !== journalId) return absent();
+
+        // The frozen creation quarantine has no Prisma model. Mirror the
+        // reversal guard for both settlements and commissions through the
+        // payer's original journal.
+        const [original] = await tx.$queryRaw<OriginalPosting[]>`
+          SELECT j.id, j.organization_id AS "organizationId", j.transaction_id AS "transactionId",
+                 j.journal_type AS "journalType", j.reverses_id AS "reversesId",
+                 j.posted_at AS "postedAt", j.posted_by AS "postedBy",
+                 EXISTS (SELECT 1 FROM settlement_creation_quarantine q
+                          WHERE q.transaction_id = j.transaction_id) AS quarantined
+            FROM journal j
+           WHERE j.id = ${settlement.journalId} AND j.organization_id = ${organizationId}
+             AND j.transaction_id = ${transactionId} AND j.journal_type = 'SETTLEMENT'
+        `;
+        if (
+          !original ||
+          original.quarantined !== false ||
+          original.id !== settlement.journalId ||
+          original.organizationId !== organizationId ||
+          original.transactionId !== transactionId ||
+          original.journalType !== 'SETTLEMENT' ||
+          original.reversesId !== null ||
+          original.postedBy !== settlement.settledBy ||
+          original.postedAt?.getTime() !== settlement.settledAt.getTime()
+        )
+          return absent();
         outcome = { status: 'APPLIED', grossMinor: grossMinor.toString(), reversalId };
       } else return absent();
 

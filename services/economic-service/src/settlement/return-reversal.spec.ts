@@ -8,8 +8,19 @@ const reversalId = 'SRV_' + 'C'.repeat(26);
 const scope = { organizationId: 'payer', transactionId: 'txn', settlementId };
 const amounts = { grossMinor: 40n, commissionMinor: 4n, netMinor: 36n };
 const applied = { ...amounts, id: reversalId, status: 'APPLIED', journalId: 'journal' };
+const settledAt = new Date('2026-01-02T03:04:05.123Z');
+const originalPosting = {
+  id: 'settlement-journal',
+  organizationId: 'payer',
+  transactionId: 'txn',
+  journalType: 'SETTLEMENT',
+  reversesId: null,
+  postedAt: new Date(settledAt),
+  postedBy: 'settler',
+  quarantined: false,
+};
 
-function fixture() {
+function fixture(businessLine: string | null = 'PARTS', sourceQuarantine: object | null = null) {
   const settlement = {
     id: settlementId,
     organizationId: 'payer',
@@ -20,7 +31,14 @@ function fixture() {
     grossAmountMinor: 100n,
     commissionAmountMinor: 10n,
     netAmountMinor: 90n,
+    journalId: originalPosting.id,
+    settledBy: 'settler',
+    settledAt,
   };
+  const transaction = { sourceReference: 'order', status: 'PARTIALLY_REVERSED', settledAt };
+  const write = jest.fn(() => {
+    throw new Error('Unexpected financial mutation during a return read');
+  });
   const tx = {
     settlement: {
       findFirst: jest.fn(({ where }) =>
@@ -32,15 +50,25 @@ function fixture() {
       ),
     },
     transaction: {
-      findFirst: jest
-        .fn()
-        .mockResolvedValue({ sourceReference: 'order', status: 'PARTIALLY_REVERSED' }),
+      findFirst: jest.fn(async ({ where }) =>
+        where.businessLine === businessLine && where.sourceQuarantine === sourceQuarantine
+          ? transaction
+          : null,
+      ),
+      update: write,
     },
     settlementReversal: {
       findFirst: jest.fn().mockResolvedValue(applied),
       aggregate: jest.fn().mockResolvedValue({ _sum: amounts }),
+      update: write,
     },
-    journal: { findFirst: jest.fn().mockResolvedValue({ id: 'journal' }) },
+    journal: { findFirst: jest.fn().mockResolvedValue({ id: 'journal' }), create: write },
+    ledgerEntry: { createMany: write },
+    wallet: { update: write },
+    $executeRaw: write,
+    $queryRaw: jest
+      .fn<Promise<unknown[]>, [TemplateStringsArray, ...string[]]>()
+      .mockResolvedValue([originalPosting]),
   };
   const db = { $transaction: jest.fn((read: (client: typeof tx) => unknown) => read(tx)) };
   const read = (
@@ -56,7 +84,7 @@ function fixture() {
       settlementId,
       returnRequestId,
     );
-  return { tx, db, read };
+  return { tx, db, read, settlement, transaction, write };
 }
 
 describe('simulated post-settlement return evidence', () => {
@@ -112,7 +140,7 @@ describe('simulated post-settlement return evidence', () => {
   );
 
   it('reads the same partial credit on replay, scoped through the transaction and posted journal', async () => {
-    const { tx, read } = fixture();
+    const { tx, db, read, write } = fixture();
     const first = await read();
     expect(first).toEqual({
       settlementId,
@@ -127,6 +155,9 @@ describe('simulated post-settlement return evidence', () => {
       outcome: { status: 'APPLIED', grossMinor: '40', reversalId },
     });
     await expect(read()).resolves.toEqual(first);
+    expect(db.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+      isolationLevel: 'RepeatableRead',
+    });
     expect(tx.transaction.findFirst).toHaveBeenCalledWith(
       expect.objectContaining({
         where: expect.objectContaining({
@@ -134,12 +165,15 @@ describe('simulated post-settlement return evidence', () => {
           organizationId: 'payer',
           counterpartyOrganizationId: 'supplier',
           transactionType: 'MARKETPLACE_ORDER',
+          businessLine: 'PARTS',
           sourceType: 'ORDER',
+          sourceQuarantine: null,
           grossAmountMinor: 100n,
           commissionAmountMinor: 10n,
           netAmountMinor: 90n,
           currency: 'IRR',
         }),
+        select: expect.objectContaining({ settledAt: true }),
       }),
     );
     expect(tx.settlementReversal.findFirst).toHaveBeenCalledWith(
@@ -161,6 +195,31 @@ describe('simulated post-settlement return evidence', () => {
         },
       }),
     );
+    expect(tx.$queryRaw).toHaveBeenCalledTimes(2);
+    for (const [sql, ...parameters] of tx.$queryRaw.mock.calls) {
+      const statement = sql.join('?').replace(/\s+/g, ' ').trim();
+      expect(statement).toMatch(/^SELECT /);
+      expect(statement).toContain(
+        'EXISTS (SELECT 1 FROM settlement_creation_quarantine q WHERE q.transaction_id = j.transaction_id) AS quarantined',
+      );
+      expect(statement).toContain(
+        "FROM journal j WHERE j.id = ? AND j.organization_id = ? AND j.transaction_id = ? AND j.journal_type = 'SETTLEMENT'",
+      );
+      expect(parameters).toEqual([originalPosting.id, 'payer', 'txn']);
+    }
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['another business line', 'INSURANCE', null],
+    ['an unclassified order', null, null],
+    ['a quarantined order source', 'PARTS', { transactionId: 'txn' }],
+  ] as const)('conceals %s before looking up a return', async (_, businessLine, quarantine) => {
+    const { tx, read, write } = fixture(businessLine, quarantine);
+    await expect(read()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(tx.settlementReversal.findFirst).not.toHaveBeenCalled();
+    expect(tx.$queryRaw).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
   });
 
   it.each(['supplier', 'other'])(
@@ -197,14 +256,15 @@ describe('simulated post-settlement return evidence', () => {
     );
     expect((await read()).outcome).toEqual({ status: expected });
     expect(tx.journal.findFirst).not.toHaveBeenCalled();
+    expect(tx.$queryRaw).not.toHaveBeenCalled();
   });
 
   it('allows the exact cumulative cap, showing only this return', async () => {
-    const { tx, read } = fixture();
+    const { tx, read, transaction } = fixture();
     tx.settlementReversal.aggregate.mockResolvedValue({
       _sum: { grossMinor: 100n, commissionMinor: 10n, netMinor: 90n },
     });
-    tx.transaction.findFirst.mockResolvedValue({ sourceReference: 'order', status: 'REVERSED' });
+    transaction.status = 'REVERSED';
     expect((await read()).outcome).toEqual({ status: 'APPLIED', grossMinor: '40', reversalId });
   });
 
@@ -243,5 +303,45 @@ describe('simulated post-settlement return evidence', () => {
     const { tx, read } = fixture();
     tx.journal.findFirst.mockResolvedValue(null);
     await expect(read()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+  });
+
+  it.each([
+    ['missing journal', null],
+    ['quarantined creation', { quarantined: true }],
+    ['unknown quarantine state', { quarantined: undefined }],
+    ['another journal', { id: 'different' }],
+    ['another tenant', { organizationId: 'other' }],
+    ['another transaction', { transactionId: 'other' }],
+    ['no transaction', { transactionId: null }],
+    ['wrong journal type', { journalType: 'SETTLEMENT_REVERSAL' }],
+    ['reversal of another posting', { reversesId: 'other' }],
+    ['another posting actor', { postedBy: 'other' }],
+    ['missing posting time', { postedAt: null }],
+    ['another posting time', { postedAt: new Date(settledAt.getTime() + 1) }],
+  ] as const)(
+    'withholds an applied return for an invalid original posting (%s)',
+    async (_, patch) => {
+      const { tx, read, write } = fixture();
+      tx.$queryRaw.mockResolvedValue(patch ? [{ ...originalPosting, ...patch }] : []);
+      await expect(read()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expect(tx.$queryRaw).toHaveBeenCalledTimes(1);
+      expect(write).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['missing original reference', { journalId: '' }],
+    ['reused reversal journal', { journalId: applied.journalId }],
+    ['missing settlement actor', { settledBy: '' }],
+    ['different transaction settlement time', { settledAt: new Date(settledAt.getTime() + 1) }],
+    ['non-IRR settlement', { currency: 'USD' }],
+    ['negative commission', { commissionAmountMinor: -1n, netAmountMinor: 101n }],
+    ['negative net', { commissionAmountMinor: 101n, netAmountMinor: -1n }],
+  ] as const)('withholds an applied return for %s', async (_, patch) => {
+    const { tx, read, settlement, write } = fixture();
+    Object.assign(settlement, patch);
+    await expect(read()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(tx.$queryRaw).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
   });
 });
