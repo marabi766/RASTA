@@ -3,7 +3,6 @@ import { notFound, redirect } from 'next/navigation';
 import { ContextField } from '@/app/ContextField';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
-import { groupDigits, toPersianDigits } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
 import { pageContext, pageHref, pageParams } from '@/server/page-context';
 import { rewardsEnabled } from '@/server/rewards';
@@ -25,6 +24,7 @@ import { OrderRuleEditForm } from './OrderRuleEditForm';
 import { ParticipationRuleForm } from './ParticipationRuleForm';
 import { RecognitionRuleForm } from './RecognitionRuleForm';
 import { RewardRuleForm } from './RewardRuleForm';
+import { cap, digits, points } from './ruleTerms';
 import { instant } from './ruleInstant';
 import {
   Alert,
@@ -49,7 +49,6 @@ const triggers = {
   MAINTENANCE_COMPLETED: 'تکمیل تعمیر و نگهداری',
   ORDER_COMPLETED: 'تکمیل سفارش',
 };
-const periods = { DAY: 'روزانه', WEEK: 'هفتگی', MONTH: 'ماهانه' };
 const orderTrigger = 'ORDER_COMPLETED';
 const rulesPath = '/rewards/rules';
 const noCoverage = 'در زمان انتخابی هیچ قاعده‌ای برای تکمیل سفارش معتبر نیست';
@@ -83,14 +82,6 @@ function ruleValidity(rule: RuleWindow, asOf: number): keyof typeof validityLabe
 function compareValidity(first: boolean, second: boolean): keyof typeof comparisonLabels {
   if (first) return second ? 'REMAINING' : 'LEAVING';
   return second ? 'ENTERING' : 'NEITHER';
-}
-
-function digits(value: number): string {
-  return toPersianDigits(groupDigits(String(value)));
-}
-
-function points(value: number): string {
-  return `${digits(value)} امتیاز`;
 }
 
 function PurchasePointsNotice({
@@ -533,11 +524,7 @@ export default async function RewardRulesPage({
                     </div>
                     <div>
                       <dt className="text-sm text-content-muted">سقف هر فرد</dt>
-                      <dd>
-                        {rule.periodCap !== null && rule.periodType !== null
-                          ? `${periods[rule.periodType]} ${points(rule.periodCap)}`
-                          : 'بدون سقف دوره‌ای'}
-                      </dd>
+                      <dd>{cap(rule)}</dd>
                     </div>
                     <div>
                       <dt className="text-sm text-content-muted">آغاز اعتبار</dt>
@@ -564,7 +551,7 @@ export default async function RewardRulesPage({
             </ul>
           )}
         </Section>
-        {creation?.kind === 'AVAILABLE' && (
+        {creation?.kind === 'AVAILABLE' && result.kind === 'OK' && (
           <Section
             headingId="create-order-rule"
             title="ثبت قاعدهٔ غیرفعال برای تکمیل سفارش"
@@ -575,6 +562,17 @@ export default async function RewardRulesPage({
               ordersHref={allOrdersHref}
               csrf={session.csrfToken}
               submission={creation.submission}
+              existingRules={result.data.items
+                .filter((rule) => rule.triggerEvent === orderTrigger)
+                .map(({ platform, status, points, periodCap, periodType, validFrom, validTo }) => ({
+                  platform,
+                  status,
+                  points,
+                  periodCap,
+                  periodType,
+                  validFrom,
+                  validTo,
+                }))}
             />
           </Section>
         )}

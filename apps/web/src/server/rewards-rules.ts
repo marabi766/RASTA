@@ -394,9 +394,17 @@ function checkRuleRequest(session: WebSession, form: FormData) {
 const maxRecoveryLength = 4096;
 const recoveryFields = z.record(z.string(), z.string());
 
+export type OrderRuleTerms = Pick<z.infer<typeof purchaseDraft>, keyof typeof ruleWindow>;
+
 export type RuleReview =
   | { kind: 'REFUSED' | 'EXPIRED' | 'INVALID' }
-  | { kind: 'READY'; token: string; fields: Record<string, string>; remainingMs: number };
+  | {
+      kind: 'READY';
+      token: string;
+      fields: Record<string, string>;
+      remainingMs: number;
+      draft: OrderRuleTerms;
+    };
 
 // Read-only. Only the same login, actor and acting organization can recover reviewed terms.
 // The original signed replay stamp sets the deadline even when the page minted a fresh form.
@@ -442,7 +450,21 @@ export function reviewInactiveOrderRule(
   delete fields[CSRF_FIELD];
   const sealed = token ?? seal(fields, secret);
   if (sealed.length > maxRecoveryLength) return { kind: 'INVALID' };
-  return { kind: 'READY', token: sealed, fields, remainingMs: checked.terms.deadline - Date.now() };
+  // Compare the same normalized Tehran instants and integer terms that creation accepts.
+  const { points, periodCap, periodType, validFrom, validTo } = checked;
+  return {
+    kind: 'READY',
+    token: sealed,
+    fields,
+    remainingMs: checked.terms.deadline - Date.now(),
+    draft: {
+      points,
+      periodCap: periodCap === '' ? null : periodCap,
+      periodType: periodType === '' ? null : periodType,
+      validFrom,
+      validTo: validTo ?? null,
+    },
+  };
 }
 
 export async function createInactiveOrderRule(
