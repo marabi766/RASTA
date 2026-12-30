@@ -100,6 +100,8 @@ function validRecoveryState(intent: PaymentIntent): boolean {
   return (
     intent.failureReason === null &&
     intent.authorizedAt !== null &&
+    intent.authorizedAt >= intent.createdAt &&
+    intent.authorizedAt <= (intent.capturedAt ?? new Date()) &&
     intent.failedAt === null &&
     intent.refundedAt === null &&
     ((intent.status === 'AUTHORIZED' &&

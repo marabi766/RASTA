@@ -963,6 +963,7 @@ describe('lost fixture capture reply', () => {
 
   async function lostReply() {
     const f = retry('purged', 'CREATED');
+    Object.assign(f.intent, { createdAt: new Date(0) });
     f.tx.paymentIntent.findUnique.mockResolvedValueOnce(null);
     const fixture = new MockPaymentProvider(0, new MockPaymentProviderFixtureStore());
     const capture = fixture.capture.bind(fixture);
@@ -1035,7 +1036,6 @@ describe('lost fixture capture reply', () => {
 
     beforeEach(async () => {
       f = await lostReply();
-      Object.assign(f.intent, { createdAt: new Date(0) });
       caller = creator;
       const moduleRef = await Test.createTestingModule({
         controllers: [PaymentController],
@@ -1139,6 +1139,22 @@ describe('lost fixture capture reply', () => {
       expect(f.credit).not.toHaveBeenCalled();
     });
 
+    it.each([
+      { createdAt: new Date(1), authorizedAt: new Date(0) },
+      { createdAt: new Date(0), authorizedAt: new Date('2100-01-01T00:00:00Z') },
+    ])('refuses an impossible authorization chronology %j before any claim', async (dates) => {
+      Object.assign(f.intent, dates);
+      const run = jest.spyOn(f.store, 'run');
+      const status = jest.spyOn(f.fixture, 'getStatus');
+      const read = await request(app.getHttpServer()).get(payment()).expect(200);
+      expect(read.body).not.toHaveProperty('canRecheck');
+      await recheck().expect(422);
+      expect(run).not.toHaveBeenCalled();
+      expect(status).not.toHaveBeenCalled();
+      expect(f.credit).not.toHaveBeenCalled();
+      expect(f.tx.transaction.create).not.toHaveBeenCalled();
+    });
+
     it('leaves unavailable evidence unresolved and independently reconcilable', async () => {
       jest
         .spyOn(f.fixture, 'getStatus')
@@ -1154,6 +1170,19 @@ describe('lost fixture capture reply', () => {
       expect(f.credit).toHaveBeenCalledTimes(1);
       expect(f.fixture.capture).toHaveBeenCalledTimes(1);
     });
+  });
+
+  it('refuses a conflicting authorization time under lock before crediting', async () => {
+    const f = await lostReply();
+    f.tx.paymentIntent.findUniqueOrThrow.mockResolvedValueOnce({
+      ...f.intent,
+      createdAt: new Date(1),
+      authorizedAt: new Date(0),
+    });
+    await expect(f.recheck()).rejects.toMatchObject(unresolvedTopUp);
+    expect(f.tx.transaction.create).not.toHaveBeenCalled();
+    expect(f.credit).not.toHaveBeenCalled();
+    expect(f.refund).not.toHaveBeenCalled();
   });
 
   it('checks the creator again under lock before posting from history', async () => {
