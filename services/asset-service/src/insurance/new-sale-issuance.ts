@@ -7,6 +7,7 @@ import { getContext, RastaError } from '@rasta/nest-common';
 import { hashRequest, requiredIdempotencyKey } from '../asset/idempotency';
 import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
 import {
+  attemptReferenceSchema,
   preDispatchRefusal,
   recheckAccess,
   recoveryTag,
@@ -45,7 +46,11 @@ export const fixtureCommandSchema = z.strictObject({
 
 const newSaleCommand = fixtureCommandSchema.extend({ selection: newSaleSelectionSchema });
 export const insuranceSimulationBodySchema = newSaleCommand.pick({ selection: true });
-const reviewedNewSale = insuranceSimulationBodySchema.extend({
+export const newSaleReviewSchema = insuranceSimulationBodySchema.extend({
+  attemptReference: attemptReferenceSchema.optional(),
+});
+export type NewSaleReview = z.infer<typeof newSaleReviewSchema>;
+const reviewedNewSale = newSaleReviewSchema.extend({
   ownershipBinding: ownershipBindingSchema,
 });
 export type InsuranceSimulationBody = z.infer<typeof insuranceSimulationBodySchema>;
@@ -433,6 +438,31 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
       throw RastaError.notFound('Asset', assetId);
     }
     if (target.data && target.data.ownershipBinding !== ownershipBinding) return unverified;
+    if (target.data?.attemptReference) {
+      const { selection, attemptReference: key } = target.data;
+      if (!selection.adapterBinding) return unverified;
+      // The exact hash binds the original adapter, actor, ownership history,
+      // overlap and terms. Never prepare a dispatch or reconcile this read.
+      const requestHash = newSaleHash(key, userId, assetId, selection, ownershipBinding);
+      const recheckNewSale = async (): Promise<void> => {
+        const current = await this.insurance.newSaleStatusAccess(assetId, ownershipBinding);
+        if (current.ownershipBinding !== ownershipBinding)
+          throw RastaError.notFound('Asset', assetId);
+      };
+      const receipt = await this.attempts.savedReceipt(
+        {
+          key,
+          requestHash,
+          recoveryTag: recoveryTag(key, userId, assetId, ownershipBinding),
+          offer: offerProtection('newSale', selection.offer, ownershipBinding, requestHash),
+          recheckNewSale,
+        },
+        (createdAt) => hashRequest(fixtureSaleWindow(createdAt)) === hashRequest(selection.window),
+      );
+      if (!receipt) return unverified;
+      await recheckNewSale();
+      return { status: 'RECOVERED', reference: receipt.reference, selection, ownershipBinding };
+    }
     const bindings = readSaleBindings(saleBindings, saleCapabilities(this.saleAdapters));
     if (!bindings) return unverified;
     const selected = target.data && hashRequest(target.data.selection);

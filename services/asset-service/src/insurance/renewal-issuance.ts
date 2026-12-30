@@ -10,6 +10,7 @@ import type { InsuranceService } from './insurance.service';
 import { COMPARISON_ONLY, simulationProvider } from './insurance-quote-comparison';
 import {
   NewSaleAttemptStore,
+  attemptReferenceSchema,
   recoveryTag,
   simulationSchema,
   type Simulation,
@@ -45,10 +46,7 @@ const renewalCommand = z.union([renewalSchema, boundRenewalSchema]);
 const reviewedRenewal = boundRenewalSchema
   .pick({ selection: true, ownershipBinding: true })
   .extend({
-    attemptReference: z
-      .string()
-      .regex(/^[a-f0-9]{64}$/)
-      .optional(),
+    attemptReference: attemptReferenceSchema.optional(),
   });
 type BoundReview = Omit<z.infer<typeof boundRenewalSchema>, 'idempotencyKey'>;
 type Review = BoundReview | Omit<z.infer<typeof renewalSchema>, 'idempotencyKey'>;
@@ -98,7 +96,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
         { assetId, renewalPolicyId, selection, ownershipBinding },
         'lookup',
       );
-      const receipt = await this.attempts.savedRenewal(prepared.request);
+      const receipt = await this.attempts.savedReceipt(prepared.request);
       if (!receipt) return { status: 'UNVERIFIED' };
       await prepared.recheckReceipt?.();
       return { status: 'RECOVERED', reference: receipt.reference, selection, ownershipBinding };
@@ -313,6 +311,7 @@ export const simulationRequestSchema = z.union([
     operation: z.literal('NEW_SALE_REVIEW_RECOVERY'),
     review: z.strictObject({
       selection: selection.extend({ adapterBinding: ownershipBindingSchema }),
+      attemptReference: attemptReferenceSchema.optional(),
     }),
     receipt: z.literal('BOUND_V1'),
   }),
@@ -434,7 +433,7 @@ export class InsuranceSimulations {
             offer.deductibleMinor,
             ...(saleAdapterProof ? [saleAdapterProof] : []),
             ...(reviewedSale ? [coverageOverlap === true] : []),
-            ...(body.operation === 'RENEWAL_REVIEW_RECOVERY' && body.review.attemptReference
+            ...('review' in body && body.review.attemptReference
               ? [body.review.attemptReference]
               : []),
           ]),

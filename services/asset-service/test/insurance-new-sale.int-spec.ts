@@ -470,6 +470,24 @@ describe('durable fixture issuance', () => {
       selection: reviewed,
       ownershipBinding,
     });
+    const retired = saleServices(restarted, undefined, {
+      sampleA,
+      sampleB: { ...sampleB, adapterId: 'replacement-b' },
+    }).service;
+    const review = { selection: reviewed, attemptReference: hashRequest({ ...where, key }) };
+    const readSaved = () => retired.recoverNewSale(assetId, review);
+    await expect(asActor({ ...actor, organizationId: org.b }, readSaved)).rejects.toMatchObject({
+      status: 404,
+    });
+    await expect(asActor(actor, readSaved)).resolves.toEqual({
+      status: 'RECOVERED',
+      reference: receipt.reference,
+      selection: reviewed,
+      ownershipBinding,
+    });
+    await expect(
+      asActor(actor, () => retired.simulateNewSale(assetId, key, reviewed)),
+    ).rejects.toMatchObject({ status: 422 });
     expect(sampleB.simulate.mock.calls).toEqual([[requestHash]]);
     expect(sampleA.simulate).not.toHaveBeenCalled();
     for (const local of [sampleA, sampleB]) {

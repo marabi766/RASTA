@@ -2347,6 +2347,8 @@ describe('POST insurance-simulations', () => {
         } else {
           await caller().send(body).expect(200, uncertain);
         }
+        await caller().send(savedSale(body.selection)).expect(200, uncertain);
+        expect(selected.lookup).not.toHaveBeenCalled();
         if (completion === 'ambiguous') {
           await caller().set('Idempotency-Key', randomUUID()).send(body).expect(200, uncertain);
         }
@@ -2480,6 +2482,149 @@ describe('POST insurance-simulations', () => {
       expect(selected.simulate).toHaveBeenCalledTimes(1);
       expect(sibling.simulate).not.toHaveBeenCalled();
       expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    });
+
+    function savedSale(selection: ReturnType<typeof reviewedBody>['selection']) {
+      return {
+        operation: 'NEW_SALE_REVIEW_RECOVERY',
+        receipt: 'BOUND_V1',
+        review: { selection, attemptReference: hashRequest({ organizationId: 'org-a', key }) },
+      } as const;
+    }
+
+    it('reads only the authenticated saved sale after UTC rollover and adapter retirement', async () => {
+      const { body, selected, sibling } = await reviewSale('sampleB', false);
+      const issued = simulationResponseSchema.parse((await caller().send(body).expect(200)).body);
+      if (issued.status !== 'SIMULATED') throw new Error('Missing sale receipt');
+      const command = savedSale(body.selection);
+      const { attemptReference, selection } = command.review;
+      const { adapterBinding, coverageOverlap, ...original } = selection;
+      expect(coverageOverlap).toBe(true);
+      const replacement = offline('offline-c');
+      jest.setSystemTime(new Date(window.validFrom));
+      salePolicies = [];
+      selected.quote.mockClear();
+      sibling.quote.mockClear();
+      await restart(
+        service(enabled, undefined, { quotes: { sampleA: sibling, sampleB: replacement } }),
+      );
+      const recover = () => caller().set('Idempotency-Key', randomUUID());
+      await post().send(command).expect(401);
+      await recover().set('test-role', 'DRIVER').send(command).expect(403);
+      await recover().set('test-org', 'org-b').send(command).expect(404);
+      const uncertain = { status: 'UNVERIFIED' };
+      await recover().set('test-user', 'another').send(command).expect(200, uncertain);
+      for (const invalid of [
+        { attemptReference },
+        { selection, attemptReference: key },
+        { selection: { ...selection, adapterBinding: undefined }, attemptReference },
+      ]) {
+        await recover()
+          .send({ ...command, review: invalid })
+          .expect(400);
+      }
+      for (const changed of [
+        { ...command.review, attemptReference: '0'.repeat(64) },
+        { ...command.review, selection: { ...selection, offer: second } },
+        { ...command.review, selection: { ...selection, adapterBinding: 'a'.repeat(43) } },
+        { ...command.review, selection: { ...selection, coverageOverlap: undefined } },
+        { ...command.review, selection: { ...selection, window: fixtureSaleWindow(new Date()) } },
+        { selection },
+      ]) {
+        await recover()
+          .send({ ...command, review: changed })
+          .expect(200, uncertain);
+      }
+      await caller().send(body).expect(422);
+      await caller()
+        .send({ ...body, operation: 'NEW_SALE_STATUS' })
+        .expect(422);
+      for (const response of [
+        await recover().send(command).expect(200),
+        await recover().send(command).expect(200),
+      ]) {
+        expect(response.body).toMatchObject({
+          status: 'RECOVERED',
+          reference: issued.reference,
+          saleAdapterProof: expect.any(String),
+          receiptProof: expect.any(String),
+        });
+        expect(response.body.selection).toEqual(original);
+        expectNotDisclosed(response.body, [
+          attemptReference,
+          adapterBinding,
+          selected.adapterId,
+          key,
+        ]);
+      }
+      expect(attempts.findFirst).toHaveBeenLastCalledWith({
+        where: {
+          organizationId: 'org-a',
+          endpoint: 'insurance:new-sale:fixture:v1',
+          key: attemptReference,
+          requestHash: expect.any(String),
+        },
+      });
+      expect(attempts.findMany).not.toHaveBeenCalled();
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(1);
+      for (const adapter of [selected, sibling, replacement]) {
+        expect(adapter.quote).not.toHaveBeenCalled();
+        expect(adapter.lookup).not.toHaveBeenCalled();
+        expect(adapter.simulate).toHaveBeenCalledTimes(adapter === selected ? 1 : 0);
+      }
+      expect(audit).toHaveBeenCalledWith(
+        expect.objectContaining({ operation: command.operation, status: 'RECOVERED' }),
+      );
+      expectNotDisclosed(audit.mock.calls, [
+        token,
+        key,
+        attemptReference,
+        issued.reference,
+        adapterBinding,
+        first.premiumMinor,
+      ]);
+    });
+
+    it('withholds incomplete or substituted sale evidence and rechecks ownership after the read', async () => {
+      const { body, selected } = await reviewSale('sampleB', false);
+      await caller().send(body).expect(200);
+      const command = savedSale(body.selection);
+      const [row] = await attempts.findMany({
+        where: { organizationId: 'org-a', endpoint: 'insurance:new-sale:fixture:v1' },
+        take: 1,
+      });
+      if (!row) throw new Error('Missing saved sale');
+      const reads = jest.mocked(attempts.findFirst);
+      const [, tag, , seal] = row.claimToken.split('.');
+      for (const changed of [
+        { organizationId: 'org-b' },
+        { endpoint: 'insurance:renewal:fixture:v1' },
+        { key: '0'.repeat(64) },
+        { createdAt: new Date(window.validFrom) },
+        { claimToken: `v2.${tag}.${seal}` },
+        { claimToken: seal! },
+      ]) {
+        reads.mockResolvedValueOnce({ ...row, ...changed });
+        await caller().send(command).expect(200, { status: 'UNVERIFIED' });
+      }
+      const reference = `SIM-${randomUUID()}`;
+      reads.mockResolvedValueOnce({ ...row, responseBody: { status: 'SIMULATED', reference } });
+      const failed = await caller().send(command).expect(500);
+      expectNotDisclosed(failed.body, [row.key, row.claimToken, reference, first.premiumMinor]);
+      reads.mockClear();
+      findFirst.mockImplementation(() => ({
+        organizationId: 'org-a',
+        status: 'ACTIVE',
+        ownershipGeneration: reads.mock.calls.length ? 2 : 0,
+        transfers: reads.mock.calls.length ? [{ id: 'moved' }, { id: 'returned' }] : [],
+      }));
+      await caller().send(command).expect(404);
+      expect(reads).toHaveBeenCalledTimes(1);
+      await caller().send(command).expect(200, { status: 'UNVERIFIED' });
+      expect(selected.lookup).not.toHaveBeenCalled();
+      expect(selected.simulate).toHaveBeenCalledTimes(1);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(1);
     });
 
     it.each(['completed', 'interrupted'])(
