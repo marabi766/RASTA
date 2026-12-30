@@ -13,6 +13,7 @@ import {
   readIssuanceStatement,
   readPendingRefund,
   readPostedRefund,
+  readPostedRefundStatement,
   readPurchaseHistory,
   readPurchaseReceipt,
   readPurchaseReceipts,
@@ -90,18 +91,32 @@ export async function submitHistoryPurchaseLookup(
 
 export async function submitPurchaseStatementRefresh(
   form: FormData,
-): Promise<PurchaseStatementResult | { kind: 'REFUSED'; reason: SessionRefusal }> {
+  mode: 'posted',
+): Promise<PurchaseReversalStatementActionResult>;
+export async function submitPurchaseStatementRefresh(
+  form: FormData,
+): Promise<PurchaseStatementResult | { kind: 'REFUSED'; reason: SessionRefusal }>;
+export async function submitPurchaseStatementRefresh(
+  form: FormData,
+  mode?: 'posted',
+): Promise<PurchaseStatementResult | PurchaseReversalStatementActionResult> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  if (mode !== undefined && mode !== 'posted') return { kind: 'invalid' };
   if (
-    !(form instanceof FormData) ||
-    (!form.has('evaluationHandle') && !form.has('grantHandle') && !form.has('statementHandle'))
+    mode === undefined &&
+    (!(form instanceof FormData) ||
+      (!form.has('evaluationHandle') && !form.has('grantHandle') && !form.has('statementHandle')))
   )
     return refreshHistoryStatement(session, form);
   if (!boundLookupForm(session, form)) return { kind: 'forbidden' };
-  const grant = form.has('grantHandle');
-  const sources = form.getAll(grant ? 'grantHandle' : 'evaluationHandle');
-  const allowed = grant ? purchaseDetailFields : evaluationFields;
+  const [field, allowed, read] =
+    mode === 'posted'
+      ? (['refundRef', refundFields, readPostedRefundStatement] as const)
+      : form.has('grantHandle')
+        ? (['grantHandle', purchaseDetailFields, readGrantStatement] as const)
+        : (['evaluationHandle', evaluationFields, readEvaluationStatement] as const);
+  const sources = form.getAll(field);
   const statements = form.getAll('statementHandle');
   if (
     sources.length !== 1 ||
@@ -111,9 +126,7 @@ export async function submitPurchaseStatementRefresh(
     Array.from(form.keys()).some((field) => !allowed.has(field) && field !== 'statementHandle')
   )
     return { kind: 'invalid' };
-  return grant
-    ? readGrantStatement(session, sources[0], statements[0])
-    : readEvaluationStatement(session, sources[0], statements[0]);
+  return read(session, sources[0], statements[0]);
 }
 
 export async function submitPurchaseStatements(

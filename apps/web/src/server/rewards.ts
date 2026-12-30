@@ -2498,6 +2498,10 @@ const postedLinks = refundLinks(
     }),
   ]),
 );
+const postedStatementLinks = refundLinks(
+  'reward-personal-posted-statement',
+  z.strictObject({ source: purchaseEvidenceRef, after: grantCursor.optional() }),
+);
 
 type PostedSummary = { reversal: z.infer<typeof appliedReversal> };
 type GrantDetail = { kind: 'detail'; grants: { points: number; grantedAt: string }[] };
@@ -2507,7 +2511,7 @@ export type PostedRefundResult =
       items: (PostedSummary & ReturnType<typeof refundPoints> & { lookupRef: string })[];
       nextPage?: string;
     }
-  | (PostedSummary & GrantDetail & { receiptHandle?: string })
+  | (PostedSummary & GrantDetail & { receiptHandle?: string; statementHandle?: string })
   | RefundFailure;
 
 // Detail confirms the original grants, not their offsets. Never carry cached
@@ -2553,6 +2557,15 @@ export function startPostedRefunds(session: WebSession): string | undefined {
   return owner ? postedLinks.issue(session, owner.userId.value, { kind: 'page' }) : undefined;
 }
 
+function grantDateRange({
+  grants,
+}: GrantDetail): { grantedFrom: string; grantedThrough: string } | undefined {
+  const days = grants.map(({ grantedAt }) => localDateFromIso(grantedAt)).sort();
+  const grantedFrom = days[0];
+  const grantedThrough = days.at(-1);
+  return grantedFrom && grantedThrough ? { grantedFrom, grantedThrough } : undefined;
+}
+
 export async function readPostedRefund(
   session: WebSession,
   reference: string,
@@ -2567,17 +2580,17 @@ export async function readPostedRefund(
     if (result.kind !== 'detail') return result;
     const detail = { ...result, reversal: target.reversal };
     if (!purchaseStatementsEnabled(session)) return detail;
-    const days = result.grants.map(({ grantedAt }) => localDateFromIso(grantedAt)).sort();
-    const grantedFrom = days[0];
-    const grantedThrough = days.at(-1);
-    if (!grantedFrom || !grantedThrough) return detail;
+    const range = grantDateRange(result);
+    if (!range) return detail;
     return {
       ...detail,
+      statementHandle: postedStatementLinks.issue(session, owner.userId.value, {
+        source: purchaseSelectionDigest(reference),
+      }),
       receiptHandle: purchaseReceiptLinks.issue(session, owner.userId.value, {
         grantId: target.grantId,
         snapshot: target.snapshot,
-        grantedFrom,
-        grantedThrough,
+        ...range,
       }),
     };
   }
@@ -3037,12 +3050,19 @@ async function findReceiptOrder(
 
 // Posted refunds identify a grant. Only the buyer's own grant history links
 // it to an order. Dates narrow that search, never establish a match.
-async function resolvePostedReceipt(
+async function resolvePostedStatement(
   session: WebSession,
   owner: NonNullable<ReturnType<typeof purchaseStatementOwner>>,
   selection: z.infer<typeof postedReceiptSelection>,
 ): Promise<
-  z.infer<typeof receiptOrder> | HistoryReadFailure | { kind: 'more'; recheckRef: string }
+  | {
+      kind: 'found';
+      orderId: string;
+      totals: StatementTotals;
+      lines: z.infer<typeof purchaseStatementLine>[];
+    }
+  | HistoryReadFailure
+  | { kind: 'more'; after: string }
 > {
   const { grantedFrom, grantedThrough } = selection;
   const query = new URLSearchParams({
@@ -3113,20 +3133,68 @@ async function resolvePostedReceipt(
         )
       )
         return { kind: 'unavailable' };
-      if (statement.totals.netPoints !== '0') return { kind: 'missing' };
-      return { orderId, lineDigest: purchaseLineDigest(statement.lines) };
+      return { kind: 'found', orderId, totals: statement.totals, lines: statement.lines };
     }
     if (!nextCursor) return { kind: 'unavailable' };
     for (const id of heads.keys()) previousOrders.add(id);
     cursor = nextCursor;
   } while (--remaining > 0);
-  return {
-    kind: 'more',
-    recheckRef: purchaseReceiptLinks.issue(session, owner.userId.value, {
-      ...selection,
-      after: cursor,
-    }),
-  };
+  return { kind: 'more', after: cursor };
+}
+
+async function resolvePostedReceipt(
+  session: WebSession,
+  owner: NonNullable<ReturnType<typeof purchaseStatementOwner>>,
+  selection: z.infer<typeof postedReceiptSelection>,
+): Promise<
+  z.infer<typeof receiptOrder> | HistoryReadFailure | { kind: 'more'; recheckRef: string }
+> {
+  const result = await resolvePostedStatement(session, owner, selection);
+  if (result.kind === 'more')
+    return {
+      kind: 'more',
+      recheckRef: purchaseReceiptLinks.issue(session, owner.userId.value, {
+        ...selection,
+        after: result.after,
+      }),
+    };
+  if (result.kind !== 'found') return result;
+  if (result.totals.netPoints !== '0') return { kind: 'missing' };
+  return { orderId: result.orderId, lineDigest: purchaseLineDigest(result.lines) };
+}
+
+export async function readPostedRefundStatement(
+  session: WebSession,
+  reference: string,
+  statementHandle: string,
+): Promise<PurchaseReversalStatementResult> {
+  const owner = purchaseStatementOwner(session);
+  if (!owner) return { kind: 'forbidden' };
+  const target = postedLinks.read(session, owner.userId, reference)?.target;
+  const proof = postedStatementLinks.read(session, owner.userId, statementHandle)?.target;
+  if (target?.kind !== 'lookup' || !proof || proof.source !== purchaseSelectionDigest(reference))
+    return { kind: 'invalid' };
+  const detail = await readRefundGrants(session, owner, target);
+  if (detail.kind === 'forbidden') return { kind: 'forbidden' };
+  if (detail.kind === 'changed' || detail.kind === 'stale') return { kind: 'invalid' };
+  if (detail.kind !== 'detail') return { kind: 'unavailable' };
+  const range = grantDateRange(detail);
+  if (!range) return { kind: 'unavailable' };
+  const result = await resolvePostedStatement(session, owner, {
+    grantId: target.grantId,
+    snapshot: target.snapshot,
+    ...range,
+    after: proof.after,
+  });
+  if (result.kind === 'more')
+    return {
+      kind: 'more',
+      recheckRef: postedStatementLinks.issue(session, owner.userId.value, {
+        source: proof.source,
+        after: result.after,
+      }),
+    };
+  return result.kind === 'found' ? { kind: 'found', totals: result.totals } : result;
 }
 
 export async function readPurchaseReceipt(
