@@ -137,7 +137,7 @@ describe('every idempotent route canonicalizes its body (task 129)', () => {
   });
 });
 
-function keyStore(now: Date) {
+function keyStore(now: Date, models: object = {}) {
   const record: Record<string, unknown> = {};
   function purge(): void {
     for (const field of Object.keys(record)) delete record[field];
@@ -172,7 +172,10 @@ function keyStore(now: Date) {
       throw error;
     }
   };
-  const prisma = { transaction, client: { idempotencyKey, $transaction: transaction } } as never;
+  const prisma = {
+    transaction,
+    client: { ...models, idempotencyKey, $transaction: transaction },
+  } as never;
   const env = {
     ECONOMIC_IDEMPOTENCY_TTL_HOURS: 24,
     RASTA_PROVINCE_PROFILE: JSON.stringify({
@@ -521,7 +524,6 @@ describe('transaction creation retries', () => {
 
   // Run the real key, creation and hold paths up to the journal boundary.
   function fixture() {
-    const { prisma, env, record, idempotencyKey, purge, tx } = keyStore(now);
     const wallet = {
       id: 'WAL_1',
       organizationId: payer,
@@ -530,11 +532,17 @@ describe('transaction creation retries', () => {
       availableBalanceMinor: gross,
       pendingBalanceMinor: 0n,
     };
+    const hold: Record<string, unknown> = { wallet, status: 'ACTIVE' };
+    const walletHold = { findMany: jest.fn().mockResolvedValue([hold]) };
+    const { prisma, env, record, idempotencyKey, purge, tx } = keyStore(now, { walletHold });
     const wallets = {
       findByOrganization: async () => wallet,
       lock: async () => [wallet],
       findActiveHold: async () => null,
-      createHold: jest.fn(),
+      createHold: jest.fn((_tx: unknown, data: object) => {
+        Object.assign(hold, data);
+      }),
+      isHoldFunded: jest.fn().mockResolvedValue(true),
       recomputeFromLedger: jest.fn(),
     };
     const ledger = {
@@ -544,6 +552,7 @@ describe('transaction creation retries', () => {
     };
     const row: Record<string, unknown> = {
       createdAt: now,
+      heldAt: null,
       commissionAmountMinor: 0n,
       netAmountMinor: 0n,
       disputedBy: null,
@@ -556,6 +565,7 @@ describe('transaction creation retries', () => {
       create: jest.fn((_tx, data: object, legs: object[]) => Object.assign(row, data, { legs })),
       transition: jest.fn((_tx, _id, _from, status: string) => {
         row.status = status;
+        if (status === 'HELD') row.heldAt = now;
         return 1;
       }),
       findByIdForParty: jest.fn(async (id: string) => ({ ...row, id })),
@@ -565,7 +575,7 @@ describe('transaction creation retries', () => {
             ? row
             : null,
       ),
-      heldProven: async () => new Set([row.id]),
+      heldProven: async () => new Set(row.status === 'HELD' ? [row.id] : []),
     };
     const service = new TransactionService(
       prisma,
@@ -594,11 +604,25 @@ describe('transaction creation retries', () => {
       expect(ledger.enqueue).toHaveBeenCalledTimes(2);
       expect(idempotencyKey.deleteMany).toHaveBeenCalledTimes(expiredClaims);
     }
-    return { issue, row, record, repository, ledger, wallets, expectOneEffect, purge, tx, env };
+    return {
+      issue,
+      row,
+      record,
+      repository,
+      ledger,
+      wallets,
+      hold,
+      walletHold,
+      expectOneEffect,
+      purge,
+      tx,
+      env,
+    };
   }
 
   it('replays the original 201 after settlement with just one hold and balanced journal', async () => {
-    const { issue, row, record, repository, ledger, wallets, expectOneEffect } = fixture();
+    const { issue, row, record, repository, ledger, wallets, hold, walletHold, expectOneEffect } =
+      fixture();
     const original = await issue();
     expect(record).toMatchObject({
       responseStatus: 201,
@@ -609,6 +633,7 @@ describe('transaction creation retries', () => {
       heldProven: true,
       grossAmountMinor: gross.toString(),
     });
+    hold.status = 'RELEASED';
     Object.assign(row, {
       status: 'SETTLED',
       settledAt: now,
@@ -622,6 +647,13 @@ describe('transaction creation retries', () => {
     });
     await expect(issue()).resolves.toStrictEqual(original);
     expect(repository.findByIdempotencyKey).toHaveBeenCalledWith(payer, key);
+    expect(walletHold.findMany.mock.calls[0][0].where).toEqual({
+      organizationId: payer,
+      wallet: { organizationId: payer },
+      reference: original.id,
+      referenceType: 'TRANSACTION',
+    });
+    expect(wallets.isHoldFunded.mock.calls).toEqual([[expect.anything(), hold.id]]);
     expect(repository.findByIdForParty).toHaveBeenCalledTimes(1);
     expect(wallets.createHold).toHaveBeenCalledWith(
       expect.anything(),
@@ -642,6 +674,98 @@ describe('transaction creation retries', () => {
       ],
     });
     expectOneEffect();
+  });
+
+  it('replays the original HELD receipt after a refund without disclosing its reason', async () => {
+    const { issue, row, hold, wallets, expectOneEffect } = fixture();
+    const original = await issue();
+    Object.assign(row, { status: 'REFUNDED', failureReason: 'private' });
+    hold.status = 'REFUNDED';
+    await expect(issue()).resolves.toStrictEqual(original);
+    expect(wallets.isHoldFunded.mock.calls).toEqual([[expect.anything(), hold.id]]);
+    expectOneEffect();
+  });
+
+  it.each(['missing', 'ambiguous', 'never held'])(
+    'rejects a signed HELD receipt with %s placement evidence',
+    async (fault) => {
+      const { issue, row, hold, walletHold, wallets, expectOneEffect } = fixture();
+      await issue();
+      if (fault === 'missing') walletHold.findMany.mockResolvedValue([]);
+      if (fault === 'ambiguous')
+        walletHold.findMany.mockResolvedValue([hold, { ...hold, id: 'HLD_2' }]);
+      if (fault === 'never held') row.heldAt = null;
+      await expect(issue()).rejects.toMatchObject(invalid);
+      expect(wallets.isHoldFunded).not.toHaveBeenCalled();
+      expectOneEffect();
+    },
+  );
+
+  it.each<[string, Record<string, unknown>]>([
+    ['payer', { organizationId: payee }],
+    ['transaction', { reference: 'TX_OTHER' }],
+    ['purpose', { referenceType: 'PAYMENT_REFUND' }],
+    ['wallet', { walletId: 'WAL_OTHER' }],
+    ['wallet owner', { wallet: { id: 'WAL_1', organizationId: payee, currency: 'IRR' } }],
+    ['wallet currency', { wallet: { id: 'WAL_1', organizationId: payer, currency: 'USD' } }],
+    ['amount', { amountMinor: gross - 1n }],
+    ['currency', { currency: 'USD' }],
+    ['placement journal', { placedJournalId: null }],
+  ])('rejects a hold with the wrong %s before checking its funding', async (_field, change) => {
+    const { issue, hold, wallets, expectOneEffect } = fixture();
+    await issue();
+    Object.assign(hold, change);
+    await expect(issue()).rejects.toMatchObject(invalid);
+    expect(wallets.isHoldFunded).not.toHaveBeenCalled();
+    expectOneEffect();
+  });
+
+  it.each(['signed', 'legacy'])('rejects an unfunded %s HELD receipt', async (kind) => {
+    const { issue, record, hold, wallets, expectOneEffect } = fixture();
+    await issue();
+    if (kind === 'legacy') record.claimToken = null;
+    wallets.isHoldFunded.mockResolvedValue(false);
+    await expect(issue()).rejects.toMatchObject(invalid);
+    expect(wallets.isHoldFunded.mock.calls).toEqual([[expect.anything(), hold.id]]);
+    expectOneEffect();
+  });
+
+  it.each([
+    ['SETTLED', 'RELEASED'],
+    ['REFUNDED', 'REFUNDED'],
+  ])(
+    'rechecks funding on every retry after %s and preserves the receipt',
+    async (status, resolution) => {
+      const { issue, row, hold, record, wallets, expectOneEffect } = fixture();
+      const original = await issue();
+      const receipt = { ...record };
+      row.status = status;
+      hold.status = resolution;
+      await expect(issue()).resolves.toStrictEqual(original);
+      wallets.isHoldFunded.mockResolvedValueOnce(false);
+      await expect(issue()).rejects.toMatchObject(invalid);
+      expect(record).toStrictEqual(receipt);
+      await expect(issue()).resolves.toStrictEqual(original);
+      expect(wallets.isHoldFunded).toHaveBeenCalledTimes(3);
+      expectOneEffect();
+    },
+  );
+
+  it('replays an unheld creation without a hold lookup or a posting', async () => {
+    const { issue, walletHold, wallets, ledger, repository } = fixture();
+    const dto = createTransactionSchema.parse({
+      ...order,
+      holdFunds: false,
+      holdNotAfter: undefined,
+    });
+    const original = await issue(dto);
+    expect(original).toMatchObject({ status: 'CREATED', heldProven: false });
+    await expect(issue(dto)).resolves.toStrictEqual(original);
+    expect(repository.create).toHaveBeenCalledTimes(1);
+    expect(walletHold.findMany).not.toHaveBeenCalled();
+    expect(wallets.isHoldFunded).not.toHaveBeenCalled();
+    expect(wallets.createHold).not.toHaveBeenCalled();
+    expect(ledger.post).not.toHaveBeenCalled();
   });
 
   it.each([

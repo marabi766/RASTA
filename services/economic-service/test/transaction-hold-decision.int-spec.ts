@@ -7,6 +7,7 @@ import { PrismaClient } from '../src/generated/prisma';
 import { admin, apiTenant, internalToken, startApi, type ApiHarness } from './api-helpers';
 import { cleanup, coverByHand, id, ORDER_HOLD_DEADLINE, ownerDatabaseUrl } from './helpers';
 import type { ExtendedPrismaClient } from '../src/prisma/prisma.service';
+import type { CreateTransactionDto } from '../src/transaction/dto';
 import { assertSettlementReady } from '../src/transaction/state-machine';
 import { TransactionRepository } from '../src/transaction/transaction.repository';
 import { TransactionService } from '../src/transaction/transaction.service';
@@ -95,26 +96,32 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
 
   // The provincial profile accepts obligations from the order owner. Both fixtures
   // use real order provenance. Only the funded variant may place an expiring hold.
-  async function order(holdFunds: boolean): Promise<string> {
-    const reference = id('ORD');
-    const created = await request(http)
+  const orderKey = (reference: string) => 'order:' + reference + ':hold';
+  const orderBody = (reference: string, holdFunds: boolean): CreateTransactionDto => ({
+    transactionType: 'MARKETPLACE_ORDER',
+    counterpartyOrganizationId: payee,
+    grossAmountMinor: AMOUNT.toString(),
+    currency: 'IRR',
+    sourceType: 'ORDER',
+    sourceReference: reference,
+    holdFunds,
+    ...(holdFunds ? { holdNotAfter: ORDER_HOLD_DEADLINE } : {}),
+  });
+
+  async function submitOrder(reference: string, holdFunds: boolean): Promise<request.Response> {
+    return request(http)
       .post('/v1/transactions')
       .set(
         'x-internal-token',
         await internalToken('marketplace-service', { organizationId: payer }),
       )
-      .set('idempotency-key', 'order:' + reference + ':hold')
-      .send({
-        transactionType: 'MARKETPLACE_ORDER',
-        counterpartyOrganizationId: payee,
-        grossAmountMinor: AMOUNT.toString(),
-        currency: 'IRR',
-        sourceType: 'ORDER',
-        sourceReference: reference,
-        holdFunds,
-        ...(holdFunds ? { holdNotAfter: ORDER_HOLD_DEADLINE } : {}),
-      })
+      .set('idempotency-key', orderKey(reference))
+      .send(orderBody(reference, holdFunds))
       .expect(201);
+  }
+
+  async function order(holdFunds: boolean): Promise<string> {
+    const created = await submitOrder(id('ORD'), holdFunds);
     const transactionId = created.body.id as string;
     planted.push(transactionId);
     expect(created.body.status).toBe(holdFunds ? 'HELD' : 'CREATED');
@@ -314,6 +321,33 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
       ).availableBalanceMinor,
     }));
 
+  // The historical fixtures start as unheld orders. Exercise the evidence check directly
+  // so a changed HTTP request fingerprint cannot mask a false positive for HELD.
+  const creationEvidence = (transactionId: string) =>
+    runWithContext(
+      createSystemContext({
+        organizationId: payer,
+        callerService: 'marketplace-service',
+        correlationId: id('thd'),
+      }),
+      async () => {
+        const { sourceReference } = await harness.prisma.client.transaction.findUniqueOrThrow({
+          where: { id: transactionId, organizationId: payer },
+          select: { sourceReference: true },
+        });
+        if (!sourceReference) throw new Error('Expected an order reference');
+        return harness.app
+          .get(TransactionService)
+          .creationReplayEvidence(orderKey(sourceReference), orderBody(sourceReference, true));
+      },
+    );
+
+  async function expectRejectedCreationReplay(transactionId: string): Promise<void> {
+    const before = await money(transactionId);
+    await expect(creationEvidence(transactionId)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(await money(transactionId)).toEqual(before);
+  }
+
   /** A release as complete as settlement writes it, so only authority refuses it. */
   const releaseAsRuntime = (transactionId: string) =>
     asRuntime((client) =>
@@ -391,6 +425,31 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
   });
 
   describe('what HELD says, at the API', () => {
+    it.each(['RELEASED', 'REFUNDED'])(
+      'replays the original funded 201 after the hold is %s without another posting',
+      async (resolution) => {
+        const reference = id('ORD');
+        const original = await submitOrder(reference, true);
+        const transactionId = original.body.id as string;
+        planted.push(transactionId);
+        expect(original.body).toMatchObject({ status: 'HELD', heldProven: true });
+        if (resolution === 'RELEASED') {
+          await authorise(transactionId);
+          await settle(transactionId).expect(201);
+        } else {
+          await refund(transactionId).expect(200);
+        }
+        const before = await money(transactionId);
+        expect(before).toMatchObject({
+          holds: [resolution],
+          status: resolution === 'RELEASED' ? 'SETTLED' : 'REFUNDED',
+        });
+        const replay = await submitOrder(reference, true);
+        expect(replay.body).toEqual(original.body);
+        expect(await money(transactionId)).toEqual(before);
+      },
+    );
+
     it('a transaction escrowed through the service is proven, to its payer and its payee', async () => {
       const transactionId = await escrowed();
       expect(await provenEverywhere(transactionId)).toBe(true);
@@ -413,6 +472,7 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
     it('HELD with no hold at all and on no list is not proven either', async () => {
       const transactionId = await bare('HELD');
       expect(await provenEverywhere(transactionId)).toBe(false);
+      await expectRejectedCreationReplay(transactionId);
     });
 
     it.each(UNRESOLVED)(
@@ -951,6 +1011,7 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
         const transactionId = await bare('HELD');
         await listed(transactionId, 'HELD_UNPROVEN');
         await fundedHold(transactionId, amount);
+        await expectRejectedCreationReplay(transactionId);
         await expect(decide(transactionId, 'VOIDED')).rejects.toThrow(
           /active funded hold of its own/,
         );
@@ -1221,6 +1282,10 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
 
     it('a hold through the service is funded', async () => {
       const transactionId = await escrowed();
+      await expect(creationEvidence(transactionId)).resolves.toMatchObject({
+        id: transactionId,
+        status: 'HELD',
+      });
       const [hold] = await holdIdsOf(transactionId);
       expect(hold!.journalId).not.toBeNull();
       expect(await scalar('wallet_hold_funded($1)', hold!.id)).toBe(true);
@@ -1262,6 +1327,7 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
           expect(await scalar('transaction_own_hold_for_terms($1)', transactionId)).toBe(false);
           expect(await barred(transactionId)).toBe(true);
           expect(await scalar('wallet_hold_funded($1)', hold!.id)).toBe(false);
+          if (listing === 'on no list') await expectRejectedCreationReplay(transactionId);
           if (listing !== 'on no list') {
             await expect(decide(transactionId, 'CONFIRMED')).rejects.toThrow(
               /confirmed only by its own active funded hold/,
