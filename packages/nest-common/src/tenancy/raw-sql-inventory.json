@@ -5860,59 +5860,66 @@
   },
   {
     "file": "services/notification-service/src/notification/notification.repository.ts",
-    "line": 196,
-    "hash": "fb249fe3dac5b48761658d7b5fd36538feab40572abb5c8babba21f5db3b29c1",
+    "line": 253,
+    "hash": "885989c3b5dc2d784f0dce41159f3a584f0836d6cb28dc30b322b76ed538d2a8",
     "occurrence": 0,
     "decision": "platform-wide: processed-event inbox deduplicates dispatcher deliveries across all tenants by source event and consumer"
   },
   {
     "file": "services/notification-service/src/notification/notification.repository.ts",
-    "line": 241,
+    "line": 296,
     "hash": "e070693a403661b2a0a8ffbfe20a21594bb41842d4a084d09f15179cf60004c7",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/notification-service/src/notification/notification.repository.ts",
-    "line": 327,
+    "line": 386,
     "hash": "3bf87e7dfb821eb200c2b7c4493e57ce25b36cda525777b70ce2b02baa99cecc",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/notification-service/src/notification/notification.repository.ts",
-    "line": 363,
+    "line": 422,
     "hash": "2b06110e4f2ca6c5526ab91bf2bf62ac1dc6e6265fd84877e816f952d7521d80",
     "occurrence": 0,
     "decision": "platform-wide: resolution worker leases pending intents across tenants, matching the candidate id and organization and returning both with the new token"
   },
   {
     "file": "services/notification-service/src/notification/notification.repository.ts",
-    "line": 752,
+    "line": 811,
     "hash": "114bac7a605fe22aefb0062b119e7fd3d4fa6c1166bbad7205e9624061785c33",
     "occurrence": 0,
     "decision": "platform-wide: mail worker leases due deliveries across tenants, matching the intent and candidate organizations before returning id, organization and token"
   },
   {
     "file": "services/notification-service/src/notification/notification.repository.ts",
-    "line": 796,
+    "line": 855,
     "hash": "27c6c83a63ea8b4a2233f40530c29ec4adc6ebf1157868649c68489495aca662",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/notification-service/src/notification/notification.repository.ts",
-    "line": 837,
+    "line": 896,
     "hash": "7b1d2bfde887b063f052431a0c95e815af68c417bbda6c150fb289fcced1dd80",
     "occurrence": 0,
     "decision": "has bound organization predicate"
   },
   {
     "file": "services/notification-service/src/notification/notification.repository.ts",
-    "line": 1022,
+    "line": 1081,
     "hash": "20cf75b13ffa672ea48a2f2cbb0b2e79ca47dbc754eabab50a580071f0387343",
     "occurrence": 0,
     "decision": "platform-wide: reports only the pending intent count and oldest age across tenants for queue monitoring"
+  },
+  {
+    "file": "services/notification-service/src/notification/shipment-cursor.ts",
+    "line": 85,
+    "hash": "c142be945d4a25b2e27431d48e6906d15bfb4ab0f817a8189e4ecc16c26e5b39",
+    "occurrence": 0,
+    "decision": "platform-wide: transaction advisory lock reads no tenant rows. The key binds the checked owner organization and shipment before the guarded cursor read."
   },
   {
     "file": "services/notification-service/src/preferences/preferences.repository.spec.ts",
