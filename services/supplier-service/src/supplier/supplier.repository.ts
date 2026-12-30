@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { runUnscoped } from '@rasta/nest-common';
-import type { Prisma, Supplier } from '../generated/prisma';
+import type { Prisma, Qualification, Supplier } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { transactionNow } from '../shared/clock';
 import type { SupplierCapability } from './capabilities';
@@ -113,6 +113,17 @@ export type QualificationScope = Pick<
   'supplierId' | 'organizationId' | 'capability'
 >;
 type SubmissionSupplier = Pick<Supplier, 'id' | 'organizationId' | 'status'>;
+
+type SubmissionKey = Pick<
+  Qualification,
+  'supplierId' | 'organizationId' | 'submittedBy' | 'submittedCorrelationId'
+>;
+type SubmissionReceiptRow = SubmissionKey &
+  Pick<Qualification, 'id' | 'capability' | 'state' | 'submittedAt'> & {
+    supplier: SubmissionSupplier;
+  };
+// Correlation ids can be reused. A second row is enough to rule out a unique match.
+const SUBMISSION_MATCH_LIMIT = 2;
 
 /**
  * What a suspension write did. Anything but `WRITTEN` has written something the
@@ -509,6 +520,29 @@ export class SupplierRepository {
         include: { evidence: { select: { documentId: true, label: true } } },
       }),
     );
+  }
+
+  /** Match the original submission across all states, including earlier rejected attempts. */
+  async findSubmission(key: SubmissionKey): Promise<SubmissionReceiptRow | null> {
+    const matches = await this.prisma.client.qualification.findMany({
+      where: {
+        ...key,
+        supplier: { id: key.supplierId, organizationId: key.organizationId },
+      },
+      take: SUBMISSION_MATCH_LIMIT,
+      select: {
+        id: true,
+        supplierId: true,
+        organizationId: true,
+        submittedBy: true,
+        submittedCorrelationId: true,
+        capability: true,
+        state: true,
+        submittedAt: true,
+        supplier: { select: { id: true, organizationId: true, status: true } },
+      },
+    });
+    return matches.length === 1 ? (matches[0] ?? null) : null;
   }
 
   /**

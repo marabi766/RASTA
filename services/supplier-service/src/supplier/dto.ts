@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { cursorPaginationSchema, plainText, referenceId } from '@rasta/contracts';
+import { CORRELATION_ID_MAX_LENGTH, isWellFormedCorrelationId } from '@rasta/nest-common';
 import { SUPPLIER_CAPABILITIES } from './capabilities';
 import { QUALIFICATION_STATES } from './qualification.state-machine';
 import { SUPPLIER_STATUSES } from './suspension.state-machine';
@@ -127,6 +128,12 @@ export const submitQualificationSchema = z
   });
 
 export type SubmitQualificationDto = z.infer<typeof submitQualificationSchema>;
+
+export const qualificationLookupSupplierIdSchema = identifier;
+export const qualificationLookupSchema = z.strictObject({
+  correlationId: z.string().max(CORRELATION_ID_MAX_LENGTH).refine(isWellFormedCorrelationId),
+});
+export type QualificationLookupDto = z.infer<typeof qualificationLookupSchema>;
 
 // ---------------------------------------------------------------------------
 // ApproveQualification / RejectQualification
@@ -419,6 +426,12 @@ export const supplierDetailViewSchema = supplierDirectoryViewSchema
 
 export type SupplierDirectoryView = z.infer<typeof supplierDirectoryViewSchema>;
 export type QualificationView = z.infer<typeof qualificationViewSchema>;
+
+/** A receipt for the submitting actor only, even after a reviewer decides. */
+export const qualificationReceiptSchema = qualificationViewSchema
+  .pick({ id: true, capability: true, state: true, submittedAt: true, current: true })
+  .extend({ supplierId: identifier, supplierStatus: z.enum(SUPPLIER_STATUSES) });
+export type QualificationReceipt = z.infer<typeof qualificationReceiptSchema>;
 export type SuspensionView = z.infer<typeof suspensionViewSchema>;
 export type SupplierDetailView = z.infer<typeof supplierDetailViewSchema>;
 

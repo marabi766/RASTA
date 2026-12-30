@@ -104,6 +104,11 @@ describe('supplier deployment selection', () => {
       await denied(suppliers.register({ displayName: 'Sample', capabilities: ['GOODS_SUPPLY'] }));
       await denied(suppliers.get('SUP_1'));
       await denied(qualifications.submit('SUP_1', { capability: 'GOODS_SUPPLY', evidence: [] }));
+      await denied(
+        qualifications.lookupSubmission('SUP_1', {
+          correlationId: 'c73ae54c-10b4-4f4e-9fd0-790728f0e2d9',
+        }),
+      );
     });
     await asOperatorOf(OTHER_ORG, async () => {
       await denied(suppliers.search({ limit: 5 }));

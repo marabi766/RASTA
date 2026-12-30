@@ -114,6 +114,26 @@ describe('request bodies', () => {
     expect(body).not.toContain('objectKey');
   });
 
+  it('documents the private submission lookup with only a correlation ID and a minimal receipt', () => {
+    const path = '/v1/suppliers/{id}/qualifications/lookup';
+    const document = enrichOpenApiDocument(withPaths({ [path]: { post: {} } }));
+    const lookup = op(document, path, 'post');
+    const body = lookup.requestBody.content['application/json'].schema;
+    expect(body.required).toEqual(['correlationId']);
+    expect(Object.keys(body.properties)).toEqual(['correlationId']);
+    const receipt = lookup.responses['200'];
+    expect(receipt.headers['Cache-Control'].schema.enum).toEqual(['private, no-store']);
+    expect(Object.keys(receipt.content['application/json'].schema.properties).sort()).toEqual([
+      'capability',
+      'current',
+      'id',
+      'state',
+      'submittedAt',
+      'supplierId',
+      'supplierStatus',
+    ]);
+  });
+
   it('publishes a required reason on rejection and an optional note', () => {
     const path = '/v1/suppliers/{id}/qualifications/{qualificationId}/reject';
     const document = enrichOpenApiDocument(withPaths({ [path]: { post: {} } }));

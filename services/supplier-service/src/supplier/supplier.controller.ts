@@ -23,6 +23,8 @@ import { SuspensionService } from './suspension.service';
 import {
   approveQualificationSchema,
   listQualifiedForQuerySchema,
+  qualificationLookupSchema,
+  qualificationLookupSupplierIdSchema,
   registerSupplierSchema,
   reinstateSupplierSchema,
   rejectQualificationSchema,
@@ -34,6 +36,8 @@ import {
   type ApproveQualificationDto,
   type ListQualifiedForQuery,
   type OrderEligibility,
+  type QualificationLookupDto,
+  type QualificationReceipt,
   type RegisterSupplierDto,
   type ReinstateSupplierDto,
   type RejectQualificationDto,
@@ -259,6 +263,25 @@ export class SupplierController {
     @Body(zodPipe(submitQualificationSchema)) dto: SubmitQualificationDto,
   ) {
     return this.qualifications.submit(id, dto);
+  }
+
+  @Post(':id/qualifications/lookup')
+  @HttpCode(HttpStatus.OK)
+  @Roles(...SUPPLIER_SIDE_ROLES)
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'Recover a qualification receipt without submitting again',
+    description:
+      'Only the submitting user in the owning organization can recover a unique submission. ' +
+      'Send the original submission correlationId (UUID or ULID) in the body. The receipt ' +
+      'reflects the current decision and supplier status. Missing, foreign and ambiguous ' +
+      'matches all answer 404. This does not establish that the submission failed.',
+  })
+  async lookupSubmission(
+    @Param('id', zodPipe(qualificationLookupSupplierIdSchema)) id: string,
+    @Body(zodPipe(qualificationLookupSchema)) dto: QualificationLookupDto,
+  ): Promise<QualificationReceipt> {
+    return this.qualifications.lookupSubmission(id, dto);
   }
 
   @Post(':id/qualifications/:qualificationId/approve')

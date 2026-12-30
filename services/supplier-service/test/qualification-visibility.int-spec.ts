@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import request from 'supertest';
 import { runUnscoped } from '@rasta/nest-common';
 import { cleanup } from './helpers';
@@ -30,7 +31,8 @@ describe('a decided qualification, as each reader sees it', () => {
   const unionOrg = apiTenant('VIS-UNION');
   const correctionOrg = apiTenant('VIS-CORRECTION');
   const retryOrg = apiTenant('VIS-RETRY');
-  const organizations = [supplierOrg, otherSupplierOrg, correctionOrg, retryOrg];
+  const lookupOrg = apiTenant('VIS-LOOKUP');
+  const organizations = [supplierOrg, otherSupplierOrg, correctionOrg, retryOrg, lookupOrg];
 
   const REJECT_REASON = 'The submitted trade licence has expired';
   const REJECT_NOTE = 'Registry clerk confirmed the licence lapsed in spring';
@@ -107,6 +109,55 @@ describe('a decided qualification, as each reader sees it', () => {
     body.qualifications.find((row) => row.id === id)!;
 
   describe('the supplier’s own organization', () => {
+    it('recovers a decided submission only for its applicant and refuses a reused correlation ID', async () => {
+      const applicant = `Bearer ${multiMemberActor(lookupOrg, [otherSupplierOrg], ['SUPPLIER'])}`;
+      const capability = 'GOODS_SUPPLY';
+      const registered = await http()
+        .post('/v1/suppliers')
+        .set('authorization', applicant)
+        .send({ displayName: 'A parts supplier', capabilities: [capability] })
+        .expect(201);
+      const supplierId = registered.body.id as string;
+      const path = `/v1/suppliers/${supplierId}/qualifications`;
+      const correlationId = randomUUID();
+      const submit = (documentId: string) =>
+        http()
+          .post(path)
+          .set('authorization', applicant)
+          .set('x-correlation-id', correlationId)
+          .send({ capability, evidence: [{ documentId }] })
+          .expect(201);
+      const lookup = (token: string) =>
+        http().post(`${path}/lookup`).set('authorization', token).send({ correlationId });
+      const original = await submit('DOC-ORIGINAL');
+      await http()
+        .post(`${path}/${original.body.id}/reject`)
+        .set('authorization', reviewer())
+        .send({ reason: REJECT_REASON, note: REJECT_NOTE })
+        .expect(200);
+
+      const recovered = await lookup(applicant)
+        .expect(200)
+        .expect('Cache-Control', 'private, no-store');
+      expect(recovered.body).toEqual({
+        id: original.body.id,
+        supplierId,
+        capability,
+        submittedAt: original.body.submittedAt,
+        state: 'REJECTED',
+        supplierStatus: 'ACTIVE',
+        current: false,
+      });
+      await lookup(applicant).expect(200, recovered.body);
+      await lookup(`Bearer ${supplierActor(lookupOrg)}`).expect(404);
+      await lookup(applicant).set('x-organization-id', otherSupplierOrg).expect(404);
+      await lookup(reviewer()).expect(403);
+      await http().post(`${path}/lookup`).send({ correlationId }).expect(401);
+
+      await submit('DOC-CORRECTION');
+      await lookup(applicant).expect(404);
+    });
+
     it('checks all rejected documents on direct corrections and isolates concurrent retries', async () => {
       const capability = 'WORKSHOP_SERVICE';
       const owner = await registerAndSubmit(correctionOrg, [capability]);

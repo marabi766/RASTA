@@ -17,11 +17,14 @@ import { page, requireActor } from './supplier.service';
 import {
   assertNoBlockingQualification,
   assertQualificationTransition,
+  isCurrentlyQualified,
   type QualificationStateName,
 } from './qualification.state-machine';
 import { toQualificationView, type QualificationRow } from './views';
 import type {
   ApproveQualificationDto,
+  QualificationLookupDto,
+  QualificationReceipt,
   QualificationView,
   RejectQualificationDto,
   ReviewQueueQuery,
@@ -74,6 +77,53 @@ export class QualificationService {
     @Inject(ENV) private readonly env: Pick<SupplierEnv, 'RASTA_PROVINCE_PROFILE'>,
   ) {}
 
+  private applicant(supplierId: string): { organizationId: string; actor: string } {
+    assertSuppliersEnabled(this.env.RASTA_PROVINCE_PROFILE);
+    const actor = requireActor();
+    const { organizationId } = getContext();
+    if (!organizationId) throw RastaError.forbidden('A supplier organization is required');
+    assertActingAsSupplier({ id: supplierId, organizationId });
+    return { organizationId, actor };
+  }
+
+  /** A lookup never submits, decides or treats a missing receipt as permission to retry. */
+  async lookupSubmission(
+    supplierId: string,
+    { correlationId }: QualificationLookupDto,
+  ): Promise<QualificationReceipt> {
+    const { organizationId, actor } = this.applicant(supplierId);
+    const row = await this.repository.findSubmission({
+      supplierId,
+      organizationId,
+      submittedBy: actor,
+      submittedCorrelationId: correlationId,
+    });
+    if (
+      !row ||
+      row.supplierId !== supplierId ||
+      row.organizationId !== organizationId ||
+      row.supplier.id !== supplierId ||
+      row.supplier.organizationId !== organizationId ||
+      row.submittedBy !== actor ||
+      row.submittedCorrelationId !== correlationId
+    ) {
+      throw RastaError.notFound('Qualification');
+    }
+
+    return {
+      id: row.id,
+      supplierId,
+      capability: row.capability,
+      state: row.state,
+      submittedAt: row.submittedAt.toISOString(),
+      supplierStatus: row.supplier.status,
+      current: isCurrentlyQualified({
+        state: row.state,
+        supplierSuspended: row.supplier.status === 'SUSPENDED',
+      }),
+    };
+  }
+
   /**
    * SubmitQualification.
    *
@@ -85,12 +135,8 @@ export class QualificationService {
    * decides.
    */
   async submit(supplierId: string, dto: SubmitQualificationDto): Promise<QualificationView> {
-    assertSuppliersEnabled(this.env.RASTA_PROVINCE_PROFILE);
+    const { organizationId, actor } = this.applicant(supplierId);
     const context = getContext();
-    const actor = requireActor();
-    const organizationId = context.organizationId;
-    if (!organizationId) throw RastaError.forbidden('A supplier organization is required');
-    assertActingAsSupplier({ id: supplierId, organizationId });
 
     const { capability } = dto;
     const scope = { supplierId, organizationId, capability };
