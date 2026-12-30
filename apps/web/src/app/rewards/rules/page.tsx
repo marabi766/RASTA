@@ -315,6 +315,12 @@ export default async function RewardRulesPage({
   const creation = newRewardRuleSubmission(session, result);
   const recognitionSubmission = newRecognitionSubmission(session, result, recognition);
   const participationSubmission = newParticipationSubmission(session, result, participation);
+  const currentParticipation =
+    participation.kind === 'OK' ? participation.data.items[0] : undefined;
+  // Keep the same administrator's draft mounted through a failed refresh, without a write stamp.
+  const participationUnavailable =
+    creation !== null &&
+    (result.kind !== 'OK' || (result.data.grantsAvailable === true && participation.kind !== 'OK'));
   const ordersOnly = params.trigger === orderTrigger;
   const effectiveOnly = ordersOnly && params.validity === 'EFFECTIVE';
   // An empty optional control is submitted by the GET form even for a single instant.
@@ -626,12 +632,18 @@ export default async function RewardRulesPage({
               ))}
             </ol>
           )}
-          {participationSubmission && (
+          {(participationSubmission || participationUnavailable) && (
             <ParticipationRuleForm
-              key={submissionBinding(session).session}
               binding={submissionBinding(session).session}
               csrf={session.csrfToken}
               submission={participationSubmission}
+              current={
+                currentParticipation && {
+                  version: currentParticipation.version,
+                  windowDays: currentParticipation.windowDays,
+                  contributions: currentParticipation.contributions,
+                }
+              }
             />
           )}
         </Section>

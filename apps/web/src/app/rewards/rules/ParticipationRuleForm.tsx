@@ -1,7 +1,15 @@
 'use client';
 
 import { Label } from '@radix-ui/react-label';
-import { useEffect, useRef, useState, type FormEvent, type ReactElement } from 'react';
+import { useRouter } from 'next/navigation';
+import {
+  useEffect,
+  useRef,
+  useState,
+  useTransition,
+  type FormEvent,
+  type ReactElement,
+} from 'react';
 import { CSRF_FIELD, REPLAY_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { toPersianDigits } from '@/lib/format';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
@@ -9,17 +17,27 @@ import type { ParticipationReview } from '@/server/rewards-rules';
 import { Button, controlClassName } from '@/ui';
 import { submitParticipationReview, submitParticipationRule } from './actions';
 
+type Review = Extract<ParticipationReview, { kind: 'READY' }>;
+type Submission = { id: string; replay: string; expectedCurrentVersion: number };
+type Contribution = {
+  triggerEvent: Review['contributions'][number]['triggerEvent'];
+  weight: number;
+  // The history returns null for an unlimited count. The sealed review omits the cap.
+  maxPerWindow?: number | null;
+};
+type Terms = { windowDays: number; contributions: readonly Contribution[] };
 type Props = {
   csrf: string;
   binding: string;
-  submission: { id: string; replay: string; expectedCurrentVersion: number };
+  submission: Submission | null;
+  current?: Terms & { version: number };
 };
-type Review = Extract<ParticipationReview, { kind: 'READY' }>;
 type State =
   | { kind: 'RESTORING'; token?: string }
   | { kind: 'RESTORE_UNAVAILABLE'; token: string }
   | { kind: 'EDIT'; error?: string }
   | { kind: 'REVIEW' | 'RETRY'; review: Review; sessionUnavailable?: boolean }
+  | { kind: 'STALE'; draft: Terms }
   | { kind: 'CLOSED'; error: string }
   | { kind: 'CREATED'; version: number };
 
@@ -50,7 +68,17 @@ function digits(value: number): string {
   return toPersianDigits(String(value));
 }
 
-function Count({ name, label, max }: { name: string; label: string; max: number }): ReactElement {
+function Count({
+  name,
+  label,
+  max,
+  initial,
+}: {
+  name: string;
+  label: string;
+  max: number;
+  initial?: number | null;
+}): ReactElement {
   const id = 'participation-' + name;
   return (
     <div className="space-y-1">
@@ -61,6 +89,7 @@ function Count({ name, label, max }: { name: string; label: string; max: number 
         id={id}
         aria-labelledby={id + '-label'}
         name={name}
+        defaultValue={initial == null ? '' : digits(initial)}
         required
         dir="ltr"
         inputMode="numeric"
@@ -72,8 +101,38 @@ function Count({ name, label, max }: { name: string; label: string; max: number 
   );
 }
 
-function EventFields({ event }: { event: (typeof events)[number] }): ReactElement {
-  const [mode, setMode] = useState('');
+type RuleEvent = (typeof events)[number];
+
+function contribution(terms: Terms, event: RuleEvent): Contribution | undefined {
+  return terms.contributions.find((item) => item.triggerEvent === event.trigger);
+}
+
+function describe(row: Contribution | undefined): string {
+  if (!row) return 'محاسبه نمی‌شود';
+  const cap =
+    row.maxPerWindow == null
+      ? 'بدون سقف تعداد'
+      : `حداکثر ${digits(row.maxPerWindow)} رویداد در هر بازه`;
+  return `وزن هر رویداد ${digits(row.weight)}، ${cap}`;
+}
+
+function Summary({ terms }: { terms: Terms }): ReactElement {
+  return (
+    <ul className="space-y-2">
+      {events.map((event) => (
+        <li key={event.key}>
+          {event.name} — {describe(contribution(terms, event))}
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+function EventFields({ event, initial }: { event: RuleEvent; initial?: Terms }): ReactElement {
+  const row = initial && contribution(initial, event);
+  const [mode, setMode] = useState(
+    !initial ? '' : !row ? 'EXCLUDED' : row.maxPerWindow == null ? 'UNLIMITED' : 'CAPPED',
+  );
   const id = 'participation-' + event.key;
   return (
     <fieldset className="grid gap-3 sm:grid-cols-3">
@@ -99,12 +158,105 @@ function EventFields({ event }: { event: (typeof events)[number] }): ReactElemen
         </select>
       </div>
       {(mode === 'UNLIMITED' || mode === 'CAPPED') && (
-        <Count name={event.key + 'Weight'} label={'وزن هر رویداد ' + event.name} max={1000} />
+        <Count
+          name={event.key + 'Weight'}
+          label={'وزن هر رویداد ' + event.name}
+          max={1000}
+          initial={row?.weight}
+        />
       )}
       {mode === 'CAPPED' && (
-        <Count name={event.key + 'Cap'} label={'سقف تعداد ' + event.name} max={100_000} />
+        <Count
+          name={event.key + 'Cap'}
+          label={'سقف تعداد ' + event.name}
+          max={100_000}
+          initial={row?.maxPerWindow}
+        />
       )}
     </fieldset>
+  );
+}
+
+function Comparison({
+  draft,
+  current,
+  onContinue,
+}: {
+  draft: Terms;
+  current: Terms & { version: number };
+  onContinue: (selection: Terms) => void;
+}): ReactElement {
+  type Field = 'windowDays' | RuleEvent['key'];
+  const [choices, setChoices] = useState<Partial<Record<Field, 'draft' | 'current'>>>({});
+  const rows = [
+    {
+      key: 'windowDays' as const,
+      name: 'طول بازه',
+      draft: digits(draft.windowDays) + ' روز',
+      current: digits(current.windowDays) + ' روز',
+      same: draft.windowDays === current.windowDays,
+    },
+    ...events.map((event) => {
+      const mine = contribution(draft, event);
+      const fresh = contribution(current, event);
+      return {
+        key: event.key,
+        name: event.name,
+        draft: describe(mine),
+        current: describe(fresh),
+        same:
+          mine?.weight === fresh?.weight &&
+          (mine?.maxPerWindow ?? null) === (fresh?.maxPerWindow ?? null),
+      };
+    }),
+  ];
+  const complete = rows.every((row) => row.same || choices[row.key] !== undefined);
+  function resume(): void {
+    if (!complete) return;
+    onContinue({
+      windowDays: choices.windowDays === 'draft' ? draft.windowDays : current.windowDays,
+      contributions: events.flatMap((event) => {
+        const row = contribution(choices[event.key] === 'draft' ? draft : current, event);
+        return row ? [row] : [];
+      }),
+    });
+  }
+  return (
+    <div className="space-y-3">
+      <h4 className="font-bold">مقایسه با نسخهٔ تازه {digits(current.version)}</h4>
+      <p>
+        برای هر تفاوت یک مقدار را انتخاب کنید. پس از ویرایش، قاعده را دوباره بازبینی و تأیید کنید.
+      </p>
+      {rows.map((row) => (
+        <fieldset key={row.key} className="grid gap-2 sm:grid-cols-2">
+          <legend className="font-medium">{row.name}</legend>
+          {row.same ? (
+            <p className="sm:col-span-2">در هر دو نسخه {row.current}</p>
+          ) : (
+            (['draft', 'current'] as const).map((source) => {
+              const labelId = 'participation-' + row.key + '-' + source;
+              return (
+                <Label key={source} className="flex min-h-11 cursor-pointer items-center gap-2">
+                  <input
+                    type="radio"
+                    aria-labelledby={labelId}
+                    name={'participation-' + row.key}
+                    checked={choices[row.key] === source}
+                    onChange={() => setChoices({ ...choices, [row.key]: source })}
+                  />
+                  <span id={labelId}>
+                    {source === 'draft' ? 'پیش‌نویس من' : 'نسخهٔ تازه'} — {row[source]}
+                  </span>
+                </Label>
+              );
+            })
+          )}
+        </fieldset>
+      ))}
+      <Button type="button" disabled={!complete} onClick={resume}>
+        ادامهٔ ویرایش بر پایهٔ نسخهٔ تازه
+      </Button>
+    </div>
   );
 }
 
@@ -114,15 +266,46 @@ function confirmation(csrf: string): FormData {
   return form;
 }
 
-export function ParticipationRuleForm({ binding, csrf, submission }: Props): ReactElement {
-  const [base] = useState(submission);
+export function ParticipationRuleForm(props: Props): ReactElement {
+  return <Editor key={props.binding} {...props} />;
+}
+
+function Editor({ binding, csrf, submission, current }: Props): ReactElement | null {
+  const router = useRouter();
+  const [refreshing, startRefresh] = useTransition();
+  const [base, setBase] = useState(submission);
+  const [initial, setInitial] = useState<Terms>();
   const [state, setState] = useState<State>({ kind: 'RESTORING' });
   const [busy, setBusy] = useState(false);
   const sending = useRef(false);
   const storageKey = 'rewards.participation.v1.' + binding;
+  const available = submission !== null;
+
+  // Pin the first authorized submission, including after an unavailable initial read.
+  if (!base && submission) setBase(submission);
+
+  function refreshRules(): void {
+    startRefresh(() => router.refresh());
+  }
+
+  function resumeDraft(selection: Terms): void {
+    if (!submission || state.kind !== 'STALE') return;
+    try {
+      if (sessionStorage.getItem(storageKey) !== null) {
+        setState({ kind: 'CLOSED', error: unresolved });
+        return;
+      }
+    } catch {
+      setState({ kind: 'CLOSED', error: storageError + ' ' + unresolved });
+      return;
+    }
+    setBase(submission);
+    setInitial(selection);
+    setState({ kind: 'EDIT' });
+  }
 
   useEffect(() => {
-    if (state.kind !== 'RESTORING') return;
+    if (!available || state.kind !== 'RESTORING') return;
     const expectedToken = state.token;
     let active = true;
     async function restore(): Promise<State> {
@@ -155,11 +338,11 @@ export function ParticipationRuleForm({ binding, csrf, submission }: Props): Rea
     return () => {
       active = false;
     };
-  }, [csrf, storageKey, state]);
+  }, [available, csrf, storageKey, state]);
 
   async function reviewDraft(event: FormEvent<HTMLFormElement>): Promise<void> {
     event.preventDefault();
-    if (sending.current || state.kind !== 'EDIT') return;
+    if (!available || sending.current || state.kind !== 'EDIT') return;
     sending.current = true;
     setBusy(true);
     try {
@@ -184,7 +367,8 @@ export function ParticipationRuleForm({ binding, csrf, submission }: Props): Rea
   }
 
   async function confirm(): Promise<void> {
-    if (sending.current || (state.kind !== 'REVIEW' && state.kind !== 'RETRY')) return;
+    if (!available || sending.current || (state.kind !== 'REVIEW' && state.kind !== 'RETRY'))
+      return;
     const { review } = state;
     const retry = state.kind === 'RETRY';
     sending.current = true;
@@ -221,6 +405,11 @@ export function ParticipationRuleForm({ binding, csrf, submission }: Props): Rea
       } else if (retry && result.kind !== 'CREATED') {
         // A refusal of a retry cannot decide the outcome of the original request.
         setState({ kind: 'CLOSED', error: unresolved });
+      } else if (result.kind === 'STALE') {
+        discard(storageKey, review.token);
+        const { windowDays, contributions } = review;
+        setState({ kind: 'STALE', draft: { windowDays, contributions } });
+        refreshRules();
       } else {
         discard(storageKey, review.token);
         setState(
@@ -238,11 +427,12 @@ export function ParticipationRuleForm({ binding, csrf, submission }: Props): Rea
     }
   }
 
+  if (!base || (!submission && state.kind !== 'STALE')) return null;
   const review = state.kind === 'REVIEW' || state.kind === 'RETRY' ? state.review : null;
   const sessionUnavailable = 'sessionUnavailable' in state && state.sessionUnavailable;
   const version = review?.expectedCurrentVersion ?? base.expectedCurrentVersion;
   return (
-    <div dir="rtl" className="space-y-4 border-t border-border pt-4" aria-busy={busy}>
+    <div dir="rtl" className="space-y-4 border-t border-border pt-4" aria-busy={busy || refreshing}>
       <h3 className="font-bold">ثبت نسخهٔ جدید شاخص مشارکت</h3>
       {state.kind === 'CREATED' ? (
         <p role="status">ثبت نسخهٔ {digits(state.version)} شاخص مشارکت تأیید شد.</p>
@@ -254,6 +444,35 @@ export function ParticipationRuleForm({ binding, csrf, submission }: Props): Rea
           <Button type="button" onClick={() => setState({ kind: 'RESTORING', token: state.token })}>
             بازیابی دوبارهٔ درخواست
           </Button>
+        </>
+      ) : state.kind === 'STALE' ? (
+        <>
+          <p role="alert">{errors.STALE}</p>
+          <h4 className="font-bold">
+            پیش‌نویس من — {version ? 'نسخهٔ مبنا ' + digits(version) : 'پیش از ثبت نخستین نسخه'}
+          </h4>
+          {!refreshing &&
+          current &&
+          submission &&
+          current.version === submission.expectedCurrentVersion &&
+          current.version > base.expectedCurrentVersion &&
+          submission.id !== base.id &&
+          submission.replay !== base.replay ? (
+            <Comparison
+              key={current.version}
+              draft={state.draft}
+              current={current}
+              onContinue={resumeDraft}
+            />
+          ) : (
+            <>
+              <p>بازهٔ {digits(state.draft.windowDays)} روزه</p>
+              <Summary terms={state.draft} />
+              <Button type="button" tone="quiet" disabled={refreshing} onClick={refreshRules}>
+                {refreshing ? 'در حال دریافت نسخهٔ جاری' : 'دریافت نسخهٔ جاری'}
+              </Button>
+            </>
+          )}
         </>
       ) : state.kind === 'CLOSED' ? (
         <>
@@ -287,9 +506,14 @@ export function ParticipationRuleForm({ binding, csrf, submission }: Props): Rea
                 name="expectedCurrentVersion"
                 value={base.expectedCurrentVersion}
               />
-              <Count name="windowDays" label="طول بازهٔ متحرک به روز" max={366} />
+              <Count
+                name="windowDays"
+                label="طول بازهٔ متحرک به روز"
+                max={366}
+                initial={initial?.windowDays}
+              />
               {events.map((event) => (
-                <EventFields key={event.key} event={event} />
+                <EventFields key={event.key} event={event} initial={initial} />
               ))}
               {state.kind === 'EDIT' && state.error && <p role="alert">{state.error}</p>}
               <Button type="submit">بازبینی قاعدهٔ مشارکت</Button>
@@ -298,21 +522,7 @@ export function ParticipationRuleForm({ binding, csrf, submission }: Props): Rea
           {review && (
             <div className="space-y-3">
               <h4 className="font-bold">بازبینی بازهٔ {digits(review.windowDays)} روزه</h4>
-              <ul className="space-y-2">
-                {events.map((event) => {
-                  const row = review.contributions.find(
-                    (item) => item.triggerEvent === event.trigger,
-                  );
-                  return (
-                    <li key={event.key}>
-                      {event.name} —{' '}
-                      {row
-                        ? `وزن هر رویداد ${digits(row.weight)}، ${row.maxPerWindow === undefined ? 'بدون سقف تعداد' : `حداکثر ${digits(row.maxPerWindow)} رویداد در هر بازه`}`
-                        : 'محاسبه نمی‌شود'}
-                    </li>
-                  );
-                })}
-              </ul>
+              <Summary terms={review} />
               {(sessionUnavailable || state.kind === 'RETRY') && (
                 <p role="alert">
                   {sessionUnavailable && SESSION_REFUSAL_MESSAGES.SESSION_UNAVAILABLE}{' '}

@@ -1,5 +1,5 @@
 /** @jest-environment jsdom */
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { submitParticipationReview, submitParticipationRule } from './actions';
 import { ParticipationRuleForm } from './ParticipationRuleForm';
 
@@ -7,6 +7,8 @@ jest.mock('./actions', () => ({
   submitParticipationReview: jest.fn(),
   submitParticipationRule: jest.fn(),
 }));
+const refresh = jest.fn();
+jest.mock('next/navigation', () => ({ useRouter: () => ({ refresh }) }));
 
 const review = jest.mocked(submitParticipationReview);
 const submit = jest.mocked(submitParticipationRule);
@@ -14,6 +16,16 @@ const props = {
   csrf: 'csrf',
   binding: 'session',
   submission: { id: 'key', replay: 'stamp', expectedCurrentVersion: 3 },
+};
+const fresh = {
+  submission: { id: 'key-4', replay: 'stamp-4', expectedCurrentVersion: 4 },
+  current: {
+    version: 4,
+    windowDays: 45,
+    contributions: [
+      { triggerEvent: 'MAINTENANCE_COMPLETED' as const, weight: 7, maxPerWindow: null },
+    ],
+  },
 };
 const ready = {
   kind: 'READY',
@@ -25,11 +37,13 @@ const ready = {
 const preview = 'بازبینی قاعدهٔ مشارکت';
 const confirm = 'تأیید و ثبت مشارکت برای همهٔ سازمان‌ها';
 const retry = 'تلاش دوباره با همان درخواست';
+const resume = 'ادامهٔ ویرایش بر پایهٔ نسخهٔ تازه';
 const unavailable = { kind: 'REFUSED', reason: 'SESSION_UNAVAILABLE' } as const;
 const storageKey = 'rewards.participation.v1.' + props.binding;
 
 beforeEach(() => {
   sessionStorage.clear();
+  refresh.mockClear();
   review.mockReset().mockResolvedValue({ ...ready, contributions: [...ready.contributions] });
   submit.mockReset();
 });
@@ -114,15 +128,220 @@ it('reviews the immediate global replacement and allows edits only before confir
   expect(sessionStorage.length).toBe(0);
 });
 
-it('closes stale drafts and offers refresh without automatic resubmission', async () => {
+async function conflict(
+  version = props.submission.expectedCurrentVersion,
+): Promise<ReturnType<typeof render>> {
   submit.mockResolvedValueOnce({ kind: 'STALE' });
-  render(<ParticipationRuleForm {...props} />);
+  review.mockResolvedValueOnce({
+    ...ready,
+    expectedCurrentVersion: version,
+    contributions: [...ready.contributions],
+  });
+  const view = render(
+    <ParticipationRuleForm
+      {...props}
+      submission={{ ...props.submission, expectedCurrentVersion: version }}
+    />,
+  );
   await fill();
   fireEvent.click(screen.getByText(confirm));
   expect(await screen.findByRole('alert')).toHaveTextContent('نسخهٔ جاری تغییر کرده است');
-  expect(screen.getByRole('button')).toHaveTextContent('دریافت نسخهٔ جاری');
   expect(sessionStorage.length).toBe(0);
   expect(submit).toHaveBeenCalledTimes(1);
+  expect(refresh).toHaveBeenCalledTimes(1);
+  return view;
+}
+
+it('keeps the reviewed draft across failed reads and requires a newer matching version and new credentials', async () => {
+  const view = await conflict();
+  fireEvent.click(screen.getByRole('button', { name: 'دریافت نسخهٔ جاری' }));
+  expect(refresh).toHaveBeenCalledTimes(2);
+  view.rerender(<ParticipationRuleForm {...props} submission={fresh.submission} />);
+  expect(screen.queryByText(resume)).toBeNull();
+  view.rerender(
+    <ParticipationRuleForm
+      {...props}
+      submission={{ ...fresh.submission, expectedCurrentVersion: 3 }}
+      current={{ ...fresh.current, version: 3 }}
+    />,
+  );
+  expect(screen.queryByText(resume)).toBeNull();
+  for (const submission of [
+    null,
+    props.submission,
+    { ...fresh.submission, expectedCurrentVersion: 5 },
+    { ...fresh.submission, id: props.submission.id },
+    { ...fresh.submission, replay: props.submission.replay },
+  ]) {
+    view.rerender(
+      <ParticipationRuleForm {...props} current={fresh.current} submission={submission} />,
+    );
+    expect(screen.getByText(/وزن هر رویداد ۵، حداکثر ۲/)).toBeVisible();
+    expect(screen.queryByText(resume)).toBeNull();
+    expect(screen.queryByText(confirm)).toBeNull();
+  }
+  view.rerender(<ParticipationRuleForm {...props} {...fresh} />);
+  expect(screen.getByText(resume)).toBeDisabled();
+  expect(review).toHaveBeenCalledTimes(1);
+  expect(submit).toHaveBeenCalledTimes(1);
+});
+
+it('compares by event, reconciles changed membership, then requires a new sealed review and confirmation', async () => {
+  const view = await conflict();
+  view.rerender(<ParticipationRuleForm {...props} {...fresh} />);
+  expect(screen.getByText(/نسخهٔ مبنا ۳/)).toBeVisible();
+  expect(screen.getByText(/نسخهٔ تازه ۴/)).toBeVisible();
+  const days = within(screen.getByRole('group', { name: 'طول بازه' }));
+  const usage = within(screen.getByRole('group', { name: 'ثبت کارکرد' }));
+  const maintenance = within(screen.getByRole('group', { name: 'تکمیل تعمیر و نگهداری' }));
+  expect(days.getByLabelText(/پیش‌نویس من.*۳۰ روز/)).not.toBeChecked();
+  fireEvent.click(days.getByLabelText(/نسخهٔ تازه.*۴۵ روز/));
+  expect(usage.getByLabelText(/نسخهٔ تازه.*محاسبه نمی‌شود/)).not.toBeChecked();
+  fireEvent.click(usage.getByLabelText(/پیش‌نویس من.*وزن هر رویداد ۵، حداکثر ۲/));
+  expect(maintenance.getByLabelText(/پیش‌نویس من.*محاسبه نمی‌شود/)).not.toBeChecked();
+  expect(screen.getByText(resume)).toBeDisabled();
+  fireEvent.click(maintenance.getByLabelText(/نسخهٔ تازه.*وزن هر رویداد ۷، بدون سقف تعداد/));
+  fireEvent.click(screen.getByText(resume));
+  expect(screen.getByLabelText(/طول بازه/)).toHaveValue('۴۵');
+  expect(screen.getByLabelText(/سقف تعداد ثبت کارکرد/)).toHaveValue('۲');
+  expect(screen.getByLabelText('شمارش تکمیل تعمیر و نگهداری')).toHaveValue('UNLIMITED');
+  expect(screen.queryByText(confirm)).toBeNull();
+  expect(review).toHaveBeenCalledTimes(1);
+  expect(sessionStorage.length).toBe(0);
+  review.mockResolvedValueOnce({
+    ...ready,
+    token: 'new-review',
+    expectedCurrentVersion: 4,
+    windowDays: 45,
+    contributions: [...ready.contributions, { triggerEvent: 'MAINTENANCE_COMPLETED', weight: 7 }],
+  });
+  fireEvent.click(screen.getByText(preview));
+  await screen.findByText(confirm);
+  expect(Object.fromEntries(review.mock.calls[1]![0])).toEqual({
+    csrf: props.csrf,
+    submission: 'key-4',
+    replay: 'stamp-4',
+    expectedCurrentVersion: '4',
+    windowDays: '۴۵',
+    usage: 'CAPPED',
+    usageWeight: '۵',
+    usageCap: '۲',
+    maintenance: 'UNLIMITED',
+    maintenanceWeight: '۷',
+  });
+  expect(review.mock.calls[1]![1]).toBeNull();
+  expect(submit).toHaveBeenCalledTimes(1);
+  expect(screen.getByText(/نسخهٔ مبنا ۴/)).toHaveTextContent('بلافاصله برای همهٔ سازمان‌ها');
+  submit.mockResolvedValueOnce({ kind: 'CREATED', version: 5 });
+  fireEvent.click(screen.getByText(confirm));
+  expect(await screen.findByRole('status')).toHaveTextContent('ثبت نسخهٔ ۵');
+  expect(submit.mock.calls.map(([, token]) => token)).toEqual([ready.token, 'new-review']);
+  expect(Object.fromEntries(submit.mock.calls[1]![0])).toEqual({ csrf: props.csrf });
+  expect(sessionStorage.length).toBe(0);
+});
+
+it('pins the chosen version through further edits and preserves the latest draft on a second conflict', async () => {
+  const view = await conflict(0);
+  const current = {
+    version: 4,
+    windowDays: 30,
+    contributions: [{ ...ready.contributions[0], maxPerWindow: null }],
+  };
+  view.rerender(
+    <ParticipationRuleForm {...props} submission={fresh.submission} current={current} />,
+  );
+  expect(screen.getByText(/پیش از ثبت نخستین نسخه/)).toBeVisible();
+  expect(screen.getAllByRole('radio')).toHaveLength(2);
+  fireEvent.click(screen.getByLabelText(/نسخهٔ تازه.*بدون سقف تعداد/));
+  fireEvent.click(screen.getByText(resume));
+  expect(screen.getByLabelText('شمارش ثبت کارکرد')).toHaveValue('UNLIMITED');
+  expect(screen.getByLabelText('شمارش تکمیل تعمیر و نگهداری')).toHaveValue('EXCLUDED');
+  fireEvent.change(screen.getByLabelText(/وزن هر رویداد ثبت کارکرد/), { target: { value: '۹' } });
+  view.rerender(
+    <ParticipationRuleForm
+      {...props}
+      current={{ ...current, version: 5 }}
+      submission={{ id: 'key-5', replay: 'stamp-5', expectedCurrentVersion: 5 }}
+    />,
+  );
+  review.mockResolvedValueOnce({
+    ...ready,
+    token: 'second',
+    expectedCurrentVersion: 4,
+    contributions: [{ triggerEvent: 'USAGE_RECORDED', weight: 9 }],
+  });
+  fireEvent.click(screen.getByText(preview));
+  await screen.findByText(confirm);
+  const form = review.mock.calls[1]![0];
+  expect(form.get('expectedCurrentVersion')).toBe('4');
+  expect(form.get('submission')).toBe('key-4');
+  expect(form.get('usageWeight')).toBe('۹');
+  expect(form.has('usageCap')).toBe(false);
+  expect(form.has('maintenanceWeight')).toBe(false);
+  submit.mockResolvedValueOnce({ kind: 'STALE' });
+  fireEvent.click(screen.getByText(confirm));
+  expect(await screen.findByText(/نسخهٔ تازه ۵/)).toBeVisible();
+  expect(screen.getByLabelText(/پیش‌نویس من.*وزن هر رویداد ۹، بدون سقف تعداد/)).not.toBeChecked();
+  expect(screen.getByText(resume)).toBeDisabled();
+  expect(submit.mock.calls.map(([, token]) => token)).toEqual([ready.token, 'second']);
+  expect(sessionStorage.length).toBe(0);
+});
+
+it('blocks a different pending attempt even if the latest rules already match the draft', async () => {
+  const view = await conflict();
+  view.rerender(
+    <ParticipationRuleForm
+      {...props}
+      submission={fresh.submission}
+      current={{ version: 4, windowDays: 30, contributions: ready.contributions }}
+    />,
+  );
+  expect(screen.queryByRole('radio')).toBeNull();
+  sessionStorage.setItem(storageKey, 'another-attempt');
+  fireEvent.click(screen.getByText(resume));
+  expect(screen.getByRole('alert')).toHaveTextContent('نتیجهٔ ثبت قبلی نامشخص');
+  expect(sessionStorage.getItem(storageKey)).toBe('another-attempt');
+  expect(screen.queryByText(preview)).toBeNull();
+  expect(review).toHaveBeenCalledTimes(1);
+  expect(submit).toHaveBeenCalledTimes(1);
+});
+
+it('resets decisions on another concurrent revision and discards the draft on a session change', async () => {
+  const view = await conflict();
+  view.rerender(<ParticipationRuleForm {...props} {...fresh} />);
+  fireEvent.click(screen.getByLabelText(/پیش‌نویس من.*۳۰ روز/));
+  const newer = {
+    submission: { id: 'key-5', replay: 'stamp-5', expectedCurrentVersion: 5 },
+    current: { ...fresh.current, version: 5, windowDays: 60 },
+  };
+  view.rerender(<ParticipationRuleForm {...props} {...newer} />);
+  expect(screen.getByLabelText(/پیش‌نویس من.*۳۰ روز/)).not.toBeChecked();
+  expect(screen.getByLabelText(/نسخهٔ تازه.*۶۰ روز/)).not.toBeChecked();
+  expect(screen.getByText(resume)).toBeDisabled();
+  view.rerender(<ParticipationRuleForm {...props} {...newer} binding="other-session" />);
+  await waitFor(() => expect(screen.getByText(preview)).toBeEnabled());
+  expect(screen.getByLabelText(/طول بازه/)).toHaveValue('');
+  expect(screen.queryByText(resume)).toBeNull();
+  expect(submit).toHaveBeenCalledTimes(1);
+});
+
+it('never treats a stale retry after an uncertain write as a definitive conflict', async () => {
+  submit.mockResolvedValueOnce({ kind: 'UNCONFIRMED' }).mockResolvedValueOnce({ kind: 'STALE' });
+  const view = render(<ParticipationRuleForm {...props} />);
+  await fill();
+  fireEvent.click(screen.getByText(confirm));
+  await screen.findByText(retry);
+  view.rerender(<ParticipationRuleForm {...props} {...fresh} />);
+  expect(submit).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByText(retry));
+  expect(await screen.findByText(/نتیجهٔ ثبت قبلی نامشخص/)).toBeVisible();
+  expect(sessionStorage.getItem(storageKey)).toBe(ready.token);
+  expect(screen.queryByText(resume)).toBeNull();
+  expect(screen.queryByText(preview)).toBeNull();
+  expect(screen.queryByRole('status')).toBeNull();
+  expect(refresh).not.toHaveBeenCalled();
+  expect(review).toHaveBeenCalledTimes(1);
+  expect(submit.mock.calls.map(([, token]) => token)).toEqual([ready.token, ready.token]);
 });
 
 it('recovers only the sealed attempt on reload, replays explicitly and shows a single confirmed version', async () => {
