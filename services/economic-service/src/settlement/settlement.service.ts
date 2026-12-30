@@ -131,6 +131,7 @@ function hasLeg(
 }
 
 const settlementHoldSelect = {
+  id: true,
   organizationId: true,
   reference: true,
   referenceType: true,
@@ -144,6 +145,7 @@ const settlementHoldSelect = {
 } satisfies Prisma.WalletHoldSelect;
 
 type SettlementHold = Prisma.WalletHoldGetPayload<{ select: typeof settlementHoldSelect }>;
+type LockedSettlementHold = Pick<SettlementHold, 'id' | 'walletId' | 'placedJournalId'>;
 type SettlementPosting = {
   row: SettlementRow;
   journal: SettlementJournal;
@@ -207,6 +209,7 @@ function settlementHoldWhere(row: SettlementRow): Prisma.WalletHoldWhereInput {
  *   recompute both balances from the ledger        ← never incremented
  *   record the commission and the settlement
  *   move the transaction to SETTLED
+ *   verify the stored settlement, credits and funding against the locked terms
  *   write SETTLEMENT_COMPLETED to the outbox
  * ```
  *
@@ -378,6 +381,7 @@ export class SettlementService {
     db: PostingReader,
     settlement: SettlementRow,
     invalid: () => RastaError,
+    lockedHold?: LockedSettlementHold | null,
   ): Promise<void> {
     const posting = await db.journal.findFirst({
       where: settlementJournalWhere(settlement),
@@ -388,6 +392,17 @@ export class SettlementService {
       where: settlementHoldWhere(settlement),
       select: settlementHoldSelect,
     });
+    // At creation we also know which hold was locked (null for a direct debit).
+    // Historical reads can only establish the funding from the posting itself.
+    if (lockedHold !== undefined) {
+      const release = holds.find((hold) => hold.resolvedJournalId === journal.id);
+      if (
+        release?.id !== lockedHold?.id ||
+        release?.walletId !== lockedHold?.walletId ||
+        release?.placedJournalId !== lockedHold?.placedJournalId
+      )
+        throw invalid();
+    }
     await this.verifySettlementPostings(db, [{ row: settlement, journal, holds }], invalid);
   }
 
@@ -940,6 +955,7 @@ export class SettlementService {
       throw RastaError.optimisticLockFailed('Transaction', transaction.id);
     }
 
+    await this.verifyWrittenSettlement(tx, created, transaction, decision, hold);
     await this.ledger.enqueue(tx, {
       eventName: ECONOMIC_EVENTS.SETTLEMENT_COMPLETED,
       aggregateId: settlementId,
@@ -977,6 +993,41 @@ export class SettlementService {
       },
       authority,
     };
+  }
+
+  /** Read our own writes while a failed proof can still roll back the release. */
+  private verifyWrittenSettlement(
+    tx: ExtendedPrismaClient,
+    settlement: SettlementRow,
+    locked: LockedTransaction,
+    decision: CommissionDecision,
+    hold: LockedSettlementHold | null,
+  ): Promise<void> {
+    return runUnscoped(
+      'verify the authorised settlement across its counterparties before commit',
+      async () => {
+        const stored = await tx.transaction.findFirst({
+          where: {
+            ...settlementTransactionWhere(settlement),
+            transactionType: locked.transactionType,
+            settlement: { is: { id: settlement.id, organizationId: settlement.organizationId } },
+          },
+          select: settlementTransactionSelect,
+        });
+        const invalid = () => RastaError.internal('Inconsistent settlement evidence');
+        if (!stored || stored.status !== 'SETTLED' || stored.businessLine !== locked.businessLine)
+          throw invalid();
+        const { commission } = this.verifySettlementTransaction(settlement, stored, invalid);
+        if (commission.ruleId !== decision.ruleId || commission.outcome !== decision.outcome)
+          throw invalid();
+        await this.verifyOriginalPosting(
+          tx,
+          settlement,
+          () => RastaError.internal('Inconsistent settlement journal'),
+          hold,
+        );
+      },
+    );
   }
 
   /**

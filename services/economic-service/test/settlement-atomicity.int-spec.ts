@@ -1,4 +1,5 @@
-import { runUnscoped } from '@rasta/nest-common';
+import { createSystemContext, runUnscoped, runWithContext } from '@rasta/nest-common';
+import { ulid } from 'ulid';
 import { ECONOMIC_EVENTS } from '../src/events/events';
 import { PrismaClient } from '../src/generated/prisma';
 import { HOLD_NOT_FUNDED } from '../src/wallet/wallet.service';
@@ -7,7 +8,9 @@ import {
   cleanup,
   fundWallet,
   newPrisma,
+  ORDER_HOLD_DEADLINE,
   ownerDatabaseUrl,
+  PLATFORM_ORGANIZATION_ID,
   readBalances,
   tenants,
   wire,
@@ -55,17 +58,29 @@ describe('settlement atomicity (real database)', () => {
   });
 
   /** A held, authorised transaction ready to settle. */
-  async function readyToSettle(payer: string, amountMinor: string) {
+  async function readyToSettle(payer: string, amountMinor: string, payee = org.b) {
     await fundWallet(wiring, payer, BigInt(amountMinor));
 
-    const transaction = await asActor({ organizationId: payer }, () =>
-      wiring.transactions.create({
-        transactionType: 'MARKETPLACE_ORDER',
-        counterpartyOrganizationId: org.b,
-        grossAmountMinor: amountMinor,
-        currency: 'IRR',
-        holdFunds: true,
+    const orderId = 'ORD_' + ulid();
+    const transaction = await runWithContext(
+      createSystemContext({
+        organizationId: payer,
+        callerService: 'marketplace-service',
+        correlationId: ulid(),
       }),
+      () =>
+        wiring.transactions.create({
+          transactionType: 'MARKETPLACE_ORDER',
+          sourceType: 'ORDER',
+          sourceReference: orderId,
+          idempotencyKey: 'order:' + orderId + ':create',
+          businessLine: 'PARTS',
+          counterpartyOrganizationId: payee,
+          grossAmountMinor: amountMinor,
+          currency: 'IRR',
+          holdFunds: true,
+          holdNotAfter: ORDER_HOLD_DEADLINE,
+        }),
     );
     await asActor({ organizationId: payer }, () =>
       wiring.transactions.authoriseSettlement(transaction.id),
@@ -195,14 +210,11 @@ describe('settlement atomicity (real database)', () => {
     await cleanup(prisma, [payer]);
   });
 
-  it('keeps escrow intact on a lookup miss, currency mismatch or unproven funding and settles once', async () => {
-    const payer = `${org.a}-ESCROW`;
-    const gross = 1_000_000n;
-    const transaction = await readyToSettle(payer, gross.toString());
-    const { walletId: payerWallet } = await fundWallet(wiring, payer, 2n * gross);
+  async function escrowScenario(payer: string, payee: string, transactionId: string) {
+    const payerWallet = await walletId(payer);
     const settle = () =>
       asActor({ organizationId: payer }, () =>
-        wiring.settlements.settle(transaction.id, 'USR-ITEST'),
+        wiring.settlements.settle(transactionId, 'USR-ITEST'),
       );
     const balances = (organizationId: string) =>
       asActor({ organizationId }, () =>
@@ -219,9 +231,9 @@ describe('settlement atomicity (real database)', () => {
     const snapshot = () =>
       asActor({ organizationId: payer }, async () => ({
         payer: await balances(payer),
-        payee: await balances(org.b),
+        payee: await balances(payee),
         transaction: await prisma.client.transaction.findFirstOrThrow({
-          where: { organizationId: payer, id: transaction.id },
+          where: { organizationId: payer, id: transactionId },
           select: { status: true },
         }),
         hold: await prisma.client.walletHold.findFirstOrThrow({
@@ -229,29 +241,51 @@ describe('settlement atomicity (real database)', () => {
             organizationId: payer,
             walletId: payerWallet,
             referenceType: 'TRANSACTION',
-            reference: transaction.id,
+            reference: transactionId,
           },
           select: { id: true, status: true, resolvedJournalId: true },
         }),
         journals: await prisma.client.journal.count({ where: { organizationId: payer } }),
         settlements: await prisma.client.settlement.count({
-          where: { organizationId: payer, transactionId: transaction.id },
+          where: { organizationId: payer, transactionId },
         }),
-        events: await prisma.client.outboxMessage.findMany({
-          where: { organizationId: { in: [payer, org.b] } },
-          select: { id: true, eventName: true, aggregateId: true },
-          orderBy: { id: 'asc' },
-        }),
+        commissions: await asActor({ organizationId: payee }, () =>
+          prisma.client.commission.findMany({
+            where: { organizationId: payee, transactionId },
+            select: { amountMinor: true, journalId: true, ruleId: true },
+          }),
+        ),
+        events: await runUnscoped(
+          'compare the two parties’ outboxes across an attempted settlement',
+          () =>
+            prisma.client.outboxMessage.findMany({
+              where: { organizationId: { in: [payer, payee] } },
+              select: { id: true, eventName: true, aggregateId: true },
+              orderBy: { id: 'asc' },
+            }),
+        ),
       }));
 
     const before = await snapshot();
     expect(before.transaction.status).toBe('PENDING_SETTLEMENT');
+    expect(before.hold.status).toBe('ACTIVE');
+    expect(before.settlements).toBe(0);
+    expect(before.commissions).toEqual([]);
+    return { before, settle, snapshot };
+  }
+
+  it('keeps escrow intact on a lookup miss, currency mismatch or unproven funding and settles once', async () => {
+    const payer = `${org.a}-ESCROW`;
+    const gross = 1_000_000n;
+    const transaction = await readyToSettle(payer, gross.toString());
+    const { walletId: payerWallet } = await fundWallet(wiring, payer, 2n * gross);
+    const scenario = await escrowScenario(payer, org.b, transaction.id);
+    const { before, settle, snapshot } = scenario;
     expect(before.payer).toMatchObject({
       id: payerWallet,
       availableBalanceMinor: 2n * gross,
       pendingBalanceMinor: gross,
     });
-    expect(before.hold.status).toBe('ACTIVE');
 
     const held = await asActor({ organizationId: payer }, () =>
       prisma.client.walletHold.findFirstOrThrow({
@@ -287,7 +321,14 @@ describe('settlement atomicity (real database)', () => {
       lookup.mockRestore();
     }
     expect(await snapshot()).toEqual(before);
+    await expectSettlesOnce(scenario, gross);
+    await cleanup(prisma, [payer]);
+  });
 
+  async function expectSettlesOnce(
+    { before, settle, snapshot }: Awaited<ReturnType<typeof escrowScenario>>,
+    gross: bigint,
+  ) {
     const result = await settle();
     const after = await snapshot();
     expect(after.transaction.status).toBe('SETTLED');
@@ -308,6 +349,7 @@ describe('settlement atomicity (real database)', () => {
     });
     expect(after.journals).toBe(before.journals + 1);
     expect(after.settlements).toBe(1);
+    expect(after.commissions).toHaveLength(1);
     expect(
       after.events.filter(
         (event) =>
@@ -321,7 +363,148 @@ describe('settlement atomicity (real database)', () => {
 
     await expect(settle()).rejects.toMatchObject({ code: 'INVALID_STATE_TRANSITION' });
     expect(await snapshot()).toEqual(after);
-    await cleanup(prisma, [payer]);
+    return { result, after };
+  }
+
+  it('rolls back a balanced but misallocated credit and posts the correct three legs exactly once', async () => {
+    const payer = `${org.a}-CREDITS`;
+    const payee = `${org.b}-CREDITS`;
+    const gross = 4_000_000n;
+    const commission = 100_000n;
+    const net = gross - commission;
+    await fundWallet(wiring, payee, 0n);
+    const rule = await asActor({ organizationId: payer, roles: ['SYSTEM_ADMIN'] }, () =>
+      wiring.commissions.createRule({
+        organizationId: payee,
+        businessLine: 'PARTS',
+        transactionType: 'MARKETPLACE_ORDER',
+        rateBasisPoints: 250,
+        status: 'ACTIVE',
+        label: 'itest',
+      }),
+    );
+    const transaction = await readyToSettle(payer, gross.toString(), payee);
+    const scenario = await escrowScenario(payer, payee, transaction.id);
+    const { before, settle, snapshot } = scenario;
+    expect(before.payer.pendingBalanceMinor).toBe(gross);
+    expect(before.hold.resolvedJournalId).toBeNull();
+
+    // Shift one rial before posting. The real ledger still balances and no posted entry changes.
+    const post = wiring.ledger.post.bind(wiring.ledger);
+    const altered = jest
+      .spyOn(wiring.ledger, 'post')
+      .mockImplementationOnce((tx, draft, actor, books) =>
+        post(
+          tx,
+          {
+            ...draft,
+            entries: draft.entries.map((entry) =>
+              entry.direction === 'CREDIT'
+                ? {
+                    ...entry,
+                    amountMinor: entry.amountMinor + (entry.organizationId === payee ? -1n : 1n),
+                  }
+                : entry,
+            ),
+          },
+          actor,
+          books,
+        ),
+      );
+    const release = jest.spyOn(wiring.wallets, 'markHoldReleased');
+    try {
+      await expect(settle()).rejects.toMatchObject({
+        code: 'INTERNAL_ERROR',
+        message: 'Inconsistent settlement journal',
+      });
+      expect(release).toHaveBeenCalledTimes(1);
+    } finally {
+      release.mockRestore();
+      altered.mockRestore();
+    }
+    expect(await snapshot()).toEqual(before);
+
+    const { result, after } = await expectSettlesOnce(scenario, gross);
+    expect(result).toMatchObject({
+      grossAmountMinor: gross,
+      netAmountMinor: net,
+      commissionAmountMinor: commission,
+    });
+    expect(after.commissions).toEqual([
+      { amountMinor: commission, journalId: result.journalId, ruleId: rule.id },
+    ]);
+    const journal = await runUnscoped(
+      'inspect the payer, payee and platform legs of this settlement',
+      () =>
+        prisma.client.journal.findFirstOrThrow({
+          where: {
+            organizationId: payer,
+            id: result.journalId,
+            transactionId: transaction.id,
+            journalType: 'SETTLEMENT',
+          },
+          select: {
+            entries: {
+              select: {
+                organizationId: true,
+                direction: true,
+                amountMinor: true,
+                currency: true,
+                account: {
+                  select: {
+                    organizationId: true,
+                    purpose: true,
+                    accountType: true,
+                    currency: true,
+                  },
+                },
+              },
+            },
+          },
+        }),
+    );
+    expect(journal.entries).toHaveLength(3);
+    expect(journal.entries).toEqual(
+      expect.arrayContaining([
+        {
+          organizationId: payer,
+          direction: 'DEBIT',
+          amountMinor: gross,
+          currency: 'IRR',
+          account: {
+            organizationId: payer,
+            purpose: 'ESCROW',
+            accountType: 'LIABILITY',
+            currency: 'IRR',
+          },
+        },
+        {
+          organizationId: payee,
+          direction: 'CREDIT',
+          amountMinor: net,
+          currency: 'IRR',
+          account: {
+            organizationId: payee,
+            purpose: 'WALLET',
+            accountType: 'LIABILITY',
+            currency: 'IRR',
+          },
+        },
+        {
+          organizationId: PLATFORM_ORGANIZATION_ID,
+          direction: 'CREDIT',
+          amountMinor: commission,
+          currency: 'IRR',
+          account: {
+            organizationId: PLATFORM_ORGANIZATION_ID,
+            purpose: 'COMMISSION_REVENUE',
+            accountType: 'REVENUE',
+            currency: 'IRR',
+          },
+        },
+      ]),
+    );
+    await cleanup(prisma, [payer, payee]);
   });
 
   it('refuses to settle when the held amount does not match the obligation', async () => {
