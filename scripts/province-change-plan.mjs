@@ -20,10 +20,10 @@
 // Before considering rollback, review reverse.json with the normal command
 // against the upgraded profile and its own backup.
 // Set RASTA_PROVINCE_REVERSE_REVIEW to the local review of the exact reverse
-// plan and destination dumps. Use the reviewed JSON bytes without a trailing LF.
+// plan and destination dumps. Pass the reviewed reverse.json through unchanged.
 // Set RASTA_PROVINCE_ORIGINAL_TRUSTED_MANIFESTS and RASTA_PROVINCE_ORIGINAL_DUMPS
 // to the pre-upgrade backup paths.
-// RASTA_PROVINCE_CHANGE_OUTPUT=previous node scripts/province-change-plan.mjs < rasta-province-reverse.json > previous-profile.json
+// RASTA_PROVINCE_CHANGE_OUTPUT=previous node scripts/province-change-plan.mjs < reverse.json > previous-profile.json
 // This only exports configuration. It cannot restore services or data.
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
@@ -472,7 +472,8 @@ if (import.meta.main) {
   } else if ('profile' in result) {
     process.stdout.write(result.profile + '\n');
   } else if ('selection' in result) {
-    process.stdout.write(result.selection + '\n');
+    // The review binds the exact bytes redirected to reverse.json.
+    process.stdout.write(result.selection);
   } else if ('evidence' in result) {
     process.stdout.write(result.evidence + '\n');
   } else {
