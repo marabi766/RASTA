@@ -57,7 +57,12 @@ import { DossierScreen } from './DossierScreen';
 import { UpdateAssetForm } from './UpdateAssetForm';
 import { LifecycleControls, type LifecycleToken } from './LifecycleControls';
 import { AssetRecords } from './AssetRecords';
-import { RecordClaimForm, RecordInspectionForm, RecordPolicyForm } from './AssetRecordForms';
+import {
+  RecordClaimForm,
+  RecordInspectionForm,
+  RecordPolicyForm,
+  type ClaimCorrection,
+} from './AssetRecordForms';
 import { AssetDocuments } from './AssetDocuments';
 import { AttachDocumentForm } from './AssetDocumentForm';
 import { AssetAvailability } from './AssetAvailability';
@@ -328,6 +333,17 @@ export default async function AssetDossierPage({
     query.claimPolicy === undefined
       ? undefined
       : (policyOptions.find(({ value }) => value === requestedPolicy)?.value ?? null);
+  // A correction selects a single row from this read. Never mix it with a
+  // policy override, an attachment return or a different claim's retry.
+  const requestedCorrection =
+    query.claimCorrection === undefined
+      ? undefined
+      : query.claimPolicy === undefined &&
+          query.claimDocument === undefined &&
+          query.claimFocus === undefined &&
+          query.claimRetry === undefined
+        ? (historyAnchor(query.claimCorrection, 'claim-') ?? null)
+        : null;
   const notice = readFlash(
     session,
     typeof query[FLASH_PARAM] === 'string' ? query[FLASH_PARAM] : undefined,
@@ -361,11 +377,13 @@ export default async function AssetDossierPage({
       baseline={sealAssetDocumentBaseline(session, { assetId: id })}
     />
   );
+  const canFile = insuranceEnabled && recordForms && claims?.kind === 'OK';
   const claimForm = (
     claimAnchor: string | null,
     options: readonly ClaimOption[],
+    correction?: ClaimCorrection | null,
   ): JSX.Element | undefined => {
-    if (!insuranceEnabled || !recordForms || claims?.kind !== 'OK' || !options.length) return;
+    if (!canFile || !options.length) return;
     const submissionId = mintSubmissionId(session);
     // Keep this upload distinct from the dossier form targeting an existing claim.
     const uploadId = claimAnchor === null && documentForm ? mintSubmissionId(session) : undefined;
@@ -398,26 +416,37 @@ export default async function AssetDossierPage({
               : null
             : undefined
         }
-        initialSelection={claimAnchor ? selectedDocument : selectedPolicy}
+        correction={correction}
+        initialSelection={
+          claimAnchor
+            ? selectedDocument
+            : correction === undefined
+              ? selectedPolicy
+              : (correction?.policy ?? null)
+        }
         csrfToken={session.csrfToken}
         submissionId={submissionId}
-        baseline={sealClaimBaseline(session, { assetId: id, claimAnchor, submissionId })}
+        baseline={sealClaimBaseline(
+          session,
+          { assetId: id, claimAnchor, submissionId },
+          correction ? 'correction' : 'standard',
+        )}
       />
     );
   };
-  const filingForm = claimForm(null, policyOptions);
-  const claimPolicyLinks = filingForm
-    ? new Map(
-        policyOptions.map(({ value }) => [
-          value,
-          contextHref(context, `/assets/${encodeURIComponent(id)}#${CLAIM_FORM_ID}`, {
-            claimPolicy: value,
-            claimFocus: focusedClaim?.anchor,
-            claimDocument: selectedDocument,
-          }),
-        ]),
-      )
-    : undefined;
+  const claimPolicyLinks =
+    canFile && policyOptions.length
+      ? new Map(
+          policyOptions.map(({ value }) => [
+            value,
+            contextHref(context, `/assets/${encodeURIComponent(id)}#${CLAIM_FORM_ID}`, {
+              claimPolicy: value,
+              claimFocus: focusedClaim?.anchor,
+              claimDocument: selectedDocument,
+            }),
+          ]),
+        )
+      : undefined;
 
   // The availability forms: a role fleet-service admits for both POSTs, on a
   // machine that is still a live record **and that fleet-service knows** — a
@@ -455,11 +484,16 @@ export default async function AssetDossierPage({
             claims={claims}
             claimPolicyLinks={claimPolicyLinks}
             claimForm={
-              filingForm && (
-                <div id={CLAIM_FORM_ID} tabIndex={-1} className="scroll-mt-24">
-                  {filingForm}
-                </div>
-              )
+              claimPolicyLinks && {
+                assetId: id,
+                context,
+                requestedCorrection,
+                render: (correction) => (
+                  <div id={CLAIM_FORM_ID} tabIndex={-1} className="scroll-mt-24">
+                    {claimForm(null, policyOptions, correction)}
+                  </div>
+                ),
+              }
             }
             claimAttachment={
               focusedClaim?.attachmentOptions

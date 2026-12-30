@@ -278,6 +278,52 @@ describe('policy history and claim follow-up', () => {
     expect(screen.queryByRole('link', { name: /پیگیری خسارت/ })).toBeNull();
   });
 
+  it('refuses a correction for ambiguous policies or a link outside the exact scoped history', () => {
+    const rejected = incident('claim-rejected', 'REJECTED');
+    const filing: NonNullable<AssetRecordsProps['claimForm']> = {
+      assetId: 'AST-TEST',
+      context: 'pinned',
+      requestedCorrection: rejected.anchor,
+      render: (draft) => draft && <span>{draft.policy}</span>,
+    };
+    const shared = {
+      ...props,
+      claimForm: filing,
+      claimPolicyLinks: new Map([
+        ['policy-selected', '/assets/AST-TEST?claimPolicy=policy-selected&ctx=pinned#claim-form'],
+      ]),
+    };
+    const correction = (): HTMLElement | null =>
+      screen.queryByRole('link', { name: 'ثبت درخواست اصلاح‌شده' });
+    const { rerender } = render(<AssetRecords {...shared} claims={ok([rejected])} />);
+    expect(correction()).toBeVisible();
+    expect(screen.getByText('policy-selected')).toBeVisible();
+    const href = claim.policy!.href;
+    for (const foreign of [
+      href.replace('AST-TEST', 'AST-OTHER'),
+      href.replace('pinned', 'foreign'),
+      href.replace('policyFocus=policy-selected', 'policyFocus=policy-other'),
+      href + '#extra',
+    ]) {
+      const inconsistent = {
+        ...rejected,
+        policy: { number: recorded.policyNumber, href: foreign },
+      };
+      rerender(<AssetRecords {...shared} claims={ok([inconsistent])} />);
+      expect(correction()).toBeNull();
+      expect(screen.queryByText('policy-selected')).toBeNull();
+    }
+    rerender(
+      <AssetRecords
+        {...shared}
+        policies={ok([recorded, { ...recorded, id: 'INS_2' }])}
+        claims={ok([rejected])}
+      />,
+    );
+    expect(correction()).toBeNull();
+    expect(screen.queryByText('policy-selected')).toBeNull();
+  });
+
   it('drops follow-ups when the scoped history changes or either read is lost', () => {
     const visible = { ...props, claims: ok([claim]) };
     const { rerender } = render(<AssetRecords {...visible} />);

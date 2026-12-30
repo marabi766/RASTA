@@ -167,7 +167,8 @@ async function attemptRecord<V, B, F extends string>(
 
   if (
     command.record === 'claim' &&
-    !isClaimPost(form, command.claimAnchor, previous?.kind === 'UNCONFIRMED')
+    (!isClaimPost(form, command.claimAnchor, previous?.kind === 'UNCONFIRMED') ||
+      ('requiresDocument' in baseline && baseline.requiresDocument && !form.get('claimDocument')))
   ) {
     return { kind: 'REFUSED', reason: 'SUBMISSION' };
   }

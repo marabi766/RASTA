@@ -574,6 +574,7 @@ function canReviewInsurance(session: WebSession, assetId: string): boolean {
 }
 
 const CLAIM_BASELINE_PURPOSE = 'insurance-claim-record';
+const CLAIM_CORRECTION_PURPOSE = 'insurance-claim-correction';
 // The shortest asset-service idempotency window is an hour. Allow five minutes for transit and clock skew.
 const CLAIM_FORM_MAX_AGE_SECONDS = 55 * 60;
 const claimBaselineSchema = z.object({
@@ -589,10 +590,11 @@ const claimBaselineSchema = z.object({
 export function sealClaimBaseline(
   session: WebSession,
   baseline: z.infer<typeof claimBaselineSchema>,
+  mode: 'standard' | 'correction' = 'standard',
 ): string {
   return signPayload(
     session,
-    CLAIM_BASELINE_PURPOSE,
+    mode === 'correction' ? CLAIM_CORRECTION_PURPOSE : CLAIM_BASELINE_PURPOSE,
     baseline,
     Math.min(webServerEnv().WEB_SESSION_MAX_AGE_SECONDS, CLAIM_FORM_MAX_AGE_SECONDS),
   );
@@ -603,8 +605,15 @@ export function openClaimBaseline(
   token: unknown,
   submissionId: string,
   claimAnchor: string | null,
-): { assetId: string } | null {
-  const payload = verifyPayload(session, CLAIM_BASELINE_PURPOSE, token, claimBaselineSchema);
+): { assetId: string; requiresDocument: boolean } | null {
+  // The signed filing, never a posted flag, determines whether omitting the
+  // document is permitted. A correction cannot target an existing claim.
+  const standard = verifyPayload(session, CLAIM_BASELINE_PURPOSE, token, claimBaselineSchema);
+  const payload =
+    standard ??
+    (claimAnchor === null
+      ? verifyPayload(session, CLAIM_CORRECTION_PURPOSE, token, claimBaselineSchema)
+      : null);
   if (
     !payload ||
     payload.submissionId !== submissionId ||
@@ -614,7 +623,7 @@ export function openClaimBaseline(
     !canReviewInsurance(session, payload.assetId)
   )
     return null;
-  return payload;
+  return { assetId: payload.assetId, requiresDocument: !standard };
 }
 
 export const CLAIM_FORM_ID = 'insurance-claim-form';
