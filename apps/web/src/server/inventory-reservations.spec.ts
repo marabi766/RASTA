@@ -105,6 +105,72 @@ describe('active reservations by stock item', () => {
   }));
   const firstPage = { items, hasMore: true, nextCursor: items.at(-1)?.id };
   const lastPage = { items: [second, held], hasMore: false, nextCursor: null };
+  const orderReference = `ORD_${ULID}1`;
+
+  it.each([orderReference, `PO_${ULID}1`])(
+    'keeps the exact order filter on each page and preserves distinct holds for %s',
+    async (reference) => {
+      const withReference = (row: StockReservation): StockReservation => ({
+        ...row,
+        orderReference: reference,
+      });
+      const start = { ...firstPage, items: items.map(withReference) };
+      const end = { ...lastPage, items: lastPage.items.map(withReference) };
+      const calls = gateway(Response.json(start), Response.json(end));
+      const page = await fetchActiveReservations(session, item.stockItemId, undefined, reference);
+      if (page.kind !== 'OK' || !page.data.nextCursor) throw new Error(page.kind);
+      expect(page.data).toEqual(start);
+      const rest = await fetchActiveReservations(
+        session,
+        item.stockItemId,
+        page.data.nextCursor,
+        reference,
+      );
+      expect(rest).toMatchObject({ kind: 'OK', data: end });
+      const query = {
+        status: 'ACTIVE',
+        stockItemId: item.stockItemId,
+        orderReference: reference,
+        limit: String(RESERVATIONS_PER_PAGE),
+      };
+      expect(calls.map((call) => Object.fromEntries(new URL(call.url).searchParams))).toEqual([
+        query,
+        { ...query, cursor: firstPage.nextCursor },
+      ]);
+    },
+  );
+
+  it.each([
+    ['missing reference', held],
+    ['same suffix on a purchase order', { ...held, orderReference: `PO_${ULID}1` }],
+    ['different order', { ...held, orderReference: `ORD_${ULID}2` }],
+    ['foreign owner', { ...foreign, orderReference }],
+    ['foreign holder', { ...held, holderOrganizationId: OTHER, orderReference }],
+  ])('withholds the entire filtered page for a %s', async (_, row) => {
+    gateway(Response.json({ ...lastPage, items: [{ ...second, orderReference }, row] }));
+    expect(
+      await fetchActiveReservations(session, item.stockItemId, undefined, orderReference),
+    ).toEqual({
+      kind: 'MALFORMED',
+      correlationId: expect.any(String),
+    });
+  });
+
+  it('never falls back to an unfiltered request for an invalid order', async () => {
+    const calls = gateway();
+    for (const reference of [
+      '',
+      orderReference.slice(0, -1),
+      `${orderReference}&status=RELEASED`,
+    ]) {
+      expect(
+        await fetchActiveReservations(session, item.stockItemId, undefined, reference),
+      ).toEqual({
+        kind: 'NOT_FOUND',
+      });
+    }
+    expect(calls).toHaveLength(0);
+  });
 
   it('recovers the next page and submits fresh owner-bound issue and release forms', async () => {
     const issued = { ...consumed, id: second.id, expiresAt: expiry };

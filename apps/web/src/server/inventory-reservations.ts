@@ -32,7 +32,7 @@ const MAX_LINES = 50;
 const INITIAL_VERSION = 1;
 const MS_PER_SECOND = 1000;
 const reservationId = z.string().regex(/^SRV_[0-9A-HJKMNP-TV-Z]{26}$/);
-const orderReference = z.string().regex(ORDER_REFERENCE_PATTERN);
+const orderReferenceSchema = z.string().regex(ORDER_REFERENCE_PATTERN);
 const line = z.strictObject({
   stockItemId: z.string().regex(STOCK_ITEM_ID_PATTERN),
   quantity: z.number().int().positive().max(MAX_STOCK_QUANTITY),
@@ -43,7 +43,7 @@ const request = z.strictObject({
     .min(1)
     .max(MAX_LINES)
     .refine((lines) => new Set(lines.map((item) => item.stockItemId)).size === lines.length),
-  orderReference: orderReference.optional(),
+  orderReference: orderReferenceSchema.optional(),
   expiresAt: utcInstant.optional(),
 });
 export type ReserveStockInput = z.input<typeof request>;
@@ -56,7 +56,7 @@ const reservation = z
     organizationId: z.string().min(1),
     holderOrganizationId: z.string().min(1),
     warehouseId: z.string().refine(isWarehouseId),
-    orderReference: orderReference.nullable(),
+    orderReference: orderReferenceSchema.nullable(),
     status: z.enum(['ACTIVE', 'CONSUMED', 'RELEASED', 'EXPIRED']),
     expiresAt: utcInstant.nullable(),
     createdAt: utcInstant,
@@ -78,6 +78,7 @@ export type StockReservation = z.infer<typeof reservation>;
 const activeFilter = z.strictObject({
   stockItemId: line.shape.stockItemId,
   cursor: reservationId.optional(),
+  orderReference: orderReferenceSchema.optional(),
 });
 const reservationPage = z
   .object({
@@ -148,20 +149,22 @@ export function fetchReservation(
   );
 }
 
-/** Recover one item's active holds after reload. Only validated rows can back fresh forms. */
+/** Recover active holds for one item, optionally for an exact order. Keep every matching hold. */
 export function fetchActiveReservations(
   session: WebSession,
   stockItemId: string,
   cursor?: string,
+  orderReference?: string,
 ): Promise<ReadResult<ReservationPage>> {
   let path: string | null = null;
-  if (activeFilter.safeParse({ stockItemId, cursor }).success) {
+  if (activeFilter.safeParse({ stockItemId, cursor, orderReference }).success) {
     const search = new URLSearchParams({
       status: 'ACTIVE',
       stockItemId,
       limit: String(RESERVATIONS_PER_PAGE),
     });
     if (cursor !== undefined) search.set('cursor', cursor);
+    if (orderReference !== undefined) search.set('orderReference', orderReference);
     path = `${PATH}?${search.toString()}`;
   }
   return readReservations(session, path, reservationPage, ({ items }, owner) => {
@@ -172,6 +175,7 @@ export function fetchActiveReservations(
       if (
         !activeForOwner(row, owner, now) ||
         row.stockItemId !== stockItemId ||
+        (orderReference !== undefined && row.orderReference !== orderReference) ||
         row.warehouseId !== items[0]?.warehouseId ||
         (before !== undefined && row.id >= before)
       ) {
