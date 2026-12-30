@@ -19,6 +19,7 @@ import {
 } from '../src/generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../src/prisma/prisma.service';
 import { SourceFactsClient, type OrderPurchaseFact } from '../src/provenance/source-facts.client';
+import { purchasePostingFixtureProvider } from '../src/reward/purchase-posting-simulation';
 import { reservePurchasePoints } from '../src/reward/purchase-reservation';
 import { inspectPurchaseReservationInTransaction } from '../src/reward/purchase-reservation-evidence';
 import { PurchaseReservationRepository } from '../src/reward/purchase-reservation.repository';
@@ -44,6 +45,10 @@ const orderId = id('ORD');
 const transactionId = id('TXN');
 const settlementId = id('STL');
 const purchaseJournalId = id('JRN');
+const placementJournalId = id('JRN');
+const walletId = id('WLT');
+const walletAccountId = id('ACC');
+const escrowAccountId = id('ACC');
 const at = new Date('2026-03-01T00:00:00.000Z');
 const completedAt = at.toISOString();
 const gross = 9007199254740993n;
@@ -299,6 +304,50 @@ async function insertEvidence(
   }
 }
 
+async function seedEscrow(tx: Pick<Prisma.TransactionClient, '$executeRaw'>): Promise<void> {
+  await tx.$executeRaw`CREATE TEMP TABLE wallet ON COMMIT DROP AS TABLE public.wallet WITH NO DATA`;
+  await tx.$executeRaw`CREATE TEMP TABLE wallet_hold ON COMMIT DROP AS TABLE public.wallet_hold WITH NO DATA`;
+  await tx.$executeRaw`CREATE TEMP TABLE ledger_account ON COMMIT DROP AS TABLE public.ledger_account WITH NO DATA`;
+  await tx.$executeRaw`CREATE TEMP TABLE ledger_entry ON COMMIT DROP AS TABLE public.ledger_entry WITH NO DATA`;
+  await tx.$executeRaw`
+    UPDATE pg_temp."transaction" SET held_at = ${at}
+    WHERE organization_id = ${buyer} AND id = ${transactionId}
+  `;
+  await tx.$executeRaw`
+    INSERT INTO pg_temp.wallet (id, organization_id, ledger_account_id, currency)
+    VALUES (${walletId}, ${buyer}, ${walletAccountId}, 'IRR')
+  `;
+  await tx.$executeRaw`
+    INSERT INTO pg_temp.wallet_hold (id, organization_id, wallet_id, amount_minor, currency, status,
+      reference, reference_type, placed_journal_id, resolved_journal_id, placed_at, placed_by,
+      resolved_at, resolved_by)
+    VALUES (${id('HLD')}, ${buyer}, ${walletId}, ${gross}, 'IRR', 'RELEASED', ${transactionId},
+      'TRANSACTION', ${placementJournalId}, ${purchaseJournalId}, ${at}, ${ITEST_ACTOR}, ${at}, ${ITEST_ACTOR})
+  `;
+  await tx.$executeRaw`
+    INSERT INTO pg_temp.journal (id, organization_id, transaction_id, journal_type, posted_by, posted_at)
+    VALUES (${placementJournalId}, ${buyer}, ${transactionId}, 'FUNDS_HELD', ${ITEST_ACTOR}, ${at})
+  `;
+  const supplierAccountId = id('ACC');
+  const commissionAccountId = id('ACC');
+  await tx.$executeRaw`
+    INSERT INTO pg_temp.ledger_account (id, organization_id, purpose, account_type, currency) VALUES
+      (${walletAccountId}, ${buyer}, 'WALLET', 'LIABILITY', 'IRR'),
+      (${escrowAccountId}, ${buyer}, 'ESCROW', 'LIABILITY', 'IRR'),
+      (${supplierAccountId}, ${supplier}, 'WALLET', 'LIABILITY', 'IRR'),
+      (${commissionAccountId}, ${foreign}, 'COMMISSION_REVENUE', 'REVENUE', 'IRR')
+  `;
+  await tx.$executeRaw`
+    INSERT INTO pg_temp.ledger_entry (id, journal_id, account_id, organization_id, direction,
+      amount_minor, currency, posted_at) VALUES
+      (${id('ENT')}, ${placementJournalId}, ${walletAccountId}, ${buyer}, 'DEBIT', ${gross}, 'IRR', ${at}),
+      (${id('ENT')}, ${placementJournalId}, ${escrowAccountId}, ${buyer}, 'CREDIT', ${gross}, 'IRR', ${at}),
+      (${id('ENT')}, ${purchaseJournalId}, ${escrowAccountId}, ${buyer}, 'DEBIT', ${gross}, 'IRR', ${at}),
+      (${id('ENT')}, ${purchaseJournalId}, ${supplierAccountId}, ${supplier}, 'CREDIT', ${gross - 1n}, 'IRR', ${at}),
+      (${id('ENT')}, ${purchaseJournalId}, ${commissionAccountId}, ${foreign}, 'CREDIT', 1, 'IRR', ${at})
+  `;
+}
+
 async function seedCutover(tx: Pick<Prisma.TransactionClient, '$executeRaw'>): Promise<void> {
   await tx.$executeRaw`CREATE TEMP TABLE reward_evaluation_cutover ON COMMIT DROP AS TABLE public.reward_evaluation_cutover WITH NO DATA`;
   await tx.$executeRaw`INSERT INTO pg_temp.reward_evaluation_cutover (singleton, cutover_at) VALUES (true, ${at})`;
@@ -495,6 +544,112 @@ describe('purchase points settlement evidence (PostgreSQL)', () => {
     );
   }
 
+  it('refuses a previously held transaction even when the hold and all its legs are missing', async () => {
+    await withEvidence({}, async ({ decide, snapshot }, tx) => {
+      await tx.$executeRaw`
+        UPDATE pg_temp."transaction" SET held_at = ${at}
+        WHERE organization_id = ${buyer} AND id = ${transactionId}
+      `;
+      await expect(decide()).resolves.toStrictEqual({
+        eligible: false,
+        reason: 'SOURCE_UNCONFIRMED',
+      });
+      expect(snapshot).not.toHaveBeenCalled();
+    });
+  });
+
+  it.each([
+    [
+      'wrong reference',
+      Prisma.sql`UPDATE pg_temp.wallet_hold SET reference = ${id('TXN')} WHERE organization_id = ${buyer}`,
+    ],
+    [
+      'foreign hold',
+      Prisma.sql`UPDATE pg_temp.wallet_hold SET organization_id = ${foreign} WHERE organization_id = ${buyer}`,
+    ],
+    [
+      'foreign wallet',
+      Prisma.sql`UPDATE pg_temp.wallet SET organization_id = ${foreign} WHERE organization_id = ${buyer}`,
+    ],
+    [
+      'wrong hold amount',
+      Prisma.sql`UPDATE pg_temp.wallet_hold SET amount_minor = ${gross - 1n} WHERE organization_id = ${buyer}`,
+    ],
+    [
+      'missing placement',
+      Prisma.sql`UPDATE pg_temp.wallet_hold SET placed_journal_id = NULL WHERE organization_id = ${buyer}`,
+    ],
+    [
+      'unfunded placement',
+      Prisma.sql`UPDATE pg_temp.ledger_entry SET journal_id = ${id('JRN')} WHERE organization_id = ${buyer} AND journal_id = ${placementJournalId}`,
+    ],
+    [
+      'wrong obligation',
+      Prisma.sql`UPDATE pg_temp.journal SET transaction_id = ${id('TXN')} WHERE organization_id = ${buyer} AND id = ${placementJournalId}`,
+    ],
+    [
+      'reversed placement',
+      Prisma.sql`INSERT INTO pg_temp.journal (id, organization_id, reverses_id) VALUES (${id('JRN')}, ${buyer}, ${placementJournalId})`,
+    ],
+    [
+      'foreign funding leg',
+      Prisma.sql`UPDATE pg_temp.ledger_entry SET organization_id = ${foreign} WHERE organization_id = ${buyer} AND journal_id = ${placementJournalId} AND direction = 'CREDIT'`,
+    ],
+    [
+      'short funding',
+      Prisma.sql`UPDATE pg_temp.ledger_entry SET amount_minor = ${gross - 1n} WHERE organization_id = ${buyer} AND journal_id = ${placementJournalId}`,
+    ],
+    [
+      'unreleased hold',
+      Prisma.sql`UPDATE pg_temp.wallet_hold SET status = 'ACTIVE', resolved_journal_id = NULL WHERE organization_id = ${buyer}`,
+    ],
+    [
+      'conflicting hold',
+      Prisma.sql`INSERT INTO pg_temp.wallet_hold (id, organization_id, reference_type, reference, status)
+        VALUES (${id('HLD')}, ${buyer}, 'TRANSACTION', ${transactionId}, 'ACTIVE')`,
+    ],
+    [
+      'different release',
+      Prisma.sql`UPDATE pg_temp.wallet_hold SET resolved_journal_id = ${id('JRN')} WHERE organization_id = ${buyer}`,
+    ],
+    [
+      'wallet release',
+      Prisma.sql`UPDATE pg_temp.ledger_entry SET account_id = ${walletAccountId} WHERE organization_id = ${buyer} AND journal_id = ${purchaseJournalId}`,
+    ],
+    [
+      'short release',
+      Prisma.sql`UPDATE pg_temp.ledger_entry SET amount_minor = ${gross - 1n} WHERE organization_id = ${buyer} AND journal_id = ${purchaseJournalId}`,
+    ],
+  ] as const)('rejects %s despite a matching settlement header', async (_name, mutation) => {
+    await withEvidence({}, async ({ decide, snapshot }, tx) => {
+      await seedEscrow(tx);
+      await tx.$executeRaw(mutation);
+      await expect(decide()).resolves.toStrictEqual({
+        eligible: false,
+        reason: 'SOURCE_UNCONFIRMED',
+      });
+      expect(snapshot).not.toHaveBeenCalled();
+    });
+  });
+
+  it('distinguishes an orphan escrow debit from a direct payer wallet debit', async () => {
+    await withEvidence({}, async ({ decide, snapshot }, tx) => {
+      await seedEscrow(tx);
+      await tx.$executeRaw`UPDATE pg_temp."transaction" SET held_at = NULL WHERE organization_id = ${buyer}`;
+      await tx.$executeRaw`UPDATE pg_temp.wallet_hold SET organization_id = ${foreign} WHERE organization_id = ${buyer}`;
+      await expect(decide()).resolves.toStrictEqual({
+        eligible: false,
+        reason: 'SOURCE_UNCONFIRMED',
+      });
+      expect(snapshot).not.toHaveBeenCalled();
+      await tx.$executeRaw`
+        UPDATE pg_temp.ledger_entry SET account_id = ${walletAccountId}
+        WHERE organization_id = ${buyer} AND journal_id = ${purchaseJournalId}
+      `;
+      await expect(decide()).resolves.toMatchObject({ eligible: true });
+    });
+  });
+
   it.each<Seed>([{}, { reversal: 'REJECTED' }, { journalReversalOwner: foreign }])(
     'previews exact points with %j',
     async (change) => {
@@ -630,6 +785,81 @@ describe('migrated purchase reservation details (PostgreSQL)', () => {
   const service = new PrismaService(ownerDatabaseUrl());
   afterAll(async () => {
     await service.stop();
+  });
+
+  it('simulates one grant for a completed, funded purchase without activating live posting', async () => {
+    const caller = createSystemContext({
+      organizationId: buyer,
+      callerService: 'economic-service',
+      correlationId: event.correlationId,
+    });
+    const rollback = new Error('rollback funded purchase');
+    await expect(
+      runWithContext(caller, () =>
+        service.transaction(async (tx) => {
+          await seed(tx, {});
+          await seedEscrow(tx);
+          await seedCutover(tx);
+          await tx.rewardRule.create({
+            data: {
+              id: id('RWR'),
+              ...monthlyPointsRule,
+              statusHistory: { create: { status: 'ACTIVE', effectiveAt: at } },
+            },
+          });
+          const scope = { organizationId: buyer, userId: ITEST_ACTOR, orderId };
+          const simulation = await purchasePostingFixtureProvider(() => ({
+            reservation: {
+              profile,
+              marketplace: {
+                order: async (tenant, key) =>
+                  tenant === buyer && key === orderId ? ownerOrder : null,
+              },
+              db: {
+                transaction<T>(run: (c: ExtendedPrismaClient) => Promise<T>): Promise<T> {
+                  return run(tx);
+                },
+              },
+            },
+            reversalDb: tx,
+            readDelivery: async () => ({ event, asOf: at }),
+            readFrozen: async (key) => ({
+              evaluation: await tx.rewardSourceEvaluation.findFirst({
+                where: key,
+                select: {
+                  organizationId: true,
+                  triggerEvent: true,
+                  sourceReference: true,
+                  origin: true,
+                  outcome: true,
+                  subjectUserId: true,
+                  ruleIds: true,
+                  eventId: true,
+                  occurredAt: true,
+                },
+              }),
+              details: await new PurchaseReservationRepository(tx).read(key),
+            }),
+            readReversal: (purchase) => ({
+              ...purchase,
+              status: 'SETTLED',
+              cases: [],
+              fullyReversed: false,
+            }),
+          })).useFactory();
+          await expect(simulation.simulate(scope)).resolves.toBe(15);
+          await expect(simulation.simulate(scope)).resolves.toBe(0);
+          await tx.$executeRaw`
+            UPDATE pg_temp.wallet_hold SET placed_journal_id = NULL WHERE organization_id = ${buyer}
+          `;
+          await expect(simulation.simulate(scope)).resolves.toBeNull();
+          expect(
+            await tx.reward.count({ where: { organizationId: buyer, sourceReference: orderId } }),
+          ).toBe(0);
+          throw rollback;
+        }),
+      ),
+    ).rejects.toBe(rollback);
   });
 
   it.each(['POINTS', 'RESERVE'] as const)(
