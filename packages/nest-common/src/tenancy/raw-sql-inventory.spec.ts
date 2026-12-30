@@ -375,7 +375,7 @@ describe('economic purchase rewards', () => {
 
   // An extracted member has the same site hash in a mock and in an indirect
   // invocation. Check the surrounding Jest operation independently of the hash.
-  function reviewedMockCount(source: string, file: string): number {
+  function reviewedMocks(source: string, file: string): ts.PropertyAccessExpression[] {
     const parsed = ts.createSourceFile(file, source, ts.ScriptTarget.Latest, true);
     const methods = new Set([
       'mockResolvedValue',
@@ -386,7 +386,7 @@ describe('economic purchase rewards', () => {
     const posting = file === reward + 'purchase-posting-simulation.spec.ts';
     const recovery = file === reward + 'fixture-recovery.spec.ts';
     if (posting) methods.add('mockRejectedValueOnce');
-    let count = 0;
+    const mocks: ts.PropertyAccessExpression[] = [];
     function isMock(ref: ts.PropertyAccessExpression): boolean {
       const use = ref.parent;
       if (ts.isCallExpression(use)) {
@@ -416,31 +416,69 @@ describe('economic purchase rewards', () => {
           ((posting || recovery) && node.name.text === '$executeRaw')) &&
         isMock(node)
       )
-        count++;
+        mocks.push(node);
       ts.forEachChild(node, visit);
     }
     visit(parsed);
-    return count;
+    return mocks;
   }
 
-  it('only treats the reviewed controller test references as Jest reads', () => {
+  describe('reward controller test references', () => {
     const file = reward + 'reward.controller.spec.ts';
     const source = readFileSync(join(root, file), 'utf8');
     const actual = sites(source, file);
     const reviewed = inventory.filter((row) => row.file === file);
-    expect(actual).toHaveLength(133);
-    expect(reviewed.map(key)).toEqual(actual.map(key));
-    expect(reviewedMockCount(source, file)).toBe(actual.length);
-    for (const row of reviewed) {
-      expect(row.decision).toMatch(
-        /^platform-wide: Jest (?:mock|check) .+\. No database access\.$/,
-      );
-    }
-    const called = source.replace(/\.\$queryRaw\b/g, '$&(sql)');
-    expect(unclassified(sites(called, file), reviewed)).toHaveLength(actual.length);
-    const indirect = source.replace('tx.$queryRaw.mockClear()', 'tx.$queryRaw.call(tx, sql)');
-    expect(sites(indirect, file).map(key)).toEqual(actual.map(key));
-    expect(reviewedMockCount(indirect, file)).toBe(actual.length - 1);
+    const mocks = reviewedMocks(source, file);
+    const reference = 'tx.$queryRaw';
+    const transactions = mocks.filter((node) => node.getText() === reference);
+
+    it('only treats the reviewed controller test references as Jest reads', () => {
+      expect(actual).toHaveLength(138);
+      expect(reviewed.map(key)).toEqual(actual.map(key));
+      expect(mocks.length).toBe(actual.length);
+      expect(transactions.length).toBe(115);
+      for (const row of reviewed) {
+        expect(row.decision).toMatch(
+          /^platform-wide: Jest (?:mock|check) .+\. No database access\.$/,
+        );
+      }
+      const called = source.replace(/\.\$queryRaw\b/g, '$&(sql)');
+      expect(unclassified(sites(called, file), reviewed)).toHaveLength(actual.length);
+      const indirect = source.replace('tx.$queryRaw.mockClear()', 'tx.$queryRaw.call(tx, sql)');
+      expect(sites(indirect, file).map(key)).toEqual(actual.map(key));
+      expect(reviewedMocks(indirect, file).length).toBe(actual.length - 1);
+    });
+
+    // Five preview references precede the old mocks. Review their uses and the
+    // shifted date-filter references independently, since all share one hash.
+    it.each<[number, string]>([
+      [0, '.mockResolvedValueOnce([{ ...author, ...count }])'],
+      [1, 'expect(tx.$queryRaw).toHaveBeenCalledTimes(2)'],
+      [2, 'const [sql, ...parameters] = tx.$queryRaw.mock.calls[1]'],
+      [3, 'expect(tx.$queryRaw).toHaveBeenCalledTimes(1)'],
+      [4, '.mockResolvedValueOnce([{ ...scope, ...count }])'],
+      [110, 'const sql = tx.$queryRaw.mock.calls.at(-1)?.[0]'],
+      [111, 'tx.$queryRaw.mockResolvedValueOnce([anchor, first])'],
+      [112, 'tx.$queryRaw.mockResolvedValue([])'],
+      [113, 'expect(tx.$queryRaw.mock.calls.at(-1)?.[0].values).toEqual('],
+      [114, 'expect(tx.$queryRaw).not.toHaveBeenCalled()'],
+    ])('rejects executable substitutions at tx.$queryRaw occurrence %i', (index, use) => {
+      const statement = ts.findAncestor(transactions[index]!, ts.isStatement)!.getText();
+      expect(statement).toContain(use);
+      const original = sites(statement, file);
+      expect(original).toHaveLength(1);
+      const called = statement.replace(reference, `${reference}(sql)`);
+      expect(unclassified(sites(called, file), reviewed)).toHaveLength(1);
+      const indirect = statement.replace(reference, `${reference}.call(tx, sql)`);
+      expect(sites(indirect, file)).toEqual(original);
+      expect(reviewedMocks(indirect, file)).toHaveLength(0);
+    });
+
+    it('requires review for an extra mock reference and an extra executable call', () => {
+      const extra = sites(`${source}\n${reference}.mockClear();\n${reference}(sql);`, file);
+      expect(extra).toHaveLength(actual.length + 2);
+      expect(unclassified(extra, reviewed)).toEqual(extra.slice(-2));
+    });
   });
 
   it('allows only the no-write expectation in the local purchase delivery test', () => {
@@ -498,7 +536,7 @@ describe('economic purchase rewards', () => {
       expect(row.decision).toMatch(/^platform-wide: Jest mock .+\. No database access\.$/);
     }
     if (name === 'fixture-recovery.spec.ts' || name === 'purchase-posting-simulation.spec.ts') {
-      expect(reviewedMockCount(source, file)).toBe(count);
+      expect(reviewedMocks(source, file).length).toBe(count);
     }
     const changed = source.replace(reference, '$&(sql)');
     expect(unclassified(sites(changed, file), reviewed)).toHaveLength(
