@@ -78,6 +78,11 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
   };
   const journal = { findFirst: jest.fn(), findMany: jest.fn() };
   const walletHold = { findMany: jest.fn() };
+  const ledgerEntry = { findMany: jest.fn() };
+  const history = {
+    settlement: { findFirst: jest.fn(), findMany: jest.fn() },
+    transaction: { findFirst: jest.fn(), findMany: jest.fn() },
+  };
   const commissions = { pricingOf: jest.fn(), chargeFor: jest.fn(), record: jest.fn() };
   const tx = {
     settlement: { create: jest.fn() },
@@ -88,7 +93,7 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
   };
   const beginTransaction = jest.fn((run: (client: typeof tx) => Promise<unknown>) => run(tx));
   const prisma = {
-    client: { journal, walletHold },
+    client: { journal, walletHold, ledgerEntry, ...history },
     transaction: beginTransaction,
   } as never;
   const repository = {
@@ -203,6 +208,8 @@ function fixture(profile: ProvinceProfileInput, transactionType = order, store?:
     ledger,
     journal,
     walletHold,
+    ledgerEntry,
+    history,
     commissions,
     walletRepository,
     wallet,
@@ -1023,8 +1030,26 @@ describe('settlement receipt', () => {
       ],
     };
     setup.journal.findFirst.mockResolvedValue(journal);
+    const placement = {
+      id: 'JRN_HELD',
+      organizationId: payer,
+      transactionId: id,
+      journalType: 'FUNDS_HELD',
+      reversesId: null,
+      reversedBy: null,
+      _count: { entries: 2 },
+    };
+    const escrow = journal.entries[0]!;
+    const funding = [
+      { ...escrow, journal: placement, account: { ...escrow.account, purpose: 'WALLET' } },
+      { ...escrow, journal: placement, direction: 'CREDIT', account: { ...escrow.account } },
+    ];
+    setup.ledgerEntry.findMany.mockResolvedValue(funding);
     const release = {
+      ...setup.hold,
+      wallet: setup.wallet,
       status: 'RELEASED',
+      placedJournalId: placement.id,
       resolvedJournalId: journal.id,
       amountMinor: money.grossAmountMinor,
       currency: money.currency,
@@ -1047,8 +1072,84 @@ describe('settlement receipt', () => {
       setup.claim.mockResolvedValue({ kind: 'REPLAY', status, body: value, receipt: token });
       return runWithContext(saga, setup.settle);
     };
-    return { setup, transaction, settlement, commission, journal, release, body, replay };
+    return {
+      setup,
+      transaction,
+      settlement,
+      commission,
+      journal,
+      release,
+      placement,
+      funding,
+      body,
+      replay,
+    };
   }
+
+  it.each([
+    { placedJournalId: null },
+    { placedJournalId: 'JRN_1' },
+    { organizationId: payee },
+    { reference: 'TX_OTHER' },
+    { referenceType: 'OTHER' },
+    { walletId: 'WAL_OTHER' },
+    { wallet: { id: 'WAL_1', organizationId: payee, currency: 'IRR' } },
+    { wallet: { id: 'WAL_1', organizationId: payer, currency: 'USD' } },
+  ])('refuses an unbound release before looking up funding %p', async (patch) => {
+    const { setup, release, replay } = receipt();
+    Object.assign(release, patch);
+    await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(setup.ledgerEntry.findMany).not.toHaveBeenCalled();
+    setup.expectNoEffects();
+  });
+
+  it.each([
+    { id: 'JRN_OTHER' },
+    { transactionId: 'TX_OTHER' },
+    { organizationId: payee },
+    { journalType: 'SETTLEMENT' },
+    { reversesId: 'JRN_OTHER' },
+    { reversedBy: { id: 'JRN_VOID' } },
+    { _count: { entries: 3 } },
+  ])('refuses substituted or voided original funding %p', async (patch) => {
+    const { setup, placement, replay } = receipt();
+    Object.assign(placement, patch);
+    await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    setup.expectNoEffects();
+  });
+
+  it.each([
+    ['missing journal', []],
+    ['missing debit', [1]],
+    ['missing credit', [0]],
+    ['duplicate debit', [0, 0]],
+    ['extra credit', [0, 1, 1]],
+  ] as const)('rejects incomplete original funding (%s)', async (_label, indices) => {
+    const { setup, funding, replay } = receipt();
+    setup.ledgerEntry.findMany.mockResolvedValue(indices.map((index) => funding[index]));
+    await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    setup.expectNoEffects();
+  });
+
+  describe.each([0, 1])('original funding leg %i', (index) => {
+    it.each([
+      { direction: index === 0 ? 'CREDIT' : 'DEBIT' },
+      { amountMinor: 999n },
+      { currency: 'USD' },
+      { organizationId: payee },
+      { account: { purpose: 'COMMISSION_REVENUE' } },
+      { account: { accountType: 'ASSET' } },
+      { account: { currency: 'USD' } },
+      { account: { organizationId: payee } },
+    ])('refuses a mismatch %p without another payout', async (patch) => {
+      const { setup, funding, replay } = receipt();
+      const entry = funding[index]!;
+      if ('account' in patch) Object.assign(entry.account, patch.account);
+      else Object.assign(entry, patch);
+      await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      setup.expectNoEffects();
+    });
+  });
 
   it('withholds a retained receipt when its business line is disabled', async () => {
     const { setup, transaction, commission, body, replay } = receipt();
@@ -1082,6 +1183,7 @@ describe('settlement receipt', () => {
       await expect(replay()).resolves.toStrictEqual(body);
       journal.entries[0]!.account.purpose = 'ESCROW';
       await expect(replay()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+      expect(setup.ledgerEntry.findMany).not.toHaveBeenCalled();
       setup.expectNoEffects();
       expect(setup.grantFor).not.toHaveBeenCalled();
       expect(setup.release).not.toHaveBeenCalled();
@@ -1417,6 +1519,24 @@ describe('settlement receipt', () => {
         settledAt: settlement.settledAt,
       });
       await expect(replay(responseBody, 201, claimToken)).resolves.toStrictEqual(result);
+      const { history, settlements } = setup;
+      history.settlement.findFirst.mockResolvedValue(settlement);
+      history.settlement.findMany.mockResolvedValue([settlement]);
+      history.transaction.findFirst.mockResolvedValue(transaction);
+      history.transaction.findMany.mockResolvedValue([transaction]);
+      setup.journal.findMany.mockResolvedValue([journal]);
+      await expect(
+        runWithContext(admin(payee), () => settlements.get(payee, settlement.id)),
+      ).resolves.toStrictEqual(settlement);
+      for (const [party, incoming] of [
+        [payer, false],
+        [payee, true],
+      ] as const) {
+        await expect(
+          runWithContext(admin(party), () => settlements.list(party, { incoming, limit: 1 })),
+        ).resolves.toStrictEqual([settlement]);
+      }
+      expect(setup.ledgerEntry.findMany).toHaveBeenCalledTimes(4);
       expect(ledger.post.mock.calls[0]![1].entries).toEqual(
         journal.entries.map(({ account, ...entry }) => ({ ...entry, accountId: account.purpose })),
       );

@@ -82,6 +82,39 @@ const posting = {
   postedAt: row.settledAt,
   entries: [debit, credit, fee],
 };
+
+function escrowFor(item: SettlementRow) {
+  const { organizationId, transactionId, grossAmountMinor, currency } = item;
+  const wallet = { id: `WAL_${organizationId}`, organizationId, currency };
+  const placement = {
+    id: `HELD_${transactionId}`,
+    organizationId,
+    transactionId,
+    journalType: 'FUNDS_HELD',
+    reversesId: null,
+    reversedBy: null,
+    _count: { entries: 2 },
+  };
+  return {
+    released: {
+      organizationId,
+      reference: transactionId,
+      referenceType: 'TRANSACTION',
+      walletId: wallet.id,
+      wallet,
+      status: 'RELEASED',
+      placedJournalId: placement.id,
+      resolvedJournalId: item.journalId,
+      amountMinor: grossAmountMinor,
+      currency,
+    },
+    funding: [
+      { ...leg('DEBIT', 'WALLET', organizationId, grossAmountMinor), journal: placement },
+      { ...leg('CREDIT', 'ESCROW', organizationId, grossAmountMinor), journal: placement },
+    ],
+  };
+}
+
 const scopeFor = (lines: string[] = [], ...types: string[]) => ({
   transaction: {
     transactionType: { in: ['WALLET_TOP_UP', ...types] },
@@ -100,6 +133,7 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
   const transaction = { findFirst: jest.fn(), findMany: jest.fn() };
   const journal = { findFirst: jest.fn(), findMany: jest.fn() };
   const walletHold = { findMany: jest.fn() };
+  const ledgerEntry = { findMany: jest.fn() };
 
   beforeAll(async () => {
     const moduleRef = await Test.createTestingModule({
@@ -109,7 +143,7 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
         RolesGuard,
         {
           provide: PrismaService,
-          useValue: { client: { settlement, transaction, journal, walletHold } },
+          useValue: { client: { settlement, transaction, journal, walletHold, ledgerEntry } },
         },
         { provide: LedgerService, useValue: { ownerOf: () => platform } },
         { provide: ENV, useValue: env },
@@ -157,6 +191,7 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
     journal.findFirst.mockReset().mockResolvedValue(posting);
     journal.findMany.mockReset().mockResolvedValue([posting]);
     walletHold.findMany.mockReset().mockResolvedValue([]);
+    ledgerEntry.findMany.mockReset().mockResolvedValue([]);
     env.RASTA_PROVINCE_PROFILE = profile(['procurement', 'rfq']);
     roles = ['ORGANIZATION_ADMIN'];
     organizationId = 'payer';
@@ -220,14 +255,9 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
           ...(amount === 0n ? { ruleId: null, outcome: 'NO_ACTIVE_RULE' } : {}),
         },
       });
-      walletHold.findMany.mockResolvedValue([
-        {
-          status: 'RELEASED',
-          resolvedJournalId: row.journalId,
-          amountMinor: row.grossAmountMinor,
-          currency: row.currency,
-        },
-      ]);
+      const { released, funding } = escrowFor(row);
+      walletHold.findMany.mockResolvedValue([released]);
+      ledgerEntry.findMany.mockResolvedValue(funding);
       journal.findFirst.mockResolvedValue({
         ...posting,
         entries: [
@@ -240,6 +270,25 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
         commissionAmountMinor: amount.toString(),
         netAmountMinor: amounts.netAmountMinor.toString(),
       });
+      expect(JSON.stringify(body)).not.toContain(released.placedJournalId);
+    },
+  );
+
+  it.each([row.payerOrganizationId, row.payeeOrganizationId])(
+    'hides a release without original funding from the %s',
+    async (party) => {
+      organizationId = party;
+      const { released } = escrowFor(row);
+      settlement.findFirst.mockResolvedValue(row);
+      walletHold.findMany.mockResolvedValue([released]);
+      journal.findFirst.mockResolvedValue({
+        ...posting,
+        entries: [leg('DEBIT', 'ESCROW', row.organizationId, row.grossAmountMinor), credit, fee],
+      });
+      const response = await request(app.getHttpServer()).get(`${path}/${row.id}`).expect(404);
+      expect(response.body.code).toBe('NOT_FOUND');
+      expect(response.text).not.toContain(released.placedJournalId);
+      expect(response.text).not.toContain(row.grossAmountMinor.toString());
     },
   );
 
@@ -252,7 +301,7 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
       organizationId = party;
       settlement.findFirst.mockResolvedValue(row);
       walletHold.findMany.mockResolvedValue([
-        { status: 'RELEASED', resolvedJournalId: row.journalId, amountMinor, currency },
+        { ...escrowFor(row).released, amountMinor, currency },
       ]);
       const { body } = await request(app.getHttpServer()).get(`${path}/${row.id}`).expect(404);
       expect(body.code).toBe('NOT_FOUND');
@@ -271,6 +320,21 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
     expect(body.code).toBe('INTERNAL_ERROR');
     expect(JSON.stringify(body)).not.toContain('journal unavailable');
     expect(JSON.stringify(body)).not.toContain(row.grossAmountMinor.toString());
+  });
+
+  it('keeps funding lookup failures private and distinguishable from missing evidence', async () => {
+    const { released } = escrowFor(row);
+    settlement.findFirst.mockResolvedValue(row);
+    walletHold.findMany.mockResolvedValue([released]);
+    journal.findFirst.mockResolvedValue({
+      ...posting,
+      entries: [leg('DEBIT', 'ESCROW', row.organizationId, row.grossAmountMinor), credit, fee],
+    });
+    ledgerEntry.findMany.mockRejectedValue(new Error(`unavailable ${released.placedJournalId}`));
+    const response = await request(app.getHttpServer()).get(`${path}/${row.id}`).expect(500);
+    expect(response.body.code).toBe('INTERNAL_ERROR');
+    expect(response.text).not.toContain(released.placedJournalId);
+    expect(response.text).not.toContain(row.grossAmountMinor.toString());
   });
 
   it.each([
@@ -378,6 +442,7 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
       await request(app.getHttpServer()).get(`${path}/${row.id}`).expect(404);
       expect(transaction.findFirst).not.toHaveBeenCalled();
       expect(journal.findFirst).not.toHaveBeenCalled();
+      expect(ledgerEntry.findMany).not.toHaveBeenCalled();
       env.RASTA_PROVINCE_PROFILE = profile(['parts', 'procurement', 'rfq']);
       await request(app.getHttpServer()).get(`${path}/${row.id}`).expect(200);
     },
@@ -389,6 +454,7 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
     expect(response.body.code).toBe('NOT_FOUND');
     expect(response.body).not.toHaveProperty('grossAmountMinor');
     expect(response.body).not.toHaveProperty('settledBy');
+    expect(ledgerEntry.findMany).not.toHaveBeenCalled();
     expect(settlement.findFirst).toHaveBeenCalledWith({
       where: {
         id: row.id,
@@ -435,14 +501,7 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
         fee,
       ],
     };
-    const released = {
-      organizationId: payer,
-      reference: other.transactionId,
-      status: 'RELEASED',
-      resolvedJournalId: other.journalId,
-      amountMinor: other.grossAmountMinor,
-      currency: other.currency,
-    };
+    const { released, funding } = escrowFor(other);
     beforeEach(() => {
       organizationId = incoming ? row.payeeOrganizationId : row.payerOrganizationId;
       settlement.findMany.mockResolvedValue([other, row]);
@@ -452,6 +511,73 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
       ]);
       journal.findMany.mockResolvedValue([posting, otherPosting]);
       walletHold.findMany.mockResolvedValue([released]);
+      ledgerEntry.findMany.mockResolvedValue(funding);
+    });
+
+    function twoReleases() {
+      const first = escrowFor(row);
+      const escrow = leg('DEBIT', 'ESCROW', row.organizationId, row.grossAmountMinor);
+      journal.findMany.mockResolvedValue([
+        { ...posting, entries: [escrow, credit, fee] },
+        otherPosting,
+      ]);
+      walletHold.findMany.mockResolvedValue([first.released, released]);
+      return first;
+    }
+
+    it('refuses to count one placement toward two settlements', async () => {
+      const first = twoReleases();
+      first.released.placedJournalId = released.placedJournalId;
+      const response = await request(app.getHttpServer()).get(path).query({ incoming }).expect(500);
+      expect(response.body.code).toBe('INTERNAL_ERROR');
+      expect(response.body).not.toHaveProperty('items');
+      expect(ledgerEntry.findMany).not.toHaveBeenCalled();
+    });
+
+    it('batches original funding by placement, payer and transaction across the page', async () => {
+      const first = twoReleases();
+      ledgerEntry.findMany.mockImplementation(async () => {
+        expect(currentUnscopedReason() !== undefined).toBe(incoming);
+        return [first.funding[1], ...funding, first.funding[0]];
+      });
+      const response = await request(app.getHttpServer()).get(path).query({ incoming }).expect(200);
+      expect(response.body.items).toMatchObject([{ id: other.id }, { id: row.id }]);
+      expect(response.text).not.toContain(released.placedJournalId);
+      expect(ledgerEntry.findMany).toHaveBeenCalledTimes(1);
+      expect(ledgerEntry.findMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: {
+            OR: [released, first.released].map((hold) => ({
+              journalId: hold.placedJournalId,
+              organizationId: hold.organizationId,
+              journal: {
+                organizationId: hold.organizationId,
+                transactionId: hold.reference,
+                journalType: 'FUNDS_HELD',
+              },
+            })),
+          },
+        }),
+      );
+    });
+
+    it.each([
+      ['missing', []],
+      [
+        'voided',
+        funding.map((entry) => ({
+          ...entry,
+          journal: { ...entry.journal, reversedBy: { id: 'VOID' } },
+        })),
+      ],
+      ['wrong amount', funding.map((entry) => ({ ...entry, amountMinor: entry.amountMinor - 1n }))],
+    ] as const)('withholds the entire page for %s hold funding', async (_label, entries) => {
+      ledgerEntry.findMany.mockResolvedValue(entries);
+      const response = await request(app.getHttpServer()).get(path).query({ incoming }).expect(500);
+      expect(response.body.code).toBe('INTERNAL_ERROR');
+      expect(response.body).not.toHaveProperty('items');
+      expect(response.text).not.toContain(released.placedJournalId);
+      expect(response.text).not.toContain(row.grossAmountMinor.toString());
     });
 
     it('pages tied original postings in order with evidence scoped to each pair of parties', async () => {
@@ -552,6 +678,7 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
       expect(body.items).toHaveLength(1);
       expect(body.items[0].id).toBe(row.id);
       expect(crossings).toEqual([incoming, incoming, incoming, incoming]);
+      expect(ledgerEntry.findMany).not.toHaveBeenCalled();
     });
 
     it('refuses another organization’s cursor before reading the page or evidence', async () => {
@@ -702,6 +829,7 @@ describe('settlement HTTP visibility and Prisma predicates', () => {
       expect(transaction.findMany).not.toHaveBeenCalled();
       expect(journal.findMany).not.toHaveBeenCalled();
       expect(walletHold.findMany).not.toHaveBeenCalled();
+      expect(ledgerEntry.findMany).not.toHaveBeenCalled();
     },
   );
 });
