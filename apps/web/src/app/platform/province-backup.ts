@@ -46,7 +46,7 @@ function record(value: unknown): value is Record<string, unknown> {
 
 type Role = 'targets' | 'dumps';
 type Picker = 'individual' | 'combined';
-interface Inventory {
+export interface Inventory {
   readonly raw: string;
   readonly size: number;
 }
@@ -202,6 +202,10 @@ export type DestinationInspection =
       entries: readonly DumpEntry[];
       bytes: bigint;
       hashManifest: () => Promise<string>;
+      drillReference: (
+        report: Inventory,
+        reverseReference: string | null,
+      ) => Promise<string | null>;
     };
 
 async function readDestinationList(
@@ -209,7 +213,8 @@ async function readDestinationList(
   source: string,
   expected: ReadonlyMap<string, string>,
 ): Promise<
-  { key: Role; entries: DumpEntry[]; contents: ArrayBuffer } | { error: DestinationFailure }
+  | { key: Role; entries: DumpEntry[]; contents: ArrayBuffer; inventory: Inventory }
+  | { error: DestinationFailure }
 > {
   try {
     const bytes = await readExactBytes(file, size);
@@ -217,7 +222,9 @@ async function readDestinationList(
     const raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
     const list = inspectList(raw, source, expected);
     if ('error' in list) return list;
-    return list.missing.length ? { error: 'incomplete' } : { ...list, contents: bytes };
+    return list.missing.length
+      ? { error: 'incomplete' }
+      : { ...list, contents: bytes, inventory: { raw, size } };
   } catch {
     return { error: 'unreadable' };
   }
@@ -251,7 +258,8 @@ export async function inspectDestinationLists(
     if ('error' in second)
       return { kind: second.error, partner: { role: first.key, file: selected[0] } };
     if (first.key === second.key) return { kind: 'invalid', partner };
-    const { entries, contents } = first.key === 'dumps' ? first : second;
+    const [dumps, targets] = first.key === 'dumps' ? [first, second] : [second, first];
+    const { entries, contents } = dumps;
     // A rehearsal binds the original manifest bytes, including whitespace. Hash
     // that bounded snapshot on demand without rereading either operator file.
     return {
@@ -259,6 +267,14 @@ export async function inspectDestinationLists(
       entries,
       bytes: dumpBytes(entries),
       hashManifest: () => sha256(contents),
+      // The validated report fixes the two builds in their respective roles.
+      // Bind both lists in role order and, when present, the verified reverse plan.
+      drillReference: (report, reverseReference) =>
+        reviewReference(
+          'rasta-province-destination-drill-v1',
+          [dumps.inventory, targets.inventory, report],
+          reverseReference,
+        ),
     };
   } catch {
     return { kind: 'unreadable' };
@@ -326,6 +342,7 @@ export function standaloneReference(report: Inventory): Promise<string | null> {
 async function reviewReference(
   format: string,
   inputs: readonly Inventory[],
+  reverseReference: string | null = null,
 ): Promise<string | null> {
   try {
     const encoder = new TextEncoder();
@@ -334,7 +351,9 @@ async function reviewReference(
       inputs.some(({ raw, size }) => raw.includes('\uFFFD') || encoder.encode(raw).length !== size)
     )
       return null;
-    const bundle = JSON.stringify([format, ...inputs.map(({ raw }) => raw)]);
+    const parts = [format, ...inputs.map(({ raw }) => raw)];
+    if (reverseReference !== null) parts.push(reverseReference);
+    const bundle = JSON.stringify(parts);
     const reference = await sha256(encoder.encode(bundle));
     return digest.test(reference) ? reference : null;
   } catch {

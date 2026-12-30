@@ -34,6 +34,7 @@ import {
   type DumpEntry,
   type DumpRepair,
   type DumpSetCheck,
+  type Inventory,
   type InventoryPair,
 } from './province-backup';
 import {
@@ -321,6 +322,19 @@ const reviewCopy = {
         'گزارش قبلی با گزارش تطبیق فعلی پشتیبان مقصد یکسان نیست. طرح بازگشت، فهرست و فایل‌های پشتیبان مقصد را دوباره بررسی کنید.',
       match:
         'تمام محتوای گزارش قبلی با گزارش تطبیق فعلی پشتیبان مقصد یکسان است. این تطبیق اصالت یا تازگی شواهد و آمادگی برای بازیابی را ثابت نمی‌کند.',
+    },
+  },
+  destinationDrill: {
+    label: 'انتخاب سابقهٔ قبلی تمرین بازیابی مقصد',
+    hint: 'برای مقایسه با بررسی فعلی، فایل متنی سابقهٔ تمرین مقصد را بدون ویرایش انتخاب کنید.',
+    messages: {
+      reading: 'در حال تطبیق سابقهٔ تمرین مقصد…',
+      'choose-one': 'فقط یک فایل سابقهٔ تمرین مقصد انتخاب کنید.',
+      unreadable: 'خواندن سابقهٔ تمرین مقصد ممکن نشد. فایل اصلی را دوباره انتخاب کنید.',
+      mismatch:
+        'سابقهٔ قبلی تمرین مقصد با بررسی فعلی یکسان نیست. طرح، فهرست‌ها، پشتیبان‌ها، گزارش تمرین و شناسه‌های هر دو ساخت را دوباره بررسی کنید.',
+      match:
+        'تمام محتوای سابقهٔ قبلی تمرین مقصد با بررسی محلی فعلی یکسان است. این تطبیق اصالت یا تازگی شواهد را ثابت نمی‌کند.',
     },
   },
 };
@@ -811,23 +825,81 @@ export function DestinationBackup(props: DestinationProps): ReactElement {
 
 type ReportSelection = (file: File | null) => void;
 
+function DestinationDrillRecord({
+  drill,
+  linked,
+}: {
+  drill: MatchedDrill & Selection;
+  linked: boolean;
+}): ReactElement {
+  const hint = useId();
+  const { reference, comparisons, kind } = drill;
+  if (!reference)
+    return (
+      <p role="status">
+        شناسهٔ سابقهٔ تمرین مقصد محاسبه نشد. فهرست‌ها و گزارش اصلی را با کدگذاری UTF-8 دوباره انتخاب
+        کنید.
+      </p>
+    );
+  if (!checkedBuilds(drill) || comparisons.compareCandidateProfileDigest !== 'match')
+    return (
+      <p role="status">
+        برای دریافت یا تطبیق سابقهٔ تمرین مقصد، فایل چکیدهٔ هر دو ساخت و اثر انگشت نمایهٔ پیشنهادی
+        را بررسی کنید. ورود دستی شناسه‌های ساخت کافی نیست.
+      </p>
+    );
+
+  const limit =
+    'این سابقه فقط برای بازبینی محلی است. بازیابی واقعی انجام نشده و آمادگی یا مجوز بازگشت تأیید نمی‌شود.';
+  const contents = [
+    'سابقهٔ تمرین بازیابی مقصد رستا — نسخهٔ ۱',
+    limit,
+    linked ? 'طرح بازگشت در این بررسی لحاظ شده است.' : 'این بررسی به طرح بازگشت پیوند ندارد.',
+    'اندازه و اثر انگشت همهٔ فایل‌های پشتیبان مقصد با فهرست پشتیبان یکسان است.',
+    `فایل‌های چکیدهٔ ساخت قبلی و ${candidateBuildLabel(kind)} با گزارش تمرین هم‌خوان هستند.`,
+    'اثر انگشت نمایهٔ پیشنهادی با گزارش تمرین هم‌خوان است.',
+    `طبق گزارش تمرین با داده‌های ساختگی، ${outcomes[kind]}.`,
+    'شناسهٔ بررسی تمرین مقصد (SHA-256)',
+    reference,
+    'برای تطبیق، هر دو فهرست، پشتیبان‌ها، گزارش تمرین، فایل‌های چکیده و نمایهٔ پیشنهادی را دوباره بررسی کنید. اصالت و تازگی شواهد را جداگانه بسنجید.',
+  ].join('\n');
+  return (
+    <div className="space-y-2 border-t border-border pt-3">
+      <p id={hint}>{limit}</p>
+      <ButtonLink
+        tone="secondary"
+        href={'data:text/plain;charset=utf-8,' + encodeURIComponent(contents)}
+        download="rasta-province-destination-drill.txt"
+        aria-describedby={hint}
+      >
+        <Download size={17} aria-hidden />
+        دریافت سابقهٔ تمرین بازیابی مقصد
+      </ButtonLink>
+      <ReviewImport key={reference} scope="destinationDrill" contents={contents} />
+    </div>
+  );
+}
+
 // Only the selected file survives a dump correction. Unmounting this review
 // invalidates in-flight reads and every comparison from the previous set.
 function DestinationDrill({
   source,
   services,
-  hashManifest,
+  lists,
+  reverseReference,
   retained,
   onFileChange,
 }: Props & {
-  hashManifest: () => Promise<string>;
+  lists: Extract<DestinationInspection, { kind: 'listed' }>;
+  reverseReference: string | null;
   retained: File | null;
   onFileChange: ReportSelection;
 }): ReactElement {
   const picker = useId();
   const { evidence, reportControl, selectReport, readReport, resetReport, review } =
-    useReport<DrillInspection>(async (raw) =>
-      inspectDrillDetails(raw, await hashManifest(), source, services),
+    useReport<DrillInspection>(
+      async (raw) => inspectDrillDetails(raw, await lists.hashManifest(), source, services),
+      (report) => lists.drillReference(report, reverseReference),
     );
   const toRecheck = evidence ? null : retained;
   function status(): string {
@@ -903,6 +975,9 @@ function DestinationDrill({
           </p>
         )}
       </ReportReview>
+      {evidence && 'compareCandidateProfileDigest' in evidence && (
+        <DestinationDrillRecord drill={evidence} linked={reverseReference !== null} />
+      )}
     </div>
   );
 }
@@ -1076,7 +1151,8 @@ function DestinationReviewView({
         <DestinationDrill
           source={source}
           services={targets}
-          hashManifest={review.hashManifest}
+          lists={review}
+          reverseReference={batch.kind === 'linked' ? batch.reference : null}
           retained={drillFile}
           onFileChange={setDrillFile}
         />
@@ -1130,7 +1206,7 @@ function BackupView({ services, source }: Props): ReactElement {
       reportSource?.manifestHash
         ? inspectDrillDetails(raw, reportSource.manifestHash, source, services, recheck)
         : { kind: 'unverified' },
-    reportSource?.kind === 'listed' ? pair : undefined,
+    reportSource?.kind === 'listed' ? (report) => recoveryReference(pair, report) : undefined,
     {
       blocked,
       onRead: () => setRetained(null),
@@ -1498,7 +1574,7 @@ function selectedBuild(
 
 function useReport<T extends DrillInspection | StandaloneRollback>(
   inspect: (raw: string) => T | Promise<T>,
-  inventories?: InventoryPair,
+  referenceForDrill?: (report: Inventory) => Promise<string | null>,
   options?: {
     blocked: boolean;
     onRead: () => void;
@@ -1604,8 +1680,8 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
       if (current !== ticket.current) return;
       const report = { raw, size: file.size };
       let reference: string | null = null;
-      if (inventories && 'compareCandidateProfileDigest' in result)
-        reference = await recoveryReference(inventories, report);
+      if (referenceForDrill && 'compareCandidateProfileDigest' in result)
+        reference = await referenceForDrill(report);
       else if ('matchesRevision' in result) reference = await standaloneReference(report);
       if (current === ticket.current) {
         options?.onInspected(result, current, file);
