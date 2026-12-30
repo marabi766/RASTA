@@ -182,6 +182,7 @@ export class NewSaleAttemptStore {
       const attempts = this.prisma.client.idempotencyKey;
       const total = await attempts.count({ where });
       if (!Number.isSafeInteger(total) || total < 1) return undefined;
+      const withTime = search.kind === 'newSale' || limit > 1;
       let after: string | undefined;
       const found: RecoveryCandidate<T>[] = [];
       for (let remaining = total; remaining > 0; remaining -= recoveryPageSize) {
@@ -193,7 +194,7 @@ export class NewSaleAttemptStore {
             key: true,
             requestHash: true,
             claimToken: true,
-            createdAt: search.kind === 'newSale',
+            createdAt: withTime,
           },
           take,
         });
@@ -203,8 +204,7 @@ export class NewSaleAttemptStore {
           const { key, requestHash, claimToken } = row;
           if (!digest.test(key) || !digest.test(requestHash) || (after && key <= after))
             return undefined;
-          if (search.kind === 'newSale' && !Number.isFinite(row.createdAt?.getTime()))
-            return undefined;
+          if (withTime && !Number.isFinite(row.createdAt?.getTime())) return undefined;
           after = key;
           const claim = parseClaim(claimToken);
           if (!claim) return undefined;
@@ -236,7 +236,7 @@ export class NewSaleAttemptStore {
               requestHash,
               review,
               claimToken,
-              ...(search.kind === 'newSale' && { createdAtMs: row.createdAt.getTime() }),
+              ...(withTime && { createdAtMs: row.createdAt.getTime() }),
             });
           }
         }

@@ -868,6 +868,7 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
     sampleB.quote.mockResolvedValue({ window, offer: original });
     const saved = [];
     for (let index = 0; index < 2; index++) {
+      jest.setSystemTime(now.getTime() + index);
       const { confirmation, recoveryReference } = await review(selected.id, original);
       await expect(confirm(confirmation)).resolves.toEqual({ ...simulated, offer: original });
       const { reference } = signedReceiptSchema.parse(replies.at(-1));
@@ -893,6 +894,28 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
       ),
     ).resolves.toEqual(unknown);
     await expect(exact(fresh.recoveryReference)).resolves.toEqual(unknown);
+    const list = await portal.recoverReviewedInsuranceRenewal(
+      session,
+      assetId,
+      selected.id,
+      fresh.recoveryReference,
+      'REVIEW_WITH_CHOICES',
+    );
+    const { choices } = z
+      .strictObject({
+        kind: z.literal('CHOICES'),
+        choices: z.tuple([z.string(), z.string()]),
+      })
+      .parse(list);
+    expectNotDisclosed(
+      list,
+      saved.map(({ reference }) => reference),
+    );
+    const choose = (choice: string, id = selected.id) =>
+      portal.recoverReviewedInsuranceRenewal(session, assetId, id, fresh.recoveryReference, {
+        choice,
+      });
+    await expect(choose(choices[0], sibling.id)).resolves.toEqual(unknown);
     // Even an exact receipt cannot choose between two independent policies
     // for the same period or establish that either one has been issued.
     const successors = ['0007', '0008'].map((suffix) => ({
@@ -904,12 +927,33 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
       premiumMinor: BigInt(original.premiumMinor),
     }));
     policies.unshift(...successors);
-    for (const { recoveryReference, reference } of saved) {
+    for (const [index, { recoveryReference, reference }] of saved.entries()) {
       await expect(exact(recoveryReference, sibling.id)).resolves.toEqual(unknown);
       const recovered = await exact(recoveryReference);
       expect(recovered).toEqual({ ...simulated, offer: original });
       expect(replies.at(-1)).toMatchObject({ status: 'RECOVERED', reference });
       expectNotDisclosed(recovered, [recoveryReference, reference]);
+      const picked = await choose(choices[index]!);
+      expect(picked).toEqual({ ...simulated, offer: original });
+      expect(replies.at(-1)).toMatchObject({ status: 'RECOVERED', reference });
+      expectNotDisclosed(picked, [recoveryReference, reference, choices[index]!]);
+      const pickedLookup = z.object({ policyLookup: z.string() }).parse(picked).policyLookup;
+      await expect(
+        portal.fetchReceiptPolicies(session, assetId, sibling.id, pickedLookup),
+      ).resolves.toBeUndefined();
+      await expect(
+        portal.fetchReceiptPolicies(session, assetId, selected.id, pickedLookup),
+      ).resolves.toMatchObject({
+        kind: 'POLICIES',
+        policies: expect.arrayContaining(
+          successors.map(({ id }) =>
+            expect.objectContaining({
+              verificationRefresh: expect.objectContaining({ policyId: id }),
+              issuance: 'UNAVAILABLE',
+            }),
+          ),
+        ),
+      });
       const { policyLookup } = z.object({ policyLookup: z.string() }).parse(recovered);
       await expect(
         portal.fetchReceiptPolicies(session, assetId, sibling.id, policyLookup),
@@ -934,6 +978,7 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
       });
     }
     transferAwayAndBack();
+    await expect(choose(choices[0])).resolves.toEqual(unknown);
     for (const { recoveryReference } of saved)
       await expect(exact(recoveryReference)).resolves.toEqual(unknown);
     expect(attempts.createMany).toHaveBeenCalledTimes(2);
