@@ -10,6 +10,7 @@ import {
 import { z } from 'zod';
 import {
   eventEnvelopeSchema,
+  returnShipmentDispatchedPayloadSchema,
   isoDateTime,
   legacyParse,
   INVENTORY_RETURN_EVENT_SCHEMAS,
@@ -21,6 +22,7 @@ import {
   type ReturnShipmentResolvedPayload,
 } from '@rasta/contracts';
 import { SERVICE_NAME } from '../config/env';
+import { ID_PREFIX } from '../events/publisher';
 
 /**
  * Asks the owner of a return's goods — inventory-service (ADR-048 § 2, A-13) — what it recorded,
@@ -130,23 +132,60 @@ const MAX_MIRROR_BYTES = 512 * 1024;
 const mirrorAnswer = z.object({ receipt: z.unknown(), resolution: z.unknown() }).strict();
 // Recovery needs the original delivery identity. The legacy mirror's payload alone is
 // insufficient to bind a processed marker, the receiving actor and the outbox cause.
+const originalDelivery = eventEnvelopeSchema
+  .extend({
+    eventId: z.string().regex(ULID_REGEX),
+    eventVersion: z.literal(1),
+    producer: z.literal(INVENTORY_SERVICE),
+    producerVersion: z.string().min(1),
+    aggregateType: z.literal(RETURN_SHIPMENT_AGGREGATE),
+    actor: z.strictObject({ type: z.literal('USER'), id: z.string().min(1) }),
+  })
+  .strict();
+const reservationPrefix = ID_PREFIX.returnDispatchReservation + '_';
 const receiptEvidence = z.strictObject({
   dispatchedAt: z.string().check(isoDateTime({ offset: true })),
-  event: eventEnvelopeSchema
-    .extend({
-      eventId: z.string().regex(ULID_REGEX),
-      eventName: z.literal(INVENTORY_RETURN_EVENTS.RETURN_SHIPMENT_RECEIVED),
-      eventVersion: z.literal(1),
-      producer: z.literal(INVENTORY_SERVICE),
-      producerVersion: z.string().min(1),
-      aggregateType: z.literal(RETURN_SHIPMENT_AGGREGATE),
-      actor: z.strictObject({ type: z.literal('USER'), id: z.string().min(1) }),
-      payload: returnShipmentReceivedPayloadSchema,
+  event: originalDelivery.extend({
+    eventName: z.literal(INVENTORY_RETURN_EVENTS.RETURN_SHIPMENT_RECEIVED),
+    payload: returnShipmentReceivedPayloadSchema,
+  }),
+  dispatch: z
+    .strictObject({
+      reservationId: z
+        .string()
+        .refine(
+          (id) =>
+            id.startsWith(reservationPrefix) && ULID_REGEX.test(id.slice(reservationPrefix.length)),
+        ),
+      event: originalDelivery.extend({
+        eventName: z.literal(INVENTORY_RETURN_EVENTS.RETURN_SHIPMENT_DISPATCHED),
+        payload: returnShipmentDispatchedPayloadSchema,
+      }),
     })
-    .strict(),
+    .optional(),
 });
 const receiptAnswer = z.strictObject({ receipt: receiptEvidence.nullable() });
 export type ReceiptEvidence = z.infer<typeof receiptEvidence>;
+
+function originalFor(
+  event: ReceiptEvidence['event'] | NonNullable<ReceiptEvidence['dispatch']>['event'],
+  supplierOrganizationId: string,
+  returnRequestId: string,
+): boolean {
+  const { payload } = event;
+  return (
+    event.tenantId === supplierOrganizationId &&
+    payload.organizationId === supplierOrganizationId &&
+    payload.returnRequestId === returnRequestId &&
+    event.aggregateId === payload.returnShipmentId &&
+    event.streamKey === payload.returnShipmentId &&
+    event.streamSeq === payload.returnShipmentVersion &&
+    !event.anonymous &&
+    event.causationId === undefined &&
+    event.aggregateVersion === undefined &&
+    event.traceparent === undefined
+  );
+}
 
 export interface ReturnGoodsClientOptions {
   /** `INVENTORY_SERVICE_URL`. */
@@ -170,11 +209,12 @@ export class ReturnGoodsClient implements ReturnGoodsOwner {
   async receiptEvidence(
     supplierOrganizationId: string,
     returnRequestId: string,
+    includeDispatch = false,
   ): Promise<ReceiptEvidence | null> {
     const body = await this.exchange(
       'GET',
       supplierOrganizationId,
-      `${encodeURIComponent(returnRequestId)}/receipt-evidence`,
+      `${encodeURIComponent(returnRequestId)}/receipt-evidence${includeDispatch ? '?includeDispatch=true' : ''}`,
       undefined,
       MAX_MIRROR_BYTES,
     );
@@ -182,24 +222,33 @@ export class ReturnGoodsClient implements ReturnGoodsOwner {
     if (!answer.success) throw this.refused('invalid receipt evidence');
     const { receipt } = answer.data;
     if (!receipt) return null;
-    const { event } = receipt;
+    const { event, dispatch } = receipt;
     const { payload } = event;
     if (
-      event.tenantId !== supplierOrganizationId ||
-      payload.organizationId !== supplierOrganizationId ||
-      payload.returnRequestId !== returnRequestId ||
-      event.aggregateId !== payload.returnShipmentId ||
-      event.streamKey !== payload.returnShipmentId ||
-      event.streamSeq !== payload.returnShipmentVersion ||
+      !originalFor(event, supplierOrganizationId, returnRequestId) ||
       event.actor.id !== payload.receivedBy ||
-      event.anonymous ||
-      event.causationId !== undefined ||
-      event.aggregateVersion !== undefined ||
-      event.traceparent !== undefined ||
       event.occurredAt !== payload.receivedAt ||
-      Date.parse(receipt.dispatchedAt) > Date.parse(payload.receivedAt)
+      Date.parse(receipt.dispatchedAt) > Date.parse(payload.receivedAt) ||
+      includeDispatch !== Boolean(dispatch)
     )
       throw this.refused('inconsistent receipt evidence');
+    if (dispatch) {
+      const original = dispatch.event;
+      const sent = original.payload;
+      if (
+        !originalFor(original, supplierOrganizationId, returnRequestId) ||
+        original.eventId === event.eventId ||
+        original.actor.id !== sent.dispatchedBy ||
+        original.occurredAt !== sent.dispatchedAt ||
+        sent.dispatchedAt !== receipt.dispatchedAt ||
+        sent.trackingEventId === payload.trackingEventId ||
+        sent.returnShipmentId !== payload.returnShipmentId ||
+        sent.buyerOrganizationId !== payload.buyerOrganizationId ||
+        sent.orderId !== payload.orderId ||
+        sent.destinationWarehouseId !== payload.destinationWarehouseId
+      )
+        throw this.refused('inconsistent dispatch evidence');
+    }
     return receipt;
   }
 

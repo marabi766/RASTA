@@ -76,10 +76,15 @@ export class ReturnDispatchFenceService {
     @Inject(ENV) private readonly env: InventoryEnv,
   ) {}
 
-  async receiptEvidence(returnRequestId: string): Promise<ReceiptEvidenceView> {
+  async receiptEvidence(
+    returnRequestId: string,
+    includeDispatch = false,
+  ): Promise<ReceiptEvidenceView> {
     const organizationId = this.owner();
     const id = requestId(returnRequestId);
-    return this.shipments.inSnapshot((tx) => readReceiptEvidence(tx, organizationId, id));
+    return this.shipments.inSnapshot((tx) =>
+      readReceiptEvidence(tx, organizationId, id, includeDispatch),
+    );
   }
 
   /** Reconstruct only public event facts from durable rows, even after outbox retention. */

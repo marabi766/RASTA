@@ -69,6 +69,7 @@ import {
   resolveReturnShipmentSchema,
   returnShipmentViewSchema,
   returnTrackingViewSchema,
+  dispatchReservationIdSchema,
   dispatchWithdrawalViewSchema,
   returnRequestShipmentViewSchema,
   withdrawDispatchSchema,
@@ -101,6 +102,17 @@ import { REFUSAL_REASONS, type RefusalArea } from '../shared/refusal';
 
 /** Pinned so the committed document is deterministic. */
 export const INVENTORY_VERSION = '0.1.0';
+
+const originalReturnEvent = eventEnvelopeSchema
+  .extend({
+    eventId: z.string().regex(ULID_REGEX),
+    eventVersion: z.literal(1),
+    producer: z.literal(SERVICE_NAME),
+    producerVersion: z.string().min(1),
+    aggregateType: z.literal(RETURN_SHIPMENT_AGGREGATE),
+    actor: z.strictObject({ type: z.literal('USER'), id: z.string().min(1) }),
+  })
+  .strict();
 
 const cursorPageOf = (item: z.ZodTypeAny) =>
   z
@@ -146,18 +158,19 @@ export const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.
       receipt: z
         .strictObject({
           dispatchedAt: z.string().check(isoDateTime({ offset: true })),
-          event: eventEnvelopeSchema
-            .extend({
-              eventId: z.string().regex(ULID_REGEX),
-              eventName: z.literal(INVENTORY_RETURN_EVENTS.RETURN_SHIPMENT_RECEIVED),
-              eventVersion: z.literal(1),
-              producer: z.literal(SERVICE_NAME),
-              producerVersion: z.string().min(1),
-              aggregateType: z.literal(RETURN_SHIPMENT_AGGREGATE),
-              actor: z.strictObject({ type: z.literal('USER'), id: z.string().min(1) }),
-              payload: INVENTORY_RETURN_EVENT_SCHEMAS.RETURN_SHIPMENT_RECEIVED,
+          event: originalReturnEvent.extend({
+            eventName: z.literal(INVENTORY_RETURN_EVENTS.RETURN_SHIPMENT_RECEIVED),
+            payload: INVENTORY_RETURN_EVENT_SCHEMAS.RETURN_SHIPMENT_RECEIVED,
+          }),
+          dispatch: z
+            .strictObject({
+              reservationId: dispatchReservationIdSchema,
+              event: originalReturnEvent.extend({
+                eventName: z.literal(INVENTORY_RETURN_EVENTS.RETURN_SHIPMENT_DISPATCHED),
+                payload: INVENTORY_RETURN_EVENT_SCHEMAS.RETURN_SHIPMENT_DISPATCHED,
+              }),
             })
-            .strict(),
+            .optional(),
         })
         .nullable(),
     }),

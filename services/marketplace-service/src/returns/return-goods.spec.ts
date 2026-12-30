@@ -211,6 +211,65 @@ describe('return mirror evidence', () => {
     payload: receipt,
   };
   const evidence = { dispatchedAt: '2026-10-16T10:00:00.000Z', event };
+  const sent = {
+    ...base,
+    trackingEventId: 'RTK_01JBQ0000000000000000000AC',
+    returnShipmentVersion: 1,
+    dispatchedAt: evidence.dispatchedAt,
+    dispatchedBy: 'USR-SENDER',
+    lines: [{ orderLineId: 'OLN_1', productId: 'PRD_1', expectedQuantity: 2 }],
+  };
+  const dispatch = {
+    reservationId: RESERVATION,
+    event: {
+      ...event,
+      eventId: '01JBQ0000000000000000000AC',
+      eventName: 'RETURN_SHIPMENT_DISPATCHED',
+      streamSeq: 1,
+      occurredAt: sent.dispatchedAt,
+      actor: { type: 'USER', id: sent.dispatchedBy },
+      payload: sent,
+    },
+  };
+  it('asks the signed supplier endpoint for both original deliveries only on reserved repair', async () => {
+    const pair = { ...evidence, dispatch };
+    const { client, issue, sent: requests } = clientAnswering(200, { receipt: pair });
+    await expect(
+      client.receiptEvidence(base.organizationId, base.returnRequestId, true),
+    ).resolves.toEqual(pair);
+    expect(issue).toHaveBeenCalledWith(
+      'marketplace-service',
+      'inventory-service',
+      'SERVICE',
+      base.organizationId,
+    );
+    expect(requests).toEqual([
+      expect.objectContaining({
+        method: 'GET',
+        url: `http://inventory.test/v1/internal/return-requests/${base.returnRequestId}/receipt-evidence?includeDispatch=true`,
+        headers: expect.objectContaining({ 'x-internal-token': 'signed-token' }),
+      }),
+    ]);
+  });
+  it.each([
+    undefined,
+    { ...dispatch, reservationId: 'wrong' },
+    ...[
+      { tenantId: base.buyerOrganizationId },
+      { actor: event.actor },
+      { eventId: event.eventId },
+      { streamSeq: 2 },
+      { occurredAt: receipt.receivedAt },
+      { payload: { ...sent, trackingEventId: receipt.trackingEventId } },
+      { payload: { ...sent, buyerOrganizationId: base.organizationId } },
+      { payload: { ...sent, destinationWarehouseId: 'WHS_01JBQ0000000000000000000AC' } },
+    ].map((changes) => ({ ...dispatch, event: { ...dispatch.event, ...changes } })),
+  ])('refuses missing or inconsistent original dispatch proof %#', async (proof) => {
+    const { client } = clientAnswering(200, { receipt: { ...evidence, dispatch: proof } });
+    await expect(
+      codeOf(client.receiptEvidence(base.organizationId, base.returnRequestId, true)),
+    ).resolves.toBe('UPSTREAM_UNAVAILABLE');
+  });
   it('authenticates the original receipt lookup for the supplier and request', async () => {
     const { client, issue, sent } = clientAnswering(200, { receipt: evidence });
     await expect(

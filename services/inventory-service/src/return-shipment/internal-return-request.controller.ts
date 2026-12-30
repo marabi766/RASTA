@@ -1,5 +1,5 @@
-import { Body, Controller, Get, HttpCode, Inject, Param, Post } from '@nestjs/common';
-import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Body, Controller, Get, HttpCode, Inject, Param, Post, Query } from '@nestjs/common';
+import { ApiOperation, ApiQuery, ApiTags } from '@nestjs/swagger';
 import { AllowService, zodPipe } from '@rasta/nest-common';
 import type { InventoryEnv } from '../config/env';
 import { assertReturnShipmentsEnabled } from '../config/return-shipments';
@@ -11,6 +11,8 @@ import {
 } from './dispatch-fence';
 import type { ReceiptEvidenceView } from './receipt-evidence';
 import {
+  receiptEvidenceQuerySchema,
+  type ReceiptEvidenceQuery,
   withdrawDispatchSchema,
   type DispatchWithdrawalView,
   type ReturnRequestShipmentView,
@@ -37,16 +39,24 @@ export class InternalReturnRequestController {
 
   @Get(':id/receipt-evidence')
   @AllowService(DISPATCH_FENCE_CALLER)
+  @ApiQuery({ name: 'includeDispatch', enum: ['true'], required: false })
   @ApiOperation({
     summary: 'Verify the original receipt of a return shipment (internal)',
     description:
       CALLER_RULE +
       ' Returns receipt.dispatchedAt and the verified RETURN_SHIPMENT_RECEIVED event, or receipt null ' +
-      'when no receipt or retained delivery exists. Read only. No goods, stock or financial writes.',
+      'when no receipt or retained delivery exists. With includeDispatch=true, receipt.dispatch ' +
+      'also carries the reservationId and original RETURN_SHIPMENT_DISPATCHED event. Both ' +
+      'deliveries must be retained or receipt is null. No goods, stock or financial writes.',
   })
-  async receiptEvidence(@Param('id') id: string): Promise<ReceiptEvidenceView> {
+  async receiptEvidence(
+    @Param('id') id: string,
+    @Query(zodPipe(receiptEvidenceQuerySchema)) query: ReceiptEvidenceQuery = {},
+  ): Promise<ReceiptEvidenceView> {
     assertReturnShipmentsEnabled(this.env.RASTA_PROVINCE_PROFILE);
-    return this.fence.receiptEvidence(id);
+    return query.includeDispatch
+      ? this.fence.receiptEvidence(id, true)
+      : this.fence.receiptEvidence(id);
   }
 
   @Get(':id/return-mirror')

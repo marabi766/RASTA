@@ -247,6 +247,13 @@ describe('the committed OpenAPI document', () => {
           required: ['dispatchedAt', 'event'],
           properties: {
             dispatchedAt: { type: 'string', format: 'date-time' },
+            dispatch: {
+              additionalProperties: false,
+              required: ['reservationId', 'event'],
+              properties: {
+                event: { properties: { payload: { properties: { lines: { type: 'array' } } } } },
+              },
+            },
             event: { properties: { payload: { properties: { lines: { type: 'array' } } } } },
           },
         },

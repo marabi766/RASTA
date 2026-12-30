@@ -6548,7 +6548,7 @@
     },
     "/v1/internal/return-requests/{id}/receipt-evidence": {
       "get": {
-        "description": "Reserved for `marketplace-service`’s service token, sent in `X-Internal-Token` with no `Authorization` header and signed for the return request’s **supplier** — the organization in whose books its shipment would be; every other service and every user token is 403, and so is a token signed for no organization. Returns receipt.dispatchedAt and the verified RETURN_SHIPMENT_RECEIVED event, or receipt null when no receipt or retained delivery exists. Read only. No goods, stock or financial writes.",
+        "description": "Reserved for `marketplace-service`’s service token, sent in `X-Internal-Token` with no `Authorization` header and signed for the return request’s **supplier** — the organization in whose books its shipment would be; every other service and every user token is 403, and so is a token signed for no organization. Returns receipt.dispatchedAt and the verified RETURN_SHIPMENT_RECEIVED event, or receipt null when no receipt or retained delivery exists. With includeDispatch=true, receipt.dispatch also carries the reservationId and original RETURN_SHIPMENT_DISPATCHED event. Both deliveries must be retained or receipt is null. No goods, stock or financial writes.",
         "operationId": "InternalReturnRequestController_receiptEvidence_v1",
         "parameters": [
           {
@@ -6556,6 +6556,15 @@
             "required": true,
             "in": "path",
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "includeDispatch",
+            "required": false,
+            "in": "query",
+            "schema": {
+              "enum": ["true"],
               "type": "string"
             }
           }
@@ -6774,6 +6783,212 @@
                             "actor",
                             "payload"
                           ],
+                          "additionalProperties": false
+                        },
+                        "dispatch": {
+                          "type": "object",
+                          "properties": {
+                            "reservationId": {
+                              "type": "string",
+                              "pattern": "^RDR_[0-9A-HJKMNP-TV-Z]{26}$",
+                              "description": "The dispatch reservation marketplace-service gave this return request (`RDR_<ULID>`). A return shipment is recorded under it; once withdrawn here, none ever is."
+                            },
+                            "event": {
+                              "type": "object",
+                              "properties": {
+                                "eventId": {
+                                  "type": "string",
+                                  "pattern": "^[0-9A-HJKMNP-TV-Z]{26}$"
+                                },
+                                "eventName": {
+                                  "const": "RETURN_SHIPMENT_DISPATCHED"
+                                },
+                                "eventVersion": {
+                                  "const": 1
+                                },
+                                "occurredAt": {
+                                  "type": "string",
+                                  "format": "date-time",
+                                  "pattern": "Z$",
+                                  "description": "ISO 8601 instant that ends in `Z` (UTC); a numeric offset (`+03:30`) is invalid here."
+                                },
+                                "producer": {
+                                  "const": "inventory-service"
+                                },
+                                "producerVersion": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "aggregateType": {
+                                  "const": "ReturnShipment"
+                                },
+                                "aggregateId": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "aggregateVersion": {
+                                  "type": "integer",
+                                  "minimum": 0
+                                },
+                                "tenantId": {
+                                  "type": "string"
+                                },
+                                "correlationId": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "causationId": {
+                                  "type": "string"
+                                },
+                                "traceparent": {
+                                  "type": "string"
+                                },
+                                "actor": {
+                                  "type": "object",
+                                  "properties": {
+                                    "type": {
+                                      "const": "USER"
+                                    },
+                                    "id": {
+                                      "type": "string",
+                                      "minLength": 1
+                                    }
+                                  },
+                                  "required": ["type", "id"],
+                                  "additionalProperties": false
+                                },
+                                "anonymous": {
+                                  "const": true
+                                },
+                                "streamSeq": {
+                                  "type": "integer",
+                                  "minimum": -9007199254740991,
+                                  "maximum": 9007199254740991
+                                },
+                                "streamKey": {
+                                  "type": "string",
+                                  "minLength": 1
+                                },
+                                "payload": {
+                                  "type": "object",
+                                  "properties": {
+                                    "returnShipmentId": {
+                                      "type": "string",
+                                      "pattern": "^RSP_[0-9A-HJKMNP-TV-Z]{26}$"
+                                    },
+                                    "organizationId": {
+                                      "type": "string",
+                                      "minLength": 1,
+                                      "maxLength": 128
+                                    },
+                                    "returnRequestId": {
+                                      "type": "string",
+                                      "pattern": "^RET_[0-9A-HJKMNP-TV-Z]{26}$"
+                                    },
+                                    "orderId": {
+                                      "type": "string",
+                                      "pattern": "^ORD_[0-9A-HJKMNP-TV-Z]{26}$"
+                                    },
+                                    "buyerOrganizationId": {
+                                      "anyOf": [
+                                        {
+                                          "type": "string",
+                                          "pattern": "^ORG_[0-9A-HJKMNP-TV-Z]{26}$",
+                                          "description": "ORG identifier"
+                                        },
+                                        {
+                                          "type": "string",
+                                          "pattern": "^ORG-[A-Z0-9-]{1,48}$"
+                                        }
+                                      ]
+                                    },
+                                    "destinationWarehouseId": {
+                                      "type": "string",
+                                      "pattern": "^WHS_[0-9A-HJKMNP-TV-Z]{26}$"
+                                    },
+                                    "trackingEventId": {
+                                      "type": "string",
+                                      "pattern": "^RTK_[0-9A-HJKMNP-TV-Z]{26}$"
+                                    },
+                                    "returnShipmentVersion": {
+                                      "const": 1
+                                    },
+                                    "lines": {
+                                      "type": "array",
+                                      "items": {
+                                        "type": "object",
+                                        "properties": {
+                                          "orderLineId": {
+                                            "type": "string",
+                                            "minLength": 1,
+                                            "maxLength": 128
+                                          },
+                                          "productId": {
+                                            "type": "string",
+                                            "minLength": 1,
+                                            "maxLength": 128
+                                          },
+                                          "expectedQuantity": {
+                                            "type": "integer",
+                                            "minimum": 1
+                                          }
+                                        },
+                                        "required": [
+                                          "orderLineId",
+                                          "productId",
+                                          "expectedQuantity"
+                                        ],
+                                        "additionalProperties": false
+                                      },
+                                      "minItems": 1,
+                                      "maxItems": 50,
+                                      "description": "Constraints after a value-changing step are omitted; validation applies them to the transformed value."
+                                    },
+                                    "dispatchedBy": {
+                                      "type": "string",
+                                      "minLength": 1,
+                                      "maxLength": 128
+                                    },
+                                    "dispatchedAt": {
+                                      "type": "string",
+                                      "format": "date-time",
+                                      "pattern": "Z$",
+                                      "description": "ISO 8601 instant that ends in `Z` (UTC); a numeric offset (`+03:30`) is invalid here."
+                                    }
+                                  },
+                                  "required": [
+                                    "returnShipmentId",
+                                    "organizationId",
+                                    "returnRequestId",
+                                    "orderId",
+                                    "buyerOrganizationId",
+                                    "destinationWarehouseId",
+                                    "trackingEventId",
+                                    "returnShipmentVersion",
+                                    "lines",
+                                    "dispatchedBy",
+                                    "dispatchedAt"
+                                  ],
+                                  "additionalProperties": false
+                                }
+                              },
+                              "required": [
+                                "eventId",
+                                "eventName",
+                                "eventVersion",
+                                "occurredAt",
+                                "producer",
+                                "producerVersion",
+                                "aggregateType",
+                                "aggregateId",
+                                "correlationId",
+                                "actor",
+                                "payload"
+                              ],
+                              "additionalProperties": false
+                            }
+                          },
+                          "required": ["reservationId", "event"],
                           "additionalProperties": false
                         }
                       },
