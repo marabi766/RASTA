@@ -295,7 +295,7 @@ export function decideMirror(
   return 'APPLY';
 }
 
-function assertLinesOfRequest(
+export function assertLinesOfRequest(
   envelope: EventEnvelope,
   step: MirrorStep,
   request: MirroredRequest,
@@ -390,6 +390,7 @@ export function ownerLineEvidence(
   receivedAt: Date | null,
 ): string | null {
   const { receipt, resolution } = facts;
+  if (step.to === 'IN_TRANSIT') return dispatchHash(receipt);
   if (step.to === 'RECEIVED') {
     // Both sides have passed the same contract (unique lines, order insignificant).
     return isDeepStrictEqual(
