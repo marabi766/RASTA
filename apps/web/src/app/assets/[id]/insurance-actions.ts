@@ -19,6 +19,7 @@ import {
   freshInsuranceComparisonHref,
   recoverInsuranceNewSale,
   recoverInsuranceRenewal,
+  recoverReviewedInsuranceNewSale,
   recoverReviewedInsuranceRenewal,
   reviewInsuranceQuote,
   type InsuranceRecoveryResult,
@@ -135,6 +136,17 @@ export async function submitNewSaleRecovery(
 ): Promise<InsuranceRecoveryState> {
   return submitReceiptRead(form, (session) =>
     recoverInsuranceNewSale(session, assetId, recoveryKey),
+  );
+}
+
+export async function submitReviewedNewSaleRecovery(
+  assetId: string,
+  recoveryKey: string,
+  reference: string,
+  form: FormData,
+): Promise<InsuranceRecoveryState> {
+  return submitReceiptRead(form, (session) =>
+    recoverReviewedInsuranceNewSale(session, assetId, recoveryKey, reference),
   );
 }
 

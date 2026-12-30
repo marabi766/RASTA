@@ -282,8 +282,21 @@ export const simulationRequestSchema = z.union([
     review: reviewedRenewal.extend({ selection: renewalBody.shape.selection }),
     receipt: z.literal('BOUND_V1'),
   }),
+  z.strictObject({
+    operation: z.literal('NEW_SALE_REVIEW_RECOVERY'),
+    review: z.strictObject({
+      selection: selection.extend({ adapterBinding: ownershipBindingSchema }),
+    }),
+    receipt: z.literal('BOUND_V1'),
+  }),
 ]);
 export type SimulationRequest = z.infer<typeof simulationRequestSchema>;
+const recoveryProofPurposes = {
+  NEW_SALE_RECOVERY: 'rasta:insurance-new-sale-recovery:v1',
+  NEW_SALE_REVIEW_RECOVERY: 'rasta:insurance-new-sale-review-recovery:v1',
+  RENEWAL_RECOVERY: 'rasta:insurance-renewal-recovery:v1',
+  RENEWAL_REVIEW_RECOVERY: 'rasta:insurance-renewal-review-recovery:v1',
+} as const;
 const receiptProofSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 export const simulationResponseSchema = z.union([
   ...simulationSchema.options,
@@ -334,11 +347,16 @@ export class InsuranceSimulations {
   ): Promise<SimulationResponse> {
     const bound = 'receipt' in body && body.receipt === 'BOUND_V1';
     if (bound && !token) throw RastaError.unauthenticated('Missing bearer token');
+    if ('operation' in body && body.operation === 'NEW_SALE_REVIEW_RECOVERY' && !body.review)
+      throw RastaError.validation([], 'Missing new-sale review');
     const result =
       'renewalPolicyId' in body
         ? await this.runRenewal(assetId, idempotencyKey, body)
         : !('selection' in body)
-          ? await this.insurance.recoverNewSale(assetId)
+          ? await this.insurance.recoverNewSale(
+              assetId,
+              body.operation === 'NEW_SALE_REVIEW_RECOVERY' ? body.review : undefined,
+            )
           : await this.insurance.simulateNewSale(
               assetId,
               idempotencyKey,
@@ -350,6 +368,8 @@ export class InsuranceSimulations {
       const { adapterBinding, coverageOverlap, ...reviewed } = result.selection;
       const { sample, window, offer } = reviewed;
       const renewal = 'renewalPolicyId' in body;
+      const reviewedSale = body.operation === 'NEW_SALE_REVIEW_RECOVERY';
+      if (reviewedSale && !adapterBinding) throw RastaError.forbidden();
       if (renewal && (adapterBinding !== undefined || coverageOverlap !== undefined))
         throw RastaError.forbidden();
       // Only a request-specific proof of the matched sale adapter crosses HTTP.
@@ -370,11 +390,7 @@ export class InsuranceSimulations {
       const receiptProof = createHmac('sha256', token)
         .update(
           JSON.stringify([
-            body.operation === 'RENEWAL_REVIEW_RECOVERY'
-              ? 'rasta:insurance-renewal-review-recovery:v1'
-              : renewal
-                ? 'rasta:insurance-renewal-recovery:v1'
-                : 'rasta:insurance-new-sale-recovery:v1',
+            recoveryProofPurposes[body.operation],
             getOrganizationId(),
             getContext().userId,
             assetId,
@@ -390,6 +406,7 @@ export class InsuranceSimulations {
             offer.premiumMinor,
             offer.deductibleMinor,
             ...(saleAdapterProof ? [saleAdapterProof] : []),
+            ...(reviewedSale ? [coverageOverlap === true] : []),
           ]),
         )
         .digest('base64url');

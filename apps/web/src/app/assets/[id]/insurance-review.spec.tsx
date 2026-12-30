@@ -35,6 +35,7 @@ import {
   submitPolicyVerifications,
   submitReceiptPolicies,
   submitRenewalRecovery,
+  submitReviewedNewSaleRecovery,
   submitReviewedRenewalRecovery,
 } from './insurance-actions';
 import {
@@ -51,6 +52,7 @@ jest.mock('./insurance-actions', () => ({
   submitPolicyVerifications: jest.fn(),
   submitReceiptPolicies: jest.fn(),
   submitRenewalRecovery: jest.fn(),
+  submitReviewedNewSaleRecovery: jest.fn(),
   submitReviewedRenewalRecovery: jest.fn(),
 }));
 jest.mock('@/server/asset-records', () => {
@@ -305,6 +307,7 @@ beforeEach(() => {
   readPolicies.mockReset();
   jest.mocked(submitNewSaleRecovery).mockReset();
   jest.mocked(submitRenewalRecovery).mockReset();
+  jest.mocked(submitReviewedNewSaleRecovery).mockReset();
   jest.mocked(submitReviewedRenewalRecovery).mockReset();
   sessionStorage.clear();
 });
@@ -547,6 +550,45 @@ describe('new sale after losing the tab receipt', () => {
     },
     tokens: { sampleA: 'fresh-sale-a', sampleB: 'fresh-sale-b' },
   } as const;
+
+  it('narrows an inconclusive sale lookup to the reviewed offer without confirming or retrying', async () => {
+    const specific = { name: /پیگیری خرید بیمه با همین شرایط/ };
+    const recoverReview = jest.mocked(submitReviewedNewSaleRecovery);
+    recovery.mockResolvedValueOnce({ kind: 'UNVERIFIED' });
+    action.mockResolvedValueOnce(freshSecond);
+    recoverReview
+      .mockResolvedValueOnce({ ...receipt, offer: freshSecond.offer })
+      .mockResolvedValueOnce({ kind: 'UNVERIFIED' });
+    const page = render(<InsuranceReview {...saleProps} review={sale} />);
+    expect(screen.queryByRole('button', specific)).toBeNull();
+    fireEvent.click(screen.getByRole('button', lookup));
+    expect(await screen.findByText(/پیشنهاد قبلی را با همان مبالغ و دوره/)).toBeVisible();
+    fireEvent.click(screen.getByRole('button', { name: 'بازگشت به بررسی بیمه' }));
+    fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    const check = await screen.findByRole('button', specific);
+    expect(screen.getByRole('button', confirm)).toBeEnabled();
+    expect(page.container.innerHTML).not.toContain(freshSecond.recoveryReference);
+    fireEvent.click(check);
+    expect(await screen.findByRole('heading', heading)).toBeVisible();
+    expect(
+      screen.getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد/),
+    ).toBeVisible();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    const [asset, key, reference, form] = recoverReview.mock.calls[0]!;
+    expect([asset, key, reference, ...form.entries()]).toEqual([
+      sale.assetId,
+      sale.recoveryKey,
+      freshSecond.recoveryReference,
+      [CSRF_FIELD, review.csrfToken],
+    ]);
+    fireEvent.click(screen.getByRole('button', specific));
+    expect(await screen.findByText(/درخواست یکتایی با این شرایط پیدا نشد/)).toBeVisible();
+    expect(screen.queryByRole('heading', heading)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(recovery).toHaveBeenCalledTimes(1);
+    expect(sessionStorage).toHaveLength(0);
+  });
 
   async function recoverForComparison(): Promise<ReturnType<typeof render>> {
     recovery.mockResolvedValueOnce(receipt);

@@ -2240,8 +2240,14 @@ describe('POST insurance-simulations', () => {
           service(enabled, undefined, { quotes: { sampleA: sibling, sampleB: selected } }),
         );
         const recovery = { operation: 'NEW_SALE_RECOVERY', receipt: 'BOUND_V1' };
+        const reviewedRecovery = {
+          ...recovery,
+          operation: 'NEW_SALE_REVIEW_RECOVERY',
+          review: { selection: body.selection },
+        };
         if (completion === 'ambiguous') {
           await caller().send(recovery).expect(200, uncertain);
+          await caller().send(reviewedRecovery).expect(200, uncertain);
           expect(selected.lookup).not.toHaveBeenCalled();
           expect(selected.simulate).toHaveBeenCalledTimes(2);
           expect(sibling.lookup).not.toHaveBeenCalled();
@@ -2267,9 +2273,13 @@ describe('POST insurance-simulations', () => {
 
         const { adapterBinding, coverageOverlap, ...selection } = body.selection;
         expect(coverageOverlap).toBe(true);
-        const recover = () =>
-          caller().set('Idempotency-Key', randomUUID()).send(recovery).expect(200);
-        for (const response of [await recover(), await recover()]) {
+        const recover = (command = recovery) =>
+          caller().set('Idempotency-Key', randomUUID()).send(command).expect(200);
+        for (const response of [
+          await recover(reviewedRecovery),
+          await recover(),
+          await recover(),
+        ]) {
           expect(response.body).toMatchObject({
             status: 'RECOVERED',
             reference: 'SIM-' + reference,
@@ -2303,6 +2313,53 @@ describe('POST insurance-simulations', () => {
         );
       },
     );
+
+    it('requires an authenticated, strictly bound sale review scoped to the current actor and owner', async () => {
+      const { body, selected, sibling } = await reviewSale('sampleB', false);
+      await caller().send(body).expect(200);
+      const { selection } = body;
+      const command = {
+        operation: 'NEW_SALE_REVIEW_RECOVERY',
+        receipt: 'BOUND_V1',
+        review: { selection },
+      };
+      await post().send(command).expect(401);
+      await caller().set('test-role', 'DRIVER').send(command).expect(403);
+      for (const invalid of [
+        { ...command, receipt: undefined },
+        { ...command, review: undefined },
+        { ...command, selection },
+        { ...command, operation: 'NEW_SALE_RECOVERY' },
+        { ...command, renewalPolicyId: 'INS_01J0000000000000000000000A' },
+        { ...command, review: { selection, ownershipBinding: selection.adapterBinding } },
+        { ...command, review: { selection: { ...selection, adapterBinding: undefined } } },
+        { ...command, review: { selection: { ...selection, coverageOverlap: false } } },
+        {
+          ...command,
+          review: { selection: { ...selection, offer: { ...first, premiumMinor: 1 } } },
+        },
+      ]) {
+        await caller().send(invalid).expect(400);
+      }
+      await caller().set('test-org', 'org-b').send(command).expect(404);
+      const uncertain = { status: 'UNVERIFIED' };
+      await caller().set('test-user', 'another').send(command).expect(200, uncertain);
+      expect(attempts.findMany).not.toHaveBeenCalled();
+      await caller()
+        .send({ ...command, review: { selection: { ...selection, offer: second } } })
+        .expect(200, uncertain);
+      findFirst.mockResolvedValue({
+        organizationId: 'org-a',
+        status: 'ACTIVE',
+        ownershipGeneration: 2,
+        transfers: [{ id: 'moved' }, { id: 'returned' }],
+      });
+      await caller().send(command).expect(200, uncertain);
+      expect(selected.lookup).not.toHaveBeenCalled();
+      expect(selected.simulate).toHaveBeenCalledTimes(1);
+      expect(sibling.simulate).not.toHaveBeenCalled();
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    });
 
     it.each(['completed', 'interrupted'])(
       'refuses new-sale recovery across mixed prices without redispatch (%s)',

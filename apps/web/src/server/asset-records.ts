@@ -2155,18 +2155,41 @@ export async function recoverInsuranceNewSale(
   return recoverInsuranceReceipt(session, assetId, { operation: 'NEW_SALE_RECOVERY', recoveryKey });
 }
 
+export async function recoverReviewedInsuranceNewSale(
+  session: WebSession,
+  assetId: string,
+  recoveryKey: string,
+  reference: unknown,
+): Promise<InsuranceRecoveryResult> {
+  return (
+    (await recoverInsuranceReceipt(session, assetId, {
+      operation: 'NEW_SALE_REVIEW_RECOVERY',
+      recoveryKey,
+      reference,
+    })) ?? { kind: 'DENIED' }
+  );
+}
+
+const recoveryProofPurposes = {
+  NEW_SALE_RECOVERY: 'rasta:insurance-new-sale-recovery:v1',
+  NEW_SALE_REVIEW_RECOVERY: 'rasta:insurance-new-sale-review-recovery:v1',
+  RENEWAL_RECOVERY: 'rasta:insurance-renewal-recovery:v1',
+  RENEWAL_REVIEW_RECOVERY: 'rasta:insurance-renewal-review-recovery:v1',
+} as const;
+
 // The session slot pins an open sale form to its original scope. Only authenticated
-// review terms may narrow a renewal lookup. A fresh request ID binds the reply.
+// review terms may narrow a lookup. A fresh request ID binds the reply.
 async function recoverInsuranceReceipt(
   session: WebSession,
   assetId: string,
   target:
     | { operation: 'RENEWAL_RECOVERY'; renewalPolicyId: string }
     | { operation: 'RENEWAL_REVIEW_RECOVERY'; renewalPolicyId: string; reference: unknown }
-    | { operation: 'NEW_SALE_RECOVERY'; recoveryKey: string },
+    | { operation: 'NEW_SALE_RECOVERY'; recoveryKey: string }
+    | { operation: 'NEW_SALE_REVIEW_RECOVERY'; recoveryKey: string; reference: unknown },
 ): Promise<InsuranceRecoveryResult | undefined> {
   const organizationId = actingOrganizationId(session);
-  const renewal = target.operation !== 'NEW_SALE_RECOVERY';
+  const renewal = 'renewalPolicyId' in target;
   if (
     !organizationId ||
     !canReviewInsurance(session, assetId) ||
@@ -2178,7 +2201,7 @@ async function recoverInsuranceReceipt(
     return undefined;
   const renewalPolicyId = renewal ? target.renewalPolicyId : null;
   let review: z.infer<typeof recoverySelection> | undefined;
-  if (target.operation === 'RENEWAL_REVIEW_RECOVERY') {
+  if ('reference' in target) {
     const { reference } = target;
     if (typeof reference !== 'string' || !reference || reference.length > RECOVERY_MAX_LENGTH)
       return { kind: 'UNVERIFIED' };
@@ -2190,16 +2213,16 @@ async function recoverInsuranceReceipt(
     if (
       review.assetId !== assetId ||
       review.renewalPolicyId !== renewalPolicyId ||
-      !review.source ||
-      !review.renewalTerms ||
-      review.newSaleTerms
+      (renewal
+        ? !review.source || !review.renewalTerms || review.newSaleTerms
+        : review.source || review.renewalTerms || !review.newSaleTerms?.adapterBinding)
     )
       return { kind: 'UNVERIFIED' };
   }
   const fresh = await freshReviewContext(session, assetId, renewalPolicyId, 'RECEIPT');
   if (review && !fresh) return { kind: 'DENIED' };
   if (fresh?.kind !== 'OK' || (renewal && !fresh.renewal)) return { kind: 'UNAVAILABLE' };
-  const terms = review?.renewalTerms;
+  const terms = review?.renewalTerms ?? review?.newSaleTerms;
   if (review && terms && !matchesReview(session, review, terms, fresh.renewal))
     return { kind: 'TERMS_CHANGED' };
   const submissionId = randomUUID();
@@ -2212,12 +2235,14 @@ async function recoverInsuranceReceipt(
       ...(review &&
         terms && {
           review: {
-            ownershipBinding: terms.ownershipBinding,
+            ...(review.renewalTerms && { ownershipBinding: review.renewalTerms.ownershipBinding }),
             selection: {
               kind: 'REVIEWED',
               sample: review.sample,
               window: terms.window,
               offer: terms.offer,
+              ...(review.newSaleTerms && { adapterBinding: review.newSaleTerms.adapterBinding }),
+              ...(review.newSaleTerms?.coverageOverlap && { coverageOverlap: true }),
             },
           },
         }),
@@ -2235,6 +2260,23 @@ async function recoverInsuranceReceipt(
   // without retrying the legacy tuple if verification fails.
   const { saleAdapterProof } = result.data;
   if (renewal && saleAdapterProof !== undefined) return { kind: 'UNAVAILABLE' };
+  if (review?.newSaleTerms) {
+    const expectedAdapter = createHmac('sha256', session.accessToken)
+      .update(
+        JSON.stringify([
+          'rasta:insurance-new-sale-adapter:v1',
+          submissionId,
+          result.data.reference,
+          review.newSaleTerms.adapterBinding,
+        ]),
+      )
+      .digest('base64url');
+    if (
+      !saleAdapterProof ||
+      !timingSafeEqual(Buffer.from(expectedAdapter), Buffer.from(saleAdapterProof))
+    )
+      return { kind: 'UNAVAILABLE' };
+  }
   const { sample, window, offer } = result.data.selection;
   if (
     review &&
@@ -2242,7 +2284,9 @@ async function recoverInsuranceReceipt(
       !matchesReview(
         session,
         review,
-        { window, offer, ownershipBinding: result.data.ownershipBinding },
+        review.newSaleTerms
+          ? { ...review.newSaleTerms, window, offer }
+          : { window, offer, ownershipBinding: result.data.ownershipBinding },
         fresh.renewal,
       ))
   )
@@ -2252,11 +2296,7 @@ async function recoverInsuranceReceipt(
   const expected = createHmac('sha256', session.accessToken)
     .update(
       JSON.stringify([
-        review
-          ? 'rasta:insurance-renewal-review-recovery:v1'
-          : renewal
-            ? 'rasta:insurance-renewal-recovery:v1'
-            : 'rasta:insurance-new-sale-recovery:v1',
+        recoveryProofPurposes[target.operation],
         organizationId,
         session.subject,
         assetId,
@@ -2272,6 +2312,7 @@ async function recoverInsuranceReceipt(
         offer.premiumMinor,
         offer.deductibleMinor,
         ...(saleAdapterProof ? [saleAdapterProof] : []),
+        ...(review?.newSaleTerms ? [review.newSaleTerms.coverageOverlap === true] : []),
       ]),
     )
     .digest('base64url');
