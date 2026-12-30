@@ -21,7 +21,12 @@ import {
 } from '@/lib/supplier-fields';
 import { SUPPLIER_NOTICE_TEXT, type SupplierNotice } from '@/lib/supplier-commands';
 import type { SupplierComparison } from '../supplier-record-link';
-import { NO_COMMANDS, type SupplierCommandsView } from './SupplierCommands';
+import {
+  qualificationTarget,
+  reviewProfileHref,
+  type ReviewOrigin,
+} from '../reviews/review-navigation';
+import { NO_COMMANDS, OWN_CASE_NOTE, type SupplierCommandsView } from './SupplierCommands';
 import {
   CorrectQualificationButton,
   SubmitQualificationForm,
@@ -74,6 +79,8 @@ export interface SupplierDetailScreenProps {
    */
   readonly notice?: SupplierNotice;
   readonly commands?: SupplierCommandsView;
+  readonly review?: ReviewOrigin | undefined;
+  readonly ownReview?: boolean;
 }
 
 export function SupplierDetailScreen({
@@ -83,6 +90,8 @@ export function SupplierDetailScreen({
   performance,
   offersLink,
   commands = NO_COMMANDS,
+  review,
+  ownReview = false,
 }: SupplierDetailScreenProps): React.ReactElement {
   if (result.kind === 'FORBIDDEN') {
     return <NoAccessState description="این تأمین‌کننده در اختیار شما نیست." />;
@@ -101,9 +110,11 @@ export function SupplierDetailScreen({
   // projected origin travels with the tag, never a write acknowledgement.
   const retryHref =
     retry?.context && SUPPLIER_ID_PATTERN.test(retry.id)
-      ? contextHref(retry.context, `/suppliers/${encodeURIComponent(retry.id)}`, retry.origin, {
-          bindPath: true,
-        })
+      ? review
+        ? reviewProfileHref(retry.context, retry.id, review)
+        : contextHref(retry.context, `/suppliers/${encodeURIComponent(retry.id)}`, retry.origin, {
+            bindPath: true,
+          })
       : undefined;
 
   if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') {
@@ -124,11 +135,19 @@ export function SupplierDetailScreen({
   }
 
   const supplier = result.data;
+  const selected = review
+    ? supplier.qualifications.find((application) => application.id === review.fromReview)
+    : undefined;
   const performanceRetryHref =
     supplier.organizationId && retry?.id === supplier.id ? retryHref : undefined;
 
   return (
     <div className="flex flex-col gap-6">
+      {review && !selected ? (
+        <Alert tone="warning">
+          درخواست انتخاب‌شده در این پرونده پیدا نشد. برای بررسی دوباره به صف برگردید.
+        </Alert>
+      ) : null}
       {notice ? (
         <Alert tone={SUPPLIER_NOTICE_TEXT[notice].tone}>{SUPPLIER_NOTICE_TEXT[notice].text}</Alert>
       ) : null}
@@ -181,9 +200,26 @@ export function SupplierDetailScreen({
         qualifications={supplier.qualifications}
         decisions={commands.decisions}
         submit={commands.submit}
+        selected={selected}
+        selectionNotice={
+          <>
+            {review && selected && selected.state !== review.state ? (
+              <Alert tone="warning" className="mt-2">
+                وضعیت درخواست با آنچه در صف دیدید تفاوت دارد. وضعیت فعلی پرونده را بررسی کنید.
+              </Alert>
+            ) : null}
+            {ownReview ? (
+              <Alert tone="info" className="mt-2">
+                {OWN_CASE_NOTE}
+              </Alert>
+            ) : null}
+          </>
+        }
       />
       <SuspensionsSection suspensions={supplier.suspensions} suspension={commands.suspension} />
-      {commands.note ? <p className="text-sm text-content-muted">{commands.note}</p> : null}
+      {commands.note && !(selected && ownReview) ? (
+        <p className="text-sm text-content-muted">{commands.note}</p>
+      ) : null}
     </div>
   );
 }
@@ -211,13 +247,19 @@ function QualificationRow({
   qualification,
   decision,
   owner,
+  selectionNotice,
 }: {
   qualification: QualificationRecord;
   decision: ReactNode;
   owner: boolean;
+  selectionNotice: ReactNode;
 }) {
   return (
-    <li className="rounded-lg border border-border bg-surface-raised p-4">
+    <li
+      id={qualificationTarget(qualification.id)}
+      tabIndex={-1}
+      className="scroll-mt-24 rounded-lg border border-border bg-surface-raised p-4 outline-offset-2 outline-focus target:outline-2 focus-visible:outline-2"
+    >
       <div className="flex flex-wrap items-baseline justify-between gap-2">
         <span className="font-medium">{supplierCapabilityLabel(qualification.capability)}</span>
         <StatusBadge
@@ -225,6 +267,7 @@ function QualificationRow({
           label={qualificationStateLabel(qualification.state)}
         />
       </div>
+      {selectionNotice}
       <p className="mt-1 text-sm text-content-muted">
         {qualification.current ? 'در حال حاضر معتبر' : 'در حال حاضر معتبر نیست'}
       </p>
@@ -291,11 +334,15 @@ function QualificationsSection({
   qualifications,
   decisions,
   submit,
+  selected,
+  selectionNotice,
 }: {
   supplierId: string;
   qualifications: readonly QualificationRecord[];
   decisions: Readonly<Record<string, ReactNode>>;
   submit: ReactNode;
+  selected: QualificationRecord | undefined;
+  selectionNotice: ReactNode;
 }) {
   const history =
     qualifications.length === 0 ? (
@@ -311,6 +358,7 @@ function QualificationsSection({
             qualification={qualification}
             owner={Boolean(submit)}
             decision={ownValue(decisions, qualification.id) ?? null}
+            selectionNotice={qualification === selected ? selectionNotice : null}
           />
         ))}
       </ul>

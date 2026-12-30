@@ -1,7 +1,7 @@
 import { redirect } from 'next/navigation';
 import type { ReactElement, ReactNode } from 'react';
 
-import { AppShell, PageHeader, TopBar } from '@/ui';
+import { AppShell, ButtonLink, PageHeader, TopBar } from '@/ui';
 import { contextHref } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import type { WebSession } from '@/server/session';
@@ -16,6 +16,7 @@ import { ownSupplierPath } from '@/app/marketplace/offers/SellerOffersView';
 
 import { RegisterSupplierForm } from './SupplierForms';
 import { SuppliersScreen } from './SuppliersScreen';
+import { reviewsHref, supplierReviewsAvailable } from './reviews/review-navigation';
 import { supplierDirectoryParams } from './supplier-directory';
 import { supplierRecordScope, type SupplierRecordScope } from './supplier-record-link';
 import { actingScope } from '@/server/session-organization';
@@ -38,21 +39,25 @@ export const dynamic = 'force-dynamic';
 // Two rows suffice to detect ambiguity. The detail page alone reads private performance.
 const SUPPLIER_MATCH_LIMIT = 2;
 
+type OwnerLookup = { kind: 'OK'; path: string | null } | { kind: 'UNCONFIRMED' };
+
 async function lookupOwnerPath(
   session: WebSession,
   owner: { organizationId: string; scope: SupplierRecordScope },
   page: SupplierPage,
-): Promise<string | null> {
+): Promise<OwnerLookup> {
   // Use only the acting organization, independent of the directory filters and cursor.
   const result = await fetchSuppliers(session, {
     organizationIds: [owner.organizationId],
     limit: SUPPLIER_MATCH_LIMIT,
   }).catch(() => undefined);
-  if (result?.kind !== 'OK') return null;
+  if (result?.kind !== 'OK') return { kind: 'UNCONFIRMED' };
   const { items, hasMore, nextCursor } = result.data;
-  if (hasMore || nextCursor !== null || items.length !== 1) return null;
+  if (hasMore || nextCursor !== null || items.length > 1) return { kind: 'UNCONFIRMED' };
+  if (items.length === 0 && !page.items.some((row) => row.organizationId === owner.organizationId))
+    return { kind: 'OK', path: null };
   const supplier = items[0];
-  if (!supplier?.displayName.trim()) return null;
+  if (!supplier?.displayName.trim()) return { kind: 'UNCONFIRMED' };
 
   // A visible row can corroborate the scoped read, never replace or contradict it.
   const related = page.items.filter(
@@ -62,8 +67,9 @@ async function lookupOwnerPath(
     related.length > 1 ||
     related.some((row) => row.id !== supplier.id || row.organizationId !== owner.organizationId)
   )
-    return null;
-  return ownSupplierPath(owner, supplier);
+    return { kind: 'UNCONFIRMED' };
+  const path = ownSupplierPath(owner, supplier);
+  return path ? { kind: 'OK', path } : { kind: 'UNCONFIRMED' };
 }
 
 export default async function SuppliersPage({
@@ -91,7 +97,7 @@ export default async function SuppliersPage({
     !result.data.items.some((row) => row.organizationId === actor?.organizationId);
   // An older session cookie may have held a registration for a different organization.
   const reviewRegistration = unresolved.kind === 'PENDING' && !unresolved.request.former;
-  const ownerPath =
+  const ownerLookup =
     result.kind === 'OK' &&
     (offPage || reviewRegistration) &&
     scope &&
@@ -99,6 +105,13 @@ export default async function SuppliersPage({
     canActAsSupplier(actor, actor.organizationId)
       ? await lookupOwnerPath(session, { organizationId: actor.organizationId, scope }, result.data)
       : null;
+  const ownerPath = ownerLookup?.kind === 'OK' ? ownerLookup.path : null;
+  // Don't offer a private hand-off on a refused or contradictory organization lookup.
+  const showReviews =
+    result.kind === 'OK' &&
+    ownerLookup?.kind !== 'UNCONFIRMED' &&
+    scope?.kind === 'PLATFORM' &&
+    supplierReviewsAvailable();
   const registrationReview = reviewRegistration
     ? {
         recordHref: ownerPath ? contextHref(context, ownerPath, query, { bindPath: true }) : null,
@@ -121,6 +134,13 @@ export default async function SuppliersPage({
         title="تأمین‌کنندگان"
         description="تأمین‌کنندگان کالا، تعمیرگاه‌ها و پیمانکارانی که این سازمان می‌تواند ببیند."
       />
+      {showReviews ? (
+        <div className="mt-4">
+          <ButtonLink href={reviewsHref(context)} referrerPolicy="no-referrer">
+            صف بررسی صلاحیت‌ها
+          </ButtonLink>
+        </div>
+      ) : null}
       <div className="mt-4">
         <SuppliersScreen
           result={result}
