@@ -132,6 +132,7 @@ function recoveryView(
   pending: string | null,
 ): PendingFixtureStore {
   let expected = pending;
+  let attempted: string | undefined;
   return {
     read: (id) => (id === organizationId && store.read(id) === expected ? expected : null),
     readPurchases: (id) => (id === organizationId ? store.readPurchases(id) : undefined),
@@ -144,9 +145,23 @@ function recoveryView(
     saveRevocations: (id, head, reconcile) =>
       id === organizationId && head === expected && !!store.saveRevocations?.(id, head, reconcile),
     savePostings(id, head, changes) {
-      if (id !== organizationId || head !== expected || !store.savePostings(id, head, changes))
-        return false;
+      if (id !== organizationId || head !== expected) return false;
+      attempted = changes.replacePending;
+      if (!store.savePostings(id, head, changes)) return false;
+      attempted = undefined;
       expected = nextPending(head, changes);
+      return true;
+    },
+    confirmPromotion(id, head, successor, matches) {
+      if (
+        id !== organizationId ||
+        head !== expected ||
+        successor !== attempted ||
+        !store.confirmPromotion?.(id, head, successor, matches)
+      )
+        return false;
+      attempted = undefined;
+      expected = successor;
       return true;
     },
   };
@@ -292,6 +307,13 @@ export function openPendingFixtureStore(directory: string): LocalPendingFixtureS
       return access(organizationId, null, (db) => {
         const { pending, ...snapshot } = load(db, organizationId).row;
         return pending === null ? snapshot : null;
+      });
+    },
+    confirmPromotion(organizationId, previous, successor, matches) {
+      if (previous === successor) return false;
+      return access(organizationId, false, (db) => {
+        const { pending, ...snapshot } = load(db, organizationId).row;
+        return pending === successor && matches(snapshot);
       });
     },
     saveRefunds(organizationId, advance) {

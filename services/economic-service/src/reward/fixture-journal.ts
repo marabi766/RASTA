@@ -149,6 +149,13 @@ export interface PendingFixtureStore {
   readIssuances(organizationId: string): string | null | undefined;
   /** Confirm a direct replay in one read. Pending, denied or unreadable means no snapshot. */
   readIdlePostings?(organizationId: string): PostingSnapshot | null;
+  /** After an uncertain promotion, check the exact successor and its postings in one read. */
+  confirmPromotion?(
+    organizationId: string,
+    previous: string,
+    successor: string,
+    matches: (snapshot: PostingSnapshot) => boolean,
+  ): boolean;
   /** Apply a direct delivery against the current histories of an idle tenant. */
   savePurchase?(
     organizationId: string,
@@ -267,7 +274,7 @@ type PendingDelivery = Delivery & {
 };
 type Persist = (
   pending: string | null,
-  change?: PendingChange,
+  change?: PendingChange & { promotion?: true },
   confirmedPurchases?: number,
 ) => boolean;
 type Head = PendingDelivery | { checkpoint: z.infer<typeof recoveryCheckpoint> };
@@ -941,15 +948,17 @@ export class RewardFixtureJournal {
         );
         return replacePending ? { issuances, replacePending } : null;
       };
-    return (pending, change, confirmedPurchases = arrivals.length) => {
+    const allowed = (): boolean => {
       const profile = this.env.RASTA_PROVINCE_PROFILE;
-      if (
-        !this.#allowed(organizationId) ||
-        profile.provinceId !== provinceId ||
-        moduleSelected(profile, 'parts') !== parts ||
-        moduleSelected(profile, 'insurance') !== insurance
-      )
-        return false;
+      return (
+        this.#allowed(organizationId) &&
+        profile.provinceId === provinceId &&
+        moduleSelected(profile, 'parts') === parts &&
+        moduleSelected(profile, 'insurance') === insurance
+      );
+    };
+    return (pending, { promotion, ...change } = {}, confirmedPurchases = arrivals.length) => {
+      if (!allowed()) return false;
       const current = collect();
       if (!current) return false;
       const { purchase, issuance } = current;
@@ -974,8 +983,27 @@ export class RewardFixtureJournal {
         (issuanceRecord && Buffer.byteLength(issuanceRecord) > maxPendingFixtureBytes)
       )
         return false;
-      if (
-        !this.store.savePostings(organizationId, pending, {
+      // The promoted delivery has a fresh ID. Confirm its entire revision and
+      // posting bytes before continuing without a second write.
+      const confirmPromotion = (): boolean => {
+        if (!promotion || !pending || !change.replacePending || !allowed()) return false;
+        assertWorkerActive();
+        const committed = this.store.confirmPromotion?.(
+          organizationId,
+          pending,
+          change.replacePending,
+          (snapshot) =>
+            (!parts ||
+              (snapshot.purchases === purchaseRecord &&
+                ('refunds' in snapshot ? snapshot.refunds : null) === nextRefunds)) &&
+            (!insurance || snapshot.issuances === issuanceRecord),
+        );
+        assertWorkerActive();
+        return committed === true && allowed();
+      };
+      let written: boolean;
+      try {
+        written = this.store.savePostings(organizationId, pending, {
           ...change,
           ...(parts && { purchases: { expected: expectedPurchases, record: purchaseRecord } }),
           ...(parts &&
@@ -983,8 +1011,12 @@ export class RewardFixtureJournal {
               refunds: { expected: expectedRefunds, record: nextRefunds },
             }),
           ...(insurance && { issuances: { expected: expectedIssuances, record: issuanceRecord } }),
-        })
-      ) {
+        });
+      } catch (error) {
+        if (!confirmPromotion()) throw error;
+        written = true;
+      }
+      if (!written && !confirmPromotion()) {
         // A verified revocation outlives the lost claim. The worker must
         // still stop: it cannot acknowledge, promote or advance a stale head.
         if (pending && issuanceRecord && issuanceRecord !== expectedIssuances) {
@@ -1164,7 +1196,9 @@ export class RewardFixtureJournal {
     const evidence = recovery.deliveryEvidence(batch, next.cutoff, this.env);
     if (!evidence || (transferPurchases && evidence.purchases === null)) return null;
     const record = pendingRecord(saved.provinceId, { ...next, batch, evidence }, remaining);
-    return record && persist(expected, { replacePending: record }) ? { promoted: record } : null;
+    return record && persist(expected, { replacePending: record, promotion: true })
+      ? { promoted: record }
+      : null;
   }
 
   /** Delivery-only compatibility path. Explicit scan limits require run(). */
