@@ -101,6 +101,7 @@ describe('every idempotent route canonicalizes its body (task 129)', () => {
     expect(idempotent.map(([name]) => name).sort()).toEqual([
       'CommissionController.createRule',
       'CommissionController.updateRule',
+      'PaymentController.recheck',
       'PaymentController.refund',
       'PaymentController.refundReceipt',
       'PaymentReconciliationController.approvalReceipt',
