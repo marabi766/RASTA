@@ -1308,6 +1308,7 @@ describe('interpolated SQL fragments and compensation guards', () => {
 describe('audit, notification and economic SQL boundaries', () => {
   const audit = 'services/audit-service/src/audit/audit.repository.ts';
   const notification = 'services/notification-service/src/notification/notification.repository.ts';
+  const shipmentCursor = 'services/notification-service/src/notification/shipment-cursor.ts';
   const economic = 'services/economic-service/src/';
   const ledger = economic + 'ledger/ledger.repository.ts';
   const wallet = economic + 'wallet/wallet.repository.ts';
@@ -1325,6 +1326,7 @@ describe('audit, notification and economic SQL boundaries', () => {
   it.each<[string, number[]]>([
     [audit, [1, 2, 5]],
     [notification, [1, 2, 5, 6]],
+    [shipmentCursor, []],
     [ledger, [0]],
     [wallet, [1, 3, 4]],
     [payment, [0]],
@@ -1384,6 +1386,8 @@ describe('audit, notification and economic SQL boundaries', () => {
     [audit, 'organization_id = ${targetOrganizationId}', 1],
     [audit, 'organization_id = ${rootOrganizationId}', 1],
     [audit, 'organization_ref.relation_observed_at <= EXCLUDED.relation_observed_at', 3],
+    [notification, 'VALUES (${eventId}, ${DISPATCHER_CONSUMER})', 1],
+    [shipmentCursor, 'hashtextextended(${key}, 0)', 1],
     [notification, '${intent.dedupeKey}, ${intent.organizationId}, ${intent.id}', 1],
     [notification, '"notification_dedupe"."organization_id" = EXCLUDED."organization_id"', 1],
     [notification, '"i"."organization_id" = "candidates"."organization_id"', 1],
@@ -1461,6 +1465,36 @@ describe('audit, notification and economic SQL boundaries', () => {
     expect(unclassified(sites(source.replaceAll(ref, ref + '(sql)'), file), reviewed)).toHaveLength(
       count,
     );
+  });
+
+  it('marks the original dispatcher event even when a shipment has two receipts', () => {
+    const source = readFileSync(join(root, notification), 'utf8');
+    expect(source.match(/this\.markProcessed\([^)]*\)/g)).toEqual([
+      'this.markProcessed(tx, dispatch?.sourceEventId ?? audit.sourceEventId)',
+      'this.markProcessed(tx, intent.sourceEventId)',
+    ]);
+  });
+
+  it('locks the checked organization and shipment before reading the ordered cursor', () => {
+    const source = readFileSync(join(root, shipmentCursor), 'utf8');
+    const parsed = ts.createSourceFile(shipmentCursor, source, ts.ScriptTarget.Latest, true);
+    const lock = parsed.statements.find(
+      (node): node is ts.FunctionDeclaration =>
+        ts.isFunctionDeclaration(node) && node.name?.text === 'lockCursor',
+    );
+    // The advisory statement itself only sees the key. Check how it is built too.
+    const statements = lock?.body?.statements.map((node) => node.getText(parsed));
+    expect(statements?.slice(0, 5)).toEqual([
+      'const { organizationId, shipmentId } = scope;',
+      expect.stringMatching(
+        /^if \(getOrganizationId\(\) !== organizationId\) \{\s*throw RastaError\.internal\('[^']+'\);\s*\}$/,
+      ),
+      'const key = JSON.stringify([CURSOR_RULE, organizationId, shipmentId]);',
+      'await tx.$queryRaw`SELECT 1 FROM pg_advisory_xact_lock(hashtextextended(${key}, 0))`;',
+      expect.stringMatching(
+        /^const rows = await tx\.notificationIntent\.findMany\(\{\s*where: \{\s*organizationId,\s*ruleKey: CURSOR_RULE,\s*sourceTopic: SOURCE_TOPICS\.inventory,\s*sourcePartitionKey: shipmentId,\s*subjectType: SHIPMENT_AGGREGATE,\s*subjectId: shipmentId,\s*\},/,
+      ),
+    ]);
   });
 
   it('requires the current tenant guard before renewing a mail lease', () => {
