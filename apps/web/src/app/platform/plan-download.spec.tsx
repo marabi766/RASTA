@@ -12,6 +12,10 @@ import { organizationProfile } from '@/test/tenant-identity';
 import { checkProvincePlan, openProvinceDestination } from './actions';
 import PlatformPage from './page';
 
+jest.mock('./actions', () => {
+  const actual = jest.requireActual<typeof import('./actions')>('./actions');
+  return { ...actual, checkProvincePlan: jest.fn(actual.checkProvincePlan) };
+});
 jest.mock('next/navigation', () => ({
   ...jest.requireActual('next/navigation'),
   useRouter: () => ({ refresh: mockRefresh }),
@@ -55,6 +59,7 @@ const gateway = jest.mocked(callGateway);
 const current = jest.mocked(currentSession);
 const mockRefresh = jest.fn();
 const download = { name: 'دریافت فایل طرح', exact: true };
+const retry = { name: 'بررسی دوباره و دریافت فایل طرح', exact: true };
 const refresh = { name: 'بازبینی با تنظیمات تازه' };
 const resume = { name: 'ادامهٔ ویرایش با این انتخاب‌ها' };
 const rfq = { name: 'استعلام محرمانهٔ قیمت' };
@@ -171,9 +176,9 @@ function usePortalMenus(): void {
   jest.mocked(visiblePortalNavigation).mockImplementation(menus.visiblePortalNavigation);
 }
 
-async function requestDownload(): Promise<void> {
+async function requestDownload(button = download): Promise<void> {
   await act(async () => {
-    fireEvent.click(screen.getByRole('button', download));
+    fireEvent.click(screen.getByRole('button', button));
   });
 }
 
@@ -324,6 +329,105 @@ it('rechecks every click and preserves the exact canonical file across equivalen
   await requestDownload();
   expect(files).toHaveLength(2);
   expect(screen.queryByRole('button', download)).toBeNull();
+});
+
+it('revalidates only on explicit retry after a lost reply and exports the exact local draft', async () => {
+  const files = await review();
+  fireEvent.click(screen.getByRole('checkbox', rfq));
+  const href = jest.spyOn(HTMLAnchorElement.prototype, 'href', 'set');
+  const actual = jest.requireActual<typeof import('./actions')>('./actions');
+  const check = jest.mocked(checkProvincePlan);
+  check.mockImplementationOnce(async (input) => {
+    await actual.checkProvincePlan(input);
+    throw new TypeError('private-test-network');
+  });
+  await requestDownload();
+  expectReviewReads();
+  expect(files).toHaveLength(0);
+  expect(href).not.toHaveBeenCalled();
+  expect(screen.getByText('بررسی دسترسی و تنظیمات ناتمام ماند.')).toBeVisible();
+  expect(document.body.textContent).not.toContain('private-test');
+  expect(screen.getByRole('checkbox', rfq)).not.toBeChecked();
+  expect(screen.getByRole('checkbox', insurance)).toBeChecked();
+  fireEvent(window, new Event('online'));
+  expect(check).toHaveBeenCalledTimes(1);
+  expect(mockRefresh).not.toHaveBeenCalled();
+  gateway.mockClear();
+  current.mockClear();
+  await requestDownload(retry);
+  expect(current).toHaveBeenCalledTimes(1);
+  expectReviewReads();
+  expect(check).toHaveBeenCalledTimes(2);
+  expect(check.mock.calls[1]).toEqual(check.mock.calls[0]);
+  expect(check.mock.calls[1]).toEqual([
+    { reviewKey: expect.stringMatching(/^[0-9a-f]{64}$/), csrfToken: session().csrfToken },
+  ]);
+  expect(files).toHaveLength(1);
+  expect(files[0]?.download).toBe('rasta-province-change.json');
+  expect(decodeURIComponent(files[0]?.href ?? '')).toBe(
+    'data:application/json;charset=utf-8,' +
+      JSON.stringify({
+        format: 'province-change-v1',
+        source: createHash('sha256')
+          .update(JSON.stringify([profile.provinceId, profile.modules]))
+          .digest('hex'),
+        modules: ['insurance', 'inventory', 'parts', 'procurement'],
+      }),
+  );
+  expect(screen.getByRole('button', download)).toBeEnabled();
+});
+
+it.each<[string, () => void]>([
+  ['revoked administrator', () => current.mockResolvedValue(session(undefined, []))],
+  ['another organization', () => current.mockResolvedValue(session('ORG-TEST-B'))],
+  ['rotated CSRF', () => current.mockResolvedValue({ ...session(), csrfToken: 'test-new' })],
+  ['changed configuration', () => loadBundle(['parts', 'procurement', 'rfq'])],
+  ['lost navigation', () => jest.mocked(prospectivePortalNavigation).mockReturnValue([])],
+])('requires full review without creating any bytes on retry after %s', async (_, change) => {
+  const files = await review();
+  const href = jest.spyOn(HTMLAnchorElement.prototype, 'href', 'set');
+  jest.mocked(checkProvincePlan).mockRejectedValueOnce(new TypeError('private-test-network'));
+  await requestDownload();
+  change();
+  await requestDownload(retry);
+  expect(current).toHaveBeenCalledTimes(1);
+  expect(href).not.toHaveBeenCalled();
+  expect(files).toHaveLength(0);
+  expect(screen.queryByRole('button', retry)).toBeNull();
+  expect(screen.getByRole('button', refresh)).toBeVisible();
+  expect(document.body.textContent).not.toMatch(/private-test|test-new/);
+});
+
+it('ignores a late approval from before the connection dropped while retry is pending', async () => {
+  const files = await review();
+  const href = jest.spyOn(HTMLAnchorElement.prototype, 'href', 'set');
+  let approve!: (confirmed: boolean) => void;
+  let finishRetry!: (session: WebSession) => void;
+  jest.mocked(checkProvincePlan).mockReturnValueOnce(
+    new Promise((done) => {
+      approve = done;
+    }),
+  );
+  current.mockReturnValueOnce(
+    new Promise((done) => {
+      finishRetry = done;
+    }),
+  );
+  fireEvent.click(screen.getByRole('button', download));
+  fireEvent(window, new Event('offline'));
+  fireEvent(window, new Event('online'));
+  const button = screen.getByRole('button', retry);
+  fireEvent.click(button);
+  expect(button).toBeDisabled();
+  fireEvent.click(button);
+  expect(checkProvincePlan).toHaveBeenCalledTimes(2);
+  await act(async () => approve(true));
+  expect(button).toBeDisabled();
+  expect(href).not.toHaveBeenCalled();
+  await act(async () => finishRetry(session(undefined, [])));
+  expect(files).toHaveLength(0);
+  expect(href).not.toHaveBeenCalled();
+  expect(screen.getByRole('button', refresh)).toBeVisible();
 });
 
 async function expectRefusedDownload(files: HTMLAnchorElement[]): Promise<void> {
