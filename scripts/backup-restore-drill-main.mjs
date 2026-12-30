@@ -229,6 +229,7 @@ let composeReady = false;
 let pendingRestartRecommendation;
 let provinceTools;
 let provinceCheck = { phase: 'preflight' };
+let provinceInputs;
 // Cleanup ownership serializes first: a torn or partial rewrite still names what to remove.
 const report = {
   project: undefined,
@@ -266,8 +267,19 @@ function writeReport({ durable = false, final = false } = {}) {
     // The runner checkpoints after each spawn. A killed import still identifies
     // the in-flight check even if the CLI never gets to publish a final report.
     if (province && !snapshot.passed) {
-      if (final) snapshot.provinceFailure = provinceFailure();
-      else snapshot.provinceCheck = provinceCheck;
+      if (final) {
+        snapshot.provinceFailure = provinceFailure();
+        // Keep retry inputs in the final private report only. A partial import
+        // has no rollback readback and cannot carry a restart recommendation.
+        if (
+          snapshot.provinceFailure?.database &&
+          snapshot.cleanup.passed &&
+          !snapshot.reportWriteFailures &&
+          !snapshot.province &&
+          provinceInputs
+        )
+          snapshot.provinceInputs = provinceInputs;
+      } else snapshot.provinceCheck = provinceCheck;
     }
     // A provisional report or failed cleanup must never suggest a restart.
     if (snapshot.passed && report.cleanup.passed && pendingRestartRecommendation) {
@@ -734,6 +746,7 @@ async function runProvince(YAML) {
   const { restoreProvinceDrill, MAX_MANIFEST_BYTES } = provinceTools;
   progress('verify provincial fixtures');
   const [, , , archives, , manifests, , fault] = args;
+  const action = plannedRollback ? 'planned-rollback' : fault;
   if ([archives, manifests].some((path) => path.split(sep).includes('..'))) throw new Error();
   // Planner children run from ROOT. Pin the caller's directory before switching cwd.
   const directory = resolve(archives);
@@ -766,6 +779,9 @@ async function runProvince(YAML) {
       onCheck(check) {
         provinceCheck = check;
       },
+      onInputs(inputs) {
+        provinceInputs = { ...inputs, action: action ?? 'misrouted' };
+      },
       runPlanner: (command, argv, options) =>
         run(command, argv, {
           ...options,
@@ -780,7 +796,7 @@ async function runProvince(YAML) {
         progress('restore provincial fixtures');
       },
     },
-    plannedRollback ? 'planned-rollback' : fault,
+    action,
   );
   const { restartRecommendation, ...evidence } = result;
   pendingRestartRecommendation = restartRecommendation;
