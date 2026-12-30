@@ -2,7 +2,7 @@
 
 import { startTransition, useActionState, useState, type ReactNode } from 'react';
 
-import { Alert, Button, Field, IsolatedText, controlClassName } from '@/ui';
+import { Alert, Button, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
 import { UnconfirmedWriteAlert } from '@/app/UnconfirmedWriteAlert';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { isSessionRefusal, SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
@@ -31,7 +31,9 @@ import {
   SUPPLIER_FORBIDDEN_MESSAGE,
   SUPPLIER_NOT_FOUND_MESSAGE,
   parseRegisterForm,
+  parseSubmitForm,
   registerFormValues,
+  submitFormValues,
   supplierFailureText,
   type ApproveField,
   type ApproveFormValues,
@@ -42,6 +44,7 @@ import {
   type RegisterFormValues,
   type RejectField,
   type RejectFormValues,
+  type SubmitBody,
   type SubmitField,
   type SubmitFormValues,
   type SupplierCommand,
@@ -64,7 +67,7 @@ import { IDLE_SUPPLIER_FORM, type SupplierFormState } from './supplier-form-stat
 
 /**
  * The six supplier commands use server actions (docs/16 § ۱۶٫۲). Registration
- * first reviews a draft locally. Its first submit can never create a supplier.
+ * and qualification requests first review a draft locally, without a write.
  *
  * None of them names its supplier or qualification in a field. A command on an
  * existing supplier carries `baseline`, a token the page signed for this
@@ -243,8 +246,24 @@ function registrationEditor(reply: RegisterReply, minted: string): RegisterStep 
   };
 }
 
-type RegisterIntent =
-  { from: RegisterStep; kind: 'EDIT' } | { from: RegisterStep; kind: 'SUBMIT'; form: FormData };
+type ReviewIntent<Step> =
+  { from: Step; kind: 'EDIT' } | { from: Step; kind: 'SUBMIT'; form: FormData };
+
+function proofRefusal(
+  form: FormData,
+  identity: SupplierIdentity & { baseline?: string },
+  submissionId: string,
+): 'CSRF' | 'SUBMISSION' | 'BASELINE' | null {
+  function matches(name: string, expected: string): boolean {
+    const values = form.getAll(name);
+    return values.length === 1 && values[0] === expected;
+  }
+  if (!matches(CSRF_FIELD, identity.csrfToken)) return 'CSRF';
+  if (!matches(SUBMISSION_FIELD, submissionId)) return 'SUBMISSION';
+  if (identity.baseline !== undefined && !matches(BASELINE_FIELD, identity.baseline))
+    return 'BASELINE';
+  return null;
+}
 
 export function RegisterSupplierForm(identity: SupplierIdentity): ReactNode {
   // A new session-bound proof or a hold retires the entire draft, including any refusal.
@@ -255,7 +274,7 @@ export function RegisterSupplierForm(identity: SupplierIdentity): ReactNode {
 function RegistrationSteps(identity: SupplierIdentity): ReactNode {
   function advance(
     current: RegisterStep,
-    intent: RegisterIntent,
+    intent: ReviewIntent<RegisterStep>,
   ): RegisterStep | Promise<RegisterStep> {
     // React serializes actions. Two presses from one render must never advance two steps
     // or replay a confirmation after the first request has returned.
@@ -263,14 +282,8 @@ function RegistrationSteps(identity: SupplierIdentity): ReactNode {
     if (intent.kind === 'EDIT') return { ...current, review: null };
 
     const { form } = intent;
-    const csrf = form.getAll(CSRF_FIELD);
-    if (csrf.length !== 1 || csrf[0] !== identity.csrfToken) {
-      return registrationEditor({ kind: 'REFUSED', reason: 'CSRF' }, identity.submissionId);
-    }
-    const submissions = form.getAll(SUBMISSION_FIELD);
-    if (submissions.length !== 1 || submissions[0] !== current.submissionId) {
-      return registrationEditor({ kind: 'REFUSED', reason: 'SUBMISSION' }, identity.submissionId);
-    }
+    const reason = proofRefusal(form, identity, current.submissionId);
+    if (reason) return registrationEditor({ kind: 'REFUSED', reason }, identity.submissionId);
     if (!current.review) {
       const normalized = registerFormValues(form);
       const parsed = parseRegisterForm(normalized);
@@ -312,7 +325,7 @@ function RegistrationSteps(identity: SupplierIdentity): ReactNode {
     return (
       <form key="review" action={submit} aria-busy={pending} className="flex flex-col gap-4">
         <Hidden {...identity} submissionId={step.submissionId} />
-        <h3 ref={focusRegistrationStep} tabIndex={-1} className="font-bold">
+        <h3 ref={focusStep} tabIndex={-1} className="font-bold">
           بازبینی پرونده تأمین‌کننده
         </h3>
         <dl className="flex min-w-0 flex-col gap-3 rounded-md border border-border p-4">
@@ -361,7 +374,7 @@ function RegistrationSteps(identity: SupplierIdentity): ReactNode {
         {(control) => (
           <input
             {...control}
-            ref={values === EMPTY_REGISTER_FORM ? undefined : focusRegistrationStep}
+            ref={values === EMPTY_REGISTER_FORM ? undefined : focusStep}
             name="displayName"
             defaultValue={values.displayName}
             maxLength={MAX_DISPLAY_NAME_LENGTH}
@@ -387,7 +400,7 @@ function RegistrationSteps(identity: SupplierIdentity): ReactNode {
   );
 }
 
-function focusRegistrationStep(node: HTMLElement | null): void {
+function focusStep(node: HTMLElement | null): void {
   node?.focus();
 }
 
@@ -395,32 +408,191 @@ function focusRegistrationStep(node: HTMLElement | null): void {
 // Submit a qualification
 // ---------------------------------------------------------------------------
 
-/** How many evidence rows to draw: the last one holding anything, at least the initial few. */
-function rowCount(values: SubmitFormValues): number {
-  return Math.max(INITIAL_EVIDENCE_ROWS, values.evidence.length);
-}
-
-export function SubmitQualificationForm({
-  capabilities,
-  ...identity
-}: SupplierBoundIdentity & {
+interface QualificationProps extends SupplierBoundIdentity {
   /** The capabilities the page found open: none awaiting a decision, none approved. */
   readonly capabilities: readonly SupplierCapability[];
-}) {
-  const [state, action, pending] = useActionState<
-    SupplierFormState<SubmitFormValues, SubmitField>,
-    FormData
-  >(submitQualificationRequest.bind(null, identity.supplierId), IDLE_SUPPLIER_FORM);
-  const [added, setAdded] = useState(0);
+}
 
-  const values = state.kind === 'INVALID' ? state.values : EMPTY_SUBMIT_FORM;
-  const errors = state.kind === 'INVALID' ? state.fieldErrors : {};
-  const rows = Math.min(MAX_EVIDENCE_ITEMS, rowCount(values) + added);
+type QualificationReply = SupplierFormState<SubmitFormValues, SubmitField>;
+const UNAUTHORIZED_STATUS = 401;
+
+interface QualificationStep {
+  readonly reply: QualificationReply;
+  readonly submissionId: string;
+  readonly values: SubmitFormValues;
+  readonly errors: Partial<Record<SubmitField, string>>;
+  readonly review: SubmitBody | null;
+}
+
+function qualificationEditor(reply: QualificationReply, submissionId: string): QualificationStep {
+  return { reply, submissionId, values: EMPTY_SUBMIT_FORM, errors: {}, review: null };
+}
+
+/** The command trims text and compacts evidence. Keep the editor's exact rows for corrections. */
+function qualificationDraft(form: FormData, rows: number): SubmitFormValues {
+  function read(name: string): string {
+    const value = form.get(name);
+    return typeof value === 'string' ? value : '';
+  }
+  return {
+    capability: read('capability'),
+    statement: read('statement'),
+    evidence: Array.from({ length: rows }, (_, index) => ({
+      documentId: read(`${EVIDENCE_ID_PREFIX}${index}`),
+      label: read(`${EVIDENCE_LABEL_PREFIX}${index}`),
+    })),
+  };
+}
+
+export function SubmitQualificationForm(props: QualificationProps): ReactNode {
+  // Retire reviewed content when the page changes the supplier, authority or offer.
+  const scope = JSON.stringify([
+    props.supplierId,
+    props.baseline,
+    props.submissionId,
+    props.csrfToken,
+    props.held === true,
+    props.capabilities,
+  ]);
+  return <QualificationSteps key={scope} {...props} />;
+}
+
+function QualificationSteps({ capabilities, ...identity }: QualificationProps): ReactNode {
+  const [rows, setRows] = useState(INITIAL_EVIDENCE_ROWS);
+
+  function advance(
+    current: QualificationStep,
+    intent: ReviewIntent<QualificationStep>,
+  ): QualificationStep | Promise<QualificationStep> {
+    // A queued second press cannot confirm a new review or repeat a completed attempt.
+    if (intent.from !== current || blocked(identity, current.reply)) return current;
+    if (intent.kind === 'EDIT') return { ...current, reply: IDLE_SUPPLIER_FORM, review: null };
+
+    const { form } = intent;
+    const reason = proofRefusal(form, identity, current.submissionId);
+    if (reason) return qualificationEditor({ kind: 'REFUSED', reason }, identity.submissionId);
+    if (!current.review) {
+      const parsed = parseSubmitForm(submitFormValues(form));
+      if (parsed.ok && !capabilities.includes(parsed.body.capability)) {
+        return qualificationEditor({ kind: 'REFUSED', reason: 'BASELINE' }, identity.submissionId);
+      }
+      return {
+        reply: IDLE_SUPPLIER_FORM,
+        submissionId: current.submissionId,
+        values: qualificationDraft(form, rows),
+        errors: parsed.ok ? {} : parsed.fieldErrors,
+        review: parsed.ok ? parsed.body : null,
+      };
+    }
+
+    // Rebuild only what was reviewed. The server still checks the bound supplier and all proofs.
+    const request = new FormData();
+    request.set(CSRF_FIELD, identity.csrfToken);
+    request.set(SUBMISSION_FIELD, current.submissionId);
+    request.set(BASELINE_FIELD, identity.baseline);
+    request.set('capability', current.review.capability);
+    if (current.review.statement !== undefined) request.set('statement', current.review.statement);
+    current.review.evidence.forEach(({ documentId, label }, index) => {
+      request.set(`${EVIDENCE_ID_PREFIX}${index}`, documentId);
+      if (label !== undefined) request.set(`${EVIDENCE_LABEL_PREFIX}${index}`, label);
+    });
+    return submitQualificationRequest(identity.supplierId, current.reply, request).then((reply) => {
+      switch (reply.kind) {
+        case 'INVALID':
+          return {
+            ...current,
+            reply,
+            submissionId: submissionOf(reply, current.submissionId),
+            errors: reply.fieldErrors,
+            review: null,
+          };
+        case 'BUSY':
+        case 'NOT_CHECKED':
+        case 'CAPACITY':
+          return { ...current, reply };
+        case 'FAILED':
+          return reply.status === UNAUTHORIZED_STATUS
+            ? qualificationEditor(reply, identity.submissionId)
+            : { ...current, reply };
+        case 'UNCONFIRMED':
+          // Retain the unresolved command's reference. Only reconciliation can lift the hold.
+          return { ...current, reply, submissionId: reply.submissionId ?? current.submissionId };
+        default:
+          return qualificationEditor(reply, identity.submissionId);
+      }
+    });
+  }
+
+  const [step, dispatch, pending] = useActionState(
+    advance,
+    qualificationEditor(IDLE_SUPPLIER_FORM, identity.submissionId),
+  );
+  const { reply, values, errors, review } = step;
+  const disabled = pending || blocked(identity, reply);
+
+  function submit(form: FormData): void {
+    dispatch({ from: step, kind: 'SUBMIT', form });
+  }
+
+  if (review) {
+    return (
+      <form key="review" action={submit} aria-busy={pending} className="flex flex-col gap-4">
+        <Hidden {...identity} submissionId={step.submissionId} />
+        <h3 ref={focusStep} tabIndex={-1} className="font-bold">
+          بازبینی درخواست صلاحیت
+        </h3>
+        <Banner state={reply} />
+        <dl className="flex min-w-0 flex-col gap-3 rounded-md border border-border p-4">
+          <div>
+            <dt className="text-sm text-content-muted">دسته</dt>
+            <dd className="font-bold">{supplierCapabilityLabel(review.capability)}</dd>
+          </div>
+          <div>
+            <dt className="text-sm text-content-muted">توضیح</dt>
+            <dd className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+              <IsolatedText>{review.statement ?? 'توضیحی وارد نشده است.'}</IsolatedText>
+            </dd>
+          </div>
+          <div>
+            <dt className="text-sm text-content-muted">شناسه و برچسب اسناد پیوست</dt>
+            <dd className="[overflow-wrap:anywhere]">
+              {review.evidence.length === 0 ? (
+                'سندی پیوست نشده است.'
+              ) : (
+                <ul className="flex flex-col gap-2">
+                  {review.evidence.map(({ documentId, label }) => (
+                    <li key={documentId} className="flex flex-wrap gap-2 whitespace-pre-wrap">
+                      <Identifier>{documentId}</Identifier>
+                      {label ? <IsolatedText>{label}</IsolatedText> : null}
+                    </li>
+                  ))}
+                </ul>
+              )}
+            </dd>
+          </div>
+        </dl>
+        <Consequence command="SUBMIT_QUALIFICATION" />
+        <div className="flex flex-col gap-2 sm:flex-row">
+          <Button
+            type="button"
+            tone="secondary"
+            disabled={disabled}
+            onClick={() => startTransition(() => dispatch({ from: step, kind: 'EDIT' }))}
+          >
+            ویرایش درخواست
+          </Button>
+          <Button type="submit" disabled={disabled}>
+            {pending ? 'در حال ارسال…' : 'ارسال درخواست صلاحیت'}
+          </Button>
+        </div>
+      </form>
+    );
+  }
 
   return (
-    <form action={action} className="flex flex-col gap-4">
-      <Hidden {...identity} submissionId={submissionOf(state, identity.submissionId)} />
-      <Banner state={state} />
+    <form key="edit" action={submit} aria-busy={pending} className="flex flex-col gap-4">
+      <Hidden {...identity} submissionId={step.submissionId} />
+      <Banner state={reply} />
       <Consequence command="SUBMIT_QUALIFICATION" />
 
       <Field label="دسته" required error={errors.capability}>
@@ -429,6 +601,7 @@ export function SubmitQualificationForm({
             // Keyed by its default: a select reads `defaultValue` only at mount (docs/16 § ۱۶٫۱).
             key={values.capability}
             {...control}
+            ref={values === EMPTY_SUBMIT_FORM ? undefined : focusStep}
             name="capability"
             defaultValue={values.capability}
             className={controlClassName}
@@ -503,7 +676,7 @@ export function SubmitQualificationForm({
         ) : null}
         {rows < MAX_EVIDENCE_ITEMS ? (
           <div>
-            <Button type="button" tone="quiet" onClick={() => setAdded((count) => count + 1)}>
+            <Button type="button" tone="quiet" disabled={pending} onClick={() => setRows(rows + 1)}>
               افزودن سند
             </Button>
           </div>
@@ -511,8 +684,8 @@ export function SubmitQualificationForm({
       </fieldset>
 
       <div>
-        <Button type="submit" disabled={pending || blocked(identity, state)}>
-          {pending ? 'در حال ارسال…' : 'ارسال درخواست صلاحیت'}
+        <Button type="submit" disabled={disabled}>
+          بازبینی درخواست صلاحیت
         </Button>
       </div>
     </form>
