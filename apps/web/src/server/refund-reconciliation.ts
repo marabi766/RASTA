@@ -497,24 +497,38 @@ async function readDetail(
   const parsed = reconciliation.safeParse(response.data);
   const malformed = { kind: 'MALFORMED', correlationId: response.correlationId } as const;
   if (!parsed.success) return malformed;
-  const { paymentIntentId, task, resolutions } = parsed.data;
-  const since = Date.parse(row.escalatedAt);
+  const { paymentIntentId, task } = parsed.data;
   if (
     paymentIntentId !== row.paymentIntentId ||
     task?.id !== row.id ||
     task.kind !== row.kind ||
-    task.status !== 'ESCALATED' ||
     !task.escalatedAt ||
-    Date.parse(task.escalatedAt) !== since ||
+    Date.parse(task.escalatedAt) !== Date.parse(row.escalatedAt) ||
     task.attempts !== row.attempts ||
-    task.lastOutcome !== row.lastOutcome ||
+    task.lastOutcome !== row.lastOutcome
+  )
+    return { kind: 'STALE' };
+  return activeDetail(session, parsed.data, response.correlationId);
+}
+
+// A status read can offer a retry only for the same actionable target the
+// queue would present. A subsequent command still revalidates the signed queue.
+function activeDetail(
+  session: WebSession,
+  data: Reconciliation,
+  correlationId: string,
+): { kind: 'OK'; detail: RefundDetail } | Exclude<RefundQueue, { kind: 'OK' }> {
+  const { paymentIntentId, task, resolutions, failureReason } = data;
+  if (
+    task?.status !== 'ESCALATED' ||
+    !task.escalatedAt ||
     task.doneAt !== null ||
     task.resolution !== null ||
     task.resolvedBy !== null
   )
     return { kind: 'STALE' };
 
-  const history = validatedHistory(parsed.data, task, since, response.correlationId);
+  const history = validatedHistory(data, task, Date.parse(task.escalatedAt), correlationId);
   if (history.kind !== 'OK') return history;
   const { pending } = history;
   const { requeuedAt } = history.detail;
@@ -530,7 +544,6 @@ async function readDetail(
   const requeue = pending ? null : requeueTargetFor(session, task, history.detail);
   // Only an unanswered refund can take a provider observation. Economic
   // remains authoritative for resolver grants and separation of duties.
-  const { failureReason } = parsed.data;
   const unanswered =
     task.kind === 'REFUND'
       ? failureReason === 'REFUND_REQUESTED' || failureReason === 'REFUND_UNKNOWN'
@@ -1108,7 +1121,7 @@ export type ReconciliationState =
   | { kind: 'REQUEUE_RECORDED'; recordedAt: string; statusTicket: string }
   | { kind: 'RESOLUTION_RECORDED'; recordedAt: string }
   | { kind: 'REFUSED'; reason: SessionRefusal | 'ACCESS' | 'CSRF' }
-  | (UnconfirmedWriteState & { checked?: boolean });
+  | (UnconfirmedWriteState & { checked?: boolean; retryAllowed?: true });
 
 export const refundObservation = z.strictObject({
   providerOutcome: proposal.shape.providerOutcome,
@@ -1197,6 +1210,18 @@ export async function proposeRefund(
         history.data.task.escalatedAt !== locator.escalatedAt
       )
         return { kind: 'STALE' };
+      if (history.data.resolutions.length === locator.historySize) {
+        const active = activeDetail(session, history.data, response.correlationId);
+        const target = active.kind === 'OK' && active.detail.proposalTarget;
+        if (
+          target &&
+          !target.pending &&
+          target.submissionId === submissionId &&
+          target.historyDigest === locator.historyDigest
+        )
+          return { kind: 'UNCONFIRMED', correlationId: response.correlationId, retryAllowed: true };
+        return { kind: 'STALE' };
+      }
       const entry = proposalAfterSnapshot(session, locator, history.data.resolutions);
       if (
         !entry ||
@@ -1665,6 +1690,20 @@ export async function rejectRefundProposal(
           (entry) => rejectionKey(session, entry, actorId) === submissionId,
         );
         const entry = matches[0];
+        if (checkOnly && matches.length === 1 && entry?.status === 'PENDING_APPROVAL') {
+          const active = activeDetail(session, history.data, response.correlationId);
+          const pending = active.kind === 'OK' && active.detail.rejection;
+          if (
+            pending &&
+            pending.submissionId === submissionId &&
+            pending.baseline === signed.baseline
+          )
+            return {
+              kind: 'UNCONFIRMED',
+              correlationId: response.correlationId,
+              retryAllowed: true,
+            };
+        }
         if (matches.length === 1 && entry?.decidedAt && receipt.safeParse(entry).success)
           return verifyResolutionReceipt(
             session,

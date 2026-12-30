@@ -17,7 +17,10 @@ import { refreshRequeueStatus, submitProposal, submitRejection, submitRequeue } 
 import ReconciliationPage from './page';
 import { walletQueueOrigin } from './wallet-origin';
 
-jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
+jest.mock('@/server/current-session', () => ({
+  currentSession: jest.fn(),
+  missingSessionReason: async () => 'NO_SESSION',
+}));
 jest.mock('../WalletScreen', () => ({ WalletScreen: jest.fn(() => null) }));
 jest.mock('@/server/env', () => ({
   webServerEnv: () => ({
@@ -4660,6 +4663,28 @@ function boundReceipt(
   };
 }
 
+async function checkUnchangedDecision(
+  form: FormData,
+  operation: 'propose' | 'reject',
+  lost: Awaited<ReturnType<typeof submitProposal>>,
+): Promise<void> {
+  const submit = operation === 'propose' ? submitProposal : submitRejection;
+  const unknown = { ...lost, checked: true };
+  const eligible = await submit(lost, form);
+  expect(eligible).toEqual({ ...unknown, retryAllowed: true });
+  const count = requests.length;
+  jest.mocked(currentSession).mockResolvedValueOnce(null);
+  expect(await submit(eligible, form)).toEqual(unknown);
+  const key = String(form.get('submission'));
+  form.set('submission', 'x'.repeat(43));
+  expect(await submit(eligible, form)).toEqual(unknown);
+  form.set('submission', key);
+  expect(requests).toHaveLength(count);
+  detailStatus = 503;
+  expect(await submit(eligible, form)).toEqual(unknown);
+  detailStatus = 200;
+}
+
 async function checkReceiptGuards(
   form: FormData,
   operation: 'propose' | 'reject',
@@ -4992,8 +5017,12 @@ describe('second resolver rejection', () => {
     form.set('reason', rejectionReason);
     form.delete('confirm');
     form.set('checkResolution', '1');
+    await checkUnchangedDecision(form, 'reject', lost);
     const record = receipt;
     for (const resolutions of [
+      [{ ...pending, evidenceReference: 'private-other' }],
+      [{ ...record, status: 'APPROVED' }],
+      [{ ...record, decidedBy: 'USR-OTHER' }],
       [{ ...record, evidenceReference: 'private-other' }],
       [record, record],
     ]) {
@@ -5168,8 +5197,11 @@ describe('simulated refund proposal', () => {
     expect(lost).toMatchObject({ kind: 'UNCONFIRMED', submissionId: form.get('submission') });
     form.delete('confirm');
     form.set('checkResolution', '1');
+    await checkUnchangedDecision(form, 'propose', lost);
     const record = { ...rejected, proposedBy: resolver };
     for (const resolutions of [
+      [{ ...pending, proposedBy: 'USR-OTHER' }],
+      [{ ...record, proposedBy: 'USR-OTHER' }],
       [{ ...record, evidenceReference: 'private-other' }],
       [record, record],
     ]) {
