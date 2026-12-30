@@ -671,7 +671,8 @@ type DestinationProps = {
   source: string;
   services: readonly ProvinceService[];
   statusId: string;
-  children: ReactElement<{ contents: string; reverse: true }> | null;
+  /** The same bytes must identify the review, report and downloadable selection. */
+  plan: string | null;
 };
 
 type DestinationBatch = DestinationCheck | { kind: 'reading'; current?: number };
@@ -725,21 +726,38 @@ function DestinationReport({
   );
 }
 
-// Destination evidence belongs only to this staged profile, never to the active handoff.
+function ReversePlanDownload({
+  contents,
+  describedBy,
+}: {
+  contents: string;
+  describedBy: string;
+}): ReactElement {
+  return (
+    <a
+      className="inline-flex min-h-11 items-center gap-2 rounded-md bg-accent px-4 py-2 text-sm font-bold text-accent-text transition-colors hover:bg-accent-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
+      href={'data:application/json;charset=utf-8,' + encodeURIComponent(contents)}
+      download="rasta-province-reverse.json"
+      aria-describedby={describedBy}
+    >
+      <Download size={17} aria-hidden />
+      دریافت فایل طرح بازگشت
+    </a>
+  );
+}
+
+// Destination evidence belongs only to this staged profile and selection.
 export function DestinationBackup(props: DestinationProps): ReactElement {
-  // Use the exact contents passed to PlanDownload, including the previous module set.
-  const plan = props.children?.props.reverse === true ? props.children.props.contents : null;
-  const key = JSON.stringify([props.source, props.services, plan]);
-  return <DestinationReviewView key={key} {...props} plan={plan} />;
+  const key = JSON.stringify([props.source, props.services, props.plan]);
+  return <DestinationReviewView key={key} {...props} />;
 }
 
 function DestinationReviewView({
   source,
   services,
   statusId,
-  children,
   plan,
-}: DestinationProps & { plan: string | null }): ReactElement {
+}: DestinationProps): ReactElement {
   const picker = useId();
   const control = useRef<HTMLInputElement>(null);
   const ticket = useRef(0);
@@ -888,7 +906,7 @@ function DestinationReviewView({
       )}
       {(planning || batch?.kind === 'linked') && (
         <div className="flex flex-wrap gap-2">
-          {children}
+          {plan !== null && <ReversePlanDownload contents={plan} describedBy={statusId} />}
           {batch?.kind === 'linked' && summary && (
             <DestinationReport check={batch} summary={summary} statusId={statusId} />
           )}

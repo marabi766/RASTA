@@ -1,6 +1,6 @@
 'use client';
 
-import { Check, Download, FileSearch, Layers3, RotateCcw, Settings2, Undo2 } from 'lucide-react';
+import { Check, FileSearch, Layers3, RotateCcw, Settings2, Undo2 } from 'lucide-react';
 import {
   Fragment,
   useEffect,
@@ -124,26 +124,6 @@ const fileLabelClass =
 
 function encodePlan(source: string, selected: ReadonlySet<ProvinceModule>): string {
   return JSON.stringify({ format: PLAN_FORMAT, source, modules: [...selected].sort() });
-}
-
-function ReversePlanDownload({
-  contents,
-  describedBy,
-}: {
-  contents: string;
-  describedBy?: string;
-}): ReactElement {
-  return (
-    <a
-      className="inline-flex min-h-11 items-center gap-2 rounded-md bg-accent px-4 py-2 text-sm font-bold text-accent-text transition-colors hover:bg-accent-hover focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-focus"
-      href={'data:application/json;charset=utf-8,' + encodeURIComponent(contents)}
-      download="rasta-province-reverse.json"
-      aria-describedby={describedBy}
-    >
-      <Download size={17} aria-hidden />
-      دریافت فایل طرح بازگشت
-    </a>
-  );
 }
 
 const reviewMessages = {
@@ -1918,12 +1898,8 @@ export function ProvincePlanner({
               source={reverseTarget}
               services={evidence.profile.services}
               statusId={backupStatusId}
-            >
-              <ReversePlanDownload
-                contents={encodePlan(reverseTarget, active)}
-                describedBy={backupStatusId}
-              />
-            </DestinationBackup>
+              plan={encodePlan(reverseTarget, active)}
+            />
           )}
           {comparison.canAddAll && (
             <Button
