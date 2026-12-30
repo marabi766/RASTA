@@ -1455,6 +1455,73 @@ describe('province recovery evidence', () => {
     expect(screen.queryByText(reversedDigests)).toBeNull();
   });
 
+  const reassign = { name: /تأیید جابه‌جایی دو فایل چکیده و بررسی دوباره/ };
+
+  async function reversedFiles() {
+    const drill = await openDrill();
+    drill.importReport();
+    await screen.findByLabelText(expectedPin);
+    const previous = digestFile(drill.recovery.pin);
+    const candidate = digestFile(drill.recovery.rejected.pin);
+    const reads = [previous, candidate].map((input) => jest.spyOn(input, 'slice'));
+    replace(previousFile, candidate);
+    replace(candidateFile, previous);
+    const confirm = await screen.findByRole('button', reassign);
+    return { ...drill, reads, confirm };
+  }
+
+  it('only reassigns on confirmation and rereads both files without granting review', async () => {
+    const { reads, confirm, container, recovery } = await reversedFiles();
+    for (const read of reads) expect(read).toHaveBeenCalledTimes(1);
+    expect(screen.queryByText(pinMatched)).toBeNull();
+    fireEvent.click(confirm);
+    expect(screen.queryByRole('button', reassign)).toBeNull();
+    expect(screen.getAllByText(/در حال بررسی فایل چکیده/)).toHaveLength(2);
+    for (const read of reads) expect(read).toHaveBeenCalledTimes(2);
+    expect(await screen.findByText(matched)).toBeVisible();
+    expect(screen.getByText(pinMatched)).toHaveTextContent(
+      /شناسهٔ ساخت ردشده با شناسهٔ مورد انتظار هم‌خوان است/,
+    );
+    expect(screen.getByText(/اثر انگشت نمایهٔ مقصد را تطبیق دهید/)).toBeVisible();
+    expect(screen.getByText(/یکپارچگی مجموعهٔ کامل فایل‌های پشتیبان را بررسی کنید/)).toBeVisible();
+    expect(container.innerHTML).not.toContain('never-render');
+    expect(container.innerHTML).not.toContain(recovery.pin);
+    expect(container.innerHTML).not.toContain(recovery.rejected.pin);
+  });
+
+  it('rejects invalid bytes on reassignment even after a valid opposite match', async () => {
+    const { reads, confirm } = await reversedFiles();
+    reads[0].mockReturnValueOnce(digestFile('X'.repeat(64)));
+    fireEvent.click(confirm);
+    expect(await screen.findByText(/فایل چکیدهٔ ساخت قبلی معتبر نیست/)).toBeVisible();
+    await screen.findByText(/شناسهٔ ساخت ردشده با شناسهٔ مورد انتظار هم‌خوان است/);
+    expect(screen.queryByText(pinMatched)).toBeNull();
+    expect(screen.queryByText(matched)).toBeNull();
+    expect(screen.queryByRole('button', reassign)).toBeNull();
+    expect(screen.getByText(/شناسهٔ ساخت قبلی را تطبیق دهید/)).toBeVisible();
+  });
+
+  it.each(['report', 'manifest'])(
+    'discards a reassignment when the %s is replaced',
+    async (change) => {
+      const { confirm, importReport, manifest, select, recovery } = await reversedFiles();
+      fireEvent.click(confirm);
+      if (change === 'manifest') {
+        const changed = manifest + '\n';
+        select(file(changed));
+        await screen.findByLabelText(reportPicker);
+        importReport({ recovery: { ...recovery, dumpManifestSha256: hash(changed) } });
+      } else {
+        importReport();
+      }
+      expect(await screen.findByLabelText(expectedPin)).toHaveValue('');
+      expect(screen.getByText(/شناسهٔ ساخت قبلی هنوز بررسی نشده است/)).toBeVisible();
+      expect(screen.getByText(/شناسهٔ ساخت ردشده هنوز بررسی نشده است/)).toBeVisible();
+      expect(screen.queryByText(pinMatched)).toBeNull();
+      expect(screen.queryByRole('button', reassign)).toBeNull();
+    },
+  );
+
   it('does not infer reversal from equal inputs, one opposite match or unrelated mismatches', async () => {
     const { importReport, recovery } = await openDrill();
     importReport();
@@ -1493,6 +1560,7 @@ describe('province recovery evidence', () => {
     fireEvent.change(candidate, { target: { value: recovery.pin } });
     fireEvent.change(previous, { target: { value: recovery.rejected.pin } });
     expect(screen.getByText(reversedDigests)).toBeVisible();
+    expect(screen.queryByRole('button', reassign)).toBeNull();
     expect(candidate).toHaveValue(recovery.pin);
     expect(previous).toHaveValue(recovery.rejected.pin);
     fireEvent.change(previous, { target: { value: '' } });
@@ -1510,6 +1578,7 @@ describe('province recovery evidence', () => {
     expect(screen.queryByText(reversedDigests)).toBeNull();
     replace(previousFile, digestFile(recovery.rejected.pin));
     expect(await screen.findByText(reversedDigests)).toBeVisible();
+    expect(screen.queryByRole('button', reassign)).toBeNull();
     fireEvent.click(screen.getByRole('button', { name: 'پاک کردن نتیجه' }));
     expect(screen.queryByText(reversedDigests)).toBeNull();
     expect(screen.queryByLabelText(expectedPin)).toBeNull();

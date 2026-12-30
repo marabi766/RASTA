@@ -74,6 +74,7 @@ type Selection = {
   selection: number;
   reference: string | null;
   comparisons: Partial<Record<ComparisonKey, Comparison>>;
+  oppositeFiles: Partial<Record<ComparisonKey, File>>;
 };
 type ReportResult<T> =
   | { kind: 'reading' | 'unverified' }
@@ -81,7 +82,7 @@ type ReportResult<T> =
   | (T & Selection);
 type ReviewProps = {
   build: ((MatchedDrill | StandaloneRollback) & Selection) | null;
-  compare: (key: ComparisonKey, result: Comparison) => void;
+  compare: (field: ComparisonField, input: File | string | null) => Promise<void>;
   retry: (() => void) | null;
 };
 const pickerStyle =
@@ -1248,12 +1249,38 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
   const [evidence, setEvidence] = useState<ReportResult<T> | null>(null);
   const build = selectedBuild(evidence);
 
-  function compare(key: ComparisonKey, comparison: Comparison): void {
+  const attempts = useRef<Partial<Record<ComparisonKey, number>>>({});
+
+  async function compare(field: ComparisonField, input: File | string | null): Promise<void> {
     if (!build || build.selection !== ticket.current) return;
-    setEvidence((current) =>
-      current && 'selection' in current && current.selection === build.selection
-        ? { ...current, comparisons: { ...current.comparisons, [key]: comparison } }
-        : current,
+    const { selection } = build;
+    const { key } = field;
+    const attempt = (attempts.current[key] ?? 0) + 1;
+    attempts.current[key] = attempt;
+
+    function record(comparison: Comparison, oppositeFile?: File): void {
+      if (selection !== ticket.current || attempt !== attempts.current[key]) return;
+      setEvidence((current) =>
+        current && 'selection' in current && current.selection === selection
+          ? {
+              ...current,
+              comparisons: { ...current.comparisons, [key]: comparison },
+              oppositeFiles: { ...current.oppositeFiles, [key]: oppositeFile },
+            }
+          : current,
+      );
+    }
+
+    if (typeof input === 'string') return record(input ? compareDigest(field, input) : null);
+    if (!input) return record('invalid-file');
+    record('reading');
+    const result =
+      key === 'compareCandidateProfileDigest'
+        ? await compareTargetFile(input, field.check)
+        : await compareBuildFile(input, field);
+    record(
+      result === 'invalid' ? 'invalid-file' : result,
+      result === 'matches-other-build' ? input : undefined,
     );
   }
 
@@ -1299,7 +1326,13 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
           : null;
       if (current === ticket.current) {
         options?.onInspected(result, current);
-        setEvidence({ ...result, selection: current, reference, comparisons: {} });
+        setEvidence({
+          ...result,
+          selection: current,
+          reference,
+          comparisons: {},
+          oppositeFiles: {},
+        });
       }
     } catch {
       if (current === ticket.current) setEvidence({ kind: 'unverified' });
@@ -1447,22 +1480,14 @@ function ComparisonInput({
   compare: ReviewProps['compare'];
 }): ReactElement {
   const manual = useRef<HTMLInputElement>(null);
-  const ticket = useRef(0);
   const target = field.key === 'compareCandidateProfileDigest';
 
-  async function selectFile(event: ChangeEvent<HTMLInputElement>): Promise<void> {
-    const current = ++ticket.current;
+  function selectFile(event: ChangeEvent<HTMLInputElement>): void {
     const files = event.currentTarget.files;
     const file = files?.length === 1 ? files[0] : null;
     event.currentTarget.value = '';
     if (manual.current) manual.current.value = '';
-    if (!file) return compare(field.key, 'invalid-file');
-    compare(field.key, 'reading');
-    const result = target
-      ? await compareTargetFile(file, field.check)
-      : await compareBuildFile(file, field);
-    if (current === ticket.current)
-      compare(field.key, result === 'invalid' ? 'invalid-file' : result);
+    void compare(field, file);
   }
 
   return (
@@ -1478,11 +1503,7 @@ function ComparisonInput({
             autoCorrect="off"
             spellCheck={false}
             ref={manual}
-            onChange={(event) => {
-              ticket.current++;
-              const { value } = event.currentTarget;
-              compare(field.key, value ? compareDigest(field, value) : null);
-            }}
+            onChange={(event) => void compare(field, event.currentTarget.value)}
           />
           <label htmlFor={control.id + '-file'} className={`${pickerStyle} self-start`}>
             <Files size={17} aria-hidden />
@@ -1528,6 +1549,10 @@ function ReportReview({
   const reversed =
     build?.comparisons.comparePreviousPin === 'matches-other-build' &&
     build.comparisons.compareCandidatePin === 'matches-other-build';
+  const previous = checks.find(({ key }) => key === 'comparePreviousPin');
+  const candidate = checks.find(({ key }) => key === 'compareCandidatePin');
+  const previousFile = build?.oppositeFiles.compareCandidatePin;
+  const candidateFile = build?.oppositeFiles.comparePreviousPin;
   return (
     <>
       {build && (
@@ -1575,6 +1600,18 @@ function ReportReview({
           </p>
         )}
       </div>
+      {reversed && previous && candidate && previousFile && candidateFile && (
+        <Button
+          type="button"
+          tone="secondary"
+          onClick={() => {
+            void compare(previous, previousFile);
+            void compare(candidate, candidateFile);
+          }}
+        >
+          تأیید جابه‌جایی دو فایل چکیده و بررسی دوبارهٔ هر دو
+        </Button>
+      )}
       {retry && (
         <Button type="button" tone="secondary" onClick={retry}>
           <RotateCcw size={16} aria-hidden /> {retryLabel}
