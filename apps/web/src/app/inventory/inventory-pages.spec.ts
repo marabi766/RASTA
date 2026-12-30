@@ -35,6 +35,7 @@ jest.mock('@/server/current-session', () => ({
   missingSessionReason: async () => 'NO_SESSION',
 }));
 jest.mock('next/navigation', () => ({
+  useRouter: () => ({ refresh: jest.fn() }),
   redirect: (url: string) => {
     throw new Error(`NEXT_REDIRECT:${url}`);
   },
