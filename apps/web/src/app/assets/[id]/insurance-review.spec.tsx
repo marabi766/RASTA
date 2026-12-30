@@ -31,6 +31,7 @@ import {
   refreshInsuranceComparison,
   submitInsuranceReview,
   submitNewSaleRecovery,
+  submitNewSaleChoice,
   submitPolicyVerification,
   submitPolicyVerifications,
   submitReceiptPolicies,
@@ -48,6 +49,7 @@ jest.mock('./insurance-actions', () => ({
   refreshInsuranceComparison: jest.fn(),
   submitInsuranceReview: jest.fn(),
   submitNewSaleRecovery: jest.fn(),
+  submitNewSaleChoice: jest.fn(),
   submitPolicyVerification: jest.fn(),
   submitPolicyVerifications: jest.fn(),
   submitReceiptPolicies: jest.fn(),
@@ -306,6 +308,7 @@ beforeEach(() => {
   verifyPolicies.mockReset();
   readPolicies.mockReset();
   jest.mocked(submitNewSaleRecovery).mockReset();
+  jest.mocked(submitNewSaleChoice).mockReset();
   jest.mocked(submitRenewalRecovery).mockReset();
   jest.mocked(submitReviewedNewSaleRecovery).mockReset();
   jest.mocked(submitReviewedRenewalRecovery).mockReset();
@@ -550,6 +553,67 @@ describe('new sale after losing the tab receipt', () => {
     },
     tokens: { sampleA: 'fresh-sale-a', sampleB: 'fresh-sale-b' },
   } as const;
+
+  it('asks the owner to pick one saved purchase and keeps both choices out of markup and storage', async () => {
+    const choices = ['sealed-older-choice', 'sealed-newer-choice'];
+    const choose = jest.mocked(submitNewSaleChoice).mockResolvedValueOnce(receipt);
+    recovery.mockResolvedValueOnce({ kind: 'CHOICES', choices });
+    const page = render(<InsuranceReview {...saleProps} review={sale} />);
+    fireEvent.click(screen.getByRole('button', lookup));
+    const group = await screen.findByRole('group', { name: 'انتخاب رسید خرید بیمه' });
+    expect(group.closest('[dir]')).toHaveAttribute('dir', 'rtl');
+    expect(screen.getByRole('button', { name: 'نمایش رسید خرید شمارهٔ ۱' })).toBeVisible();
+    expect(screen.queryByRole('heading', heading)).toBeNull();
+    expect(choose).not.toHaveBeenCalled();
+    for (const token of choices) expect(page.container.innerHTML).not.toContain(token);
+    fireEvent.click(screen.getByRole('button', { name: 'نمایش رسید خرید شمارهٔ ۲' }));
+    expect(await screen.findByRole('heading', heading)).toBeVisible();
+    expect(screen.getByText('رسید خرید آزمایشی شمارهٔ ۲')).toBeVisible();
+    expect(
+      screen.getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد/),
+    ).toBeVisible();
+    expect(group).not.toBeInTheDocument();
+    expect(choose).toHaveBeenCalledTimes(1);
+    const [asset, slot, choice, reference, form] = choose.mock.calls[0]!;
+    expect([asset, slot, choice, reference, ...form.entries()]).toEqual([
+      sale.assetId,
+      sale.recoveryKey,
+      choices[1],
+      null,
+      [CSRF_FIELD, review.csrfToken],
+    ]);
+    expect(recovery).toHaveBeenCalledTimes(1);
+    expect(submitReviewedNewSaleRecovery).not.toHaveBeenCalled();
+    expect(action).not.toHaveBeenCalled();
+    expect(sessionStorage).toHaveLength(0);
+    expect(localStorage).toHaveLength(0);
+  });
+
+  it('pins a choice to the reviewed terms and never falls back to confirmation on refusal', async () => {
+    action.mockResolvedValueOnce(freshSecond);
+    jest.mocked(submitReviewedNewSaleRecovery).mockResolvedValueOnce({
+      kind: 'CHOICES',
+      choices: ['first-sealed-choice', 'second-sealed-choice'],
+    });
+    const choose = jest.mocked(submitNewSaleChoice).mockResolvedValueOnce({ kind: 'UNVERIFIED' });
+    render(<InsuranceReview {...saleProps} review={sale} />);
+    fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    fireEvent.click(await screen.findByRole('button', { name: /پیگیری خرید بیمه با همین شرایط/ }));
+    fireEvent.click(await screen.findByRole('button', { name: 'نمایش رسید خرید شمارهٔ ۱' }));
+    expect(await screen.findByLabelText('شناسهٔ پیگیری خرید موردنظر')).toBeVisible();
+    expect(choose).toHaveBeenCalledWith(
+      sale.assetId,
+      sale.recoveryKey,
+      'first-sealed-choice',
+      freshSecond.recoveryReference,
+      expect.any(FormData),
+    );
+    expect(screen.queryByRole('heading', heading)).toBeNull();
+    expect(screen.queryByText('رسید خرید آزمایشی شمارهٔ ۱')).toBeNull();
+    expect(recovery).not.toHaveBeenCalled();
+    expect(action).toHaveBeenCalledTimes(1);
+  });
 
   it('checks just the entered purchase after an ambiguous lookup without resubmitting the sale', async () => {
     const recoverReview = jest.mocked(submitReviewedNewSaleRecovery);

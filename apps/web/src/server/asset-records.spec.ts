@@ -54,6 +54,7 @@ import {
   refreshInsuranceComparison,
   submitInsuranceReview,
   submitNewSaleRecovery,
+  submitNewSaleChoice,
   submitPolicyVerification,
   submitPolicyVerifications,
   submitReceiptPolicies,
@@ -2536,6 +2537,7 @@ describe('reading', () => {
             actor = manager.subject,
             saleAdapterProof?: string,
             review?: { coverageOverlap: boolean; offer: typeof selected },
+            choice?: string,
           ): string {
             const offer = review?.offer ?? selected;
             return createHmac('sha256', manager.accessToken)
@@ -2559,6 +2561,7 @@ describe('reading', () => {
                   offer.deductibleMinor,
                   ...(saleAdapterProof ? [saleAdapterProof] : []),
                   ...(review ? [review.coverageOverlap] : []),
+                  ...(choice ? [choice] : []),
                 ]),
               )
               .digest('base64url');
@@ -2799,6 +2802,163 @@ describe('reading', () => {
               Array(mismatches.length + 1).fill(endpoint + '/insurance-simulations'),
             );
           });
+
+          it.each([false, true])(
+            'binds choices and selected receipt to the owner, challenge and review (%s)',
+            async (reviewed) => {
+              const slot = await saleSlot();
+              const reference = reviewed ? (await confirmationForm()).recoveryReference : null;
+              const form = new FormData();
+              form.set(CSRF_FIELD, manager.csrfToken);
+              const list = () =>
+                reference
+                  ? submitReviewedNewSaleRecovery(ASSET, slot, reference, form)
+                  : submitNewSaleRecovery(ASSET, slot, form);
+              const operation = reviewed ? 'NEW_SALE_REVIEW_RECOVERY' : 'NEW_SALE_RECOVERY';
+              const choices = ['sc1_' + '1'.repeat(64), 'sc1_' + '2'.repeat(64)];
+              const request = {
+                operation,
+                receipt: 'BOUND_V1',
+                ...(reviewed && {
+                  review: { selection: { ...selection, adapterBinding: saleBindings.sampleB } },
+                }),
+              };
+              const calls: unknown[] = [];
+              for (const variant of ['replayed', 'reordered', 'duplicate', 'extra', 'valid']) {
+                const result = await withFetch(async (url, init) => {
+                  calls.push([String(url), JSON.parse(String(init?.body))]);
+                  const offered = variant === 'duplicate' ? [choices[0], choices[0]] : choices;
+                  const proof = createHmac('sha256', manager.accessToken)
+                    .update(
+                      JSON.stringify([
+                        'rasta:insurance-new-sale-choices:v1',
+                        operation,
+                        manager.organizationId,
+                        manager.subject,
+                        ASSET,
+                        variant === 'replayed'
+                          ? 'stale'
+                          : new Headers(init?.headers).get('Idempotency-Key'),
+                        ...(reviewed
+                          ? [
+                              'sampleB',
+                              both.window.coverage,
+                              both.window.validFrom,
+                              both.window.validTo,
+                              selected.currency,
+                              selected.premiumMinor,
+                              selected.deductibleMinor,
+                              saleBindings.sampleB,
+                              false,
+                            ]
+                          : []),
+                        offered,
+                      ]),
+                    )
+                    .digest('base64url');
+                  return answering({
+                    status: 'CHOICES',
+                    choices: variant === 'reordered' ? [...offered].reverse() : offered,
+                    choicesProof: proof,
+                    ...(variant === 'extra' && { reference: receipt.reference }),
+                  }).impl(url, init);
+                }, list);
+                if (variant !== 'valid') {
+                  expect(result).toEqual({ kind: 'UNAVAILABLE' });
+                  continue;
+                }
+                if (result.kind !== 'CHOICES') throw new Error('Missing sealed choices');
+                expect(result).toEqual({
+                  kind: 'CHOICES',
+                  choices: [expect.any(String), expect.any(String)],
+                });
+                for (const value of [
+                  ...choices,
+                  receipt.reference,
+                  selected.premiumMinor,
+                  saleBindings.sampleB,
+                ])
+                  expect(JSON.stringify(result)).not.toContain(value);
+                const choice = result.choices[1]!;
+                const choose = (token = choice) =>
+                  submitNewSaleChoice(ASSET, slot, token, reference, form);
+                const denied = answering([]);
+                const otherReview = (await confirmationForm()).recoveryReference;
+                await withFetch(denied.impl, async () => {
+                  form.delete(CSRF_FIELD);
+                  expect(await choose()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+                  form.set(CSRF_FIELD, manager.csrfToken);
+                  form.set(SUBMISSION_FIELD, 'write');
+                  expect(await choose()).toEqual({ kind: 'UNAVAILABLE' });
+                  form.delete(SUBMISSION_FIELD);
+                  expect(await choose(choices[1])).toEqual({ kind: 'UNVERIFIED' });
+                  expect(await choose('x' + choice)).toEqual({ kind: 'UNVERIFIED' });
+                  expect(await submitNewSaleChoice(ASSET, slot, choice, otherReview, form)).toEqual(
+                    { kind: 'UNVERIFIED' },
+                  );
+                  for (const actor of [
+                    SESSION,
+                    { ...manager, subject: 'USR_2' },
+                    {
+                      ...manager,
+                      organizationId: 'ORG_2',
+                      accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+                    },
+                  ]) {
+                    jest.mocked(currentSession).mockResolvedValueOnce(actor);
+                    expect(await choose()).toEqual({ kind: 'UNAVAILABLE' });
+                  }
+                });
+                expect(denied.urls).toEqual([]);
+                for (const signed of [undefined, ...choices]) {
+                  const read = await withFetch(async (url, init) => {
+                    calls.push([String(url), JSON.parse(String(init?.body))]);
+                    const headers = new Headers(init?.headers);
+                    const saleAdapterProof = createHmac('sha256', manager.accessToken)
+                      .update(
+                        JSON.stringify([
+                          'rasta:insurance-new-sale-adapter:v1',
+                          headers.get('Idempotency-Key'),
+                          receipt.reference,
+                          saleBindings.sampleB,
+                        ]),
+                      )
+                      .digest('base64url');
+                    return answering({
+                      ...recovered,
+                      saleAdapterProof,
+                      receiptProof: proof(
+                        headers,
+                        manager.subject,
+                        saleAdapterProof,
+                        reviewed ? { coverageOverlap: false, offer: selected } : undefined,
+                        signed,
+                      ),
+                    }).impl(url, init);
+                  }, choose);
+                  expect(read).toEqual(
+                    signed === choices[1]
+                      ? {
+                          kind: 'SIMULATED',
+                          policyLookup: expect.any(String),
+                          sample: 'sampleB',
+                          window: both.window,
+                          offer: selected,
+                        }
+                      : { kind: 'UNAVAILABLE' },
+                  );
+                }
+                jest.setSystemTime(new Date('2037-01-01T00:00:00Z'));
+                expect(await withFetch(denied.impl, choose)).toEqual({ kind: 'EXPIRED' });
+                expect(denied.urls).toEqual([]);
+              }
+              const path = endpoint + '/insurance-simulations';
+              expect(calls).toEqual([
+                ...Array(5).fill([path, request]),
+                ...Array(3).fill([path, { ...request, choice: choices[1] }]),
+              ]);
+            },
+          );
 
           it('authenticates a status-only retry with a new proof key and discloses only verified terms', async () => {
             const slot = await saleSlot();
