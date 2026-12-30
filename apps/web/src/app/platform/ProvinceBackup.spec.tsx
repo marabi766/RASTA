@@ -730,7 +730,12 @@ describe('province recovery evidence', () => {
           expect.stringMatching(/^data:text\/plain;charset=utf-8,/),
         );
         const body = downloadText(review);
-        const planDigest = hash(downloadText(screen.getByRole('link', reverse)));
+        const plan = downloadText(screen.getByRole('link', reverse));
+        // The read-only CLI consumes this exact v1 pair in province-offline-recovery.test.mjs.
+        expect(hash(JSON.stringify([plan, body]))).toBe(
+          'fc0e345b80ad5ba1ac9f5bfb94e3f505f95c88bb9da735eaae1f6be8c9d00397',
+        );
+        const planDigest = hash(plan);
         const rows = [...databases].sort().map((database) => {
           const bytes = contents[databases.indexOf(database)];
           return [database, bytes.length, createHash('sha256').update(bytes).digest('hex')];

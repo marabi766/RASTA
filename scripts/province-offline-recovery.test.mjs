@@ -1,0 +1,311 @@
+// @ts-check
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import {
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import fsPromises from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { prepareBundle } from './province-bundle-plan.mjs';
+import { createPreviousProfile, createReverseSelection } from './province-change-plan.mjs';
+import { createReviewedPreviousProfile } from './province-offline-recovery.mjs';
+
+const script = fileURLToPath(new URL('./province-offline-recovery.mjs', import.meta.url));
+const previous = { provinceId: 'private-province', modules: ['inventory', 'parts'] };
+const active = { ...previous, modules: ['parts', 'procurement', 'rfq'] };
+const privateFile = { mode: 0o600 };
+
+/** @param {string | Buffer} value */
+function sha(value) {
+  return createHash('sha256').update(value).digest('hex');
+}
+
+/** @param {string} root @param {string} name @param {typeof previous} profile */
+async function backup(root, name, profile) {
+  const bundle = await prepareBundle({ RASTA_PROVINCE_PROFILE: JSON.stringify(profile) });
+  assert.ok(!('error' in bundle));
+  const directory = join(root, name + '-dumps');
+  const trusted = join(root, name + '-manifests');
+  mkdirSync(directory, { mode: 0o700 });
+  mkdirSync(trusted, { mode: 0o700 });
+  const targets = bundle.plan.services.map((service) => 'rasta_' + service.replaceAll('-', '_'));
+  const profileDigest = bundle.digest;
+  const restore = join(trusted, 'restore-manifest.json');
+  writeFileSync(restore, JSON.stringify({ profileDigest, targets }), privateFile);
+  for (const [index, database] of targets.entries()) {
+    const bytes = Buffer.alloc(512 + index, index);
+    bytes[0] = 0xff;
+    writeFileSync(join(directory, database + '.dump'), bytes, privateFile);
+  }
+  function record() {
+    const dumps = targets
+      .slice()
+      .sort()
+      .reverse()
+      .map((database) => {
+        const contents = readFileSync(join(directory, database + '.dump'));
+        return { database, bytes: contents.length, sha256: sha(contents) };
+      });
+    writeFileSync(
+      join(trusted, 'dump-manifest.json'),
+      JSON.stringify({ profileDigest, dumps }),
+      privateFile,
+    );
+  }
+  record();
+  return { directory, trusted, restore, targets, profileDigest, record };
+}
+
+/**
+ * The UI computes the companion from selected files independently of the
+ * order of the destination manifest. Recreate that export from fixture bytes.
+ * @param {string} plan
+ * @param {Awaited<ReturnType<typeof backup>>} destination
+ */
+function companion(plan, { targets, directory }) {
+  const planDigest = sha(plan);
+  let total = 0;
+  const entries = targets
+    .slice()
+    .sort()
+    .map((database) => {
+      const bytes = readFileSync(join(directory, database + '.dump'));
+      total += bytes.length;
+      return [database, bytes.length, sha(bytes)];
+    });
+  const reference = sha(JSON.stringify(['rasta-province-reverse-review-v1', planDigest, entries]));
+  return `گزارش تطبیق پشتیبان مقصد با طرح بازگشت رستا — نسخهٔ ۱
+اندازه و اثر انگشت همهٔ فایل‌های انتخابی با فهرست پشتیبان مقصد هم‌خوان است.
+حجم کل ${entries.length.toLocaleString('fa-IR')} فایل بررسی‌شده ${total.toLocaleString('fa-IR')} بایت است.
+اثر انگشت فایل طرح بازگشت (SHA-256)
+${planDigest}
+شناسهٔ تطبیق طرح و مجموعهٔ پشتیبان مقصد (SHA-256)
+${reference}
+برای مقایسه، طرح و همهٔ فایل‌ها را دوباره بررسی کنید. این گزارش اصالت یا تازگی فایل‌ها را ثابت نمی‌کند.
+این بررسی محلی موفقیت بازیابی، مجوز بازگشت یا فعال‌سازی ماژول‌ها را تأیید نمی‌کند.`;
+}
+
+/** @param {import('node:test').TestContext} t */
+async function fixture(t, before = previous) {
+  const root = mkdtempSync(join(process.cwd(), '.synthetic-private-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const current = { ...active, provinceId: before.provinceId };
+  const original = await backup(root, 'original', before);
+  const destination = await backup(root, 'destination', current);
+  const forward = JSON.stringify({
+    format: 'province-change-v1',
+    source: original.profileDigest,
+    modules: current.modules,
+  });
+  const reverse = await createReverseSelection(forward, {
+    RASTA_PROVINCE_PROFILE: JSON.stringify(before),
+    RASTA_PROVINCE_TRUSTED_MANIFESTS: original.trusted,
+    RASTA_PROVINCE_DUMPS: original.directory,
+  });
+  assert.ok('selection' in reverse);
+  const plan = reverse.selection;
+  const review = join(root, 'rasta-province-reverse-review.txt');
+  const report = companion(plan, destination);
+  writeFileSync(review, report, privateFile);
+  const env = {
+    RASTA_PROVINCE_PROFILE: JSON.stringify(current),
+    RASTA_PROVINCE_CHANGE_OUTPUT: 'previous',
+    RASTA_PROVINCE_REVERSE_REVIEW: review,
+    RASTA_PROVINCE_TRUSTED_MANIFESTS: destination.trusted,
+    RASTA_PROVINCE_DUMPS: destination.directory,
+    RASTA_PROVINCE_ORIGINAL_TRUSTED_MANIFESTS: original.trusted,
+    RASTA_PROVINCE_ORIGINAL_DUMPS: original.directory,
+  };
+  return { root, plan, report, review, env, original, destination };
+}
+
+/** @param {string} input @param {NodeJS.ProcessEnv} env */
+function run(input, env) {
+  const result = spawnSync(process.execPath, ['--permission', '--allow-fs-read=.', script], {
+    input,
+    env,
+    encoding: 'utf8',
+    timeout: 15_000,
+  });
+  assert.ifError(result.error);
+  assert.equal(result.signal, null);
+  return result;
+}
+
+/** @param {string} plan @param {NodeJS.ProcessEnv} env */
+function refused(plan, env) {
+  const result = run(plan, env);
+  assert.equal(result.status, 1);
+  assert.equal(result.stdout, '');
+  assert.match(
+    result.stderr,
+    /^Previous profile withheld\. Recheck the exact reverse plan and destination backup against the local review\.\n$/,
+  );
+}
+
+test('a matching companion exports only the previous profile with read-only permissions', async (t) => {
+  const { plan, env } = await fixture(t);
+  const result = run(plan, env);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, JSON.stringify(previous) + '\n');
+  assert.equal(result.stderr, '');
+});
+
+test('the exact v1 pair from ProvinceBackup.spec.tsx permits read-only export', async (t) => {
+  const before = { provinceId: 'private-example', modules: ['parts'] };
+  const { plan, env, review, destination } = await fixture(t, before);
+  const { loadProvinceProfile, provinceServices } =
+    await import('../packages/config/dist/index.js');
+  // The browser fixture assigns the last byte in display order, not manifest order.
+  const services = [...provinceServices(loadProvinceProfile(env))];
+  for (const [index, service] of services.entries()) {
+    const path = join(destination.directory, 'rasta_' + service.replaceAll('-', '_') + '.dump');
+    writeFileSync(path, Buffer.from([0, 255, 13, 10, 128, 42, index]));
+  }
+  destination.record();
+  const report = companion(plan, destination);
+  assert.equal(
+    sha(JSON.stringify([plan, report])),
+    'fc0e345b80ad5ba1ac9f5bfb94e3f505f95c88bb9da735eaae1f6be8c9d00397',
+  );
+  writeFileSync(review, report);
+  const result = run(plan, env);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, JSON.stringify(before) + '\n');
+  assert.equal(result.stderr, '');
+});
+
+test('a changed destination still needs a new review after its manifest is regenerated', async (t) => {
+  const { plan, env, destination, review } = await fixture(t);
+  const path = join(destination.directory, destination.targets[0] + '.dump');
+  const bytes = readFileSync(path);
+  bytes[0] ^= 1;
+  writeFileSync(path, bytes);
+  assert.deepEqual(await createReviewedPreviousProfile(plan, env), {
+    error: 'Invalid or mismatched current province backup.',
+  });
+  destination.record();
+  assert.deepEqual(await createPreviousProfile(plan, env), { profile: JSON.stringify(previous) });
+  refused(plan, env);
+  writeFileSync(review, companion(plan, destination));
+  assert.deepEqual(await createReviewedPreviousProfile(plan, env), {
+    profile: JSON.stringify(previous),
+  });
+});
+
+test('a valid substitute plan and original backup cannot reuse the same destination review', async (t) => {
+  const { root, plan, report, review, env } = await fixture(t);
+  const other = { ...previous, modules: ['parts'] };
+  const alternate = await backup(root, 'alternate', other);
+  const changed = JSON.stringify({ ...JSON.parse(plan), modules: other.modules });
+  env.RASTA_PROVINCE_ORIGINAL_TRUSTED_MANIFESTS = alternate.trusted;
+  env.RASTA_PROVINCE_ORIGINAL_DUMPS = alternate.directory;
+  assert.deepEqual(await createPreviousProfile(changed, env), { profile: JSON.stringify(other) });
+  refused(changed, env);
+  writeFileSync(review, report.replace(sha(plan), sha(changed)));
+  refused(changed, env);
+});
+
+test('a destination changed during the original check cannot escape the review', async (t) => {
+  const { plan, env, original, destination } = await fixture(t);
+  const path = join(destination.directory, destination.targets[0] + '.dump');
+  const open = fsPromises.open;
+  let changed = false;
+  // Use real reads and hashes. Change just the fixture as the planner moves
+  // on to the original backup, after it has closed the destination dumps.
+  /** @type {typeof fsPromises.open} */
+  const observeOpen = (pathToOpen, flags, mode) => {
+    if (pathToOpen === original.restore) {
+      writeFileSync(path, Buffer.alloc(readFileSync(path).length));
+      changed = true;
+    }
+    return open(pathToOpen, flags, mode);
+  };
+  const hook = t.mock.method(fsPromises, 'open', observeOpen);
+  syncBuiltinESMExports();
+  try {
+    const result = await createReviewedPreviousProfile(plan, env);
+    assert.ok(changed);
+    assert.ok('error' in result && result.error.startsWith('Previous profile withheld.'));
+  } finally {
+    hook.mock.restore();
+    syncBuiltinESMExports();
+  }
+});
+
+test('a report cannot override the province, the canonical plan or either destination manifest', async (t) => {
+  const { plan, env, destination, review, report } = await fixture(t);
+  const foreign = { ...active, provinceId: 'other-province' };
+  assert.ok(
+    'error' in
+      (await createReviewedPreviousProfile(plan, {
+        ...env,
+        RASTA_PROVINCE_PROFILE: JSON.stringify(foreign),
+      })),
+  );
+  const duplicate = plan.replace('{', '{"format":"province-change-v1",');
+  writeFileSync(review, companion(duplicate, destination));
+  assert.deepEqual(await createReviewedPreviousProfile(duplicate, env), {
+    error: 'Invalid province change proposal.',
+  });
+  writeFileSync(review, report);
+  const mismatch = { error: 'Invalid or mismatched current province backup.' };
+  writeFileSync(join(destination.trusted, 'dump-manifest.json'), '{}');
+  assert.deepEqual(await createReviewedPreviousProfile(plan, env), mismatch);
+  destination.record();
+  writeFileSync(destination.restore, '{}');
+  assert.deepEqual(await createReviewedPreviousProfile(plan, env), mismatch);
+});
+
+test('the original backup remains mandatory and independently verified', async (t) => {
+  const { plan, env, original } = await fixture(t);
+  const error = { error: 'Invalid or mismatched original province backup.' };
+  assert.deepEqual(
+    await createReviewedPreviousProfile(plan, {
+      ...env,
+      RASTA_PROVINCE_ORIGINAL_TRUSTED_MANIFESTS: undefined,
+      RASTA_PROVINCE_ORIGINAL_DUMPS: undefined,
+    }),
+    error,
+  );
+  assert.deepEqual(
+    await createReviewedPreviousProfile(plan, {
+      ...env,
+      RASTA_PROVINCE_ORIGINAL_DUMPS: env.RASTA_PROVINCE_DUMPS,
+    }),
+    error,
+  );
+  writeFileSync(join(original.directory, original.targets[0] + '.dump'), 'private-synthetic');
+  assert.deepEqual(await createReviewedPreviousProfile(plan, env), error);
+  original.record();
+  writeFileSync(original.restore, '{}');
+  assert.deepEqual(await createReviewedPreviousProfile(plan, env), error);
+});
+
+test('partial, malformed or indirect reviews and non-exact plan bytes fail closed', async (t) => {
+  const { root, plan, report, review, env } = await fixture(t);
+  const linked = join(root, 'link');
+  symlinkSync(review, linked);
+  refused(plan, { ...env, RASTA_PROVINCE_REVERSE_REVIEW: linked });
+  refused(plan, { ...env, RASTA_PROVINCE_REVERSE_REVIEW: undefined });
+  refused(plan, { ...env, RASTA_PROVINCE_CHANGE_OUTPUT: 'forward' });
+  refused(plan + '\n', env);
+  refused('x'.repeat(4097), env);
+  for (const value of ['', report.slice(0, -1), report + '\nprivate-synthetic', 'x'.repeat(4097)]) {
+    writeFileSync(review, value);
+    assert.ok('error' in (await createReviewedPreviousProfile(plan, env)));
+  }
+  writeFileSync(review, report);
+  linkSync(review, join(root, 'hardlink'));
+  refused(plan, env);
+});
