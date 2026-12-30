@@ -384,13 +384,28 @@ describe('economic purchase rewards', () => {
       'mockImplementation',
     ]);
     const posting = file === reward + 'purchase-posting-simulation.spec.ts';
-    const recovery = file === reward + 'fixture-recovery.spec.ts';
-    if (posting) methods.add('mockRejectedValueOnce');
+    const compensating = file === reward + 'purchase-compensation.spec.ts';
+    const rawMembers = new Set(['$queryRaw']);
+    if (posting || compensating || file === reward + 'fixture-recovery.spec.ts') {
+      rawMembers.add('$executeRaw');
+    }
+    if (posting || file === reward + 'purchase-reversal-simulation.spec.ts') {
+      methods.add('mockRejectedValueOnce');
+    }
+    if (compensating) {
+      rawMembers.add('$queryRawUnsafe');
+      methods.add('mockReset');
+      methods.add('mockRejectedValue');
+    }
     const mocks: ts.PropertyAccessExpression[] = [];
     function isMock(ref: ts.PropertyAccessExpression): boolean {
       const use = ref.parent;
       if (ts.isCallExpression(use)) {
-        return use.expression.getText(parsed) === 'expect' && use.arguments[0] === ref;
+        return (
+          use.expression.getText(parsed) === 'expect' &&
+          use.arguments.length === 1 &&
+          use.arguments[0] === ref
+        );
       }
       if (ts.isBinaryExpression(use)) {
         return (
@@ -410,12 +425,7 @@ describe('economic purchase rewards', () => {
       );
     }
     function visit(node: ts.Node): void {
-      if (
-        ts.isPropertyAccessExpression(node) &&
-        (node.name.text === '$queryRaw' ||
-          ((posting || recovery) && node.name.text === '$executeRaw')) &&
-        isMock(node)
-      )
+      if (ts.isPropertyAccessExpression(node) && rawMembers.has(node.name.text) && isMock(node))
         mocks.push(node);
       ts.forEachChild(node, visit);
     }
@@ -433,10 +443,10 @@ describe('economic purchase rewards', () => {
     const transactions = mocks.filter((node) => node.getText() === reference);
 
     it('only treats the reviewed controller test references as Jest reads', () => {
-      expect(actual).toHaveLength(138);
+      expect(actual).toHaveLength(151);
       expect(reviewed.map(key)).toEqual(actual.map(key));
       expect(mocks.length).toBe(actual.length);
-      expect(transactions.length).toBe(115);
+      expect(transactions.length).toBe(128);
       for (const row of reviewed) {
         expect(row.decision).toMatch(
           /^platform-wide: Jest (?:mock|check) .+\. No database access\.$/,
@@ -449,19 +459,32 @@ describe('economic purchase rewards', () => {
       expect(reviewedMocks(indirect, file).length).toBe(actual.length - 1);
     });
 
-    // Five preview references precede the old mocks. Review their uses and the
-    // shifted date-filter references independently, since all share one hash.
+    // Participation, recognition and date-filter mocks share a property hash.
+    // Pin each use independently so an occurrence cannot inherit another review.
     it.each<[number, string]>([
-      [0, '.mockResolvedValueOnce([{ ...author, ...count }])'],
-      [1, 'expect(tx.$queryRaw).toHaveBeenCalledTimes(2)'],
-      [2, 'const [sql, ...parameters] = tx.$queryRaw.mock.calls[1]'],
-      [3, 'expect(tx.$queryRaw).toHaveBeenCalledTimes(1)'],
-      [4, '.mockResolvedValueOnce([{ ...scope, ...count }])'],
-      [110, 'const sql = tx.$queryRaw.mock.calls.at(-1)?.[0]'],
-      [111, 'tx.$queryRaw.mockResolvedValueOnce([anchor, first])'],
-      [112, 'tx.$queryRaw.mockResolvedValue([])'],
-      [113, 'expect(tx.$queryRaw.mock.calls.at(-1)?.[0].values).toEqual('],
-      [114, 'expect(tx.$queryRaw).not.toHaveBeenCalled()'],
+      [0, '.mockResolvedValueOnce([{ ...author, triggerEvent, facts: 5 }])'],
+      [1, 'expect(tx.$queryRaw).toHaveBeenCalledTimes(3)'],
+      [2, 'const [sql, ...parameters] = tx.$queryRaw.mock.calls[index + 1]'],
+      [3, '{ ...author, triggerEvent: repair.triggerEvent, facts: 2 }'],
+      [4, 'expect(tx.$queryRaw).toHaveBeenCalledTimes(2)'],
+      [5, 'expect(tx.$queryRaw.mock.calls[1].at(-1)).toEqual([triggerEvent, repair.triggerEvent])'],
+      [6, '.mockResolvedValueOnce(facts ? [{ ...author, triggerEvent, facts }] : [])'],
+      [7, 'expect(tx.$queryRaw).toHaveBeenCalledTimes(4)'],
+      [8, 'expect(tx.$queryRaw).toHaveBeenCalledTimes(2)'],
+      [9, 'tx.$queryRaw.mockResolvedValueOnce([{ now: asOf }])'],
+      [10, 'tx.$queryRaw.mockResolvedValueOnce([{ ...row, ...count }])'],
+      [11, '.mockRejectedValueOnce(new Error(fact.sourceReference))'],
+      [12, '.mockResolvedValueOnce([{ ...author, ...count, facts: -1 }])'],
+      [13, '.mockResolvedValueOnce([{ ...author, ...count }])'],
+      [14, 'expect(tx.$queryRaw).toHaveBeenCalledTimes(2)'],
+      [15, 'const [sql, ...parameters] = tx.$queryRaw.mock.calls[1]'],
+      [16, 'expect(tx.$queryRaw).toHaveBeenCalledTimes(1)'],
+      [17, '.mockResolvedValueOnce([{ ...scope, ...count }])'],
+      [123, 'const sql = tx.$queryRaw.mock.calls.at(-1)?.[0]'],
+      [124, 'tx.$queryRaw.mockResolvedValueOnce([anchor, first])'],
+      [125, 'tx.$queryRaw.mockResolvedValue([])'],
+      [126, 'expect(tx.$queryRaw.mock.calls.at(-1)?.[0].values).toEqual('],
+      [127, 'expect(tx.$queryRaw).not.toHaveBeenCalled()'],
     ])('rejects executable substitutions at tx.$queryRaw occurrence %i', (index, use) => {
       const statement = ts.findAncestor(transactions[index]!, ts.isStatement)!.getText();
       expect(statement).toContain(use);
@@ -521,11 +544,11 @@ describe('economic purchase rewards', () => {
   it.each<[string, string | RegExp, number]>([
     ['fixture-recovery-run.spec.ts', 'fixture.db.$executeRaw', 5],
     ['fixture-recovery.spec.ts', 'db.$queryRaw', 4],
-    ['purchase-compensation.spec.ts', allMockReferences, 22],
+    ['purchase-compensation.spec.ts', allMockReferences, 30],
     ['purchase-points.spec.ts', allMockReferences, 41],
-    ['purchase-posting-simulation.spec.ts', 'original.db.$queryRaw', 55],
+    ['purchase-posting-simulation.spec.ts', allMockReferences, 56],
     ['purchase-reversal-impact.spec.ts', 'db.$queryRaw', 27],
-    ['purchase-reversal-simulation.spec.ts', 'db.$queryRaw', 25],
+    ['purchase-reversal-simulation.spec.ts', allMockReferences, 30],
   ])('does not extend mock reviews in %s to SQL calls', (name, reference, count) => {
     const file = reward + name;
     const source = readFileSync(join(root, file), 'utf8');
@@ -535,8 +558,16 @@ describe('economic purchase rewards', () => {
     for (const row of reviewed) {
       expect(row.decision).toMatch(/^platform-wide: Jest mock .+\. No database access\.$/);
     }
-    if (name === 'fixture-recovery.spec.ts' || name === 'purchase-posting-simulation.spec.ts') {
-      expect(reviewedMocks(source, file).length).toBe(count);
+    if (
+      name === 'fixture-recovery.spec.ts' ||
+      name === 'purchase-compensation.spec.ts' ||
+      name === 'purchase-posting-simulation.spec.ts' ||
+      name === 'purchase-reversal-simulation.spec.ts'
+    ) {
+      expect(reviewedMocks(source, file)).toHaveLength(count);
+      const indirect = source.replace(allMockReferences, '$&.call(tx, sql)');
+      expect(sites(indirect, file).map(key)).toEqual(reviewed.map(key));
+      expect(reviewedMocks(indirect, file)).toHaveLength(0);
     }
     const changed = source.replace(reference, '$&(sql)');
     expect(unclassified(sites(changed, file), reviewed)).toHaveLength(
@@ -544,8 +575,18 @@ describe('economic purchase rewards', () => {
     );
   });
 
+  it.each(['organization_id = ${organizationId}', 'subject_user_id = ${userId}'])(
+    'rejects removing %s from either participation query',
+    (guard) => {
+      const file = reward + 'participation.service.ts';
+      const source = readFileSync(join(root, file), 'utf8');
+      const changed = sites(source.replaceAll(guard, 'TRUE'), file);
+      expect(changed).toHaveLength(2);
+      expect(unclassified(changed, inventory)).toEqual(changed);
+    },
+  );
+
   it.each<[string, string, string]>([
-    ['participation.service.ts', 'subject_user_id = ${userId}', 'TRUE'],
     [compensation, 's.transaction_id = t.id', 'TRUE'],
     [compensation, 's.organization_id = ${organizationId}', 'TRUE'],
     [compensation, 'r.settlement_id = s.id', 'TRUE'],
@@ -894,7 +935,7 @@ describe('interpolated SQL fragments and compensation guards', () => {
         compensationRequest: '362c4fe992b47244b128c10ad553e2a934b7bd38cb1aaab696e4a9af20d8f0c9',
         grantSchema: 'f33222e3b4be3e834323d89db41e8a99546beb23310f9c93f530edb8add351f1',
         'lockPurchaseCompensation()':
-          'e57240ea5db79f1145268562963009adaebc6df34ac8b284a896aedbd066dbd2',
+          'd5dae3c169add505927cd5a7d72ad03ea296e076bf2a706869b7be072a057e75',
       },
     ],
     [
@@ -994,13 +1035,13 @@ describe('interpolated SQL fragments and compensation guards', () => {
         'purchaseReversalClaim()':
           'f48f7bd9ec662b6f0e084e3609201e4c5f69091954f4b7ad5e0b654d539560a3',
         'reconcilePurchaseReversalInTransaction()':
-          'cda006e53e26eee4d084ac8279896b238b117cb72d883a0ac15dcdeb63800f9c',
+          'fea8d44a2c1b80fd853f8f6f9f0f8859981735f53df22df9ae7b4a478593ddc6',
         'reconcilePurchaseReversal()':
           'f56883a7fbaece90cee819ffc8490aa6fbece59bc3a7d30dab9debcc634937f0',
         'offsetPurchaseGrants()':
-          'f433a6102c3b550da62f1815f9749ac42be98404674dbdee177d1812b3d75651',
-        'auditPurchaseCompensation()':
-          '4fdbe02de0fb4ab5c216241286f1696d87fd0b5878dc56b60a55f6e8f1aa3768',
+          '503863c545933557c5a2b7035cda78d03a4cb7c933194745647b5f3e772bca5c',
+        'auditPurchaseReversal()':
+          '2caf1284a038a6ac4503ecb20e003b248aca7e27b454a0d8543de451467c2579',
         frozenDetails: '2e20068d1149fc3fa18846ee004b99b751901b004237066f746a8ddd3b12cea5',
         UNPOSTED_REVERSALS: '0affae247819de041f735c19a631f33449a21762286a10a27661a9f9c64ecaa2',
         PENDING_REVERSALS: '31a1d36ad026c2af366e45f4ff5c01efe18d853deac85581ea4a717f67e3444a',
@@ -1086,6 +1127,70 @@ describe('interpolated SQL fragments and compensation guards', () => {
 
   it.each(fragments)('keeps the reviewed SQL fragments and guards in %s', (file, reviewed) => {
     expect(digests(file, readFileSync(join(root, file), 'utf8'), reviewed)).toEqual(reviewed);
+  });
+
+  function expectGuardMutation(
+    file: string,
+    label: string,
+    guard: string,
+    replacement: string,
+  ): void {
+    const source = readFileSync(join(root, file), 'utf8');
+    const reviewed = fragments.find(([path]) => path === file)![1];
+    const changed = source.replaceAll(guard, replacement);
+    expect(changed).not.toBe(source);
+    expect(reviewed).toHaveProperty(label);
+    expect(digests(file, changed, reviewed)[label]).not.toBe(reviewed[label]);
+  }
+
+  // Verified partial refunds get a tenant-scoped receipt without offsetting points.
+  it.each([
+    ['purchase-compensation.ts', 'lockPurchaseCompensation()', 'snapshot.hasPendingCase', 'false'],
+    [
+      'purchase-compensation.ts',
+      'lockPurchaseCompensation()',
+      '!partial && link.compensationPoints',
+      'link.compensationPoints',
+    ],
+    [
+      'purchase-compensation.ts',
+      'lockPurchaseCompensation()',
+      "if (partial) return { organizationId, reversalId, status: 'PARTIALLY_APPLIED' };",
+      '',
+    ],
+    [
+      'reward.service.ts',
+      'reconcilePurchaseReversalInTransaction()',
+      'await this.auditPurchaseReversal(tx, effect);',
+      '',
+    ],
+    [
+      'reward.service.ts',
+      'offsetPurchaseGrants()',
+      'await this.auditPurchaseReversal(tx, plan);',
+      '',
+    ],
+    ['reward.service.ts', 'offsetPurchaseGrants()', 'return plan.status;', ''],
+    [
+      'reward.service.ts',
+      'auditPurchaseReversal()',
+      '${organizationId}:${resourceType}:${reversalId}',
+      '${reversalId}',
+    ],
+    [
+      'reward.service.ts',
+      'auditPurchaseReversal()',
+      'stream?.nextSeq === BigInt(receiptSequence + 1)',
+      'true',
+    ],
+    [
+      'reward.service.ts',
+      'auditPurchaseReversal()',
+      'partial && streamSeq !== receiptSequence',
+      'false',
+    ],
+  ])('detects a change in %s %s at %s', (name, label, guard, replacement) => {
+    expectGuardMutation(reward + name, label, guard, replacement);
   });
 
   // These predicates now live in interpolated helpers, outside the direct call hash.
@@ -1197,13 +1302,7 @@ describe('interpolated SQL fragments and compensation guards', () => {
       'false',
     ],
   ])('detects a change in %s from %s to %s', (label, guard, replacement) => {
-    const file = reward + 'purchase-reversal.ts';
-    const source = readFileSync(join(root, file), 'utf8');
-    const reviewed = fragments.find(([path]) => path === file)![1];
-    const changed = source.replaceAll(guard, replacement);
-    expect(changed).not.toBe(source);
-    expect(reviewed).toHaveProperty(label);
-    expect(digests(file, changed, reviewed)[label]).not.toBe(reviewed[label]);
+    expectGuardMutation(reward + 'purchase-reversal.ts', label, guard, replacement);
   });
 });
 describe('audit, notification and economic SQL boundaries', () => {
