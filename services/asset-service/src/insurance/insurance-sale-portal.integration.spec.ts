@@ -188,11 +188,12 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
   async function comparison(
     offers: InsuranceComparison['offers'],
     disclosure: { coverageOverlap?: true } = {},
+    expectedWindow = window,
   ) {
     const result = await portal.fetchInsuranceQuotes(session, assetId);
     expect(result).toEqual({
       kind: 'OK',
-      data: { source: 'FIXTURE', window, offers, ...disclosure },
+      data: { source: 'FIXTURE', window: expectedWindow, offers, ...disclosure },
       review: {
         assetId,
         renewalPolicyId: null,
@@ -237,12 +238,13 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     token: string,
     selected: typeof offer,
     sample: keyof InsuranceComparison['offers'] = 'sampleB',
+    expectedWindow = window,
   ) {
     const result = await portal.reviewInsuranceQuote(session, assetId, null, token);
     expect(result).toEqual({
       kind: 'REVIEWED',
       sample,
-      window,
+      window: expectedWindow,
       offer: selected,
       confirmation: expect.any(String),
       recoveryReference: expect.any(String),
@@ -858,7 +860,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
   });
 
   it('expires the signed forms and the encrypted status reference before any further HTTP call', async () => {
-    const { tokens, confirmation, recoveryReference } = await review();
+    const { tokens, confirmation, recoveryReference, recoveryKey } = await review();
     const reads = bindings.length;
     jest.setSystemTime(now.getTime() + (env.WEB_SESSION_MAX_AGE_SECONDS + 1) * 1000);
     await expect(
@@ -866,8 +868,124 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     ).resolves.toBeUndefined();
     await expect(confirm(confirmation)).resolves.toBeUndefined();
     await expect(status(recoveryReference)).resolves.toBeUndefined();
+    await expect(
+      portal.recoverReviewedInsuranceNewSale(session, assetId, recoveryKey, recoveryReference),
+    ).resolves.toEqual({ kind: 'EXPIRED' });
     expect(fetch).toHaveBeenCalledTimes(reads);
     noDispatch();
+  });
+
+  it('recovers the selected lost receipt across two sale windows without a fresh quote or dispatch', async () => {
+    const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+    const first = await review();
+    corruptProof = 'receiptProof';
+    await expect(confirm(first.confirmation)).resolves.toEqual({
+      kind: 'RETRY',
+      confirmation: first.confirmation,
+    });
+    corruptProof = false;
+    jest.setSystemTime(tomorrow);
+    const nextWindow = fixtureSaleWindow(tomorrow);
+    const choice = await comparison(
+      { sampleA: { status: 'UNAVAILABLE' }, sampleB: offer },
+      {},
+      nextWindow,
+    );
+    const second = await reviewToken(choice.tokens.sampleB, offer, 'sampleB', nextWindow);
+    await expect(confirm(second.confirmation)).resolves.toEqual({
+      ...simulated,
+      window: nextWindow,
+    });
+    const reads = bindings.length;
+    const receipt = z.object({ reference: z.string().min(1) });
+    const original = receipt.parse(replies[0]);
+    const subsequent = receipt.parse(replies[1]);
+    expect(original).not.toEqual(subsequent);
+    await expect(
+      portal.recoverInsuranceNewSale(session, assetId, first.recoveryKey),
+    ).resolves.toEqual({ kind: 'UNVERIFIED' });
+    const recover = (reference: string) =>
+      portal.recoverReviewedInsuranceNewSale(session, assetId, first.recoveryKey, reference);
+    await expect(recover(first.recoveryReference)).resolves.toEqual(simulated);
+    await expect(recover(second.recoveryReference)).resolves.toEqual({
+      ...simulated,
+      window: nextWindow,
+    });
+    expect(posts[3]?.body).toEqual({
+      operation: 'NEW_SALE_REVIEW_RECOVERY',
+      receipt: 'BOUND_V1',
+      review: { selection: submission().selection },
+    });
+    expect(replies[3]).toMatchObject(original);
+    expect(replies[4]).toMatchObject(subsequent);
+    expect(new Set(posts.map(({ key }) => key)).size).toBe(5);
+    expect(audit).toHaveBeenCalledWith(
+      expect.objectContaining({
+        operation: 'NEW_SALE_REVIEW_RECOVERY',
+        status: 'RECOVERED',
+        assetId,
+        organizationId: session.organizationId,
+        userId: session.subject,
+        correlationId: 'corr-sample',
+      }),
+    );
+    expectNotDisclosed(audit.mock.calls, [
+      first.recoveryReference,
+      ...bindings,
+      original.reference,
+      subsequent.reference,
+      session.accessToken,
+      offer.premiumMinor,
+    ]);
+    expect(bindings).toHaveLength(reads);
+    expect(attempts.createMany).toHaveBeenCalledTimes(2);
+    expect(sampleB.simulate).toHaveBeenCalledTimes(2);
+    expect(sampleA.simulate).not.toHaveBeenCalled();
+  });
+
+  it('requires the original disclosure, adapter, signed proofs and uninterrupted ownership', async () => {
+    const unissued = await review();
+    policies.push(overlappingPolicy);
+    const choice = await quote(offer, { coverageOverlap: true });
+    const issued = await reviewToken(choice.tokens.sampleB, offer);
+    await expect(confirm(issued.confirmation)).resolves.toEqual(simulated);
+    const recover = (reference = issued.recoveryReference) =>
+      portal.recoverReviewedInsuranceNewSale(session, assetId, choice.recoveryKey, reference);
+    await expect(recover(unissued.recoveryReference)).resolves.toEqual({ kind: 'UNVERIFIED' });
+    await expect(recover()).resolves.toEqual(simulated);
+    for (const proof of ['receiptProof', 'saleAdapterProof'] as const) {
+      corruptProof = proof;
+      await expect(recover()).resolves.toEqual({ kind: 'UNAVAILABLE' });
+    }
+    corruptProof = false;
+    const replacement = adapter('same-price-replacement');
+    await replace(replacement);
+    await expect(recover()).resolves.toEqual({ kind: 'UNVERIFIED' });
+    expect(replacement.lookup).not.toHaveBeenCalled();
+    expect(replacement.simulate).not.toHaveBeenCalled();
+    await replace(sampleB);
+    transferOnPost = true;
+    await expect(recover()).resolves.toEqual({ kind: 'UNVERIFIED' });
+    expect(posts.slice(1).map(({ body }) => body)).toEqual(
+      Array(6).fill(expect.objectContaining({ operation: 'NEW_SALE_REVIEW_RECOVERY' })),
+    );
+    expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+    expect(sampleA.simulate).not.toHaveBeenCalled();
+  });
+
+  it('never falls back to the sole stored receipt without authenticated review evidence', async () => {
+    const { confirmation, recoveryReference, recoveryKey } = await review();
+    await expect(confirm(confirmation)).resolves.toEqual(simulated);
+    const calls = jest.mocked(fetch).mock.calls.length;
+    for (const reference of [undefined, confirmation, recoveryReference + 'x', submission()]) {
+      await expect(
+        portal.recoverReviewedInsuranceNewSale(session, assetId, recoveryKey, reference),
+      ).resolves.toEqual({ kind: 'UNVERIFIED' });
+    }
+    expect(fetch).toHaveBeenCalledTimes(calls);
+    expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    expect(sampleB.simulate).toHaveBeenCalledTimes(1);
   });
 
   it('recovers the expired sale only with the original adapter and intact evidence', async () => {
@@ -954,6 +1072,17 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
         body: { operation: 'NEW_SALE_RECOVERY', receipt: 'BOUND_V1' },
         status: 200,
       });
+      // The reference can disambiguate a stored offer but cannot supply a
+      // missing custom price for a legacy claim.
+      await expect(
+        portal.recoverReviewedInsuranceNewSale(session, assetId, recoveryKey, recoveryReference),
+      ).resolves.toEqual(recovery);
+      expect(posts[3]?.body).toEqual({
+        operation: 'NEW_SALE_REVIEW_RECOVERY',
+        receipt: 'BOUND_V1',
+        review: { selection: submission(selected).selection },
+      });
+      expect(bindings).toHaveLength(reads);
       expect(attempts.createMany).toHaveBeenCalledTimes(1);
       expect(sampleB.simulate).toHaveBeenCalledTimes(1);
       expect(sampleA.simulate).not.toHaveBeenCalled();
@@ -987,6 +1116,9 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       await expect(
         portal.recoverInsuranceNewSale(actor, assetId, recoveryKey),
       ).resolves.toBeUndefined();
+      await expect(
+        portal.recoverReviewedInsuranceNewSale(actor, assetId, recoveryKey, recoveryReference),
+      ).resolves.toEqual({ kind: 'DENIED' });
     }
     await expect(confirm(recoveryReference)).resolves.toBeUndefined();
     expect(fetch).toHaveBeenCalledTimes(reads);

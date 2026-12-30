@@ -32,6 +32,7 @@ for (const name of [
   'lib/own-key',
   'lib/page-context',
   'lib/place-order-fields',
+  'lib/province-api',
   'lib/release-messages',
   'lib/repair-order-fields',
   'lib/usage-fields',
@@ -98,6 +99,7 @@ export const portal = jest.requireActual<{
     [string | null, string, ('NEW_SALE_STATUS' | 'RENEWAL_STATUS')?]
   >;
   recoverInsuranceNewSale: PortalAction<[string]>;
+  recoverReviewedInsuranceNewSale: PortalAction<[string, unknown]>;
   recoverInsuranceRenewal: PortalAction<[string]>;
   recoverReviewedInsuranceRenewal: PortalAction<[string, string]>;
 }>(join(web, 'server/asset-records'));

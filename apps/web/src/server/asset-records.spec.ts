@@ -58,6 +58,7 @@ import {
   submitPolicyVerifications,
   submitReceiptPolicies,
   submitRenewalRecovery,
+  submitReviewedNewSaleRecovery,
   submitReviewedRenewalRecovery,
   type InsuranceReviewState,
 } from '@/app/assets/[id]/insurance-actions';
@@ -2534,11 +2535,15 @@ describe('reading', () => {
             headers: Headers,
             actor = manager.subject,
             saleAdapterProof?: string,
+            review?: { coverageOverlap: boolean; offer: typeof selected },
           ): string {
+            const offer = review?.offer ?? selected;
             return createHmac('sha256', manager.accessToken)
               .update(
                 JSON.stringify([
-                  'rasta:insurance-new-sale-recovery:v1',
+                  review
+                    ? 'rasta:insurance-new-sale-review-recovery:v1'
+                    : 'rasta:insurance-new-sale-recovery:v1',
                   manager.organizationId,
                   actor,
                   ASSET,
@@ -2549,14 +2554,125 @@ describe('reading', () => {
                   both.window.coverage,
                   both.window.validFrom,
                   both.window.validTo,
-                  selected.currency,
-                  selected.premiumMinor,
-                  selected.deductibleMinor,
+                  offer.currency,
+                  offer.premiumMinor,
+                  offer.deductibleMinor,
                   ...(saleAdapterProof ? [saleAdapterProof] : []),
+                  ...(review ? [review.coverageOverlap] : []),
                 ]),
               )
               .digest('base64url');
           }
+
+          it('requires CSRF and sealed original sale terms, never accepting fields or falling back to price or broad lookup', async () => {
+            const slot = await saleSlot();
+            const { recoveryReference } = await confirmationForm();
+            const key = saleRecoveryKey();
+            const { payload } = await jwtDecrypt(recoveryReference, key);
+            const { newSaleTerms, ...legacy } = payload;
+            const form = new FormData();
+            const read = (reference = recoveryReference, scope = slot) =>
+              submitReviewedNewSaleRecovery(ASSET, scope, reference, form);
+            const denied = answering([]);
+            await withFetch(denied.impl, async () => {
+              jest.mocked(currentSession).mockResolvedValueOnce(null);
+              expect(await read()).toEqual({ kind: 'REFUSED', reason: 'NO_SESSION' });
+              expect(await read()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+              form.set(CSRF_FIELD, 'wrong');
+              expect(await read()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+              form.set(CSRF_FIELD, manager.csrfToken);
+              form.append(CSRF_FIELD, manager.csrfToken);
+              expect(await read()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+              form.set(CSRF_FIELD, manager.csrfToken);
+              form.set('selection', JSON.stringify(newSaleTerms));
+              expect(await read()).toEqual({ kind: 'UNAVAILABLE' });
+              form.delete('selection');
+              expect(await read(recoveryReference, 'stale')).toEqual({ kind: 'DENIED' });
+              expect(await read('')).toEqual({ kind: 'UNVERIFIED' });
+              expect(await read(recoveryReference + 'x')).toEqual({ kind: 'UNVERIFIED' });
+              const terms = { window: both.window, offer: selected };
+              for (const [claims, kind] of [
+                [legacy, 'UNVERIFIED'],
+                [{ ...legacy, newSaleTerms: terms }, 'UNVERIFIED'],
+                [
+                  { ...legacy, newSaleTerms: { ...terms, adapterBinding: saleBindings.sampleA } },
+                  'TERMS_CHANGED',
+                ],
+              ] as const) {
+                const reference = await new EncryptJWT(claims)
+                  .setProtectedHeader({ alg: 'dir', enc: 'A256GCM' })
+                  .encrypt(key);
+                expect(await read(reference)).toEqual({ kind });
+              }
+            });
+            expect(denied.urls).toEqual([]);
+          });
+
+          it('verifies the reviewed purpose, original adapter, overlap and exact signed rial amounts before showing a sale', async () => {
+            const slot = await saleSlot();
+            const { recoveryReference } = await confirmationForm();
+            const form = new FormData();
+            form.set(CSRF_FIELD, manager.csrfToken);
+            const calls: string[] = [];
+            for (const [variant, kind] of [
+              ['original', 'SIMULATED'],
+              ['legacy', 'UNAVAILABLE'],
+              ['other adapter', 'UNAVAILABLE'],
+              ['missing adapter', 'UNAVAILABLE'],
+              ['other overlap', 'UNAVAILABLE'],
+              ['other prices', 'UNVERIFIED'],
+            ] as const) {
+              const recoveredOffer =
+                variant === 'other prices' ? { ...selected, ...fresh } : selected;
+              const result = await withFetch(
+                async (url, init) => {
+                  calls.push(String(url));
+                  const headers = new Headers(init?.headers);
+                  const adapter =
+                    variant === 'other adapter' ? saleBindings.sampleA : saleBindings.sampleB;
+                  const saleAdapterProof =
+                    variant === 'missing adapter'
+                      ? undefined
+                      : createHmac('sha256', manager.accessToken)
+                          .update(
+                            JSON.stringify([
+                              'rasta:insurance-new-sale-adapter:v1',
+                              headers.get('Idempotency-Key'),
+                              receipt.reference,
+                              adapter,
+                            ]),
+                          )
+                          .digest('base64url');
+                  const review =
+                    variant === 'legacy'
+                      ? undefined
+                      : { coverageOverlap: variant === 'other overlap', offer: recoveredOffer };
+                  return answering(
+                    {
+                      ...recovered,
+                      selection: { ...selection, offer: recoveredOffer },
+                      saleAdapterProof,
+                      receiptProof: proof(headers, manager.subject, saleAdapterProof, review),
+                    },
+                    201,
+                  ).impl(url, init);
+                },
+                () => submitReviewedNewSaleRecovery(ASSET, slot, recoveryReference, form),
+              );
+              expect(result).toEqual(
+                kind === 'SIMULATED'
+                  ? {
+                      kind,
+                      sample: 'sampleB',
+                      offer: selected,
+                      window: both.window,
+                      policyLookup: expect.any(String),
+                    }
+                  : { kind },
+              );
+            }
+            expect(calls).toEqual(Array(6).fill(endpoint + '/insurance-simulations'));
+          });
 
           it('authenticates the expired sale’s adapter evidence without exposing it or fetching prices', async () => {
             const slot = await saleSlot();

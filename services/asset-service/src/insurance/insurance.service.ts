@@ -58,6 +58,7 @@ import { NewSaleAttemptStore, type Simulation } from './new-sale-attempt-store';
 import {
   FixtureNewSaleProvider,
   NewSaleIssuanceAdapter,
+  insuranceSimulationBodySchema,
   type FixtureAcknowledgementStore,
   type FixtureDispatchScenario,
   type InsuranceSimulationBody,
@@ -423,13 +424,28 @@ export class InsuranceService {
     );
   }
 
-  async recoverNewSale(assetId: string): Promise<Recovery> {
-    return this.auditNewSale(assetId, 'NEW_SALE_RECOVERY', () => this.newSales.recover(assetId));
+  async recoverNewSale(assetId: string, review?: InsuranceSimulationBody): Promise<Recovery> {
+    if (review === undefined)
+      return this.auditNewSale(assetId, 'NEW_SALE_RECOVERY', () => this.newSales.recover(assetId));
+
+    return this.auditNewSale<Recovery>(assetId, 'NEW_SALE_REVIEW_RECOVERY', async () => {
+      const target = insuranceSimulationBodySchema.safeParse(review);
+      if (!target.success || !target.data.selection.adapterBinding)
+        throw RastaError.validation([], 'Invalid new-sale review');
+      const { selection } = target.data;
+      // Sale quotes bind the actor and ownership history inside the adapter
+      // binding. Only use the live ownership after matching that original proof.
+      const { ownershipBinding, saleBindings } = await this.newSaleStatusAccess(assetId);
+      if (saleBindings[selection.sample] !== selection.adapterBinding)
+        return { status: 'UNVERIFIED' };
+      return this.newSales.recover(assetId, { selection, ownershipBinding });
+    });
   }
 
   private async auditNewSale<T extends Simulation | Recovery>(
     assetId: string,
-    operation: 'NEW_SALE_STATUS' | 'NEW_SALE_SIMULATION' | 'NEW_SALE_RECOVERY',
+    operation:
+      'NEW_SALE_STATUS' | 'NEW_SALE_SIMULATION' | 'NEW_SALE_RECOVERY' | 'NEW_SALE_REVIEW_RECOVERY',
     run: () => Promise<T>,
   ): Promise<T> {
     const { userId, organizationId, requestId, correlationId } = getContext();

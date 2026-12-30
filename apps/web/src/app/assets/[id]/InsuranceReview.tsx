@@ -47,6 +47,7 @@ import {
   submitNewSaleRecovery,
   submitReceiptPolicies,
   submitRenewalRecovery,
+  submitReviewedNewSaleRecovery,
   submitReviewedRenewalRecovery,
   type ComparisonState,
   type InsuranceRecoveryState,
@@ -3533,7 +3534,7 @@ function ReadOnlyReceiptList({
 
 type LostReceiptProps = RenewalLinks & {
   review: ReceiptScope & Pick<InsuranceReviewForm, 'recoveryKey'>;
-  reviewedRenewal?: { sample: keyof Labels; reference: string } | undefined;
+  reviewedOffer?: { sample: keyof Labels; reference: string } | undefined;
   samples: Labels;
   refresh: ReviewProps['refresh'];
   isCurrent: () => boolean;
@@ -3583,7 +3584,7 @@ function LostReceipt(props: LostReceiptProps): ReactElement {
 
 function LostReceiptLookup({
   review,
-  reviewedRenewal,
+  reviewedOffer,
   samples,
   refresh,
   renewalHref,
@@ -3604,13 +3605,22 @@ function LostReceiptLookup({
     const form = new FormData();
     form.set(CSRF_FIELD, review.csrfToken);
     try {
-      if (reviewedRenewal) {
-        if (!review.renewalPolicyId || !isReference(reviewedRenewal.reference))
-          return { kind: 'UNVERIFIED' };
+      if (reviewedOffer) {
+        if (!isReference(reviewedOffer.reference)) return { kind: 'UNVERIFIED' };
+        if (review.renewalPolicyId === null) {
+          if (!isReference(review.recoveryKey)) return { kind: 'UNVERIFIED' };
+          return await submitReviewedNewSaleRecovery(
+            review.assetId,
+            review.recoveryKey,
+            reviewedOffer.reference,
+            form,
+          );
+        }
+        if (!review.renewalPolicyId) return { kind: 'UNVERIFIED' };
         return await submitReviewedRenewalRecovery(
           review.assetId,
           review.renewalPolicyId,
-          reviewedRenewal.reference,
+          reviewedOffer.reference,
           form,
         );
       }
@@ -3625,19 +3635,24 @@ function LostReceiptLookup({
     }
   }, null);
   const result = pending ? null : response;
-  const label = reviewedRenewal
-    ? 'پیگیری تمدید با همین شرایط'
+  const label = reviewedOffer
+    ? renewal
+      ? 'پیگیری تمدید با همین شرایط'
+      : 'پیگیری خرید بیمه با همین شرایط'
     : renewal
       ? 'پیگیری تمدید بدون رسید'
       : 'پیگیری خرید بیمهٔ جدید بدون رسید';
-  const unverified = reviewedRenewal
-    ? 'درخواست یکتایی با این شرایط پیدا نشد. نتیجهٔ تمدید آزمایشی مشخص نیست. اگر رسید را دارید، وضعیت را با همان رسید بررسی کنید.'
+  const unverified = reviewedOffer
+    ? `درخواست یکتایی با این شرایط پیدا نشد. نتیجهٔ ${renewal ? 'تمدید' : 'خرید'} آزمایشی مشخص نیست. اگر رسید را دارید، وضعیت را با همان رسید بررسی کنید.`
     : renewal
       ? 'درخواست یکتایی برای این بیمه‌نامه تأیید نشد. نتیجهٔ تمدید آزمایشی مشخص نیست.' +
         (onReturn
           ? ' به بررسی بیمه برگردید، پیشنهاد قبلی را با همان مبالغ و دوره بررسی کنید و «پیگیری تمدید با همین شرایط» را بزنید.'
           : '')
-      : 'درخواست یکتایی برای این دارایی تأیید نشد. نتیجهٔ خرید آزمایشی مشخص نیست.';
+      : 'درخواست یکتایی برای این دارایی تأیید نشد. نتیجهٔ خرید آزمایشی مشخص نیست.' +
+        (onReturn
+          ? ' به بررسی بیمه برگردید، پیشنهاد قبلی را با همان مبالغ و دوره بررسی کنید و «پیگیری خرید بیمه با همین شرایط» را بزنید.'
+          : '');
   const unavailable = renewal
     ? 'پیگیری فعلاً ممکن نیست. نتیجهٔ تمدید آزمایشی مشخص نیست.'
     : 'پیگیری فعلاً ممکن نیست. نتیجهٔ خرید آزمایشی مشخص نیست.';
@@ -3648,8 +3663,8 @@ function LostReceiptLookup({
   const lookup = (
     <div dir="rtl" aria-live="polite" className="flex flex-col items-start gap-2">
       <p className="text-sm text-content-muted">
-        {reviewedRenewal
-          ? `فقط درخواست قبلی تمدید با پیشنهاد ${samples[reviewedRenewal.sample]}، همین دوره و همین مبالغ بررسی می‌شود.`
+        {reviewedOffer
+          ? `فقط درخواست قبلی ${renewal ? 'تمدید' : 'خرید بیمه'} با پیشنهاد ${samples[reviewedOffer.sample]}، همین دوره و همین مبالغ بررسی می‌شود.`
           : renewal
             ? 'اگر به رسید دسترسی ندارید، می‌توانید با همین بیمه‌نامه وضعیت درخواست قبلی خود را بررسی کنید.'
             : 'اگر به رسید دسترسی ندارید، می‌توانید وضعیت درخواست قبلی خرید بیمه برای همین دارایی را بررسی کنید.'}{' '}
@@ -3706,7 +3721,9 @@ function LostReceiptLookup({
                 EXPIRED: 'مهلت پیگیری با این بررسی تمام شده است. پیشنهاد را دوباره بررسی کنید.',
                 TERMS_CHANGED:
                   'شرایط یا مبالغ بیمه‌نامه تغییر کرده است. پیش از پیگیری، شرایط تازه را بررسی کنید.',
-                DENIED: 'اجازهٔ پیگیری این درخواست تمدید را ندارید.',
+                DENIED: renewal
+                  ? 'اجازهٔ پیگیری این درخواست تمدید را ندارید.'
+                  : 'اجازهٔ پیگیری این درخواست خرید بیمه را ندارید.',
                 UNAVAILABLE: unavailable,
               }[result.kind]}
         </Alert>
@@ -4851,14 +4868,14 @@ function OfferReview({
       </Button>
     ) : null;
   }
-  const reviewedRenewal =
-    renewal && reviewed && state.confirmation && isReference(state.recoveryReference)
+  const reviewedOffer =
+    reviewed && state.confirmation && isReference(state.recoveryReference)
       ? { sample: state.sample, reference: state.recoveryReference }
       : undefined;
   const findReceipt =
     slot &&
     !pending &&
-    (reviewedRenewal ||
+    (reviewedOffer ||
       recovering ||
       (state.kind === 'IDLE' && revision === 0 && (quote || canRecoverWithoutQuotes)) ||
       (renewal &&
@@ -4866,9 +4883,9 @@ function OfferReview({
           state.kind === 'RECOVERY_FAILED' ||
           state.kind === 'RECEIPT_UNAVAILABLE'))) ? (
       <LostReceipt
-        key={reviewedRenewal?.sample ?? 'receipt-recovery'}
+        key={reviewedOffer?.sample ?? 'receipt-recovery'}
         review={review}
-        reviewedRenewal={reviewedRenewal}
+        reviewedOffer={reviewedOffer}
         samples={samples}
         refresh={refresh}
         renewalHref={renewalHref}
@@ -4883,7 +4900,9 @@ function OfferReview({
         }
         overlapCandidates={overlapCandidates}
         pageContext={reopenedSale?.context}
-        compact={!renewal && !requireSelection && choices.length > 0 && !recovering}
+        compact={
+          !reviewedOffer && !renewal && !requireSelection && choices.length > 0 && !recovering
+        }
         onStart={() => setRecovering(true)}
         {...(choices.length > 0 && { onReturn: () => select('LEAVE_RECEIPT') })}
       />
