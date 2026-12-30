@@ -2812,17 +2812,17 @@ export type ClaimFormValues = Record<(typeof CLAIM_FIELDS)[number] | 'baseline',
 
 export function recordClaimFormValues(form: FormData): ClaimFormValues {
   const fields = readFields(form, ['baseline', ...CLAIM_FIELDS]);
-  const document = form.get('claimDocument');
   // Browser multipart text and a hidden retry field can use different newlines.
-  return {
+  const draft = {
     ...fields,
     description: fields.description.replace(/\r\n?/g, '\n'),
-    // Keep an invalid choice invalid without reflecting an arbitrary identifier.
-    ...(document !== null &&
-      document !== '' && {
-        claimDocument: claimDocumentToken.safeParse(document).data ?? '',
-      }),
   };
+  const documents = form.getAll('claimDocument');
+  // Only an absent field or one blank means no attachment. Reject duplicates without echoing them.
+  if (documents.length > 1) return { ...draft, claimDocument: '' };
+  const [document] = documents;
+  if (document === undefined || document === '') return draft;
+  return { ...draft, claimDocument: claimDocumentToken.safeParse(document).data ?? '' };
 }
 
 const claimFiling = z.object({
