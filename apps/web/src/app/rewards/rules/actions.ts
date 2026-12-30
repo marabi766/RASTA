@@ -7,7 +7,7 @@ import { currentSession, missingSessionReason } from '@/server/current-session';
 import {
   createInactiveOrderRule,
   createParticipationRule,
-  createRecognitionRule,
+  reviewOrCreateRecognitionRule,
   type OrderRuleEditOutcome,
   type OrderRuleEditReview,
   reviewOrderRuleEdit,
@@ -16,6 +16,7 @@ import {
   type ParticipationReview,
   reviewParticipationRule,
   type RecognitionOutcome,
+  type RecognitionReview,
   reviewInactiveOrderRule,
   type RuleReview,
   type RuleOutcome,
@@ -86,10 +87,11 @@ export async function submitRewardRule(previous: RuleState, form: FormData): Pro
 
 export async function submitRecognitionRule(
   form: FormData,
-): Promise<RecognitionOutcome | SessionDenied> {
+  token: string | null = null,
+): Promise<RecognitionOutcome | RecognitionReview | SessionDenied> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
-  const outcome = await createRecognitionRule(session, form);
+  const outcome = await reviewOrCreateRecognitionRule(session, form, token);
   if (outcome === 'CREATED') revalidatePath('/rewards/rules');
   return outcome;
 }
