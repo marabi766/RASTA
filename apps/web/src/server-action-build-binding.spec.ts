@@ -794,29 +794,25 @@ describe('a receipt can only describe the invocation that wrote it (r2 F1, F2: r
       dirs[fixture.name] = join(root, fixture.name);
       plant(dirs[fixture.name], fixture.config, fixture.page, fixture.stale);
     }
-    const drivers = FIXTURES.map((f) =>
-      startDriver(dirs[f.name], {
-        inherit: f.inherit,
-        env: f.env && { ...f.env, NODE_OPTIONS: `--require=${JSON.stringify(fault)}` },
-      }),
-    );
-    const done = await Promise.all(
-      drivers.map((d, i) =>
-        d.done.then(async (result) => {
-          const writerFile = join(dirs[FIXTURES[i].name], 'writer.pid');
-          if (existsSync(writerFile)) {
-            liveAtReturn[FIXTURES[i].name] = liveMembers([
-              await waitForPidFile(writerFile, false, 0),
-            ])[0];
-          }
-          return result;
-        }),
-      ),
-    );
-    FIXTURES.forEach((f, i) => (results[f.name] = done[i]));
-    // R6-1: consume every lifecycle outcome here, before the first afterEach.
-    const ended = await Promise.all(drivers.map((d) => d.ended));
-    FIXTURES.forEach((f, i) => (lifecycles[f.name] = ended[i]));
+    // Different fixture directories are independent. Bound their simultaneous
+    // process trees, leaving concurrency within each scenario intact.
+    const pending = FIXTURES.values();
+    async function runFixtures(): Promise<void> {
+      for (const f of pending) {
+        const driver = startDriver(dirs[f.name], {
+          inherit: f.inherit,
+          env: f.env && { ...f.env, NODE_OPTIONS: `--require=${JSON.stringify(fault)}` },
+        });
+        results[f.name] = await driver.done;
+        const writerFile = join(dirs[f.name], 'writer.pid');
+        if (existsSync(writerFile)) {
+          liveAtReturn[f.name] = liveMembers([await waitForPidFile(writerFile, false, 0)])[0];
+        }
+        // R6-1: consume every lifecycle outcome before the first afterEach.
+        lifecycles[f.name] = await driver.ended;
+      }
+    }
+    await Promise.all([runFixtures(), runFixtures()]);
     sharedCleanup = await cleanupFixtures().then(
       () => undefined,
       (error: unknown) => error,
