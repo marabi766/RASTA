@@ -829,6 +829,17 @@ export class TransactionService {
           'The transaction no longer holds the dispute this decision is about',
         );
       }
+      // CANCEL has no wallet movement. It must never strand an existing escrow.
+      if (
+        event === 'CANCEL' &&
+        (transaction.fundsHeld !== false ||
+          transaction.settlementBarred !== false ||
+          !(await this.isUnfundedCancellation(tx, transaction)))
+      ) {
+        throw RastaError.businessRule('Only an unfunded transaction can be cancelled', {
+          transactionId,
+        });
+      }
       // A never-held CREATED obligation needs no wallet. A missing hold must
       // not downgrade a HELD or previously escrowed transaction to that path.
       if (
@@ -1029,14 +1040,88 @@ export class TransactionService {
     return this.walletRepository.isHoldFunded(this.prisma.client, hold.id);
   }
 
+  /**
+   * Both callers hold the transaction lock. Even a resolved hold or an orphan
+   * placement contradicts a cancellation, regardless of the current balance.
+   */
+  private async isUnfundedCancellation(
+    tx: ExtendedPrismaClient,
+    { id: transactionId, organizationId }: Pick<TransactionRow, 'id' | 'organizationId'>,
+  ): Promise<boolean> {
+    const [hold, placement] = await runUnscoped(
+      'check only the authorised transaction payer for cancellation funding',
+      () =>
+        Promise.all([
+          tx.walletHold.findFirst({
+            where: {
+              organizationId,
+              wallet: { organizationId },
+              reference: transactionId,
+              referenceType: 'TRANSACTION',
+            },
+            select: { id: true },
+          }),
+          tx.journal.findFirst({
+            where: { organizationId, transactionId, journalType: 'FUNDS_HELD' },
+            select: { id: true },
+          }),
+        ]),
+    );
+    return hold === null && placement === null;
+  }
+
+  private async lockedCancellationReplay(
+    transactionId: string,
+    authorised: ReplayTransaction,
+  ): Promise<ReplayTransaction> {
+    const invalid = (): RastaError =>
+      RastaError.internal('Inconsistent terminal transaction evidence');
+    if (authorised.id !== transactionId) throw invalid();
+    const { organizationId } = authorised;
+    return this.prisma.transaction(async (tx) => {
+      const [locked] = await runUnscoped(
+        'lock the authorised payer transaction for replay',
+        () =>
+          tx.$queryRaw<{ id: string }[]>`
+          SELECT id FROM "transaction"
+           WHERE id = ${transactionId} AND organization_id = ${organizationId}
+             AND NOT transaction_settlement_barred(id)
+           FOR SHARE
+        `,
+      );
+      if (locked?.id !== transactionId) throw invalid();
+      // A concurrent command may have committed while we waited. Refresh the
+      // terminal row and its children before trusting any part of the answer.
+      const current = await runUnscoped('refresh the locked payer transaction for replay', () =>
+        tx.transaction.findFirst({
+          where: { id: transactionId, organizationId },
+          include: { legs: true, commission: true, settlement: true },
+        }),
+      );
+      if (!current || current.id !== transactionId || current.organizationId !== organizationId)
+        throw invalid();
+      await this.authorizeAct(current, 'CANCEL');
+      if (
+        current.status !== 'CANCELLED' ||
+        current.heldAt !== null ||
+        !(await this.isUnfundedCancellation(tx, current))
+      )
+        throw invalid();
+      return current;
+    });
+  }
+
   /** Both outcomes are terminal. The authorised row still records the original command. */
   async terminalReplayEvidence(
     transactionId: string,
     command: 'REFUND' | 'CANCEL',
     reason: string,
   ): Promise<{ transaction: ReplayTransaction; actor: string }> {
-    const transaction = await this.authorisedReplayTransaction(transactionId, command);
+    const authorised = await this.authorisedReplayTransaction(transactionId, command);
     const refund = command === 'REFUND';
+    const transaction = refund
+      ? authorised
+      : await this.lockedCancellationReplay(transactionId, authorised);
     const actor = refund ? transaction.refundedBy : transaction.cancelledBy;
     const at = refund ? transaction.refundedAt : transaction.cancelledAt;
     const contradictory = refund
