@@ -2162,12 +2162,15 @@ export async function recoverReviewedInsuranceRenewal(
   assetId: string,
   renewalPolicyId: string,
   reference: unknown,
+  mode: 'REVIEW' | 'SAVED' = 'REVIEW',
 ): Promise<InsuranceRecoveryResult> {
+  if (mode !== 'REVIEW' && mode !== 'SAVED') return { kind: 'UNVERIFIED' };
   return (
     (await recoverInsuranceReceipt(session, assetId, {
       operation: 'RENEWAL_REVIEW_RECOVERY',
       renewalPolicyId,
       reference,
+      mode,
     })) ?? { kind: 'DENIED' }
   );
 }
@@ -2209,7 +2212,12 @@ async function recoverInsuranceReceipt(
   assetId: string,
   target:
     | { operation: 'RENEWAL_RECOVERY'; renewalPolicyId: string }
-    | { operation: 'RENEWAL_REVIEW_RECOVERY'; renewalPolicyId: string; reference: unknown }
+    | {
+        operation: 'RENEWAL_REVIEW_RECOVERY';
+        renewalPolicyId: string;
+        reference: unknown;
+        mode: 'REVIEW' | 'SAVED';
+      }
     | { operation: 'NEW_SALE_RECOVERY'; recoveryKey: string }
     | { operation: 'NEW_SALE_REVIEW_RECOVERY'; recoveryKey: string; reference: unknown },
 ): Promise<InsuranceRecoveryResult | undefined> {
@@ -2250,6 +2258,14 @@ async function recoverInsuranceReceipt(
   const terms = review?.renewalTerms ?? review?.newSaleTerms;
   if (review && terms && !matchesReview(session, review, terms, fresh.renewal))
     return { kind: 'TERMS_CHANGED' };
+  // Match the asset service's tenant-scoped key digest. The original submission
+  // key stays inside the authenticated reference and is never replayed here.
+  const attemptReference =
+    target.operation === 'RENEWAL_REVIEW_RECOVERY' && target.mode === 'SAVED' && review
+      ? createHash('sha256')
+          .update(JSON.stringify({ key: review.submissionId, organizationId }))
+          .digest('hex')
+      : undefined;
   const submissionId = randomUUID();
   const result = await writeThroughGateway(session, {
     path: `/v1/assets/${encodeURIComponent(assetId)}/insurance-simulations`,
@@ -2260,6 +2276,7 @@ async function recoverInsuranceReceipt(
       ...(review &&
         terms && {
           review: {
+            ...(attemptReference && { attemptReference }),
             ...(review.renewalTerms && { ownershipBinding: review.renewalTerms.ownershipBinding }),
             selection: {
               kind: 'REVIEWED',
@@ -2338,6 +2355,7 @@ async function recoverInsuranceReceipt(
         offer.deductibleMinor,
         ...(saleAdapterProof ? [saleAdapterProof] : []),
         ...(review?.newSaleTerms ? [review.newSaleTerms.coverageOverlap === true] : []),
+        ...(attemptReference ? [attemptReference] : []),
       ]),
     )
     .digest('base64url');

@@ -997,6 +997,43 @@ describe('durable fixture renewal', () => {
     await expect(attempts()).resolves.toHaveLength(2);
   });
 
+  it('selects one sealed renewal across replicas without reconciling its identical sibling', async () => {
+    const { actor, command, replicas, attempts, simulate, lookup } = await setup();
+    const { assetId, renewalPolicyId } = command;
+    await asActor(actor, async () => {
+      const { ownershipBinding, window } = await replicas[0].insurance.renewalReceiptContext(
+        assetId,
+        renewalPolicyId,
+      );
+      const review = {
+        ownershipBinding,
+        selection: { kind: 'REVIEWED', sample: 'sampleA', window, offer: fixtureOffers.sampleA },
+      } as const;
+      const issue = (index: number, idempotencyKey: string) =>
+        replicas[index].adapter.issue({ assetId, renewalPolicyId, idempotencyKey, ...review });
+      const recover = (key?: string) =>
+        replicas[2].adapter.recover(assetId, renewalPolicyId, {
+          ...review,
+          ...(key && {
+            attemptReference: hashRequest({ organizationId: actor.organizationId, key }),
+          }),
+        });
+      const lost = randomUUID();
+      const saved = randomUUID();
+      await expect(issue(0, lost)).resolves.toEqual(unverified);
+      const sealed = await issue(1, saved);
+      expect(sealed.status).toBe('SIMULATED');
+      const before = await attempts();
+      expect(before).toHaveLength(2);
+      await expect(recover()).resolves.toEqual(unverified);
+      await expect(recover(lost)).resolves.toEqual(unverified);
+      await expect(recover(saved)).resolves.toEqual({ ...sealed, status: 'RECOVERED', ...review });
+      await expect(attempts()).resolves.toEqual(expect.arrayContaining(before));
+    });
+    expect(lookup).not.toHaveBeenCalled();
+    expect(simulate).toHaveBeenCalledTimes(2);
+  });
+
   it('keeps the active policy and original attempt after incomplete HTTP renewal evidence', async () => {
     const { org, actor, policy, command, replicas, attempts } = await setup();
     expect(policy.status).toBe('ACTIVE');

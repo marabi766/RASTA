@@ -42,7 +42,14 @@ const boundRenewalSchema = renewalSchema.omit({ ownershipGeneration: true }).ext
   ownershipBinding: ownershipBindingSchema,
 });
 const renewalCommand = z.union([renewalSchema, boundRenewalSchema]);
-const reviewedRenewal = boundRenewalSchema.pick({ selection: true, ownershipBinding: true });
+const reviewedRenewal = boundRenewalSchema
+  .pick({ selection: true, ownershipBinding: true })
+  .extend({
+    attemptReference: z
+      .string()
+      .regex(/^[a-f0-9]{64}$/)
+      .optional(),
+  });
 type BoundReview = Omit<z.infer<typeof boundRenewalSchema>, 'idempotencyKey'>;
 type Review = BoundReview | Omit<z.infer<typeof renewalSchema>, 'idempotencyKey'>;
 
@@ -76,6 +83,26 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     );
     if (target.data && target.data.ownershipBinding !== ownershipBinding)
       return { status: 'UNVERIFIED' };
+    if (target.data?.attemptReference) {
+      const { selection, attemptReference } = target.data;
+      if (
+        hashRequest(selection.window) !== hashRequest(window) ||
+        this.insurance.renewalAdapters?.[selection.sample]?.capability === COMPARISON_ONLY
+      )
+        return { status: 'UNVERIFIED' };
+      // The reference locates a row. Its sealed request must independently
+      // match this actor, asset, policy, ownership and original reviewed terms.
+      const prepared = await this.prepareReview(
+        attemptReference,
+        userId,
+        { assetId, renewalPolicyId, selection, ownershipBinding },
+        'lookup',
+      );
+      const receipt = await this.attempts.savedRenewal(prepared.request);
+      if (!receipt) return { status: 'UNVERIFIED' };
+      await prepared.recheckReceipt?.();
+      return { status: 'RECOVERED', reference: receipt.reference, selection, ownershipBinding };
+    }
     const selected = target.data && hashRequest(target.data.selection);
     const match = () =>
       this.attempts.uniqueRecovery<BoundReview>({
@@ -407,6 +434,9 @@ export class InsuranceSimulations {
             offer.deductibleMinor,
             ...(saleAdapterProof ? [saleAdapterProof] : []),
             ...(reviewedSale ? [coverageOverlap === true] : []),
+            ...(body.operation === 'RENEWAL_REVIEW_RECOVERY' && body.review.attemptReference
+              ? [body.review.attemptReference]
+              : []),
           ]),
         )
         .digest('base64url');
