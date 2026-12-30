@@ -69,11 +69,14 @@ export interface ParticipationContribution {
   maxPerWindow: number | null;
 }
 
-export interface ParticipationRuleView {
-  id: string;
-  version: number;
+export interface ParticipationTerms {
   windowDays: number;
   contributions: readonly ParticipationContribution[];
+}
+
+export interface ParticipationRuleView extends ParticipationTerms {
+  id: string;
+  version: number;
   label: string | null;
   createdAt: Date;
 }
@@ -108,20 +111,23 @@ export interface ParticipationFactEffect {
   effect: number;
 }
 
+export interface ParticipationScore {
+  window: { from: Date; to: Date };
+  score: number;
+  lines: ParticipationLine[];
+}
+
 export type ParticipationBreakdown =
   | {
       status: 'NO_RULE';
       asOf: Date;
     }
-  | {
+  | (ParticipationScore & {
       status: 'SCORED';
       asOf: Date;
       rule: ParticipationRuleView;
-      window: { from: Date; to: Date };
-      score: number;
-      lines: ParticipationLine[];
       recentFacts: ParticipationFactEffect[];
-    };
+    });
 
 /**
  * The window a rule scores over, ending at `asOf`: `(asOf − windowDays, asOf]`.
@@ -132,6 +138,33 @@ export function participationWindow(
   asOf: Date,
 ): { from: Date; to: Date } {
   return { from: new Date(asOf.getTime() - rule.windowDays * DAY_MS), to: asOf };
+}
+
+/** The same arithmetic for a published version and a proposal with no rule identity. */
+export function scoreParticipationTerms(
+  rule: ParticipationTerms,
+  asOf: Date,
+  factCounts: ReadonlyMap<string, number>,
+): ParticipationScore {
+  const lines = rule.contributions.map((contribution): ParticipationLine => {
+    const facts = factCounts.get(contribution.triggerEvent) ?? 0;
+    const counted =
+      contribution.maxPerWindow === null ? facts : Math.min(facts, contribution.maxPerWindow);
+    return {
+      triggerEvent: contribution.triggerEvent,
+      weight: contribution.weight,
+      maxPerWindow: contribution.maxPerWindow,
+      facts,
+      counted,
+      contribution: counted * contribution.weight,
+    };
+  });
+
+  return {
+    window: participationWindow(rule, asOf),
+    score: lines.reduce((sum, line) => sum + line.contribution, 0),
+    lines,
+  };
 }
 
 /**
@@ -149,20 +182,6 @@ export function scoreParticipation(input: {
 }): ParticipationBreakdown {
   const { rule, asOf } = input;
   if (!rule) return { status: 'NO_RULE', asOf };
-
-  const lines = rule.contributions.map((contribution): ParticipationLine => {
-    const facts = input.factCounts.get(contribution.triggerEvent) ?? 0;
-    const counted =
-      contribution.maxPerWindow === null ? facts : Math.min(facts, contribution.maxPerWindow);
-    return {
-      triggerEvent: contribution.triggerEvent,
-      weight: contribution.weight,
-      maxPerWindow: contribution.maxPerWindow,
-      facts,
-      counted,
-      contribution: counted * contribution.weight,
-    };
-  });
 
   const byEvent = new Map(rule.contributions.map((c) => [c.triggerEvent as string, c]));
   const recentFacts = input.recentFacts.map((fact): ParticipationFactEffect => {
@@ -183,9 +202,7 @@ export function scoreParticipation(input: {
     status: 'SCORED',
     asOf,
     rule,
-    window: participationWindow(rule, asOf),
-    score: lines.reduce((sum, line) => sum + line.contribution, 0),
-    lines,
+    ...scoreParticipationTerms(rule, asOf, input.factCounts),
     recentFacts,
   };
 }

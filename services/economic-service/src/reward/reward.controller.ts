@@ -100,6 +100,7 @@ import {
   RewardService,
 } from './reward.service';
 import { ParticipationService } from './participation.service';
+import type { ParticipationScore } from './participation';
 import { toParticipationRuleApiView, toParticipationView } from './participation-views';
 import { RecognitionService } from './recognition.service';
 import {
@@ -109,6 +110,7 @@ import {
   toRecognitionView,
 } from './recognition-views';
 import { assertNotAuditor, RULE_ADMIN_ROLES } from '../access/access';
+import { SERVICE_NAME } from '../config/env';
 import { IdempotencyStore, targeted } from '../shared/idempotency';
 import { canonicalBodyPipe, canonicalPipe } from '../shared/canonical';
 import { requireIdempotencyKey } from '../wallet/wallet.controller';
@@ -123,6 +125,8 @@ import {
   listRewardRulesQuerySchema,
   MAX_PURCHASE_REVERSALS,
   myParticipationQuerySchema,
+  participationPreviewSchema,
+  previewParticipationRuleQuerySchema,
   myRecognitionQuerySchema,
   myPurchaseQuerySchema,
   purchaseLookupQuery,
@@ -135,6 +139,8 @@ import {
   type CreateParticipationRuleDto,
   type CreateRecognitionRuleDto,
   type MyParticipationQuery,
+  type ParticipationPreviewView,
+  type PreviewParticipationRuleQuery,
   type MyRecognitionQuery,
   type ListRewardRulesQuery,
   type MyPurchaseQuery,
@@ -929,12 +935,25 @@ function reversalPageResponse(view: keyof typeof reversalPageItems): ApiResponse
   };
 }
 
-function recognitionApiSchema(
+function rulePreviewApiSchema(
   schema: z.ZodType,
   io: 'input' | 'output',
 ): ApiResponseSchemaHost['schema'] {
   // Zod's generic output type also covers 3.1. The 3.0 target emits a single schema type.
   return z.toJSONSchema(schema, { target: 'openapi-3.0', io }) as ApiResponseSchemaHost['schema'];
+}
+
+function participationScoreView({
+  window,
+  score,
+  lines,
+}: ParticipationScore): ParticipationPreviewView['proposed'] {
+  return {
+    status: 'SCORED',
+    window: { from: window.from.toISOString(), to: window.to.toISOString() },
+    score,
+    breakdown: lines,
+  };
 }
 
 const previewOutcome = z.strictObject({
@@ -2384,9 +2403,9 @@ export class RewardController {
       'when none exists. Both outcomes use the caller’s verified facts in the active organization ' +
       'at one asOf instant. No rule, approval, award or idempotency key is recorded.',
   })
-  @ApiBody({ schema: recognitionApiSchema(createRecognitionRuleSchema, 'input') })
+  @ApiBody({ schema: rulePreviewApiSchema(createRecognitionRuleSchema, 'input') })
   @ApiOkResponse({
-    schema: recognitionApiSchema(previewResponse, 'output'),
+    schema: rulePreviewApiSchema(previewResponse, 'output'),
     description:
       'previewOnly is true. currentVersion identifies the version compared. current and proposed ' +
       'each include status, basis, level and badges as in me/recognition. NO_RULE means no ' +
@@ -2457,6 +2476,56 @@ export class RewardController {
     this.assertAccess();
     const rows = await this.participation.listRules();
     return { items: rows.map(toParticipationRuleApiView) };
+  }
+
+  @Post('participation-rules/preview')
+  @HttpCode(200)
+  @Roles(...RULE_ADMIN_ROLES)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'Compare current and proposed participation scores for the rule author',
+    description:
+      'Use the creation body with expectedCurrentVersion set to the latest version or 0 ' +
+      'when none exists. Both scores use the caller’s verified activity in the active ' +
+      'organization. Each window excludes its start and includes the same asOf instant. ' +
+      'No rule, approval, points or idempotency key is recorded.',
+  })
+  @ApiBody({ schema: rulePreviewApiSchema(createParticipationRuleSchema, 'input') })
+  @ApiOkResponse({
+    schema: rulePreviewApiSchema(participationPreviewSchema, 'output'),
+    description:
+      'Non-spendable scores with aggregate counts, caps and weights. NO_RULE means ' +
+      'there is no current version. A score of zero means no qualifying activity.',
+  })
+  @ApiBadRequestResponse({
+    description: 'Invalid participation terms or unexpected query parameters.',
+  })
+  @ApiConflictResponse({
+    description: 'OPTIMISTIC_LOCK_FAILED if expectedCurrentVersion is stale.',
+  })
+  @ApiServiceUnavailableResponse({ description: 'The evidence could not be read.' })
+  async previewParticipationRule(
+    @Body(canonicalBodyPipe(createParticipationRuleSchema)) dto: CreateParticipationRuleDto,
+    @Query(zodPipe(previewParticipationRuleQuerySchema)) _query: PreviewParticipationRuleQuery,
+  ): Promise<ParticipationPreviewView> {
+    this.assertAccess();
+    const result = await this.participation.previewRule(dto);
+    assertOwnRewardRows([result]);
+    const response = participationPreviewSchema.safeParse({
+      previewOnly: true,
+      spendable: false,
+      organizationId: result.organizationId,
+      userId: result.userId,
+      asOf: result.asOf.toISOString(),
+      currentVersion: result.currentVersion,
+      current: result.current
+        ? participationScoreView(result.current)
+        : { status: 'NO_RULE', score: null, window: null, breakdown: [] },
+      proposed: participationScoreView(result.proposed),
+    } satisfies ParticipationPreviewView);
+    if (!response.success) throw RastaError.upstreamUnavailable(SERVICE_NAME);
+    return response.data;
   }
 
   @Post('participation-rules')

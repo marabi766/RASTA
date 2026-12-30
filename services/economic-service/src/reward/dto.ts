@@ -362,6 +362,44 @@ export const createParticipationRuleSchema = z
 
 export type CreateParticipationRuleDto = z.infer<typeof createParticipationRuleSchema>;
 
+/** The scope, clock and measured counts all come from the service. */
+export const previewParticipationRuleQuerySchema = z.strictObject({});
+export type PreviewParticipationRuleQuery = z.infer<typeof previewParticipationRuleQuerySchema>;
+
+const previewLine = participationContributionSchema.extend({
+  maxPerWindow: participationContributionSchema.shape.maxPerWindow.unwrap().nullable(),
+  facts: z.number().int().nonnegative(),
+  counted: z.number().int().nonnegative(),
+  contribution: z.number().int().nonnegative(),
+});
+const scoredParticipation = z.strictObject({
+  status: z.literal('SCORED'),
+  window: z.strictObject({ from: z.iso.datetime(), to: z.iso.datetime() }),
+  score: z.number().int().nonnegative(),
+  breakdown: z.array(previewLine).min(1).max(PARTICIPATION_FACTS.length),
+});
+
+/** Only aggregate evidence is returned, even to the rule author. */
+export const participationPreviewSchema = z.strictObject({
+  previewOnly: z.literal(true),
+  spendable: z.literal(false),
+  organizationId: z.string(),
+  userId: z.string(),
+  asOf: z.iso.datetime(),
+  currentVersion: createParticipationRuleSchema.shape.expectedCurrentVersion,
+  current: z.union([
+    scoredParticipation,
+    z.strictObject({
+      status: z.literal('NO_RULE'),
+      window: z.null(),
+      score: z.null(),
+      breakdown: z.array(previewLine).max(0),
+    }),
+  ]),
+  proposed: scoredParticipation,
+});
+export type ParticipationPreviewView = z.infer<typeof participationPreviewSchema>;
+
 /**
  * `GET /v1/rewards/me/participation`. Strict: there is no `userId` to name,
  * and naming one is a 400, not a silent read of the caller's own.

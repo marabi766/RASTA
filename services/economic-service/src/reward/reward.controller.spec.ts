@@ -5164,6 +5164,7 @@ describe('reward module selection', () => {
       await admin.get(root + '/rules'),
       await admin.get(root + '/participation-rules'),
       await admin.get(root + '/recognition-rules'),
+      await admin.post(root + '/participation-rules/preview').send(participation),
       await admin.post(root + '/recognition-rules/preview').send(recognition),
       await admin.post(root + '/rules').send(rule),
       await admin.post(root + '/participation-rules').send({
@@ -5307,13 +5308,13 @@ describe('reward module selection', () => {
       badges: [badge],
     } as const;
 
-    describe('recognition rule preview', () => {
-      const path = root + '/recognition-rules/preview';
-      const author = { organizationId: tenantA, userId: 'USR_admin' };
-      const participationBasis = 'PARTICIPATION_SCORE';
-      const draft = { ...recognition, expectedCurrentVersion: ladder.version };
-      const preview = (actor = 'admin') => harness.api(actor).post(path);
+    const author = { organizationId: tenantA, userId: 'USR_admin' };
 
+    function checkReadOnlyPreview(
+      path: string,
+      proposal: object,
+      servicePreview: () => Promise<unknown>,
+    ): void {
       beforeEach(async () => {
         harness = await start(profile('rewards'));
       });
@@ -5338,6 +5339,306 @@ describe('reward module selection', () => {
         ])
           expect(write).not.toHaveBeenCalled();
       });
+
+      it('requires an authenticated author in the selected tenant before storage', async () => {
+        const preview = (actor = 'admin') => harness.api(actor).post(path);
+        await request(harness.app.getHttpServer()).post(path).send(proposal).expect(401);
+        for (const actor of ['driver', 'orgAdmin', 'unionAdmin', 'auditor', 'no-id']) {
+          await preview(actor).send(proposal).expect(403);
+        }
+        await preview().set('x-organization-id', tenantB).send(proposal).expect(403);
+        harness.revoked.add('admin');
+        await preview().send(proposal).expect(403);
+        expect(harness.storage).not.toHaveBeenCalled();
+      });
+
+      it('checks identity and role again for direct service callers', async () => {
+        const context = {
+          ...author,
+          correlationId: 'corr-test',
+          requestId: 'req-test',
+          roles: ['SYSTEM_ADMIN'],
+          organizationIds: [tenantA],
+          authType: 'USER',
+          platformUserId: true,
+          startedAt: Date.now(),
+        } as const;
+        for (const [caller, code] of [
+          [{ ...context, roles: ['OPERATOR'] }, 'INSUFFICIENT_ROLE'],
+          [{ ...context, roles: ['SYSTEM_ADMIN', 'AUDITOR'] }, 'FORBIDDEN'],
+          [{ ...context, platformUserId: false }, 'FORBIDDEN'],
+          [{ ...context, authType: 'SERVICE' }, 'FORBIDDEN'],
+        ] as const) {
+          await expect(runWithContext(caller, servicePreview)).rejects.toMatchObject({ code });
+        }
+        expect(harness.storage).not.toHaveBeenCalled();
+      });
+    }
+
+    describe('participation rule preview', () => {
+      const path = root + '/participation-rules/preview';
+      const preview = () => harness.api('admin').post(path);
+      const draft = {
+        expectedCurrentVersion: scoring.version,
+        windowDays: 30,
+        contributions: [{ triggerEvent, weight: 4, maxPerWindow: 3 }],
+      };
+
+      checkReadOnlyPreview(path, participation, () =>
+        harness.app
+          .get(ParticipationService)
+          .previewRule(createParticipationRuleSchema.parse(participation)),
+      );
+
+      afterEach(() => {
+        const { tx } = harness;
+        expect(tx.rewardBalance.findUnique).not.toHaveBeenCalled();
+        expect(tx.reward.findMany).not.toHaveBeenCalled();
+        expect(tx.recognitionRule.findFirst).not.toHaveBeenCalled();
+      });
+
+      it('documents the creation body and aggregate comparison in OpenAPI', () => {
+        const doc = SwaggerModule.createDocument(harness.app, new DocumentBuilder().build());
+        const operation = doc.paths[path]?.post;
+        expect(operation?.requestBody).toMatchObject({
+          content: {
+            'application/json': {
+              schema: {
+                additionalProperties: false,
+                required: ['expectedCurrentVersion', 'windowDays', 'contributions'],
+              },
+            },
+          },
+        });
+        expect(operation?.responses).toMatchObject({
+          200: {
+            content: {
+              'application/json': {
+                schema: {
+                  additionalProperties: false,
+                  required: expect.arrayContaining([
+                    'previewOnly',
+                    'spendable',
+                    'asOf',
+                    'currentVersion',
+                    'current',
+                    'proposed',
+                  ]),
+                },
+              },
+            },
+          },
+          400: expect.anything(),
+          409: expect.anything(),
+          503: expect.anything(),
+        });
+      });
+
+      it('measures each window for the author at one instant and applies the proposed cap and weight', async () => {
+        const { db, tx } = harness;
+        tx.participationRule.findFirst.mockResolvedValue({ ...scoring, label: 'نسخه فعال' });
+        tx.$queryRaw
+          .mockResolvedValueOnce([{ now: asOf }])
+          .mockResolvedValueOnce([{ ...author, triggerEvent, facts: 2 }])
+          .mockResolvedValueOnce([{ ...author, triggerEvent, facts: 5 }]);
+        const response = await preview()
+          .set('Idempotency-Key', key)
+          .send({ ...draft, label: 'پیشنهاد' })
+          .expect(200);
+        const to = asOf.toISOString();
+        const week = '2025-12-27T00:00:00.000Z';
+        const month = '2025-12-04T00:00:00.000Z';
+        expect(response.headers['cache-control']).toBe('private, no-store');
+        expect(response.body).toEqual({
+          previewOnly: true,
+          spendable: false,
+          ...author,
+          asOf: to,
+          currentVersion: scoring.version,
+          current: {
+            status: 'SCORED',
+            window: { from: week, to },
+            score: 2,
+            breakdown: [{ ...scoring.contributions[0], facts: 2, counted: 2, contribution: 2 }],
+          },
+          proposed: {
+            status: 'SCORED',
+            window: { from: month, to },
+            score: 12,
+            breakdown: [{ ...draft.contributions[0], facts: 5, counted: 3, contribution: 12 }],
+          },
+        });
+        expect(db.$transaction).toHaveBeenCalledTimes(1);
+        expect(db.$transaction).toHaveBeenCalledWith(expect.any(Function), {
+          isolationLevel: 'RepeatableRead',
+        });
+        expect(tx.participationRule.findFirst).toHaveBeenCalledWith({
+          orderBy: { version: 'desc' },
+        });
+        expect(tx.$queryRaw).toHaveBeenCalledTimes(3);
+        for (const [index, from] of [week, month].entries()) {
+          const [sql, ...parameters] = tx.$queryRaw.mock.calls[index + 1];
+          const query = sql.join('?');
+          expect(query).toMatch(
+            /FROM reward_source_evaluation\s+WHERE organization_id = \?\s+AND subject_user_id = \?/,
+          );
+          expect(query).toContain('occurred_at > ? AND occurred_at <= ?');
+          expect(query).toContain('trigger_event = ANY(?::text[])');
+          expect(query).not.toMatch(/source_reference|FOR UPDATE/i);
+          expect(parameters).toEqual([
+            tenantA,
+            author.userId,
+            new Date(from),
+            asOf,
+            [triggerEvent],
+          ]);
+        }
+      });
+
+      it('counts an equal window once, including new kinds and applying each cap independently', async () => {
+        const { tx } = harness;
+        const repair = { triggerEvent: 'MAINTENANCE_COMPLETED', weight: 5 };
+        tx.participationRule.findFirst.mockResolvedValue({
+          ...scoring,
+          contributions: [{ triggerEvent, weight: 1, maxPerWindow: 1 }],
+        });
+        tx.$queryRaw.mockResolvedValueOnce([{ now: asOf }]).mockResolvedValueOnce([
+          { ...author, triggerEvent, facts: 4 },
+          { ...author, triggerEvent: repair.triggerEvent, facts: 2 },
+        ]);
+        const response = await preview()
+          .send({
+            ...draft,
+            windowDays: scoring.windowDays,
+            contributions: [repair, ...draft.contributions],
+          })
+          .expect(200);
+        expect(response.body).toMatchObject({
+          current: { score: 1, breakdown: [{ triggerEvent, facts: 4, counted: 1 }] },
+          proposed: {
+            score: 22,
+            breakdown: [
+              { ...repair, maxPerWindow: null, facts: 2, counted: 2, contribution: 10 },
+              { ...draft.contributions[0], facts: 4, counted: 3, contribution: 12 },
+            ],
+          },
+        });
+        expect(tx.$queryRaw).toHaveBeenCalledTimes(2);
+        expect(tx.$queryRaw.mock.calls[1].at(-1)).toEqual([triggerEvent, repair.triggerEvent]);
+      });
+
+      it('distinguishes no active rule from a measured zero and re-evaluates a repeated proposal', async () => {
+        const { tx } = harness;
+        for (const facts of [0, 2]) {
+          tx.$queryRaw
+            .mockResolvedValueOnce([{ now: asOf }])
+            .mockResolvedValueOnce(facts ? [{ ...author, triggerEvent, facts }] : []);
+          const response = await preview()
+            .set('Idempotency-Key', key)
+            .send(participation)
+            .expect(200);
+          expect(response.body).toMatchObject({
+            currentVersion: 0,
+            current: { status: 'NO_RULE', score: null, window: null, breakdown: [] },
+            proposed: { status: 'SCORED', score: facts, breakdown: [{ facts, counted: facts }] },
+          });
+        }
+        expect(tx.$queryRaw).toHaveBeenCalledTimes(4);
+      });
+
+      it('rejects stale and nonexistent versions before reading any activity', async () => {
+        const { tx } = harness;
+        tx.participationRule.findFirst.mockResolvedValueOnce(scoring).mockResolvedValueOnce(null);
+        for (const proposal of [participation, draft]) {
+          const response = await preview().send(proposal).expect(409);
+          expect(response.body.code).toBe('OPTIMISTIC_LOCK_FAILED');
+        }
+        expect(tx.$queryRaw).toHaveBeenCalledTimes(2);
+      });
+
+      it.each([owner, { ...author, organizationId: tenantB }])(
+        'refuses a foreign count or result for $organizationId / $userId without disclosure',
+        async (scope) => {
+          const { tx } = harness;
+          tx.participationRule.findFirst.mockResolvedValue(scoring);
+          for (const rows of [[scope], [author, scope]]) {
+            tx.$queryRaw.mockResolvedValueOnce([{ now: asOf }]);
+            for (const row of rows) tx.$queryRaw.mockResolvedValueOnce([{ ...row, ...count }]);
+            const response = await preview().send(draft).expect(403);
+            expectNotDisclosed(response.body, [new RegExp(String(points))]);
+          }
+          jest.spyOn(harness.app.get(ParticipationService), 'previewRule').mockResolvedValueOnce({
+            ...scope,
+            asOf,
+            currentVersion: 0,
+            current: null,
+            proposed: { score: points, window: { from: asOf, to: asOf }, lines: [] },
+          });
+          const response = await preview().send(participation).expect(403);
+          expectNotDisclosed(response.body, [new RegExp(String(points))]);
+        },
+      );
+
+      it('does not disclose a partial score or storage failure if the second window fails', async () => {
+        const { tx } = harness;
+        tx.participationRule.findFirst.mockResolvedValue(scoring);
+        tx.$queryRaw
+          .mockResolvedValueOnce([{ now: asOf }])
+          .mockResolvedValueOnce([{ ...author, ...count }])
+          .mockRejectedValueOnce(new Error(fact.sourceReference));
+        const response = await preview().send(draft).expect(503);
+        expect(response.body.code).toBe('UPSTREAM_UNAVAILABLE');
+        expectNotDisclosed(response.body, [fact.sourceReference, new RegExp(String(points))]);
+      });
+
+      it('refuses to serialize a malformed measured count', async () => {
+        const { tx } = harness;
+        tx.$queryRaw
+          .mockResolvedValueOnce([{ now: asOf }])
+          .mockResolvedValueOnce([{ ...author, ...count, facts: -1 }]);
+        const response = await preview().send(participation).expect(503);
+        expect(response.body.code).toBe('UPSTREAM_UNAVAILABLE');
+      });
+
+      it('rejects invalid terms, supplied evidence, scope, and activation requests before storage', async () => {
+        for (const override of [
+          { expectedCurrentVersion: undefined },
+          { expectedCurrentVersion: -1 },
+          { windowDays: 0 },
+          { windowDays: 367 },
+          { contributions: [] },
+          { contributions: [...draft.contributions, ...draft.contributions] },
+          { contributions: [{ triggerEvent, weight: 0 }] },
+          { contributions: [{ triggerEvent, weight: 1, maxPerWindow: -1 }] },
+          { contributions: [{ triggerEvent, weight: 1, facts: points }] },
+          { contributions: [{ triggerEvent: 'ORDER_COMPLETED', weight: 1 }] },
+          { userId: owner.userId },
+          { organizationId: tenantB },
+          { asOf },
+          { points },
+          { score: points },
+          { approved: true },
+          { status: 'ACTIVE' },
+        ])
+          await preview()
+            .send({ ...participation, ...override })
+            .expect(400);
+        await preview().query(owner).send(participation).expect(400);
+        expect(harness.storage).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('recognition rule preview', () => {
+      const path = root + '/recognition-rules/preview';
+      const participationBasis = 'PARTICIPATION_SCORE';
+      const draft = { ...recognition, expectedCurrentVersion: ladder.version };
+      const preview = () => harness.api('admin').post(path);
+
+      checkReadOnlyPreview(path, recognition, () =>
+        harness.app
+          .get(RecognitionService)
+          .previewRule(createRecognitionRuleSchema.parse(recognition)),
+      );
 
       it('publishes the strict versioned request and both outcomes in OpenAPI', () => {
         const doc = SwaggerModule.createDocument(harness.app, new DocumentBuilder().build());
@@ -5547,43 +5848,6 @@ describe('reward module selection', () => {
             .expect(403);
         },
       );
-
-      it('requires an authenticated author in the selected tenant before storage', async () => {
-        await request(harness.app.getHttpServer()).post(path).send(recognition).expect(401);
-        for (const actor of ['driver', 'orgAdmin', 'unionAdmin', 'auditor', 'no-id']) {
-          await preview(actor).send(recognition).expect(403);
-        }
-        await preview().set('x-organization-id', tenantB).send(recognition).expect(403);
-        harness.revoked.add('admin');
-        await preview().send(recognition).expect(403);
-        expect(harness.storage).not.toHaveBeenCalled();
-      });
-
-      it('checks identity and role again for direct service callers', async () => {
-        const service = harness.app.get(RecognitionService);
-        const dto = createRecognitionRuleSchema.parse(recognition);
-        const context = {
-          ...author,
-          correlationId: 'corr-test',
-          requestId: 'req-test',
-          roles: ['SYSTEM_ADMIN'],
-          organizationIds: [tenantA],
-          authType: 'USER',
-          platformUserId: true,
-          startedAt: Date.now(),
-        } as const;
-        for (const [caller, code] of [
-          [{ ...context, roles: ['OPERATOR'] }, 'INSUFFICIENT_ROLE'],
-          [{ ...context, roles: ['SYSTEM_ADMIN', 'AUDITOR'] }, 'FORBIDDEN'],
-          [{ ...context, platformUserId: false }, 'FORBIDDEN'],
-          [{ ...context, authType: 'SERVICE' }, 'FORBIDDEN'],
-        ] as const) {
-          await expect(
-            runWithContext(caller, () => service.previewRule(dto)),
-          ).rejects.toMatchObject({ code });
-        }
-        expect(harness.storage).not.toHaveBeenCalled();
-      });
 
       it('enforces authoring validation and refuses supplied scope or evidence before storage', async () => {
         for (const override of [
