@@ -31,6 +31,7 @@ import {
   PurchasePostingSimulation,
 } from './purchase-posting-simulation';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
+import { trackPartialPurchases, withPurchaseDeferrals } from './purchase-reversal-simulation';
 
 type Purchases = Pick<PurchasePostingSimulation, 'reconcileTenant' | 'postingEvidence'>;
 type Issuances = Pick<IssuancePostingSimulation, 'reconcileTenant' | 'postingEvidence'>;
@@ -251,6 +252,9 @@ const reopenedPageLimit = 1;
 // Null means disabled. Exhausted streams still have a history to verify.
 const postingCount = z.number().int().nonnegative().nullable();
 // Stored limits are mandatory. Applying a default could widen a pinned retry.
+const purchasePage = purchaseHistoryRequest.extend({
+  limit: purchaseHistoryRequest.shape.limit.unwrap(),
+});
 export const recoveryCheckpoint = z
   .strictObject({
     version: z.literal(checkpointVersion),
@@ -264,9 +268,8 @@ export const recoveryCheckpoint = z
       .number()
       .int()
       .refine((ms) => Number.isFinite(new Date(ms).getTime())),
-    purchases: purchaseHistoryRequest
-      .extend({ limit: purchaseHistoryRequest.shape.limit.unwrap() })
-      .nullable(),
+    purchases: purchasePage.nullable(),
+    deferredPurchases: purchasePage.optional(),
     issuances: issuanceHistoryRequest
       .extend({ limit: issuanceHistoryRequest.shape.limit.unwrap() })
       .nullable(),
@@ -285,9 +288,13 @@ type Page = Readonly<{ cursor?: string; limit: number }>;
 type Continuation = Readonly<{
   organizationId: string;
   purchases: Page | null;
+  deferredPurchases?: Page;
   issuances: Page | null;
 }>;
-export type SaveProgress = (next: Continuation | null) => boolean;
+export type SaveProgress = (
+  next: Continuation | null,
+  deferredOnly?: boolean,
+) => boolean | 'TRANSFERRED';
 type Streams = Readonly<{ purchases: boolean; issuances: boolean }>;
 type RecoveryRequest = Readonly<{ position: Continuation; cutoff: number; streams: Streams }>;
 type PageItems = {
@@ -380,7 +387,8 @@ function summarizeRun(result: JournalRun, maxPages: number): RunOutcome {
   function stream(key: keyof Streams): StreamOutcome {
     if (!scan) return delivery?.[key].some(needsRetry) ? 'RETRY' : 'PENDING';
     if (scan.stopReason === 'RETRY' && scan.retry[key]) return 'RETRY';
-    if (scan.next?.[key] || queued) return pages >= maxPages ? 'BUDGET_EXHAUSTED' : 'PENDING';
+    if (scan.next?.[key] || (key === 'purchases' && scan.next?.deferredPurchases) || queued)
+      return pages >= maxPages ? 'BUDGET_EXHAUSTED' : 'PENDING';
     const refused = heads.some(
       (head) =>
         head.delivery?.[key].some(
@@ -479,14 +487,18 @@ export async function recoverPendingFixtures(
 async function scanPage<T extends PurchaseResult | IssuanceResult>(
   page: Page | null,
   read: (page: Page) => Promise<T | null>,
-): Promise<{ items: T['items'] | null; next: Page | null; retry: boolean }> {
+): Promise<{
+  items: T['items'] | null;
+  next: Page | null;
+  retry: boolean;
+  following?: Page | null;
+}> {
   if (!page) return { items: null, next: null, retry: false };
   const result = await attemptOrNull(() => read(page));
   if (!result) return { items: null, next: page, retry: true };
   const { items, retryPage, nextCursor } = result;
-  // A retry can coexist with nextCursor. Replay the pinned range first.
-  if (retryPage) return { items, next: { ...retryPage }, retry: true };
   const next = nextCursor === undefined ? null : { cursor: nextCursor, limit: page.limit };
+  if (retryPage) return { items, next: { ...retryPage }, retry: true, following: next };
   return { items, next, retry: false };
 }
 
@@ -548,8 +560,10 @@ export class RewardFixtureRecovery {
       return blocked('FAILED');
     if (this.#resuming.has(organizationId)) return blocked('RETRY');
     this.#resuming.add(organizationId);
+    const run = (budget: number) =>
+      withPurchaseDeferrals(organizationId, () => journal.run({ organizationId }, this, budget));
     try {
-      const result = await journal.run({ organizationId }, this, maxPages);
+      const result = await run(maxPages);
       if (!result) return blocked('FAILED');
       const { delivery, scan, completed = [], queued } = result;
       if (!afterDrain || scan?.stopReason !== 'EXHAUSTED' || queued)
@@ -560,7 +574,7 @@ export class RewardFixtureRecovery {
       const claim = afterDrain();
       if (claim === 'EMPTY') return summarizeRun(result, maxPages);
       if (claim === 'FAILED') return blocked('FAILED');
-      const fresh = await journal.run({ organizationId }, this, remaining);
+      const fresh = await run(remaining);
       if (!fresh) return blocked('FAILED');
       // Include earlier pages and terminal refusals in the same scope outcome.
       return summarizeRun(
@@ -742,7 +756,11 @@ export class RewardFixtureRecovery {
 
   /** Bind both streams to one tenant and scan. Only counts and a digest leave the stores. */
   #evidence(
-    { position: { organizationId, purchases, issuances }, cutoff, streams }: RecoveryRequest,
+    {
+      position: { organizationId, purchases, issuances, deferredPurchases },
+      cutoff,
+      streams,
+    }: RecoveryRequest,
     prior?: Pick<RecoveryCheckpoint['evidence'], 'purchases' | 'issuances'>,
   ): RecoveryCheckpoint['evidence'] | null {
     const scope = { organizationId };
@@ -769,6 +787,8 @@ export class RewardFixtureRecovery {
           issuances && [issuances.cursor, issuances.limit],
           orders,
           awards,
+          // Keep the digest of pre-deferral checkpoints unchanged.
+          ...(deferredPurchases ? [[deferredPurchases.cursor, deferredPurchases.limit]] : []),
         ]),
       )
       .digest('hex');
@@ -803,7 +823,10 @@ export class RewardFixtureRecovery {
       purchases: saved.evidence.purchases !== null,
       issuances: saved.evidence.issuances !== null,
     };
-    if ((saved.purchases && !streams.purchases) || (saved.issuances && !streams.issuances))
+    if (
+      ((saved.purchases || saved.deferredPurchases) && !streams.purchases) ||
+      (saved.issuances && !streams.issuances)
+    )
       return null;
     // An unfinished stream can reach appended rows. An exhausted one cannot,
     // so only an explicit restart may verify just its original prefix.
@@ -811,7 +834,8 @@ export class RewardFixtureRecovery {
     const current = this.#evidence(
       { position: saved, cutoff: saved.cutoff, streams },
       {
-        purchases: saved.purchases || mode === 'restart' ? purchases : null,
+        purchases:
+          saved.purchases || saved.deferredPurchases || mode === 'restart' ? purchases : null,
         issuances: saved.issuances || mode === 'restart' ? issuances : null,
       },
     );
@@ -875,7 +899,7 @@ export class RewardFixtureRecovery {
   }
 
   #remember(
-    { organizationId, purchases, issuances }: Continuation,
+    { organizationId, purchases, issuances, deferredPurchases }: Continuation,
     cutoff: number,
     streams: Streams,
   ): Continuation {
@@ -883,6 +907,7 @@ export class RewardFixtureRecovery {
       organizationId,
       purchases: purchases && Object.freeze(purchases),
       issuances: issuances && Object.freeze(issuances),
+      ...(deferredPurchases && { deferredPurchases: Object.freeze(deferredPurchases) }),
     });
     this.#continuations.set(position, { position, cutoff, streams });
     return position;
@@ -891,18 +916,23 @@ export class RewardFixtureRecovery {
   /** The journal can serialize a proposed cursor during the save. Only an
    * acknowledgement makes it resumable. On either side of a lost commit,
    * restart from the journal's durable checkpoint, even on the last page. */
-  #saveProgress(save: SaveProgress | undefined, next: Continuation | null): boolean {
+  #saveProgress(
+    save: SaveProgress | undefined,
+    next: Continuation | null,
+    deferredOnly = false,
+  ): boolean | 'TRANSFERRED' {
     if (!save) return true;
     if (next) this.#saving.add(next);
-    let acknowledged = false;
+    let acknowledged: boolean | 'TRANSFERRED' = false;
     try {
-      acknowledged = save(next) === true;
+      const saved = deferredOnly ? save(next, true) : save(next);
+      acknowledged = deferredOnly && saved === 'TRANSFERRED' ? saved : saved === true;
     } catch {
       // The write may have committed before the caller lost its acknowledgement.
     }
     if (next) {
       this.#saving.delete(next);
-      if (!acknowledged) this.#continuations.delete(next);
+      if (acknowledged !== true) this.#continuations.delete(next);
     }
     return acknowledged;
   }
@@ -958,9 +988,10 @@ export class RewardFixtureRecovery {
       const result = await this.#reconcilePage({ ...request, position });
       if (!result) return null;
       const { next, ...items } = result.page;
-      if (!this.#saveProgress(save, next)) return null;
+      const saved = this.#saveProgress(save, next, result.deferredOnly);
+      if (!saved) return null;
       pages.push(items);
-      if (!next) return { pages, stopReason: 'EXHAUSTED', next: null };
+      if (!next || saved === 'TRANSFERRED') return { pages, stopReason: 'EXHAUSTED', next: null };
       if (result.retry.purchases || result.retry.issuances)
         return { pages, stopReason: 'RETRY', next, retry: result.retry };
       position = next;
@@ -972,11 +1003,16 @@ export class RewardFixtureRecovery {
     position: request,
     cutoff,
     streams,
-  }: RecoveryRequest): Promise<{ page: Recovery; retry: Streams } | null> {
+  }: RecoveryRequest): Promise<{ page: Recovery; retry: Streams; deferredOnly: boolean } | null> {
     const { organizationId, purchases, issuances } = request;
     if (!canAccessPurchaseReservation(organizationId)) return null;
+    const partial = new Set<string>();
     const [orders, awards] = await Promise.all([
-      scanPage(purchases, (page) => this.purchases.reconcileTenant({ organizationId, ...page })),
+      scanPage(purchases, (page) =>
+        trackPartialPurchases(organizationId, partial, () =>
+          this.purchases.reconcileTenant({ organizationId, ...page }),
+        ),
+      ),
       scanPage(issuances, (page) =>
         this.issuances.reconcileTenant({ organizationId, ...page }, new Date(cutoff)),
       ),
@@ -984,10 +1020,29 @@ export class RewardFixtureRecovery {
     if (!canAccessPurchaseReservation(organizationId) || (!orders.items && !awards.items))
       return null;
 
+    // One rewind point covers every partial in this pass. Never skip an
+    // uncertain owner, a pending sibling or conflicting posting evidence.
+    let { deferredPurchases } = request;
+    if (
+      orders.retry &&
+      orders.next &&
+      partial.size &&
+      orders.items?.every((item) => item.status !== 'UNRESOLVED' || partial.has(item.orderId))
+    ) {
+      deferredPurchases ??= orders.next;
+      orders.next = orders.following ?? null;
+      orders.retry = false;
+    }
+    const deferredOnly = !!deferredPurchases && !orders.next && !awards.next;
+    if (deferredOnly && deferredPurchases) {
+      orders.next = deferredPurchases;
+      orders.retry = true;
+      deferredPurchases = undefined;
+    }
     const next =
       orders.next || awards.next
         ? this.#remember(
-            { organizationId, purchases: orders.next, issuances: awards.next },
+            { organizationId, purchases: orders.next, issuances: awards.next, deferredPurchases },
             cutoff,
             streams,
           )
@@ -995,6 +1050,7 @@ export class RewardFixtureRecovery {
     return {
       page: { purchases: orders.items, issuances: awards.items, next },
       retry: { purchases: orders.retry, issuances: awards.retry },
+      deferredOnly,
     };
   }
 }

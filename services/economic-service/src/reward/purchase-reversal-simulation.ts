@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import {
   ID_PREFIXES,
@@ -55,6 +56,26 @@ export type PurchaseReconciliation =
   | { status: 'ALREADY_COMPENSATED' | 'NO_APPLIED_REVERSAL'; compensatedGrants: 0 }
   | { status: 'UNRESOLVED'; compensatedGrants: null };
 const unresolved = Object.freeze({ status: 'UNRESOLVED', compensatedGrants: null } as const);
+
+// Keep the public UNRESOLVED result identical for all failures. Only the
+// current worker page may distinguish a verified partial from a failed read.
+const coverage = new AsyncLocalStorage<{ organizationId: string; partial?: Set<string> }>();
+export function withPurchaseDeferrals<T>(
+  organizationId: string,
+  run: () => Promise<T>,
+): Promise<T> {
+  return coverage.run({ organizationId }, run);
+}
+
+export function trackPartialPurchases<T>(
+  organizationId: string,
+  partial: Set<string>,
+  read: () => Promise<T>,
+): Promise<T> {
+  if (coverage.getStore()?.organizationId !== organizationId) return read();
+  return coverage.run({ organizationId, partial }, read);
+}
+
 const clearedSettlement = z.object({
   id: settlementIdSchema,
   organizationId: organizationIdSchema,
@@ -262,7 +283,7 @@ export class PurchaseReversalSimulation {
       settlementId,
     );
     if (!snapshot || snapshot.status === 'REJECTED') return false;
-    if (snapshot.status !== 'APPLIED' || snapshot.hasPendingCase) return null;
+    if (snapshot.status === 'PENDING' || snapshot.hasPendingCase) return null;
     if (
       snapshot.evaluation?.userId !== userId ||
       snapshot.grants.length !== this.grants.length ||
@@ -279,10 +300,22 @@ export class PurchaseReversalSimulation {
     for (const [ruleId, points] of this.reservations) {
       if (frozen.get(ruleId) !== points) return false;
     }
-    return this.grants.every(({ id, ruleId, points }) => {
+    const matches = this.grants.every(({ id, ruleId, points }) => {
       const grant = posted.get(id);
       return grant?.userId === userId && grant.ruleId === ruleId && grant.points === points;
     });
+    if (!matches) return false;
+    if (snapshot.status === 'PARTIALLY_APPLIED') {
+      const page = coverage.getStore();
+      if (
+        page?.organizationId === organizationId &&
+        !this.compensation &&
+        this.permits(this.purchase)
+      )
+        page.partial?.add(orderId);
+      return null;
+    }
+    return snapshot.status === 'APPLIED';
   }
 
   // Applied discovery also returns no rows for missing or unverified purchases.

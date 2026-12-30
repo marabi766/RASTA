@@ -1728,6 +1728,164 @@ describe('durable retained delivery and bounded compensation', () => {
       }),
   );
 
+  function resumeWorker(fixture: Fixture, budget: number) {
+    const { purchases, issuances } = reopenHistories(fixture);
+    return new RewardFixtureRecovery(purchases, issuances).runJournalOutcome(
+      new RewardFixtureJournal(open(), env),
+      organizationId,
+      budget,
+    );
+  }
+
+  it('lets the worker compensate a queued purchase across restarts while the first refund is partial', () =>
+    runWithContext(system, async () => {
+      const [first, second] = rows.map(({ purchase }) => purchase);
+      const partial = new Set([first.orderId]);
+      const fixture = missedAwards(partial);
+      const journal = new RewardFixtureJournal(open(), env);
+      const resume = (budget: number) => resumeWorker(fixture, budget);
+      const receipt = (orderId: string) =>
+        runWithContext(owner, () => fixture.purchases.myCompensationReceipt(orderId));
+      expect(journal.stage(delivery(fixture.batch, 0), asOf)).toBe(true);
+      expect(await fixture.recovery.runJournal(journal, organizationId, 1)).toBe('RETRY');
+      expect(journal.stage(delivery(fixture.batch, 1), asOf)).toBe(true);
+      const store = open();
+      const before = store.read(organizationId);
+      const savePostings = jest.fn(store.savePostings).mockReturnValueOnce(false);
+      const interrupted = new RewardFixtureJournal({ ...store, savePostings }, env);
+      expect(await fixture.recovery.runJournal(interrupted, organizationId, 1)).toBe('FAILED');
+      expect(savePostings).toHaveBeenCalledTimes(1);
+      expect(store.read(organizationId)).toBe(before);
+      expect(fixture.purchases.reversal(second)).toBeNull();
+      const promotion = await resume(1);
+      const partialPage = await resume(1);
+      const record = open().read(organizationId);
+      if (!record) throw new Error('Missing deferred checkpoint');
+      const { checkpoint } = JSON.parse(record.slice(record.indexOf('\n') + 1)) as {
+        checkpoint: object;
+      };
+      expect(checkpoint).toMatchObject({
+        purchases: { cursor: first.orderId, limit: 1 },
+        deferredPurchases: { limit: 1 },
+      });
+      const current = reopenHistories(fixture);
+      const recovery = new RewardFixtureRecovery(current.purchases, current.issuances);
+      expect(recovery.restore({ organizationId: 'ORG-OTHER' }, checkpoint)).toBeNull();
+      expect(
+        recovery.restore(tenant, { ...checkpoint, deferredPurchases: { limit: 2 } }),
+      ).toBeNull();
+      const secondPage = await resume(1);
+      expect(receipt(first.orderId)).toBeNull();
+      const ready = receipt(second.orderId);
+      expect(ready).toMatchObject({
+        receiptRef: expect.stringMatching(/^[a-f0-9]{64}$/),
+        lines: [
+          { lineRef: expect.any(String), compensationPoints: String(-points), netPoints: '0' },
+        ],
+      });
+      expect(promotion.stopReason).toBe('BUDGET_EXHAUSTED');
+      expect(partialPage.stopReason).toBe('BUDGET_EXHAUSTED');
+      expect(secondPage).toEqual({
+        stopReason: 'RETRY',
+        streams: { purchases: 'RETRY', issuances: 'EXHAUSTED' },
+      });
+      expect((await resume(2)).stopReason).toBe('RETRY');
+      expect(receipt(first.orderId)).toBeNull();
+      expect(receipt(second.orderId)).toEqual(ready);
+      partial.clear();
+      expect((await resume(2)).stopReason).toBe('EXHAUSTED');
+      const restored = reopenHistories(fixture);
+      expect(receipt(first.orderId)).not.toBeNull();
+      expect(receipt(first.orderId)?.receiptRef).not.toBe(ready?.receiptRef);
+      expect(receipt(second.orderId)).toEqual(ready);
+      expectCompensatedOnce(restored);
+      for (const purchase of [first, second]) {
+        const reversal = restored.purchases.reversal(purchase);
+        const grants = reversal?.postedGrants(purchase);
+        expect(reversal?.balance(purchase)?.compensations).toStrictEqual(
+          grants?.map((grant) => ({ grantId: grant.id, points: -BigInt(grant.points) })),
+        );
+      }
+    }));
+
+  it('pins pending, unavailable, foreign or conflicting evidence before handing a retry to a queued scan', () =>
+    runWithContext(system, async () => {
+      const [{ purchase: first }, { purchase: second }] = rows;
+      const fixture = missedAwards(new Set([first.orderId]));
+      const { recovery, query, batch, detail, resolveSettlement } = fixture;
+      const journal = new RewardFixtureJournal(open(), env);
+      expect(journal.stage(delivery(batch, 0), asOf)).toBe(true);
+      expect(await recovery.runJournal(journal, organizationId, 1)).toBe('RETRY');
+      const queued = { organizationId, purchases: [batch.purchases[1]], issuances: [] };
+      expect(journal.stage(queued, asOf)).toBe(true);
+      const read = query.getMockImplementation();
+      const grant = fixture.purchases.reversal(first)?.postedGrants(first)?.[0];
+      if (!read || !grant) throw new Error('Missing posted grant');
+      const partial = {
+        status: 'PARTIALLY_REVERSED',
+        fullyReversed: false,
+        cases: ['APPLIED'],
+        evaluation: { userId, rules: [{ ruleId: detail.ruleId, reservedPoints: points }] },
+        grants: [{ ...grant, userId }],
+      };
+      for (const snapshot of [
+        { ...partial, cases: ['APPLIED', 'OPEN'] },
+        { ...partial, grants: [{ ...grant, userId: 'USR-OTHER' }] },
+        { ...partial, grants: [{ ...grant, userId, points: points + 1 }] },
+        null,
+      ]) {
+        query.mockImplementationOnce(read).mockImplementationOnce(read);
+        if (snapshot) query.mockResolvedValueOnce([snapshot]);
+        else query.mockRejectedValueOnce(new Error('unavailable'));
+        expect((await resumeWorker(fixture, 2)).stopReason).toBe('RETRY');
+        expect(fixture.purchases.reversal(first)?.balance(first)?.compensations).toEqual([]);
+        expect(fixture.purchases.reversal(second)).toBeNull();
+        expect(resolveSettlement).toHaveBeenCalledTimes(1);
+      }
+      expect((await resumeWorker(fixture, 1)).stopReason).toBe('BUDGET_EXHAUSTED');
+      // The promoted signals carried no limits. Delivery-only resume must
+      // still refuse to acknowledge them without the transferred rescan.
+      expect(await journal.resume(tenant, recovery)).toBeNull();
+      expect((await resumeWorker(fixture, 1)).stopReason).toBe('RETRY');
+      expect(fixture.purchases.reversal(second)?.balance(second)?.netPoints).toBe(0n);
+    }));
+
+  it('revisits multiple partials and verifies the owner even after a later purchase was offset', () =>
+    runWithContext(system, async () => {
+      const [first, second, third] = backlog.map(({ purchase }) => purchase);
+      const partial = new Set([first.orderId, second.orderId]);
+      const fixture = missedAwards(partial, backlog);
+      const journal = new RewardFixtureJournal(open(), env);
+      expect(journal.stage(fixture.batch, asOf)).toBe(true);
+      expect(await fixture.recovery.runJournal(journal, organizationId, 3)).toBe('RETRY');
+      const receipt = () =>
+        runWithContext(owner, () => fixture.purchases.myCompensationReceipt(third.orderId));
+      const posted = receipt();
+      expect(posted).not.toBeNull();
+      // Only a journal worker can persist the rewind. A simultaneous manual
+      // reader must still return its pinned page, even for the same tenant.
+      const [worker, manual] = await Promise.all([
+        fixture.recovery.runJournal(journal, organizationId, 3),
+        fixture.recovery.runTenant({ ...tenant, purchaseLimit: 1 }, asOf, 1),
+      ]);
+      expect(worker).toBe('RETRY');
+      expect(manual?.stopReason).toBe('RETRY');
+      partial.delete(second.orderId);
+      expect((await resumeWorker(fixture, 2)).stopReason).toBe('BUDGET_EXHAUSTED');
+      expect(fixture.purchases.reversal(first)?.balance(first)?.netPoints).toBe(BigInt(points));
+      expect(fixture.purchases.reversal(second)?.balance(second)?.netPoints).toBe(0n);
+      fixture.query.mockClear().mockRejectedValueOnce(new Error('unavailable'));
+      expect((await resumeWorker(fixture, 1)).stopReason).toBe('RETRY');
+      expect(fixture.query).toHaveBeenCalledTimes(1);
+      expect(receipt()).toEqual(posted);
+      partial.clear();
+      expect((await resumeWorker(fixture, 1)).stopReason).toBe('RETRY');
+      expect((await resumeWorker(fixture, 3)).stopReason).toBe('EXHAUSTED');
+      expectRecovered(reopenHistories(fixture));
+      expect(receipt()).toEqual(posted);
+      expect(open().read(organizationId)).toBeNull();
+    }));
+
   it('pins partial refunds across restarts without blocking or repeating revoked issuance offsets', () =>
     runWithContext(system, async () => {
       const partial = new Set([rows[0].purchase.orderId]);
