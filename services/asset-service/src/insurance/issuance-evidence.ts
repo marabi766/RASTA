@@ -7,6 +7,7 @@ import {
   insuranceIssuanceSignalSchema,
   organizationIdSchema,
   seedIdSchema,
+  userIdSchema,
   type InsuranceIssuanceEvidence,
   type InsuranceIssuanceSignal,
 } from '@rasta/contracts';
@@ -74,8 +75,12 @@ export interface OfflinePolicyIssuanceSource {
 }
 
 const unavailable = { source: 'OFFLINE', status: 'UNAVAILABLE' } as const;
+const unavailableSchema = z.strictObject({
+  source: z.literal('OFFLINE'),
+  status: z.literal('UNAVAILABLE'),
+});
 export const policyIssuanceSchema = z.union([
-  z.strictObject({ source: z.literal('OFFLINE'), status: z.literal('UNAVAILABLE') }),
+  unavailableSchema,
   z.strictObject({
     source: z.literal('OFFLINE'),
     policyId,
@@ -86,6 +91,25 @@ export const policyIssuanceSchema = z.union([
   }),
 ]);
 export type PolicyIssuance = z.infer<typeof policyIssuanceSchema>;
+
+// A fresh selector for exactly one server-read policy. No caller-supplied
+// beneficiary, issuance ID or policy terms belong in the request.
+export const beneficiaryQuerySchema = z.strictObject({
+  checkId: z.uuid(),
+  issuanceCheck: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
+});
+export type BeneficiaryQuery = z.infer<typeof beneficiaryQuerySchema>;
+export const beneficiaryReplySchema = z.union([
+  unavailableSchema,
+  z.strictObject({
+    source: z.literal('OFFLINE'),
+    checkId: z.uuid(),
+    assetId: assetIdSchema,
+    policyId,
+    issuance: insuranceIssuanceEvidenceSchema,
+  }),
+]);
+export type BeneficiaryReply = z.infer<typeof beneficiaryReplySchema>;
 
 const ISSUANCE_TIMEOUT_MS = 1_000;
 const deadlineReached = Symbol('issuance deadline');
@@ -108,25 +132,20 @@ async function lookupWithDeadline(lookup: () => Promise<unknown>): Promise<unkno
   }
 }
 
-/** Only for comparison-authorized current-owner rows in listPolicies. This
- * read never uses a service identity or exposes the private rewards evidence. */
-export async function readPolicyIssuance(
+type PolicyScope = Omit<PolicyKey, 'policyId'> & { id: string };
+
+async function confirmedPolicyIssuance(
   source: OfflinePolicyIssuanceSource | undefined,
-  {
-    organizationId,
-    assetId,
-    ownershipGeneration,
-    id,
-  }: Omit<PolicyKey, 'policyId'> & { id: string },
-): Promise<PolicyIssuance> {
-  if (!source) return unavailable;
+  { organizationId, assetId, ownershipGeneration, id }: PolicyScope,
+): Promise<InsuranceIssuanceEvidence | null> {
+  if (!source) return null;
   const { data: key } = policyKey.safeParse({
     organizationId,
     assetId,
     ownershipGeneration,
     policyId: id,
   });
-  if (!key) return unavailable;
+  if (!key) return null;
   try {
     const reply = await lookupWithDeadline(() => source.lookupPolicy(Object.freeze(key)));
     const { data } = policySnapshot.safeParse(reply);
@@ -137,15 +156,48 @@ export async function readPolicyIssuance(
       data.owner.ownershipGeneration !== ownershipGeneration ||
       data.record.policyId !== id
     )
-      return unavailable;
-    const evidence = confirmedSnapshot(data, new Date());
-    if (!evidence) return unavailable;
-    const { status, verified, simulated } = evidence;
-    return { source: 'OFFLINE', policyId: id, assetId, status, verified, simulated };
+      return null;
+    return confirmedSnapshot(data, new Date());
   } catch {
     // Neither an upstream failure nor a rejected receipt invalidates the dossier.
-    return unavailable;
+    return null;
   }
+}
+
+/** Comparison-authorized policy history never exposes the beneficiary or receipt. */
+export async function readPolicyIssuance(
+  source: OfflinePolicyIssuanceSource | undefined,
+  row: PolicyScope,
+): Promise<PolicyIssuance> {
+  const evidence = await confirmedPolicyIssuance(source, row);
+  if (!evidence) return unavailable;
+  const { status, verified, simulated } = evidence;
+  return { source: 'OFFLINE', policyId: row.id, assetId: row.assetId, status, verified, simulated };
+}
+
+/** Only the authenticated platform user may select their own rewards evidence. */
+export function issuanceBeneficiary(organizationId: string): string | undefined {
+  const context = tryGetContext();
+  if (
+    context?.authType !== 'USER' ||
+    context.organizationId !== organizationId ||
+    context.roles.includes('AUDITOR')
+  )
+    return;
+  return userIdSchema.safeParse(context.userId).data;
+}
+
+export async function readBeneficiaryIssuance(
+  source: OfflinePolicyIssuanceSource | undefined,
+  row: PolicyScope,
+  checkId: string,
+): Promise<BeneficiaryReply> {
+  const userId = issuanceBeneficiary(row.organizationId);
+  if (!userId) return unavailable;
+  const issuance = await confirmedPolicyIssuance(source, row);
+  if (issuance?.beneficiaryUserId !== userId || issuanceBeneficiary(row.organizationId) !== userId)
+    return unavailable;
+  return { source: 'OFFLINE', checkId, assetId: row.assetId, policyId: row.id, issuance };
 }
 
 export interface OfflineIssuanceSource {

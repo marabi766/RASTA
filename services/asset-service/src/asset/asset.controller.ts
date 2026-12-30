@@ -46,6 +46,12 @@ import {
 } from './idempotency';
 import { InsuranceService, type RecordedPolicy } from '../insurance/insurance.service';
 import {
+  beneficiaryQuerySchema,
+  beneficiaryReplySchema,
+  type BeneficiaryQuery,
+  type BeneficiaryReply,
+} from '../insurance/issuance-evidence';
+import {
   insurancePolicyListSchema,
   policyListQuerySchema,
   type PolicyListQuery,
@@ -250,6 +256,27 @@ export class AssetController {
   ): Promise<SimulationResponse> {
     const token = authorization?.match(/^Bearer +([^\s,]+)$/i)?.[1];
     return this.simulations.run(id, requiredIdempotencyKey(key), body, token);
+  }
+
+  @Get(':id/insurance-policies/issuance')
+  @Roles(...INSURANCE_QUOTE_ROLES)
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'Read the authenticated beneficiary’s offline issuance for one current-owner policy',
+    description:
+      'Requires insurance and rewards. Use a fresh checkId and issuanceCheck = HMAC(["rasta:insurance-issuance:v1", checkId, snapshot]) with the bearer token and the same snapshot encoding as insurance-policies. Only the beneficiary can receive confirmed evidence. A missing, changed or unrelated record is UNAVAILABLE. No simulation, issuance, payment or reward is performed.',
+  })
+  @ApiOkResponse({
+    schema: beneficiaryReplySchema.toJSONSchema({ target: 'openapi-3.0' }) as SchemaObject,
+  })
+  beneficiaryIssuance(
+    @Param('id', zodPipe(assetIdSchema)) id: string,
+    @ValidatedQuery(beneficiaryQuerySchema) query: BeneficiaryQuery,
+    @Headers('authorization') authorization?: string,
+  ): Promise<BeneficiaryReply> {
+    const bearer = authorization?.match(/^Bearer +([^\s,]+)$/i)?.[1];
+    if (!bearer) throw RastaError.unauthenticated('Missing bearer token');
+    return this.insurance.beneficiaryIssuance(id, { ...query, bearer });
   }
 
   @Get(':id/insurance-policies')
