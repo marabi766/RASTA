@@ -8,12 +8,21 @@ import { ORDER_LIST_ROLES } from '@/lib/order-fields';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import { verifyCsrf } from '@/server/csrf';
 import { flashHref } from '@/server/flash';
+import { utcInstant } from '@/server/instant';
 import { mayDispatch } from '@/server/money-gate';
-import { issueOrderCommand, orderCommandFormValues, parseOrderCommand } from '@/server/orders';
+import {
+  fetchOrder,
+  issueOrderCommand,
+  orderCommandFormValues,
+  parseOrderCommand,
+} from '@/server/orders';
+import { pageHref } from '@/server/page-context';
+import { rolesGuardAdmits, SUPER_ROLE } from '@/server/roles-guard';
 import type { WebSession } from '@/server/session';
+import { sessionAuthority } from '@/server/session-organization';
 import { verifyPayload } from '@/server/signed-payload';
 import { isBoundSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
-import { keepUnconfirmed } from '@/server/unconfirmed-retry';
+import { isUnresolvedState, keepUnconfirmed } from '@/server/unconfirmed-retry';
 import { orderQueueParams } from '../OrdersScreen';
 import type { OrderCommandFormState } from './form-state';
 
@@ -35,6 +44,47 @@ function redirectQueue(
   const payload = verifyPayload(session, 'order-queue', tokens[0], queueSchema);
   if (!payload || payload.orderId !== orderId) return {};
   return { ...orderQueueParams(payload, payload.role) };
+}
+
+// fetchOrder also admits suppliers and platform readers. Require the active
+// buyer and the same roles as the CONFIRM_RECEIPT response in server/orders.
+const BUYER_COMMAND_ROLES = [SUPER_ROLE, 'UNION_ADMIN', 'ORGANIZATION_ADMIN', 'PROCUREMENT_USER'];
+const receiptEvidence = z.object({
+  id: z.string().regex(/^\S+$/),
+  buyerOrganizationId: z.string().regex(/^\S+$/),
+  supplierOrganizationId: z.string().regex(/^\S+$/),
+  status: z.literal('RECEIPT_CONFIRMED'),
+  createdAt: utcInstant,
+  confirmedAt: utcInstant,
+  fulfilledAt: utcInstant,
+  receiptConfirmedAt: utcInstant,
+  openDisputeId: z.null(),
+  completedAt: z.null(),
+  cancelledAt: z.null(),
+  cancellationReason: z.null(),
+  failureReason: z.null(),
+  // The buyer can still raise a dispute once receipt is recorded.
+  availableActions: z.array(z.literal('RAISE_DISPUTE')).max(1),
+});
+
+async function buyerReceiptRecorded(session: WebSession, orderId: string): Promise<boolean> {
+  const authority = sessionAuthority(session);
+  if (!authority?.organizationId || !rolesGuardAdmits(authority.roles, BUYER_COMMAND_ROLES)) {
+    return false;
+  }
+  const read = await fetchOrder(session, orderId).catch(() => null);
+  if (read?.kind !== 'OK') return false;
+  const evidence = receiptEvidence.safeParse(read.data);
+  if (!evidence.success) return false;
+  const order = evidence.data;
+  return (
+    order.id === orderId &&
+    order.buyerOrganizationId === authority.organizationId &&
+    order.supplierOrganizationId !== authority.organizationId &&
+    Date.parse(order.createdAt) <= Date.parse(order.confirmedAt) &&
+    Date.parse(order.confirmedAt) <= Date.parse(order.fulfilledAt) &&
+    Date.parse(order.fulfilledAt) <= Date.parse(order.receiptConfirmedAt)
+  );
 }
 
 /**
@@ -62,11 +112,14 @@ export async function submitOrderCommand(
   previous: OrderCommandFormState,
   form: FormData,
 ): Promise<OrderCommandFormState> {
-  return keepUnconfirmed(previous, form, () => attemptOrderCommand(orderId, form));
+  return keepUnconfirmed(previous, form, () =>
+    attemptOrderCommand(orderId, isUnresolvedState(previous), form),
+  );
 }
 
 async function attemptOrderCommand(
   orderId: string,
+  unresolved: boolean,
   form: FormData,
 ): Promise<OrderCommandFormState> {
   const session = await currentSession();
@@ -90,6 +143,12 @@ async function attemptOrderCommand(
       fieldErrors: parsed.fieldErrors,
       message: null,
     };
+  }
+
+  // A queued repeat can reach the action before the disabled form is drawn.
+  // keepUnconfirmed restores the first tracking code and submission id.
+  if (parsed.request.command === 'CONFIRM_RECEIPT' && unresolved) {
+    return { kind: 'UNCONFIRMED', correlationId: '-' };
   }
 
   if (!(await mayDispatch(session, MONEY_EFFECTS.order[parsed.request.command]))) {
@@ -131,6 +190,20 @@ async function attemptOrderCommand(
       return { kind: 'FAILED', status: result.status, correlationId: result.correlationId };
     case 'IN_PROGRESS':
     case 'UNKNOWN_OUTCOME':
+      if (
+        parsed.request.command === 'CONFIRM_RECEIPT' &&
+        (await buyerReceiptRecorded(session, orderId))
+      ) {
+        // A read establishes the order's stage only. Reserve the signed
+        // command flash for a proven write and leave settlement to the order.
+        redirect(
+          pageHref(
+            session,
+            `/orders/${encodeURIComponent(orderId)}`,
+            redirectQueue(session, orderId, form),
+          ),
+        );
+      }
       // Sent, maybe committed, not confirmed: never "nothing was saved". In
       // progress is the same unknown: another request with this submission id
       // is still in flight (only the report form offers a timed retry).

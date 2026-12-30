@@ -560,6 +560,10 @@ describe('the command forms', () => {
     const { container } = renderDetail({ ...ORDER, availableActions: ['CONFIRM_RECEIPT'] });
     expect(container.querySelector(`input[name="${SUBMISSION_FIELD}"]`)).toHaveValue(submissionId);
     expect(screen.getByText(/ممکن است ذخیره شده باشد/)).toBeInTheDocument();
+    expect(screen.getByText(/دوباره ارسال نکنید/)).toBeVisible();
+    expect(screen.getByText('corr-first')).toBeVisible();
+    expect(screen.getByRole('checkbox')).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'تأیید دریافت' })).toBeDisabled();
   });
 
   it.each([

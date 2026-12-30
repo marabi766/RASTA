@@ -68,6 +68,7 @@ export function OrderCommandForm({
   );
 
   const invalid = state.kind === 'INVALID';
+  const receiptHeld = command === 'CONFIRM_RECEIPT' && state.kind === 'UNCONFIRMED';
   const values: OrderCommandFormValues = invalid ? state.values : EMPTY_ORDER_COMMAND_FORM;
   const errors: Partial<Record<OrderCommandField, string>> = invalid ? state.fieldErrors : {};
   const currentSubmissionId =
@@ -113,7 +114,14 @@ export function OrderCommandForm({
       </h3>
       <p className="text-sm text-content-muted">{COMMAND_CONSEQUENCES[command]}</p>
 
-      <CommandBanner state={state} />
+      {receiptHeld ? (
+        <Alert tone="warning" title="نتیجهٔ تأیید دریافت مشخص نیست">
+          درخواست ممکن است ذخیره شده باشد. دوباره ارسال نکنید. وضعیت سفارش را بررسی کنید. کد پیگیری:{' '}
+          <bdi>{state.correlationId}</bdi>
+        </Alert>
+      ) : (
+        <CommandBanner state={state} />
+      )}
 
       <CommandFields command={command} values={values} errors={errors} />
 
@@ -125,6 +133,7 @@ export function OrderCommandForm({
               type="checkbox"
               name="acknowledge"
               value="yes"
+              disabled={receiptHeld}
               aria-label="می‌دانم این اقدام بازگشت‌پذیر نیست."
               required
               aria-invalid={errors.acknowledge ? true : undefined}
@@ -141,7 +150,11 @@ export function OrderCommandForm({
       ) : null}
 
       <div>
-        <Button type="submit" tone={irreversible ? 'primary' : 'secondary'} disabled={pending}>
+        <Button
+          type="submit"
+          tone={irreversible ? 'primary' : 'secondary'}
+          disabled={pending || receiptHeld}
+        >
           {pending ? 'در حال ارسال…' : COMMAND_LABELS[command]}
         </Button>
       </div>
