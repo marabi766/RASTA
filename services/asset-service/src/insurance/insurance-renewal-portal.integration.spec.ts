@@ -16,6 +16,7 @@ import {
 } from '../../test/insurance-portal';
 import type { AssetRepository } from '../asset/asset.repository';
 import { AssetService } from '../asset/asset.service';
+import type { LocalQuoteAdapter } from './insurance-quote-comparison';
 import { fixtureOffers, fixtureSaleWindow, insuranceQuoteResponseSchema } from './insurance-quotes';
 import { createInsuranceService } from './insurance.service';
 import { FixtureNewSaleProvider } from './new-sale-issuance';
@@ -97,7 +98,7 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
     transfers.push({ id: 'private-outbound' }, { id: 'private-return' });
   }
 
-  async function startApp(): Promise<void> {
+  async function startApp(selectedAdapter: LocalQuoteAdapter = sampleB): Promise<void> {
     insurance = createInsuranceService(
       repository,
       new AssetService(repository),
@@ -105,7 +106,7 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
       undefined,
       undefined,
       undefined,
-      { sampleA, sampleB },
+      { sampleA, sampleB: selectedAdapter },
     );
     app = await createInsurancePortalApp(repository, insurance);
   }
@@ -939,6 +940,68 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
     expect(sampleB.quote).not.toHaveBeenCalled();
     expect(sampleB.simulate).not.toHaveBeenCalled();
     expect(sampleB.lookup).not.toHaveBeenCalled();
+  });
+
+  it('recovers the signed renewal without its attempt reference after retirement and rollover', async () => {
+    const original = { ...offer, premiumMinor: '9007199254740993' };
+    sampleB.quote.mockResolvedValue({ window, offer: original });
+    const submitted = await review(selected.id, original);
+    const expected = { ...simulated, offer: original };
+    await expect(confirm(submitted.confirmation)).resolves.toEqual(expected);
+    const { reference } = signedReceiptSchema.parse(replies[0]);
+    // A separate signed review has the same terms but no link to the submitted key.
+    const { recoveryReference, binding } = await review(selected.id, original);
+    expect(recoveryReference).not.toBe(submitted.recoveryReference);
+    await app.close();
+    await startApp({
+      adapterId: sampleB.adapterId,
+      quote: sampleB.quote,
+      capability: 'COMPARISON_ONLY',
+    });
+    jest.setSystemTime(new Date(window.validFrom));
+    sampleA.quote.mockClear();
+    sampleB.quote.mockClear();
+
+    const recover = (id = selected.id) =>
+      portal.recoverReviewedInsuranceRenewal(session, assetId, id, recoveryReference);
+    const unknown = { kind: 'UNVERIFIED' };
+    await expect(recover(sibling.id)).resolves.toEqual(unknown);
+    await expect(portal.recoverInsuranceRenewal(session, assetId, selected.id)).resolves.toEqual(
+      unknown,
+    );
+    const recovered = await recover();
+    expect(recovered).toEqual(expected);
+    expect(posts.at(-1)?.body).toEqual({
+      operation: 'RENEWAL_REVIEW_RECOVERY',
+      renewalPolicyId: selected.id,
+      receipt: 'BOUND_V1',
+      review: {
+        selection: { kind: 'REVIEWED', ...terms, offer: original },
+        ownershipBinding: binding,
+      },
+    });
+    expect(replies.at(-1)).toMatchObject({
+      status: 'RECOVERED',
+      reference,
+      ownershipBinding: binding,
+    });
+    expectNotDisclosed(recovered, [recoveryReference, reference, binding, sampleB.adapterId]);
+    await expectScopedSuccessor(recovered, original.premiumMinor);
+
+    const read = attempts.findFirst.bind(attempts);
+    jest.spyOn(attempts, 'findFirst').mockImplementationOnce((query) => {
+      transferAwayAndBack();
+      return read(query);
+    });
+    await expect(recover()).resolves.toEqual({ kind: 'DENIED' });
+    await expect(recover()).resolves.toEqual(unknown);
+    expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+    expect(sampleA.simulate).not.toHaveBeenCalled();
+    for (const current of [sampleA, sampleB]) {
+      expect(current.quote).not.toHaveBeenCalled();
+      expect(current.lookup).not.toHaveBeenCalled();
+    }
   });
 
   it('reads the saved renewal from owner storage after adapter retirement and rollover', async () => {

@@ -1083,6 +1083,72 @@ describe('durable fixture renewal', () => {
     await expect(attempts()).resolves.toHaveLength(2);
   });
 
+  it('reads a unique sealed renewal across replicas when the selected simulator has retired', async () => {
+    const { actor, command, replicas, provider, simulate, lookup, attempts } = await setup('valid');
+    const { assetId, renewalPolicyId } = command;
+    const offer = { ...fixtureOffers.sampleA, premiumMinor: '9007199254740993' };
+    const quote = jest.fn((window: typeof command.selection.window) => ({ window, offer }));
+    const paired = ({ repository, assets, store }: (typeof replicas)[number], retired: boolean) => {
+      const insurance = createInsuranceService(
+        repository,
+        assets,
+        { EXPIRY_WARNING_DAYS: 30, RASTA_PROVINCE_PROFILE: profile },
+        undefined,
+        undefined,
+        undefined,
+        {
+          sampleA: {
+            adapterId: 'renewal-a',
+            quote,
+            ...(retired
+              ? { capability: 'COMPARISON_ONLY' as const }
+              : {
+                  simulate: provider.simulate.bind(provider),
+                  lookup: provider.lookup.bind(provider),
+                }),
+          },
+          sampleB: {
+            adapterId: 'renewal-b',
+            capability: 'COMPARISON_ONLY',
+            quote: (window) => ({ window, offer: fixtureOffers.sampleB }),
+          },
+        },
+      );
+      return {
+        insurance,
+        adapter: new RenewalIssuanceAdapter(insurance, provider, timeoutMs, store),
+      };
+    };
+    const origin = paired(replicas[0], false);
+    const retired = paired(replicas[2], true);
+    await asActor(actor, async () => {
+      const { ownershipBinding, window } = await origin.insurance.renewalReceiptContext(
+        assetId,
+        renewalPolicyId,
+      );
+      const review = {
+        ownershipBinding,
+        selection: { kind: 'REVIEWED', sample: 'sampleA', window, offer },
+      } as const;
+      const issue = () =>
+        origin.adapter.issue({ assetId, renewalPolicyId, idempotencyKey: randomUUID(), ...review });
+      const result = await issue();
+      expect(result.status).toBe('SIMULATED');
+      const before = await attempts();
+      expect(before).toHaveLength(1);
+      quote.mockClear();
+      const recover = () => retired.adapter.recover(assetId, renewalPolicyId, review);
+      await expect(recover()).resolves.toEqual({ ...result, status: 'RECOVERED', ...review });
+      await expect(attempts()).resolves.toEqual(before);
+      expect(quote).not.toHaveBeenCalled();
+      expect(simulate).toHaveBeenCalledTimes(1);
+      await expect(issue()).resolves.toMatchObject({ status: 'SIMULATED' });
+      await expect(recover()).resolves.toEqual(unverified);
+    });
+    expect(simulate).toHaveBeenCalledTimes(2);
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
   it('selects one sealed renewal across replicas without reconciling its identical sibling', async () => {
     const { actor, command, replicas, attempts, simulate, lookup } = await setup();
     const { assetId, renewalPolicyId } = command;
