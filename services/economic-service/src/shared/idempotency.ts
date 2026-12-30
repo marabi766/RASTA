@@ -258,19 +258,16 @@ export class IdempotencyStore {
   }
 
   /**
-   * Read a completed, actor-bound success without ever reserving, expiring or
-   * executing the command. Callers must preauthorize the target before lookup.
+   * Read a completed, actor-bound answer without reserving, expiring or executing
+   * the command. Callers must preauthorize the target before lookup and opt in
+   * to the specific terminal refusals they can prove from a receipt alone.
    * Neither a legacy response nor a matching domain record alone proves the key.
    */
   async readBoundReceipt<T, Evidence>(
     endpoint: string,
     key: string,
     body: unknown,
-    options: {
-      mayReplay: ReplayGuard<T, Evidence>;
-      bindResponse: { recordedActor: (evidence: Evidence) => string };
-      stored: (answer: T, status: number | null, evidence: Evidence, verified?: true) => T;
-    },
+    options: BoundReceiptOptions<T, Evidence>,
   ): Promise<T> {
     const organizationId = getOrganizationId();
     const existing = await this.prisma.client.idempotencyKey.findUnique({
@@ -281,13 +278,26 @@ export class IdempotencyStore {
       existing.expiresAt <= new Date() ||
       existing.state !== 'COMPLETED' ||
       existing.responseStatus === null ||
-      existing.responseStatus >= REFUSAL_STATUS_FLOOR ||
+      (existing.responseStatus >= REFUSAL_STATUS_FLOOR && !options.terminalRefusals) ||
       !existing.claimToken ||
       LEGACY_NONCE.test(existing.claimToken)
     ) {
       throw RastaError.notFound('Receipt');
     }
     assertSameRequest(existing, this.fingerprints(body, true), this.hash(requestActor()));
+    if (existing.responseStatus >= REFUSAL_STATUS_FLOOR) {
+      await options.mayReplay(undefined);
+      throw replayedRefusal(
+        endpoint,
+        key,
+        {
+          body: existing.responseBody,
+          status: existing.responseStatus,
+          receipt: existing.claimToken,
+        },
+        options.terminalRefusals,
+      );
+    }
     const stored = existing.responseBody as T;
     const evidence = await options.mayReplay(stored);
     assertReceipt(
@@ -296,7 +306,7 @@ export class IdempotencyStore {
       key,
       existing.responseStatus,
       stored,
-      options.bindResponse.recordedActor(evidence),
+      options.bindResponse === true ? undefined : options.bindResponse.recordedActor(evidence),
     );
     return options.stored(stored, existing.responseStatus, evidence, true);
   }
@@ -605,13 +615,7 @@ export class IdempotencyStore {
       // refused, the replay is refused too.
       const evidence = await options.mayReplay(refused ? undefined : (claim.body as T));
       if (refused) {
-        const error = replayedRefusal(claim.body, claim.status, options.terminalRefusals);
-        if (claim.receipt !== undefined) {
-          const [nonce] = claim.receipt.split(':');
-          if (!nonce || claim.receipt !== refusalRecord(nonce, endpoint, key, error).claimToken) {
-            throw RastaError.internal('Inconsistent idempotency refusal receipt');
-          }
-        }
+        const error = replayedRefusal(endpoint, key, claim, options.terminalRefusals);
         if (fence && error.refusal === fence.refusal.refusal) {
           await fence.verifyRefusal(this.prisma.client);
         } else if (binding && claim.receipt === undefined) {
@@ -906,6 +910,13 @@ export type Claim =
  */
 export type ReplayGuard<T, Evidence = void> = (stored: T | undefined) => Promise<Evidence>;
 
+export interface BoundReceiptOptions<T, Evidence> {
+  mayReplay: ReplayGuard<T, Evidence>;
+  bindResponse: true | { recordedActor: (evidence: Evidence) => string };
+  terminalRefusals?: TerminalRefusals;
+  stored: (answer: T, status: number | null, evidence: Evidence, verified?: true) => T;
+}
+
 /**
  * Who sent this request, as the record binds it: for a person the verified
  * token's stable identity — issuer and subject — and for a service call the
@@ -949,8 +960,9 @@ function declaredBy(refusals: TerminalRefusals | undefined, error: TerminalRefus
  * and never as a refusal nobody can name.
  */
 function replayedRefusal(
-  stored: unknown,
-  status: number | null,
+  endpoint: string,
+  key: string,
+  { body: stored, status, receipt }: { body: unknown; status: number | null; receipt?: string },
   refusals: TerminalRefusals = {},
 ): TerminalRefusalError {
   const name =
@@ -963,7 +975,14 @@ function replayedRefusal(
   if (typeof name === 'string' && isDeclared(refusals, name)) {
     const definition = refusals[name] as TerminalRefusal;
     if (ERROR_STATUS[definition.code] === status) {
-      return new TerminalRefusalError(name, definition);
+      const error = new TerminalRefusalError(name, definition);
+      if (receipt !== undefined) {
+        const [nonce] = receipt.split(':');
+        if (!nonce || receipt !== refusalRecord(nonce, endpoint, key, error).claimToken) {
+          throw RastaError.internal('Inconsistent idempotency refusal receipt');
+        }
+      }
+      return error;
     }
   }
   throw RastaError.internal('Inconsistent recorded refusal');
