@@ -57,8 +57,10 @@ describe('participation breakdown (COM-012)', () => {
       organizationIds: [orgA, orgB],
       roles,
     })}`;
-  const asRuleAdmin = () => as(RULE_ADMIN, orgA, ['SYSTEM_ADMIN']);
-  const asOtherRuleAdmin = () => as(OTHER_RULE_ADMIN, orgA, ['SYSTEM_ADMIN']);
+  // ADR-060: a platform administrator acting inside an organization must
+  // also hold a tenant role. DRIVER grants no authority to publish rules.
+  const asRuleAdmin = () => as(RULE_ADMIN, orgA, ['SYSTEM_ADMIN', 'DRIVER']);
+  const asOtherRuleAdmin = () => as(OTHER_RULE_ADMIN, orgA, ['SYSTEM_ADMIN', 'DRIVER']);
 
   /** A version request, under a fresh Idempotency-Key unless one is given. */
   const createVersion = (
@@ -232,6 +234,8 @@ describe('participation breakdown (COM-012)', () => {
       };
       const before = await currentVersion();
       for (const token of [
+        as(ALICE, orgA, ['SYSTEM_ADMIN']),
+        as(ALICE, orgA, ['DRIVER']),
         as(ALICE, orgA, ['ORGANIZATION_ADMIN']),
         as(ALICE, orgA, ['UNION_ADMIN']),
         `Bearer ${admin(orgA, ['AUDITOR'])}`,
@@ -458,7 +462,7 @@ describe('participation breakdown (COM-012)', () => {
         [orgA, 9, 4, 3],
         [orgB, 2, 1, 1],
       ] as const) {
-        const token = as(ALICE, organizationId, ['SYSTEM_ADMIN']);
+        const token = as(ALICE, organizationId, ['SYSTEM_ADMIN', 'DRIVER']);
         const standing = () =>
           request(http).get('/v1/rewards/me').set('authorization', token).expect(200);
         const before = await standing();
