@@ -21,6 +21,7 @@ import {
 import { assertSufficient, type Balances } from '../wallet/balances';
 import {
   bindCaptureNotification,
+  canCheckAuthorization,
   captureRequest,
   confirmsInterruptedCapture,
   markInterruptedCapture,
@@ -53,6 +54,7 @@ import {
   assertTopUpOutcome,
   captureEvidence,
   failedTopUpView,
+  isTopUpCreator,
   matchesPaymentWallet,
   matchesSimulatedProvider,
   samePaymentTarget,
@@ -65,7 +67,7 @@ import {
   type RefundSource,
 } from './payment-replay';
 import { REFUND_MARKERS } from './payment-reconciliation.decision';
-import type { ListPaymentsQuery, RefundJournalStatus, TopUpDto } from './dto';
+import type { ListPaymentsQuery, PaymentJournalStatus, TopUpDto } from './dto';
 import {
   TerminalRefusalError,
   type IdempotentAnswer,
@@ -372,20 +374,71 @@ export class PaymentService {
   async reconcileFixtureTopUp(input: unknown): Promise<TopUpResult> {
     const route = bindCaptureNotification(input, this.provider, this.env);
     const intent = await this.ownIntent(route.paymentIntentId);
+    if (
+      intent.organizationId !== route.organizationId ||
+      intent.providerReference !== route.providerReference
+    ) {
+      throw RastaError.forbidden();
+    }
+    const target = await this.persistedCaptureTarget(intent, 'reconciliation');
+    return this.recoverInterruptedCapture(intent, target, PAYMENT_RECONCILER);
+  }
+
+  /**
+   * Recover by intent after the original form and key are gone. Verify the
+   * creator before claiming a separate recheck key, then again under lock.
+   * Neither the original submission nor a provider command is reconstructed.
+   */
+  async prepareTopUpRecheck(
+    intentId: string,
+    walletId: string,
+  ): Promise<{
+    execute: (answer: IdempotentAnswer<TopUpResult>) => Promise<TopUpResult>;
+    replay: () => Promise<TopUpResult>;
+  }> {
+    const intent = await this.ownIntent(intentId);
+    if (intent.walletId !== walletId || !isTopUpCreator(intent)) throw RastaError.forbidden();
+    const actor = getContext().userId;
+    if (!actor) throw RastaError.unauthenticated();
+    const target = await this.persistedCaptureTarget(intent, 'owner-recheck');
+    if (!confirmsInterruptedCapture(this.provider, this.env, target, intent)) {
+      throw topUpUnresolved(intent.id, intent.status);
+    }
+    return {
+      execute: (answer) => this.recoverInterruptedCapture(intent, target, actor, answer),
+      // Replaying the acknowledgement can only read an already posted credit.
+      replay: () =>
+        this.prisma.transaction(async (tx) => {
+          const row = await this.lockCaptureIntent(tx, target, 'CAPTURED');
+          if (
+            row.transactionId !== intent.transactionId ||
+            !confirmsInterruptedCapture(this.provider, this.env, target, row)
+          ) {
+            throw topUpUnresolved(row.id, row.status);
+          }
+          return this.capturedView(tx, row, target);
+        }),
+    };
+  }
+
+  private async persistedCaptureTarget(
+    intent: PaymentIntent,
+    source: 'owner-recheck' | 'reconciliation',
+  ): Promise<CaptureTarget> {
     const wallet = await this.ownWallet(intent.walletId);
     if (
       !matchesPaymentWallet(intent, wallet) ||
       !refundTermsSchema.safeParse(intent).success ||
       !intent.requestHash ||
-      intent.providerReference !== route.providerReference
+      !isMockReference(intent.id, intent.providerReference)
     ) {
       throw RastaError.forbidden();
     }
     const target: CaptureTarget = {
-      source: 'reconciliation',
+      source,
       intentId: intent.id,
-      organizationId: route.organizationId,
-      providerReference: route.providerReference,
+      organizationId: intent.organizationId,
+      providerReference: intent.providerReference,
       walletId: wallet.id,
       ledgerAccountId: wallet.ledgerAccountId,
       requestHash: intent.requestHash,
@@ -394,7 +447,7 @@ export class PaymentService {
       currency: wallet.currency,
     };
     this.assertCaptureTarget(intent, target);
-    return this.recoverInterruptedCapture(intent, target, PAYMENT_RECONCILER);
+    return target;
   }
 
   private async recoverInterruptedCapture(
@@ -1847,30 +1900,55 @@ export class PaymentService {
 
   async get(intentId: string): Promise<{
     intent: PaymentIntent;
-    refundJournal: RefundJournalStatus;
+    canRecheck?: true;
+    creditJournal: PaymentJournalStatus;
+    refundJournal: PaymentJournalStatus;
     refundJournalPostedAt: Date | null;
   }> {
     const intent = await this.ownIntent(intentId);
-    if (intent.status !== 'REFUNDED') {
-      return { intent, refundJournal: null, refundJournalPostedAt: null };
+    if (intent.status !== 'REFUNDED' && intent.status !== 'CAPTURED') {
+      const canRecheck =
+        canCheckAuthorization(this.provider, this.env, intent) &&
+        isTopUpCreator(intent) &&
+        matchesSimulatedProvider(intent, this.provider) &&
+        isMockReference(intent.id, intent.providerReference) &&
+        !!intent.requestHash;
+      return {
+        intent,
+        ...(canRecheck && { canRecheck: true as const }),
+        creditJournal: null,
+        refundJournal: null,
+        refundJournalPostedAt: null,
+      };
     }
-    const refundJournalPostedAt = await this.verifiedRefundPostedAt(intent);
+    const posting = await this.verifiedPosting(intent);
+    const refundJournalPostedAt = posting?.reversalPostedAt ?? null;
     return {
       intent,
-      refundJournal: refundJournalPostedAt ? 'POSTED' : 'UNVERIFIED',
+      creditJournal: posting ? 'POSTED' : 'UNVERIFIED',
+      refundJournal:
+        intent.status === 'CAPTURED' ? null : refundJournalPostedAt ? 'POSTED' : 'UNVERIFIED',
       refundJournalPostedAt,
     };
   }
 
   // ADR-064. Only the matching reversal can supply the posting time. The
   // payment's refundedAt is recorded separately, after the ledger operation.
-  private async verifiedRefundPostedAt(intent: PaymentIntent): Promise<Date | null> {
+  private async verifiedPosting(
+    intent: PaymentIntent,
+  ): Promise<{ reversalPostedAt: Date | null } | null> {
     if (
       !intent.capturedAt ||
-      !intent.refundedAt ||
       intent.failedAt !== null ||
       intent.createdAt > intent.capturedAt ||
-      intent.capturedAt > intent.refundedAt ||
+      (intent.status !== 'CAPTURED' && intent.status !== 'REFUNDED') ||
+      (intent.status === 'CAPTURED' &&
+        (!intent.authorizedAt ||
+          intent.authorizedAt < intent.createdAt ||
+          intent.authorizedAt > intent.capturedAt ||
+          intent.refundedAt !== null)) ||
+      (intent.status === 'REFUNDED' &&
+        (!intent.refundedAt || intent.capturedAt > intent.refundedAt)) ||
       !isMockReference(intent.id, intent.providerReference)
     )
       return null;
@@ -1889,14 +1967,18 @@ export class PaymentService {
         intent,
         this.provider,
         platformId,
-        'REFUNDED',
+        intent.status,
       );
-      return reversalJournalId &&
-        reversalPostedAt &&
-        reversalPostedAt >= intent.capturedAt &&
-        reversalPostedAt <= intent.refundedAt
-        ? reversalPostedAt
-        : null;
+      return {
+        reversalPostedAt:
+          reversalJournalId &&
+          reversalPostedAt &&
+          intent.refundedAt &&
+          reversalPostedAt >= intent.capturedAt &&
+          reversalPostedAt <= intent.refundedAt
+            ? reversalPostedAt
+            : null,
+      };
     } catch (error) {
       // Inconsistent evidence blocks replay, but the owner may still read the intent.
       if (error instanceof RastaError && error.code === ERROR_CODES.INTERNAL_ERROR) {

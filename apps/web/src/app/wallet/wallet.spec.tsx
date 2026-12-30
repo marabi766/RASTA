@@ -522,6 +522,7 @@ describe('wallet collection recovery after payment return', () => {
       createdAt,
       capturedAt: createdAt,
       transactionId: 'TXN-A',
+      creditJournal: 'POSTED',
       simulated: true,
       provider: 'mock',
       providerReference: 'private-reference',

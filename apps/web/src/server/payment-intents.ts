@@ -6,11 +6,15 @@ import { positiveMinor } from './finance-amounts';
 import { financialReader } from './financial-read';
 import { callGateway, GatewayRequestError } from './gateway';
 import { utcInstant } from './instant';
+import { tokenPerson } from './realm-roles';
 import type { WebSession } from './session';
-import { tenantCredential } from './session-organization';
+import { sessionRoles, tenantCredential } from './session-organization';
 import { signPayload, verifyPayload } from './signed-payload';
+import { isBoundSubmissionId, mintSubmissionId } from './submission';
 import { fetchTransaction } from './transactions';
+import { requestDigest } from './unresolved-request';
 import type { ReadResult, Wallet } from './wallet';
+import { writeThroughGateway } from './write';
 
 export const PAYMENT_PAGE_SIZE = 10;
 const filterFlag = z.enum(['true', 'false']).optional();
@@ -73,9 +77,12 @@ const intent = z
     status: z.enum(['CREATED', 'AUTHORIZED', 'CAPTURED', 'FAILED', 'REFUNDED']),
     failureReason: z.string().nullable(),
     refundedAt: utcInstant.nullable(),
+    creditJournal: z.literal('POSTED').optional().catch(undefined),
     refundJournal: z.enum(['POSTED', 'UNVERIFIED']).catch('UNVERIFIED'),
     refundJournalPostedAt: utcInstant.nullish().catch(null),
+    authorizedAt: utcInstant.nullish().catch(null),
     failedAt: utcInstant.nullable().optional(),
+    canRecheck: z.literal(true).optional().catch(undefined),
   })
   .refine(
     ({ createdAt, capturedAt, refundedAt, failedAt }) =>
@@ -103,6 +110,7 @@ const intent = z
       capturedAt,
       refundedAt,
       transactionId,
+      canRecheck: row.canRecheck === true && failureReason === null,
       progress: status === 'CAPTURED' && marker.success ? marker.data : status,
     };
   });
@@ -120,8 +128,7 @@ type PostingEvidence =
   | { readonly originalCredit: 'UNVERIFIED'; readonly refundJournal: 'UNVERIFIED' | null }
   | { readonly originalCredit: null; readonly refundJournal: null };
 export type PaymentDetail = PaymentRow &
-  Pick<Payment, 'capturedAt' | 'refundedAt'> &
-  PostingEvidence;
+  Pick<Payment, 'capturedAt' | 'refundedAt'> & { readonly canRecheck?: true } & PostingEvidence;
 export interface PaymentPage {
   readonly items: readonly PaymentRow[];
   readonly cursor?: string;
@@ -399,6 +406,8 @@ async function postingEvidence(session: WebSession, payment: Payment): Promise<P
     originalCredit: 'UNVERIFIED',
     refundJournal: refunded ? 'UNVERIFIED' : null,
   };
+  // The intent and SETTLED transaction alone cannot attest to the ledger legs.
+  if (payment.creditJournal !== 'POSTED') return unverified;
   const result = await fetchTransaction(session, transactionId);
   if (result.kind !== 'OK') return unverified;
   const posting = paymentPosting.safeParse(result.data).data;
@@ -457,7 +466,13 @@ export async function fetchPaymentIntent(
     ) {
       return { kind: 'MALFORMED', correlationId: response.correlationId };
     }
-    const { capturedAt, refundedAt } = parsed.data;
+    const { capturedAt, refundedAt, authorizedAt, createdAt, failedAt } = parsed.data;
+    const canRecheck =
+      parsed.data.canRecheck &&
+      parsed.data.progress === 'AUTHORIZED' &&
+      failedAt === null &&
+      authorizedAt != null &&
+      !precedes(authorizedAt, createdAt);
     const evidence = await postingEvidence(session, parsed.data);
     return {
       kind: 'OK',
@@ -465,12 +480,118 @@ export async function fetchPaymentIntent(
         ...displayRow(parsed.data),
         capturedAt,
         refundedAt,
+        ...(canRecheck && { canRecheck: true as const }),
         ...evidence,
       },
     };
   } catch (error) {
     return readFailure(error);
   }
+}
+
+// A recheck completes only an existing authorization. It needs neither the
+// original top-up form nor its submission key. Sign the terms the user saw,
+// keeping amounts and provider references out of the form and the return URL.
+export const PAYMENT_RECHECK_FIELD = 'paymentRecheck';
+const recheckTarget = z.strictObject({
+  walletId,
+  paymentId,
+  terms: z.string().min(1),
+  history: paymentHistoryFields,
+  paymentRefresh: z.literal('true').optional(),
+});
+type RecheckTarget = z.infer<typeof recheckTarget>;
+export interface PaymentRecheckForm {
+  readonly submissionId: string;
+  readonly ticket: string;
+}
+
+function recheckPurpose(session: WebSession, submissionId: string): string {
+  return requestDigest(session, 'wallet-recheck/v1', {
+    submissionId,
+    actorId: tokenPerson(session.accessToken)?.actorId,
+    roles: [...(sessionRoles(session) ?? [])].sort(),
+  });
+}
+
+function recheckTerms(session: WebSession, payment: PaymentDetail): string {
+  return requestDigest(session, 'wallet-recheck-terms/v1', {
+    id: payment.id,
+    createdAt: payment.createdAt,
+    amountMinor: payment.amountMinor,
+  });
+}
+
+export function paymentRecheckForm(
+  session: WebSession,
+  wallet: PaymentWallet,
+  payment: PaymentDetail,
+  history: PaymentHistoryFields,
+  paymentRefresh?: 'true',
+): PaymentRecheckForm | undefined {
+  if (!canRead(session, wallet) || !payment.canRecheck || payment.progress !== 'AUTHORIZED') {
+    return undefined;
+  }
+  const submissionId = mintSubmissionId(session);
+  const ticket = signPayload(
+    session,
+    recheckPurpose(session, submissionId),
+    {
+      walletId: wallet.id,
+      paymentId: payment.id,
+      terms: recheckTerms(session, payment),
+      history,
+      paymentRefresh,
+    },
+    HISTORY_TTL_SECONDS,
+  );
+  return { submissionId, ticket };
+}
+
+export function readPaymentRecheck(
+  session: WebSession,
+  submissionId: unknown,
+  ticket: unknown,
+): (RecheckTarget & { submissionId: string }) | null {
+  if (!financialReader(session) || !isBoundSubmissionId(submissionId, session)) return null;
+  const target = verifyPayload(
+    session,
+    recheckPurpose(session, submissionId),
+    ticket,
+    recheckTarget,
+  );
+  return target && { ...target, submissionId };
+}
+
+export async function recheckPaymentAuthorization(
+  session: WebSession,
+  wallet: PaymentWallet,
+  target: RecheckTarget & { submissionId: string },
+  mayCheckProvider: () => Promise<boolean>,
+): Promise<void> {
+  if (wallet.id !== target.walletId) return;
+  const current = await fetchPaymentIntent(session, wallet, target.paymentId);
+  if (
+    current.kind !== 'OK' ||
+    !current.data.canRecheck ||
+    recheckTerms(session, current.data) !== target.terms ||
+    !(await mayCheckProvider())
+  )
+    return;
+
+  // Even a valid acknowledgement is not proof of credit. The redirect reads
+  // the owner and the posted journal afresh, including after a lost reply.
+  await writeThroughGateway(session, {
+    path: `/v1/payment-intents/${encodeURIComponent(target.paymentId)}/recheck`,
+    body: { walletId: wallet.id },
+    submissionId: target.submissionId,
+    unresolvedOn422: true,
+    schema: z.strictObject({
+      paymentIntentId: z.literal(target.paymentId),
+      simulated: z.literal(true),
+    }),
+    mapping: { paths: {} },
+  });
 }
 
 const SERVER_ERROR_STATUS = 500;

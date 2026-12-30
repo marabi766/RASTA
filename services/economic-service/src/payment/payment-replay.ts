@@ -27,18 +27,20 @@ import { refundTermsSchema, type PaymentProvider } from './provider';
 // Claims can expire, be purged or predate actor binding. Only the exact
 // verified issuer/subject pair on the durable intent proves who may retry.
 // The platform user id can change and cannot substitute for either field.
-export function assertTopUpCreator(intent: PaymentIntent): void {
+export function isTopUpCreator(intent: PaymentIntent): boolean {
   const { authType, issuer, subject, userId } = getContext();
-  if (
-    authType !== 'USER' ||
-    !userId?.trim() ||
-    !issuer?.trim() ||
-    !subject?.trim() ||
-    intent.createdByIssuer !== issuer ||
-    intent.createdBySubject !== subject
-  ) {
-    throw RastaError.idempotencyKeyReused();
-  }
+  return (
+    authType === 'USER' &&
+    !!userId?.trim() &&
+    !!issuer?.trim() &&
+    !!subject?.trim() &&
+    intent.createdByIssuer === issuer &&
+    intent.createdBySubject === subject
+  );
+}
+
+export function assertTopUpCreator(intent: PaymentIntent): void {
+  if (!isTopUpCreator(intent)) throw RastaError.idempotencyKeyReused();
 }
 
 export function topUpRequestHash(

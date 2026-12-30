@@ -36,6 +36,7 @@ import {
   paymentHistoryFilter,
   paymentHistoryNavigation,
   paymentId,
+  paymentRecheckForm,
   type PaymentPosting,
 } from '@/server/payment-intents';
 import {
@@ -450,6 +451,16 @@ export default async function WalletPage({
     paymentView: detail?.refundJournal === 'POSTED' ? requestedView : undefined,
   };
   const direct = !fromPosting && !fromReview ? detail : undefined;
+  const recheck =
+    history.kind === 'OK' && direct && (topUp?.kind === 'IDLE' || reviewingHeldTopUp)
+      ? paymentRecheckForm(
+          session,
+          wallet.data,
+          direct,
+          paymentHistoryParams(filter, navigation.current),
+          paymentRefresh,
+        )
+      : undefined;
   const targets = scope !== 'rejected' ? refundCaseTargets(history, direct) : undefined;
   const caseLinks =
     targets &&
@@ -485,6 +496,7 @@ export default async function WalletPage({
           canReadPaymentDetail(payments)
         }
         selection={selection}
+        recheck={recheck}
         reviewingHeldTopUp={reviewingHeldTopUp}
         postingUnavailable={fromPosting && !selection}
         review={review ?? undefined}

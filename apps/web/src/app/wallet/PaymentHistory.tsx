@@ -1,12 +1,15 @@
 import type { JSX } from 'react';
 import { ContextField } from '@/app/ContextField';
 import { DemoModeNotice } from '@/app/DemoModeNotice';
+import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { formatJalaliDateTime, formatMoney, IRR, toPersianDigits } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
 import {
   canReadPaymentDetail,
+  PAYMENT_RECHECK_FIELD,
   pendingRefund as pendingRefundProgress,
   type PaymentDetail,
+  type PaymentRecheckForm,
   type PaymentHistoryFilter,
   type PaymentHistoryNavigation,
   type PaymentPage,
@@ -29,6 +32,7 @@ import {
   TableScroll,
 } from '@/ui';
 import { PaymentIdField } from './PaymentIdField';
+import { recheckTopUp } from './actions';
 import {
   REVERSAL_VIEW,
   paymentHistoryParams,
@@ -238,12 +242,14 @@ function RefundCaseLink({
 
 function PaymentDetailView({
   result,
+  recheck,
   reviewingHeldTopUp,
   caseHref,
   transactionHref,
   reversal,
 }: {
   result: ReadResult<PaymentDetail>;
+  recheck?: PaymentRecheckForm & { csrf: string };
   reviewingHeldTopUp: boolean;
   caseHref?: string;
   transactionHref: (payment: PostedPayment) => string;
@@ -296,6 +302,25 @@ function PaymentDetailView({
             {progressLabel(row.progress, row.refundJournal)}
           </p>
           <RefundCaseLink href={caseHref} paymentId={row.id} />
+          {row.progress === 'AUTHORIZED' && (
+            <Alert tone="warning">
+              <p>نتیجهٔ این پرداخت هنوز مشخص نیست. درخواست افزایش موجودی را دوباره ثبت نکنید.</p>
+              {row.canRecheck && recheck && (
+                <form action={recheckTopUp} className="mt-2 space-y-2">
+                  <input type="hidden" name={CSRF_FIELD} value={recheck.csrf} />
+                  <input type="hidden" name={SUBMISSION_FIELD} value={recheck.submissionId} />
+                  <input type="hidden" name={PAYMENT_RECHECK_FIELD} value={recheck.ticket} />
+                  <p id="payment-recheck-note">
+                    با استعلام از درگاه شبیه‌سازی‌شده، در صورت تأیید پرداخت، مبلغ همین درخواست در
+                    کیف پول ثبت می‌شود. پرداخت تازه‌ای انجام نمی‌شود.
+                  </p>
+                  <Button type="submit" tone="secondary" aria-describedby="payment-recheck-note">
+                    استعلام نتیجهٔ همین پرداخت
+                  </Button>
+                </form>
+              )}
+            </Alert>
+          )}
           {row.originalCredit === 'POSTED' && (
             <>
               <p>افزایش موجودی کیف پول بابت این پرداخت ثبت شد.</p>
@@ -501,6 +526,7 @@ export function PaymentHistory({
   selectedCaseHref,
   offerLookup,
   selection,
+  recheck,
   reviewingHeldTopUp,
   postingUnavailable,
   review,
@@ -519,6 +545,7 @@ export function PaymentHistory({
   selectedCaseHref?: string;
   offerLookup: boolean;
   selection?: PaymentSelection;
+  recheck?: PaymentRecheckForm;
   reviewingHeldTopUp: boolean;
   postingUnavailable?: boolean;
   review?: { paymentId: string; fields: RefundPaymentFields; returnHref: string };
@@ -661,6 +688,7 @@ export function PaymentHistory({
       )}
       {selection && (
         <PaymentDetailView
+          recheck={recheck && { ...recheck, csrf: session.csrfToken }}
           result={selection.result}
           reviewingHeldTopUp={reviewingHeldTopUp}
           caseHref={selectedCaseHref}

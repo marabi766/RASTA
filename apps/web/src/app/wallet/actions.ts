@@ -3,14 +3,22 @@
 import { redirect } from 'next/navigation';
 
 import { MONEY_EFFECTS, demoModeOf } from '@/lib/demo-mode';
+import { contextHref } from '@/lib/page-context';
 import { currentSession, missingSessionReason } from '@/server/current-session';
-import { verifyCsrf } from '@/server/csrf';
+import { CSRF_FIELD, verifyCsrf } from '@/server/csrf';
+import { pageContext } from '@/server/page-context';
+import {
+  PAYMENT_RECHECK_FIELD,
+  readPaymentRecheck,
+  recheckPaymentAuthorization,
+} from '@/server/payment-intents';
 import type { WebSession } from '@/server/session';
 import { isBoundSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
 import { mayDispatch } from '@/server/money-gate';
 import {
   fetchPaymentProvider,
   fetchTopUpReference,
+  fetchWallet,
   parseTopUpForm,
   topUpFormValues,
   topUpWallet,
@@ -30,7 +38,7 @@ import { isProvenRefusal } from '@/server/write';
 import type { TopUpFormState } from './form-state';
 
 /**
- * `/wallet`'s one server action.
+ * Start a new wallet top-up.
  *
  * Same order as every write in this portal (ADR-059 § 3, § 5): session, CSRF,
  * submission id, the form, the gateway. Before the gateway, the provider is
@@ -155,6 +163,42 @@ async function attemptTopUp(walletId: string, form: FormData): Promise<TopUpForm
       // is still in flight (only the report form offers a timed retry).
       return unconfirmed;
   }
+}
+
+/** A status check never submits a top-up or releases an unresolved request. */
+export async function recheckTopUp(form: FormData): Promise<void> {
+  const session = await currentSession();
+  if (!session) redirect('/login?returnTo=/wallet');
+  const fields = [CSRF_FIELD, SUBMISSION_FIELD, PAYMENT_RECHECK_FIELD];
+  if (
+    !(form instanceof FormData) ||
+    !verifyCsrf(session, form).ok ||
+    fields.some((field) => form.getAll(field).length !== 1) ||
+    Array.from(form.keys()).some((field) => !fields.includes(field))
+  )
+    redirect('/wallet');
+
+  const target = readPaymentRecheck(
+    session,
+    form.get(SUBMISSION_FIELD),
+    form.get(PAYMENT_RECHECK_FIELD),
+  );
+  if (!target) redirect('/wallet');
+  const wallet = await fetchWallet(session);
+  if (wallet.kind === 'OK' && wallet.data.id === target.walletId) {
+    await recheckPaymentAuthorization(session, wallet.data, target, () =>
+      mayDispatch(session, MONEY_EFFECTS.walletTopUp, async (current) =>
+        demoModeOf(await fetchPaymentProvider(current)) === 'SIMULATED' ? 'SIMULATED' : 'UNKNOWN',
+      ),
+    );
+  }
+  redirect(
+    contextHref(pageContext(session), '/wallet#payment-history', {
+      ...target.history,
+      paymentId: target.paymentId,
+      paymentRefresh: target.paymentRefresh,
+    }),
+  );
 }
 
 /** Explicit reconciliation only; the signed record id prevents a stale tab releasing a newer hold. */

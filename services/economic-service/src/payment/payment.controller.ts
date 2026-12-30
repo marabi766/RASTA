@@ -18,6 +18,7 @@ import {
   REFUND_REFUSALS,
   type RefundReplay,
   type RefundResultView,
+  type TopUpResult,
 } from './payment.service';
 import { type BoundReceiptOptions, IdempotencyStore, targeted } from '../shared/idempotency';
 import { canonicalBodyPipe } from '../shared/canonical';
@@ -26,14 +27,18 @@ import { assertNotAuditor } from '../access/access';
 import { toPaymentIntentView } from '../shared/views';
 import {
   listPaymentsQuerySchema,
+  recheckPaymentIdSchema,
+  recheckPaymentSchema,
   refundPaymentSchema,
   type ListPaymentsQuery,
   type PaymentIntentView,
-  type RefundJournalStatus,
+  type RecheckPaymentDto,
+  type PaymentJournalStatus,
   type RefundPaymentDto,
 } from './dto';
 
 type RefundView = ReturnType<typeof toRefundView>;
+type RecheckView = Pick<TopUpResult, 'paymentIntentId' | 'simulated'>;
 
 interface RefundRequest {
   endpoint: string;
@@ -85,6 +90,7 @@ export class PaymentController {
   }
 
   @Get(':id')
+  @Header('Cache-Control', 'private, no-store')
   @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN')
   @ApiOperation({
     summary: 'One payment intent — its current state',
@@ -94,21 +100,96 @@ export class PaymentController {
       'so in `failureReason`: `REFUND_REQUESTED`, `REFUND_UNKNOWN`, `REFUNDED_NOT_REVERSED` ' +
       'or `REFUND_DECLINED_RELEASE_PENDING` (ADR-064). For REFUNDED intents, `refundJournal` ' +
       'is POSTED only for a verified matching reversal, otherwise UNVERIFIED. It is null for other states. ' +
-      '`refundJournalPostedAt` is the UTC posting time of that verified reversal, otherwise null.',
+      '`refundJournalPostedAt` is the UTC posting time of that verified reversal, otherwise null. ' +
+      'For CAPTURED or REFUNDED intents, `creditJournal` is POSTED only for a verified ' +
+      'settled top-up and matching ledger journal, otherwise UNVERIFIED. It is null for other states. ' +
+      'Only the creator can receive canRecheck=true for a simulated authorization. ' +
+      'This flag is not evidence of a capture or a posted credit.',
   })
   async get(@Param('id') id: string): Promise<
     PaymentIntentView & {
-      refundJournal: RefundJournalStatus;
+      canRecheck?: true;
+      creditJournal: PaymentJournalStatus;
+      refundJournal: PaymentJournalStatus;
       refundJournalPostedAt: string | null;
     }
   > {
     assertNotAuditor();
-    const { intent, refundJournal, refundJournalPostedAt } = await this.payments.get(id);
+    const { intent, canRecheck, creditJournal, refundJournal, refundJournalPostedAt } =
+      await this.payments.get(id);
     return {
       ...toPaymentIntentView(intent),
+      ...(canRecheck && { canRecheck }),
+      creditJournal,
       refundJournal,
       refundJournalPostedAt: refundJournalPostedAt?.toISOString() ?? null,
     };
+  }
+
+  @Post(':id/recheck')
+  @HttpCode(HttpStatus.OK)
+  @Header('Cache-Control', 'private, no-store')
+  @Roles('SYSTEM_ADMIN', 'UNION_ADMIN', 'ORGANIZATION_ADMIN')
+  @ApiOperation({
+    summary: 'Check an interrupted simulated top-up as its original creator',
+    description:
+      'Local fixture only. Checks status without submitting another payment. A confirmed ' +
+      'capture can post its missing credit once. Read the current intent and posted journal ' +
+      'independently after this acknowledgement. Use a separate key for this operation.',
+  })
+  @ApiHeader({ name: 'Idempotency-Key', required: true })
+  @ApiBody({
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['walletId'],
+      properties: { walletId: { type: 'string' } },
+    },
+  })
+  @ApiResponse({
+    status: 200,
+    schema: {
+      type: 'object',
+      additionalProperties: false,
+      required: ['paymentIntentId', 'simulated'],
+      properties: {
+        paymentIntentId: { type: 'string' },
+        simulated: { type: 'boolean', enum: [true] },
+      },
+    },
+  })
+  @ApiResponse({ status: 400, description: 'Invalid key, payment or wallet' })
+  @ApiResponse({ status: 401, description: 'Authentication required' })
+  @ApiResponse({ status: 403, description: 'Current creator access required' })
+  @ApiResponse({ status: 404, description: 'Payment or wallet unavailable in this organization' })
+  @ApiResponse({ status: 409, description: 'Conflicting or in-flight request' })
+  @ApiResponse({ status: 422, description: 'Unconfirmed capture or unresolved posting' })
+  @ApiResponse({ status: 500, description: 'Inconsistent receipt or payment evidence' })
+  async recheck(
+    @Param('id', zodPipe(recheckPaymentIdSchema)) id: string,
+    @Headers('idempotency-key') idempotencyKey: string | undefined,
+    @Body(canonicalBodyPipe(recheckPaymentSchema)) dto: RecheckPaymentDto,
+  ): Promise<RecheckView> {
+    assertNotAuditor();
+    const key = requireIdempotencyKey(idempotencyKey);
+    const check = await this.payments.prepareTopUpRecheck(id, dto.walletId);
+    const acknowledgement = ({ paymentIntentId, simulated }: TopUpResult): RecheckView => ({
+      paymentIntentId,
+      simulated,
+    });
+    return this.idempotency.run<RecheckView, TopUpResult>(
+      'POST /v1/payment-intents/:id/recheck',
+      key,
+      targeted(id, dto),
+      HttpStatus.OK,
+      (answer) => check.execute(answer.map(acknowledgement)),
+      {
+        bindResponse: true,
+        mayReplay: check.replay,
+        stored: (stored, status, result, verified) =>
+          verifiedPaymentView(stored, status, HttpStatus.OK, verified && acknowledgement(result)),
+      },
+    );
   }
 
   @Post(':id/refund')

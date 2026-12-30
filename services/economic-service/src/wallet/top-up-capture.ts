@@ -96,6 +96,30 @@ export function markInterruptedCapture(
   );
 }
 
+function validRecoveryState(intent: PaymentIntent): boolean {
+  return (
+    intent.failureReason === null &&
+    intent.authorizedAt !== null &&
+    intent.authorizedAt >= intent.createdAt &&
+    intent.authorizedAt <= (intent.capturedAt ?? new Date()) &&
+    intent.failedAt === null &&
+    intent.refundedAt === null &&
+    ((intent.status === 'AUTHORIZED' &&
+      intent.capturedAt === null &&
+      intent.transactionId === null) ||
+      (intent.status === 'CAPTURED' && intent.capturedAt !== null && intent.transactionId !== null))
+  );
+}
+
+/** Eligibility for a status check only. No provider lookup or claim of capture. */
+export function canCheckAuthorization(
+  provider: PaymentProvider,
+  env: EconomicEnv,
+  intent: PaymentIntent,
+): boolean {
+  return localMock(provider, env) && intent.status === 'AUTHORIZED' && validRecoveryState(intent);
+}
+
 /** Synchronous fixture evidence can be checked again after taking the intent lock. */
 export function confirmsInterruptedCapture(
   provider: PaymentProvider,
@@ -105,16 +129,7 @@ export function confirmsInterruptedCapture(
 ): boolean {
   return (
     localMock(provider, env) &&
-    intent.failureReason === null &&
-    intent.authorizedAt !== null &&
-    intent.failedAt === null &&
-    intent.refundedAt === null &&
-    ((intent.status === 'AUTHORIZED' &&
-      intent.capturedAt === null &&
-      intent.transactionId === null) ||
-      (intent.status === 'CAPTURED' &&
-        intent.capturedAt !== null &&
-        intent.transactionId !== null)) &&
+    validRecoveryState(intent) &&
     provider.confirmsInterruptedCapture(
       target.organizationId,
       captureRequest(target),
