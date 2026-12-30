@@ -6,6 +6,7 @@ import { fundsHeld } from '../../test/funds-held';
 import { fundsReleased } from '../../test/funds-released';
 import { offerPublished, offerUpdated } from '../../test/offer-published';
 import { reviewSubmitted } from '../../test/review-submitted';
+import { procurementDelivery, rfqIssued } from '../../test/rfq-issued';
 import { walletOpened } from '../../test/wallet-opened';
 import {
   disputeResolutions,
@@ -72,7 +73,7 @@ import {
   ruleForKey,
   rulesForProfile,
 } from '../rules/rules';
-import type { EventEnvelope } from '@rasta/contracts';
+import { RFQ_MAX_INVITEES_LIMIT, type EventEnvelope } from '@rasta/contracts';
 import { registry } from '@rasta/observability';
 import { refundEvents } from '../../test/refund-events';
 import { DispatcherConsumer } from './dispatcher.consumer';
@@ -168,10 +169,10 @@ describe('DispatcherConsumer.handle', () => {
     throw new Error('the consumer factory is not exercised by these tests');
   };
 
-  function setup(module = 'parts') {
+  function setup(module = 'parts', ...additionalModules: string[]) {
     const { repository } = fakeRepository({ kind: 'CREATED' });
     const rules = rulesForProfile(
-      parseProvinceProfile({ provinceId: 'example', modules: [module] }),
+      parseProvinceProfile({ provinceId: 'example', modules: [module, ...additionalModules] }),
     );
     const logger = silent();
     return {
@@ -180,6 +181,179 @@ describe('DispatcherConsumer.handle', () => {
       consumer: new DispatcherConsumer(noConsumer, repository, 45, logger, rules),
     };
   }
+
+  describe('confidential RFQ invitations', () => {
+    const buyer = 'ORG-BUYER';
+    const first = 'ORG-FIRST';
+    const second = 'ORG-SECOND';
+    const outsider = 'ORG-OUTSIDER';
+    const event = rfqIssued(buyer, [first, second]);
+    const source = createSystemContext({
+      organizationId: buyer,
+      callerService: event.producer,
+      correlationId: event.correlationId,
+    });
+    const issued = { ...procurementDelivery, key: event.aggregateId };
+    const retry = { ...issued, topic: issued.topic + '.retry' };
+    const confidential = [
+      buyer,
+      first,
+      second,
+      event.payload.issuedBy,
+      event.payload.productId,
+      event.payload.aggregationId,
+      event.payload.criteriaDigest,
+      event.payload.keyId,
+      event.payload.quotationClosingAt,
+    ];
+
+    it('resumes a partial commit per invitee even on a reordered replay', async () => {
+      const { consumer, ingest, logger } = setup('procurement', 'rfq');
+      const markers = new Set<string>();
+      const committed: string[] = [];
+      let interrupted = false;
+      ingest.mockImplementation(async (intent) => {
+        expect(getOrganizationId()).toBe(intent.organizationId);
+        if (intent.organizationId === second && !interrupted) {
+          interrupted = true;
+          throw new Error('transaction interrupted');
+        }
+        if (markers.has(intent.sourceEventId)) return { kind: 'DUPLICATE_EVENT' };
+        markers.add(intent.sourceEventId);
+        committed.push(intent.organizationId);
+        return { kind: 'CREATED' };
+      });
+      await runWithContext(source, async () => {
+        await expect(consumer.handle(event, issued)).rejects.toThrow('transaction interrupted');
+        expect(getOrganizationId()).toBe(buyer);
+        expect(committed).toEqual([first]);
+        const reordered = {
+          ...event,
+          payload: { ...event.payload, invitedSupplierOrganizationIds: [second, first] },
+        };
+        await expect(consumer.handle(reordered, retry)).resolves.toBeUndefined();
+        await expect(consumer.handle(event, issued)).resolves.toBe('SKIPPED');
+        expect(getOrganizationId()).toBe(buyer);
+      });
+      expect(committed).toEqual([first, second]);
+      const receipts = ingest.mock.calls.map(([intent]) => intent);
+      expect(receipts.map(({ organizationId }) => organizationId)).toEqual([
+        first,
+        second,
+        second,
+        first,
+        first,
+        second,
+      ]);
+      expect(new Set(receipts.map(({ dedupeKey }) => dedupeKey)).size).toBe(2);
+      for (const { organizationId, sourceStreamSeq, ...intent } of receipts) {
+        expect(intent).toMatchObject({
+          sourceTopic: issued.topic,
+          sourcePartitionKey: event.aggregateId,
+          subjectType: 'Rfq',
+          subjectId: event.aggregateId,
+          ruleKey: 'rfq.invited',
+          contextData: {},
+          correlationId: event.correlationId,
+        });
+        expect(sourceStreamSeq).toBe(1n);
+        expect(intent.sourceEventId.startsWith(event.eventId + ':')).toBe(true);
+        expect(intent.sourceEventId.length).toBeLessThanOrEqual(64);
+        expectNotDisclosed(
+          intent,
+          confidential.filter((value) => value !== organizationId),
+        );
+      }
+      expectNotDisclosed(logger.lines, confidential);
+    });
+
+    it('visits the full contract limit with distinct receipt keys and heartbeats', async () => {
+      const { consumer, ingest } = setup('procurement', 'rfq');
+      const invitees = Array.from({ length: RFQ_MAX_INVITEES_LIMIT }, () => 'ORG_' + ulid());
+      const heartbeat = jest.fn();
+      const payload = { ...event.payload, invitedSupplierOrganizationIds: invitees };
+      await runWithContext(source, () =>
+        consumer.handle({ ...event, payload }, { ...issued, heartbeat }),
+      );
+      expect(ingest.mock.calls.map(([intent]) => intent.organizationId)).toEqual(invitees);
+      expect(new Set(ingest.mock.calls.map(([intent]) => intent.sourceEventId)).size).toBe(
+        invitees.length,
+      );
+      expect(heartbeat).toHaveBeenCalledTimes(invitees.length);
+    });
+
+    it('requires the authenticated issuing service in the buyer tenant and a bound source', async () => {
+      const { consumer, ingest, logger } = setup('procurement', 'rfq');
+      await expect(consumer.handle(event, issued)).rejects.toBeInstanceOf(PoisonEventError);
+      for (const change of [
+        { organizationId: first },
+        { organizationId: outsider },
+        { callerService: 'other-service' },
+        { authType: 'USER' as const },
+        { roles: ['SUPPLIER'] },
+      ]) {
+        await expect(
+          runWithContext({ ...source, ...change }, () => consumer.handle(event, issued)),
+        ).rejects.toBeInstanceOf(PoisonEventError);
+      }
+      for (const change of [
+        { key: null },
+        { key: 'RFQ_' + ulid() },
+        { topic: 'rasta.economic.v1' },
+      ]) {
+        await expect(
+          runWithContext(source, () => consumer.handle(event, { ...issued, ...change })),
+        ).rejects.toBeInstanceOf(PoisonEventError);
+      }
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(logger.lines, [...confidential, outsider]);
+    });
+
+    it.each([
+      { tenantId: undefined },
+      { tenantId: first },
+      { producer: 'other-service' },
+      { eventVersion: 2 },
+      { eventId: 'invalid' },
+      { aggregateType: 'Order' },
+      { aggregateId: 'RFQ_' + ulid() },
+      { streamKey: undefined },
+      { streamKey: 'RFQ_' + ulid() },
+      { streamSeq: undefined },
+      { streamSeq: 0 },
+      { anonymous: true as const },
+      { actor: undefined },
+      { actor: { type: 'USER' as const, id: 'USR-OTHER' } },
+      { actor: { type: 'SERVICE' as const, id: event.payload.issuedBy } },
+      ...[
+        { organizationId: outsider },
+        { invitedSupplierOrganizationIds: [] },
+        { invitedSupplierOrganizationIds: [first, buyer] },
+        { invitedSupplierOrganizationIds: [first, first] },
+        { invitedSupplierOrganizationIds: [first, 'malformed'] },
+        {
+          invitedSupplierOrganizationIds: Array.from(
+            { length: RFQ_MAX_INVITEES_LIMIT + 1 },
+            () => 'ORG_' + ulid(),
+          ),
+        },
+        { confidentialBid: 'private-bid' },
+        { criteriaDigest: 'private-digest' },
+      ].map((change) => ({ payload: { ...event.payload, ...change } })),
+    ])('refuses invalid evidence %# before writing any invitation', async (change) => {
+      const { consumer, ingest, logger } = setup('procurement', 'rfq');
+      await expect(
+        runWithContext(source, () => consumer.handle({ ...event, ...change }, retry)),
+      ).rejects.toBeInstanceOf(PoisonEventError);
+      expect(ingest).not.toHaveBeenCalled();
+      expectNotDisclosed(logger.lines, [
+        ...confidential,
+        outsider,
+        'private-bid',
+        'private-digest',
+      ]);
+    });
+  });
 
   describe.each([
     { event: participationRuleChanged('ORG-ONE', 'USR-ONE', 2), terms: ['ORDER_COMPLETED'] },
