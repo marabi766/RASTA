@@ -1971,6 +1971,11 @@ function ReceiptPolicyLookup({
                 بیمه‌نامه مستقل است و ارتباط آن با شبیه‌سازی، پرداخت یا اعتبار فعلی پوشش را ثابت
                 نمی‌کند.
               </p>
+              {result.policies.length > 1 && (
+                <p>
+                  چند سابقه پیدا شد. برای ادامه، بیمه‌نامهٔ موردنظر را با شمارهٔ آن انتخاب کنید.
+                </p>
+              )}
               <MatchedPolicyBatch review={review} policies={result.policies} />
               <ul className="flex flex-col gap-3">
                 {result.policies.map((policy) => (
@@ -1978,6 +1983,9 @@ function ReceiptPolicyLookup({
                     <a className="underline underline-offset-4" href={policy.href}>
                       مشاهدهٔ بیمه‌نامهٔ <IsolatedText>{policy.insurerName}</IsolatedText>، شمارهٔ{' '}
                       <Identifier>{policy.policyNumber}</Identifier>
+                      {result.canResume &&
+                        result.policies.length === 1 &&
+                        ' و ادامهٔ بررسی در پرونده'}
                     </a>
                     {policy.period.kind === 'EXACT' ? (
                       <p>زمان شروع و پایان با رسید یکسان است.</p>

@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import { expectNotDisclosed } from '@rasta/testing';
 import tailwind from '@tailwindcss/postcss';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
@@ -13,9 +14,12 @@ import {
   fetchReceiptPolicies,
   insuranceComparisonTarget,
   policyHistoryAnchor,
+  recoverInsuranceNewSale,
+  recoverInsuranceRenewal,
   type ClaimFollowUp,
   type InspectionSummary,
   type InsurancePolicySummary,
+  type ReceiptPolicies,
 } from '@/server/asset-records';
 import { fetchDossier, readFromGateway } from '@/server/assets';
 import { currentSession } from '@/server/current-session';
@@ -611,6 +615,109 @@ describe('policy history and claim follow-up', () => {
         };
         const sibling = { ...history(recorded.id), ...period, policyNumber: 'OTHER-10' };
         const candidate = { ...history(selectedId), ...period };
+        const source = {
+          ...sibling,
+          validFrom: '2024-01-03T00:00:00.000Z',
+          validTo: period.validFrom,
+          status: 'EXPIRED',
+          renewalEligible: false,
+          renewalUnavailableReason: 'EXPIRED',
+        };
+        const resume = { name: 'ادامهٔ بررسی با بازخوانی سوابق' };
+
+        async function savedReceiptPolicy(
+          renewal: boolean,
+        ): Promise<ReceiptPolicies['policies'][number]> {
+          serve({}, renewal ? [source, candidate] : [candidate]);
+          const scope = (await fetchInsuranceQuotes(owner, assetId))?.review?.recoveryKey;
+          if (!scope) throw new Error('missing receipt scope');
+          const reference = 'SIM-5250aa74-31e7-4ee2-b225-954c57805730';
+          const ownershipBinding = 'A'.repeat(43);
+          const sample = 'sampleB';
+          const offer = {
+            status: 'AVAILABLE',
+            currency: 'IRR',
+            premiumMinor: '120000000',
+            deductibleMinor: '35000',
+          };
+          const write = jest.mocked(writeThroughGateway);
+          write.mockImplementationOnce(async (_session, { submissionId, schema }) => {
+            const receiptProof = createHmac('sha256', owner.accessToken)
+              .update(
+                JSON.stringify([
+                  renewal
+                    ? 'rasta:insurance-renewal-recovery:v1'
+                    : 'rasta:insurance-new-sale-recovery:v1',
+                  owner.organizationId,
+                  owner.subject,
+                  assetId,
+                  ...(renewal ? [recorded.id] : []),
+                  submissionId,
+                  reference,
+                  ownershipBinding,
+                  sample,
+                  period.coverage,
+                  period.validFrom,
+                  period.validTo,
+                  offer.currency,
+                  offer.premiumMinor,
+                  offer.deductibleMinor,
+                ]),
+              )
+              .digest('base64url');
+            return {
+              kind: 'CREATED',
+              correlationId: 'test',
+              data: schema.parse({
+                status: 'RECOVERED',
+                reference,
+                ownershipBinding,
+                receiptProof,
+                selection: { kind: 'REVIEWED', sample, window: period, offer },
+              }),
+            };
+          });
+          const recovered = renewal
+            ? await recoverInsuranceRenewal(owner, assetId, recorded.id)
+            : await recoverInsuranceNewSale(owner, assetId, scope);
+          expect(write).toHaveBeenCalledTimes(1);
+          expect(write.mock.calls[0][1].body).toEqual({
+            operation: renewal ? 'RENEWAL_RECOVERY' : 'NEW_SALE_RECOVERY',
+            ...(renewal && { renewalPolicyId: recorded.id }),
+            receipt: 'BOUND_V1',
+          });
+          write.mockClear();
+          expect(recovered?.kind).toBe('SIMULATED');
+          if (recovered?.kind !== 'SIMULATED') throw new Error('missing saved receipt');
+          const result = await fetchReceiptPolicies(
+            owner,
+            assetId,
+            renewal ? recorded.id : null,
+            recovered.policyLookup,
+          );
+          expect(result?.canResume).toBe(true);
+          expect(result?.policies).toHaveLength(1);
+          const match = result?.policies[0];
+          if (!match?.href) throw new Error('missing unique policy link');
+          expectNotDisclosed(match.href, [
+            reference,
+            ownershipBinding,
+            owner.accessToken,
+            recovered.policyLookup,
+            period.coverage,
+            period.validFrom,
+            policy().policyNumber,
+            selectedId,
+            offer.premiumMinor,
+          ]);
+          expect(privateReads()).toHaveLength(0);
+          return match;
+        }
+
+        async function savedReceiptLink(renewal = false): Promise<URL> {
+          const match = await savedReceiptPolicy(renewal);
+          return new URL(match.href, window.location.origin);
+        }
 
         async function receiptLink(): Promise<URL> {
           serve({}, [sibling, candidate]);
@@ -623,6 +730,7 @@ describe('policy history and claim follow-up', () => {
           );
           const records = await fetchReceiptPolicies(owner, assetId, null, token);
           expect(records?.policies).toHaveLength(2);
+          expect(records?.canResume).toBeUndefined();
           const href = records?.policies.find(
             (row) => row.policyNumber === policy().policyNumber,
           )?.href;
@@ -641,6 +749,137 @@ describe('policy history and claim follow-up', () => {
           ]);
           return url;
         }
+
+        it.each([false, true])(
+          'resumes a persisted receipt on fresh history after a lost private response (renewal %s)',
+          async (renewal) => {
+            const link = await savedReceiptLink(renewal);
+            window.history.replaceState(null, '', link);
+            const rows = renewal ? [candidate, source] : [candidate];
+            serve(503, rows);
+            const view = render(await dossierRecords());
+            expect(screen.queryByRole('button', action)).toBeNull();
+            expect(privateReads()).toHaveLength(1);
+            const retry = follow(screen.getByRole<HTMLAnchorElement>('link', resume));
+            expect(retry.searchParams.get('policyEvidence')).toBe(
+              link.searchParams.get('policyEvidence'),
+            );
+            expect(retry.searchParams.get('policyRetry')).not.toBe(
+              link.searchParams.get('policyRetry'),
+            );
+            expect(retry.hash).toBe(link.hash);
+            view.unmount();
+            serve({ issuance: { ...proof, kind: renewal ? 'RENEWAL' : 'NEW_SALE' } }, rows);
+            render(await dossierRecords());
+            expect(
+              within(document.getElementById(anchor)!).getByRole('button', action),
+            ).toBeVisible();
+            expect(screen.getAllByRole('button', action)).toHaveLength(1);
+            expect(screen.queryByRole('link', resume)).toBeNull();
+            const checks = privateReads().map(([request]) =>
+              new URL(request.path, retry).searchParams.get('checkId'),
+            );
+            expect(new Set(checks).size).toBe(2);
+          },
+        );
+
+        it.each([
+          sibling,
+          {
+            ...sibling,
+            validFrom: '2025-01-02T20:30:00.000Z',
+            validTo: '2026-01-02T20:30:00.000Z',
+            issuance: undefined,
+          },
+        ])(
+          'requires explicit selection when another record appears with start $validFrom',
+          async (other) => {
+            const link = await savedReceiptLink();
+            window.history.replaceState(null, '', link);
+            serve({}, [other, candidate]);
+            render(await dossierRecords());
+            expect(
+              screen.getByText(/چند بیمه‌نامه با پوشش و تاریخ‌های رسید پیدا شد/),
+            ).toBeVisible();
+            expect(screen.queryByRole('button', action)).toBeNull();
+            expect(screen.queryByRole('link', resume)).toBeNull();
+            expect(privateReads()).toHaveLength(0);
+          },
+        );
+
+        it('drops the private handoff when a policy leaves the current ownership period', async () => {
+          const link = await savedReceiptLink();
+          window.history.replaceState(null, '', link);
+          serve({}, [{ ...candidate, verification: undefined, issuance: undefined }]);
+          render(await dossierRecords());
+          expect(screen.getByText(/در سوابق قابل بررسی مالک فعلی پیدا نشد/)).toBeVisible();
+          expect(screen.queryByRole('button', action)).toBeNull();
+          expect(screen.queryByRole('link', resume)).toBeNull();
+          expect(privateReads()).toHaveLength(0);
+        });
+
+        it('stops a retry when the renewal source has left current owner history', async () => {
+          const link = await savedReceiptLink(true);
+          window.history.replaceState(null, '', link);
+          serve(503, [source, candidate]);
+          const view = render(await dossierRecords());
+          follow(screen.getByRole<HTMLAnchorElement>('link', resume));
+          expect(privateReads()).toHaveLength(1);
+          view.unmount();
+          serve({ issuance: { ...proof, kind: 'RENEWAL' } }, [candidate]);
+          render(await dossierRecords());
+          expect(screen.getByText('مدرک آفلاین برای بررسی امتیاز شما تأیید نشد.')).toBeVisible();
+          expect(screen.queryByRole('button', action)).toBeNull();
+          expect(screen.queryByRole('link', resume)).toBeNull();
+          expect(privateReads()).toHaveLength(1);
+        });
+
+        it('never substitutes the receipt refresh for the signed history selection', async () => {
+          const { href, verificationRefresh } = await savedReceiptPolicy(false);
+          const evidence = new URL(href, window.location.origin).searchParams.get('policyEvidence');
+          const policies = await fetchInsurancePolicies(owner, assetId);
+          if (policies?.kind !== 'OK' || !verificationRefresh?.receiptSnapshot)
+            throw new Error('missing history or receipt verification');
+          const data = policies.data.map((row) => ({ ...row, verificationRefresh }));
+          expect(
+            await fetchPolicyIssuance(owner, assetId, { kind: 'OK', data }, anchor, evidence),
+          ).toBeUndefined();
+          expect(privateReads()).toHaveLength(0);
+        });
+
+        it('requires a new review after repricing the renewal source', async () => {
+          const link = await savedReceiptLink(true);
+          window.history.replaceState(null, '', link);
+          serve({}, [candidate, { ...source, premiumMinor: '987654321' }]);
+          render(await dossierRecords());
+          expect(
+            screen.getByText(/مبلغ‌های ثبت‌شده از زمان بررسی رسید تغییر کرده‌اند/),
+          ).toBeVisible();
+          expect(screen.queryByRole('button', action)).toBeNull();
+          expect(screen.queryByRole('link', resume)).toBeNull();
+          expect(privateReads()).toHaveLength(0);
+        });
+
+        it('never retries a private denial as if the response were interrupted', async () => {
+          const link = await savedReceiptLink();
+          window.history.replaceState(null, '', link);
+          serve(403, [candidate]);
+          render(await dossierRecords());
+          expect(screen.getByText(/دسترسی به سابقهٔ امتیاز صدور تأیید نشد/)).toBeVisible();
+          expect(screen.queryByRole('button', action)).toBeNull();
+          expect(screen.queryByRole('link', resume)).toBeNull();
+          expect(privateReads()).toHaveLength(1);
+        });
+
+        it('allows another history check without inferring issuance from a receipt', async () => {
+          const link = await savedReceiptLink();
+          window.history.replaceState(null, '', link);
+          serve({}, [{ ...candidate, issuance: undefined }]);
+          render(await dossierRecords());
+          expect(screen.getByRole('link', resume)).toBeVisible();
+          expect(screen.queryByRole('button', action)).toBeNull();
+          expect(privateReads()).toHaveLength(0);
+        });
 
         it('keeps the selected row after reordering and shows expired coverage as history only', async () => {
           const link = await receiptLink();
