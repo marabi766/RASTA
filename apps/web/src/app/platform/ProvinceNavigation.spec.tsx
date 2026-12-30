@@ -54,9 +54,15 @@ function navigation(
   return prospectivePortalNavigation(session);
 }
 
+function openFreshPlanner(): void {
+  expect(screen.queryByRole('link', download)).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+  expect(screen.queryByRole('link', download)).toBeNull();
+}
+
 function openPlanner(menu = navigation(['PROCUREMENT_USER'])): RenderResult {
   const view = render(<ProvinceConfiguration navigation={menu} />);
-  fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+  openFreshPlanner();
   return view;
 }
 
@@ -235,24 +241,36 @@ it('previews real admin links before acceptance and recomputes shared services o
 });
 
 it('rechecks the replacement selection and never projects other discovery views or contextual URLs', async () => {
+  async function reviewReplacement(): Promise<ReturnType<typeof within>> {
+    openFreshPlanner();
+    expect(screen.queryByRole('button', preview)).toBeNull();
+    const review = choosePlan(['procurement']);
+    fireEvent.click(await review.findByRole('button', { name: 'انتخاب ماژول‌های فعلی برای حفظ' }));
+    return review;
+  }
+
+  const retainParts = { name: 'حفظ سفارش مستقیم قطعات' };
   const buyer = navigation(['PROCUREMENT_USER']);
   expect(buyer.some(({ href }) => href.includes('view=buyer'))).toBe(true);
   const projected = ProvinceConfiguration({ navigation: buyer }).props as { navigation: unknown };
   expect(JSON.stringify(projected.navigation)).not.toMatch(/href|destination|ORG-A|ctx|view=|\//);
-  const { rerender } = openPlanner(buyer);
-  const review = choosePlan(['procurement']);
-  fireEvent.click(await review.findByRole('button', { name: 'انتخاب ماژول‌های فعلی برای حفظ' }));
+  const { rerender } = render(<ProvinceConfiguration navigation={buyer} />);
+  let review = await reviewReplacement();
   expect(review.getByRole('group', impact)).toHaveTextContent('کیف پول');
-  fireEvent.click(review.getByRole('checkbox', { name: 'حفظ سفارش مستقیم قطعات' }));
+  fireEvent.click(review.getByRole('checkbox', retainParts));
   const selected = review.getByRole('group', impact);
   expect(selected).toHaveTextContent('استعلام‌های خرید');
   expect(selected).not.toHaveTextContent(/سفارش‌ها|تجمیع نیازهای خرید|دعوت‌نامه‌های استعلام قیمت/);
   expect(selected).toHaveTextContent('کیف پول (سرویس مالی با سفارش مستقیم قطعات)');
   expect(screen.getByRole('checkbox', rfq)).toBeChecked();
   rerender(<ProvinceConfiguration navigation={navigation(['SUPPLIER'])} />);
+  review = await reviewReplacement();
+  fireEvent.click(review.getByRole('checkbox', retainParts));
   expect(review.getByRole('group', impact)).toHaveTextContent('دعوت‌نامه‌های استعلام قیمت');
   expect(review.getByRole('group', impact)).not.toHaveTextContent('استعلام‌های خرید');
   rerender(<ProvinceConfiguration navigation={navigation([], ['SYSTEM_ADMIN'], null)} />);
+  review = await reviewReplacement();
+  fireEvent.click(review.getByRole('checkbox', retainParts));
   expect(review.getByRole('group', impact)).toHaveTextContent('هیچ گزینه‌ای');
   expect(review.getByRole('group', impact)).not.toHaveTextContent(
     /دعوت‌نامه|کیف پول|استعلام‌های خرید/,
@@ -291,6 +309,9 @@ it('keeps hidden financial links and invalid drafts out of the preview', () => {
   expect(screen.getByRole('group', impact)).toHaveTextContent('سفارش‌ها');
   expect(screen.getByRole('group', impact)).not.toHaveTextContent(/کیف پول|تسویه‌ها/);
   rerender(<ProvinceConfiguration navigation={navigation(['AUDITOR', 'PROCUREMENT_USER'])} />);
+  openFreshPlanner();
+  expect(screen.getByRole('checkbox', parts)).toBeChecked();
+  fireEvent.click(screen.getByRole('checkbox', parts));
   expect(screen.getByRole('group', impact)).not.toHaveTextContent(/سفارش‌ها|بازار|کیف پول/);
   fireEvent.click(screen.getByRole('checkbox', { name: 'حمل مرجوعی قطعات' }));
   const completion = within(screen.getByRole('region', { name: 'پیش‌نمایش تکمیل پیش‌نیازها' }));

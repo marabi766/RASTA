@@ -88,13 +88,19 @@ export function ProvinceConfiguration({
       ...(gate.service && { service: serviceLabels[gate.service] }),
     });
   }
+  // Discard drafts and file reviews when effective access changes. Menu order and
+  // contextual URLs are irrelevant, and exported plans keep the canonical source.
+  const permitted = scoped.map((item) => JSON.stringify(item)).sort();
+  const plannerKey = createHash('sha256')
+    .update(JSON.stringify([source, [...companions].sort(), permitted]))
+    .digest('hex');
   return (
     <ProvincePlanner
       options={options}
       companions={companions}
       navigation={scoped}
       source={source}
-      key={source}
+      key={plannerKey}
     >
       <p className="text-sm text-content-muted">
         این وضعیت‌ها از تنظیمات وب خوانده می‌شوند. دسترسی هر کاربر به نقش و مجوزهای او بستگی دارد.
