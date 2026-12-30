@@ -266,7 +266,7 @@ export type MatchedDrill = PinChecks & {
   compareCandidateProfileDigest: DigestCheck;
 };
 export type DrillRecheck = {
-  // No individual dump can establish a match for a stopped rollback.
+  // A stopped rollback or a gap in report coverage requires the entire dump set.
   target: BackupTarget | null;
   accepts: (
     next: z.infer<typeof inputs>,
@@ -279,6 +279,7 @@ export type DrillInspection =
   | { kind: 'unfinished'; recheck?: DrillRecheck }
   | {
       kind: 'incomplete';
+      recheck?: DrillRecheck;
       missingOwners: TransactionOwner[];
       missing: { label: string; sections: EvidenceSection[] }[];
     };
@@ -352,6 +353,38 @@ export function inspectDrill(...args: Parameters<typeof inspectDrillDetails>): E
   return inspectDrillDetails(...args).kind;
 }
 
+function bindRecheck(
+  requested: BackupTarget | null,
+  recovery: z.infer<typeof inputs>,
+  {
+    project,
+    recoveryId,
+    finishedAt,
+  }: Pick<z.infer<typeof successful>, 'project' | 'recoveryId' | 'finishedAt'>,
+  previous?: DrillRecheck,
+): DrillRecheck {
+  // A subsequent attempt cannot narrow a full-set check or recycle an earlier run.
+  const target = previous?.target === null ? null : requested;
+  const endedAt = Date.parse(finishedAt);
+  return {
+    target,
+    // Keep run identifiers and reviewed builds private. Coverage comes only from the new report.
+    accepts: (next, attempt) =>
+      (target !== null || runIdentity.safeParse(attempt).success) &&
+      Date.parse(attempt.startedAt) >= endedAt &&
+      (!project || (!!attempt.project && attempt.project !== project)) &&
+      (!recoveryId || (!!attempt.recoveryId && attempt.recoveryId !== recoveryId)) &&
+      next.action === recovery.action &&
+      next.dumpManifestSha256 === recovery.dumpManifestSha256 &&
+      next.profileDigest === recovery.profileDigest &&
+      next.revision === recovery.revision &&
+      next.pin === recovery.pin &&
+      next.candidate.pin === recovery.candidate.pin &&
+      next.candidate.profileDigest === recovery.candidate.profileDigest &&
+      (!previous || previous.accepts(next, attempt)),
+  };
+}
+
 export function inspectDrillDetails(
   raw: string,
   manifestHash: string,
@@ -423,28 +456,14 @@ export function inspectDrillDetails(
         coverage.some(({ section, seen }) => section !== 'restart' && seen.size !== expected.size)
       )
         return { kind: 'unfinished' };
-      // Another failed attempt must neither narrow a full-set check nor allow
-      // an older project or recovery identifier to be recycled.
-      const retryTarget = recheck?.target === null ? null : (target ?? null);
       return {
         kind: 'unfinished',
-        recheck: {
-          target: retryTarget,
-          // A fresh run allocates both identifiers. Keep them out of the review and UI.
-          accepts: (next, attempt) =>
-            (retryTarget !== null || runIdentity.safeParse(attempt).success) &&
-            Date.parse(attempt.startedAt) >= Date.parse(finishedAt) &&
-            (!project || (!!attempt.project && attempt.project !== project)) &&
-            (!recoveryId || (!!attempt.recoveryId && attempt.recoveryId !== recoveryId)) &&
-            next.action === recovery.action &&
-            next.dumpManifestSha256 === recovery.dumpManifestSha256 &&
-            next.profileDigest === recovery.profileDigest &&
-            next.revision === recovery.revision &&
-            next.pin === recovery.pin &&
-            next.candidate.pin === candidate.pin &&
-            next.candidate.profileDigest === candidate.profileDigest &&
-            (!recheck || recheck.accepts(next, attempt)),
-        },
+        recheck: bindRecheck(
+          target ?? null,
+          recovery,
+          { project, recoveryId, finishedAt },
+          recheck,
+        ),
       };
     }
 
@@ -456,8 +475,12 @@ export function inspectDrillDetails(
         .map(({ section }) => section);
       if (sections.length) missing.push({ label, sections });
     }
-    if (missing.length || missingOwners.length)
-      return { kind: 'incomplete', missing, missingOwners };
+    if (missing.length || missingOwners.length) {
+      const gaps = { kind: 'incomplete', missing, missingOwners } as const;
+      // Repeating a run cannot supply absent owners or prove freshness without both IDs.
+      if (missingOwners.length || !runIdentity.safeParse(parsed.data).success) return gaps;
+      return { ...gaps, recheck: bindRecheck(null, recovery, parsed.data, recheck) };
+    }
     const checks = {
       comparePreviousPin: digestCheck(recovery.pin),
       compareCandidatePin: digestCheck(candidate.pin),
