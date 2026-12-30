@@ -46,7 +46,11 @@ import { documentKindLabel } from '@/lib/labels';
 import { contextHref } from '@/lib/page-context';
 import { MAX_AMOUNT_MINOR } from '@/lib/repair-order-fields';
 import type { SessionRefusal } from '@/lib/session-refusal';
-import { MAX_VERIFICATION_SELECTIONS } from '@/app/assets/[id]/insurance-form-fields';
+import {
+  CLAIM_DOCUMENT_SEPARATOR,
+  MAX_CLAIM_DOCUMENTS,
+  MAX_VERIFICATION_SELECTIONS,
+} from '@/app/assets/[id]/insurance-form-fields';
 
 import {
   ASSET_DISPLAY_TEXT,
@@ -632,6 +636,14 @@ const FILING_SELECTION_PURPOSE = 'insurance-claim-filing-selection';
 const claimDocumentToken = z
   .string()
   .regex(/^[\w-]{43}$/, formMessage('سند را از پروندهٔ همین دارایی انتخاب کنید.'));
+const claimDocumentSelection = z.string().refine((value) => {
+  const choices = value.split(CLAIM_DOCUMENT_SEPARATOR, MAX_CLAIM_DOCUMENTS + 1);
+  return (
+    choices.length <= MAX_CLAIM_DOCUMENTS &&
+    new Set(choices).size === choices.length &&
+    choices.every((choice) => claimDocumentToken.safeParse(choice).success)
+  );
+}, formMessage('مدارک متمایز را از پروندهٔ همین دارایی انتخاب کنید.'));
 const claimDocumentReturnSchema = z.object({
   assetId: assetIdSchema,
   claimAnchor: claimBaselineSchema.shape.claimAnchor,
@@ -964,6 +976,25 @@ function filingDocumentChoices(
     const value = filingDocumentChoice(session, assetId, parsed.data);
     return [{ value, label: parsed.data.title, documentId: parsed.data.documentId }];
   });
+}
+
+// Resolve the entire selection before any write, in the claimant's original
+// order even if the dossier has been reordered since the form was shown.
+function resolveFilingDocuments(
+  session: WebSession,
+  assetId: string,
+  dossier: readonly AssetDocumentSummary[],
+  selection: string,
+): { value: string; documentId: string }[] | null {
+  if (!claimDocumentSelection.safeParse(selection).success) return null;
+  const available = filingDocumentChoices(session, assetId, dossier);
+  const documents = [];
+  for (const token of selection.split(CLAIM_DOCUMENT_SEPARATOR)) {
+    const document = available.find(({ value }) => value === token);
+    if (!document) return null;
+    documents.push(document);
+  }
+  return documents;
 }
 
 // Compare the labels people can actually distinguish, including the displayed
@@ -2822,12 +2853,12 @@ export function recordClaimFormValues(form: FormData): ClaimFormValues {
   if (documents.length > 1) return { ...draft, claimDocument: '' };
   const [document] = documents;
   if (document === undefined || document === '') return draft;
-  return { ...draft, claimDocument: claimDocumentToken.safeParse(document).data ?? '' };
+  return { ...draft, claimDocument: claimDocumentSelection.safeParse(document).data ?? '' };
 }
 
 const claimFiling = z.object({
   selection: z.string().regex(/^policy-[\w-]{43}$/, formMessage('بیمه‌نامه را انتخاب کنید.')),
-  claimDocument: claimDocumentToken.optional(),
+  claimDocument: claimDocumentSelection.optional(),
   incidentAt: z
     .string()
     .regex(
@@ -3169,7 +3200,7 @@ const CLAIM_ATTACHMENT_PURPOSE = 'insurance-filed-claim-attachment';
 const attachmentReceipt = z.object({
   submissionId: z.string(),
   claimAnchor: claimBaselineSchema.shape.claimAnchor.unwrap(),
-  selection: claimDocumentToken,
+  selection: claimDocumentSelection,
   filingFacts: z.string().regex(/^[\w-]{43}$/),
 });
 
@@ -3197,17 +3228,11 @@ export async function attachFiledClaim(
   const receipt = verifyPayload(session, CLAIM_ATTACHMENT_PURPOSE, token, attachmentReceipt);
   if (!receipt || receipt.submissionId !== submissionId) return null;
   const { claimAnchor, selection, filingFacts } = receipt;
-  const key = insuranceDigest(
-    'claim-attachment-key',
-    session,
-    assetId,
-    JSON.stringify([submissionId, claimAnchor, selection]),
-  );
   return recordInsuranceClaim(
     session,
     assetId,
     { claimAnchor, selection, filingFacts },
-    key.toString('base64url'),
+    submissionId,
   );
 }
 
@@ -3245,10 +3270,8 @@ export async function recordInsuranceClaim(
   if (command.claimAnchor === null) {
     const selection = command.claimDocument;
     if (
-      selection &&
-      !filingDocumentChoices(session, assetId, dossier.data.documents).some(
-        ({ value }) => value === selection,
-      )
+      selection !== undefined &&
+      !resolveFilingDocuments(session, assetId, dossier.data.documents, selection)
     )
       return missing;
     const policies = await readPolicyList(
@@ -3333,17 +3356,18 @@ export async function recordInsuranceClaim(
     ({ id }) => claimHistoryAnchor(session, assetId, id) === command.claimAnchor,
   );
   if (!claim || !canAttachClaimDocument(claim.status)) return missing;
-  const doc = command.filingFacts
-    ? filingDocumentChoices(session, assetId, dossier.data.documents).find(
-        ({ value }) => value === command.selection,
-      )
-    : attachmentDocumentChoices(session, assetId, command.claimAnchor, dossier.data.documents).find(
-        ({ value }) => value === command.selection,
-      );
-  if (!doc) return missing;
   const claimPath = `${path}/${encodeURIComponent(claim.id)}`;
+  const pending: { documentId: string; key: string }[] = [];
+  const referenceIds = new Set<string>();
   if (command.filingFacts) {
     if (command.filingFacts !== filingFacts(session, assetId, claim)) return missing;
+    const documents = resolveFilingDocuments(
+      session,
+      assetId,
+      dossier.data.documents,
+      command.selection,
+    );
+    if (!documents) return missing;
     const detail = await readFromGateway(
       session,
       claimPath,
@@ -3359,36 +3383,62 @@ export async function recordInsuranceClaim(
     if (detail.kind !== 'OK') return claimReadFailure(detail);
     // An attachment response may have been lost. Trust only a current, live
     // reference, never a removed one, and leave concurrent inserts to the owner.
-    const existing = detail.data.documents.find(({ documentId }) => documentId === doc.documentId);
-    if (existing) {
-      if (existing.state !== 'ATTACHED') return missing;
-      return { kind: 'CREATED', data: { id: claim.id }, correlationId: randomUUID() };
+    for (const row of detail.data.documents) referenceIds.add(row.id);
+    for (const { documentId, value } of documents) {
+      const existing = detail.data.documents.find((row) => row.documentId === documentId);
+      if (existing) {
+        if (existing.state !== 'ATTACHED') return missing;
+        continue;
+      }
+      // Keep the original single-document key stable across partial retries.
+      const key = insuranceDigest(
+        'claim-attachment-key',
+        session,
+        assetId,
+        JSON.stringify([submissionId, command.claimAnchor, value]),
+      ).toString('base64url');
+      pending.push({ documentId, key });
     }
+  } else {
+    const doc = attachmentDocumentChoices(
+      session,
+      assetId,
+      command.claimAnchor,
+      dossier.data.documents,
+    ).find(({ value }) => value === command.selection);
+    if (!doc) return missing;
+    pending.push({ documentId: doc.documentId, key: submissionId });
   }
-  const result = await writeThroughGateway(session, {
-    path: `${claimPath}/documents`,
-    body: { documentId: doc.documentId },
-    submissionId,
-    schema: claimDocumentSchema(organizationId, assetId, claim.id)
-      .safeExtend({
-        documentId: z.literal(doc.documentId),
-        attachedBy: referenceId().min(1),
-        attachedAt: claimInstant,
-      })
-      .transform(({ state }) => state),
-    mapping: {
-      paths: { documentId: 'selection' },
-      fallback: 'پیوست پذیرفته نشد. وضعیت درخواست خسارت و اسناد دارایی را بررسی کنید.',
-    },
-  });
-  if (result.kind !== 'CREATED') return result;
-  // Q-128 preserves a removed reference on replay. Reread its claim without
-  // acknowledging a live attachment or retrying the write.
-  if (result.data === 'DOCUMENT_REMOVED') {
-    if (command.filingFacts) return missing;
-    redirect(refreshClaimHref(session, assetId, command.claimAnchor));
+  let correlationId: string | undefined;
+  for (const { documentId, key } of pending) {
+    const result = await writeThroughGateway(session, {
+      path: `${claimPath}/documents`,
+      body: { documentId },
+      submissionId: key,
+      schema: claimDocumentSchema(organizationId, assetId, claim.id)
+        .safeExtend({
+          documentId: z.literal(documentId),
+          attachedBy: referenceId().min(1),
+          attachedAt: claimInstant,
+        })
+        .transform(({ id, state }) => ({ id, state })),
+      mapping: {
+        paths: { documentId: 'selection' },
+        fallback: 'پیوست پذیرفته نشد. وضعیت درخواست خسارت و اسناد دارایی را بررسی کنید.',
+      },
+    });
+    if (result.kind !== 'CREATED') return result;
+    // Q-128 preserves a removed reference on replay. Reread its claim without
+    // acknowledging a live attachment or retrying the write.
+    if (result.data.state === 'DOCUMENT_REMOVED') {
+      if (command.filingFacts) return missing;
+      redirect(refreshClaimHref(session, assetId, command.claimAnchor));
+    }
+    if (referenceIds.has(result.data.id)) return missing;
+    referenceIds.add(result.data.id);
+    correlationId = result.correlationId;
   }
-  return { ...result, data: { id: claim.id } };
+  return { kind: 'CREATED', data: { id: claim.id }, correlationId: correlationId ?? randomUUID() };
 }
 
 // A replay carries the original countdown. Validate its shape without recalculating it.
