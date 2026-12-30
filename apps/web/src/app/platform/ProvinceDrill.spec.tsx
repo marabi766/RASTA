@@ -940,6 +940,216 @@ describe('standalone province-rollback-drill.mjs output', () => {
   const needsDrill = /گزارش نهایی نسخهٔ ۵ مربوط به همان فهرست/;
   const sameRequirements = /نیازهای بازیابی هر ۱۰ سرویس در دو گزارش یکسان است/;
 
+  describe('browser-local rollback comparison handoff', () => {
+    const inventory = JSON.stringify({ profileDigest: source, targets: databases });
+    const download = { name: 'دریافت گزارش تطبیق بازگشت' };
+    const picker = 'انتخاب گزارش قبلی تطبیق بازگشت';
+    const confirmed = /تمام محتوای گزارش قبلی تطبیق بازگشت با نتیجهٔ فعلی یکسان است/;
+    const mismatch = /گزارش قبلی تطبیق بازگشت با شواهد فعلی یکسان نیست/;
+    const suffix = ' در تمرین مستقل';
+    const original = writeReport(planned);
+
+    async function loadReports(
+      input: HTMLElement,
+      local = original,
+      standalone = plannedText,
+      targets: string | null = inventory,
+    ): Promise<void> {
+      select(input, file(manifest), ...(targets ? [file(targets)] : []));
+      select(await screen.findByLabelText(reportLabel), file(local));
+      fireEvent.click(screen.getByText(summary));
+      select(screen.getByLabelText(label), file(standalone));
+      await screen.findByText(sameRequirements);
+    }
+
+    function checkBuilds(
+      next = replacedFileLabel,
+      oldPin = previous.pin,
+      nextPin = candidate.pin,
+    ): void {
+      for (const section of ['', suffix]) {
+        select(screen.getByLabelText(previousFileLabel + section), digestFile(oldPin));
+        select(screen.getByLabelText(next + section), digestFile(nextPin));
+      }
+    }
+
+    async function save(): Promise<string> {
+      const link = await screen.findByRole('link', download);
+      expect(link).toHaveAttribute('download', 'rasta-province-rollback-comparison.txt');
+      const href = link.getAttribute('href') ?? '';
+      const prefix = 'data:text/plain;charset=utf-8,';
+      expect(href.startsWith(prefix)).toBe(true);
+      return decodeURIComponent(href.slice(prefix.length));
+    }
+
+    function expectUnavailable(): void {
+      expect(screen.queryByRole('link', download)).toBeNull();
+      expect(screen.queryByLabelText(picker)).toBeNull();
+      expect(screen.queryByText(confirmed)).toBeNull();
+    }
+
+    it.each([
+      [planned, plannedText, replacedFileLabel, /برنامه‌ریزی‌شده بود/],
+      [province, rejectedText, rejectedFileLabel, /ساخت ردشده را به کار نبرید/],
+    ] as const)(
+      'rechecks all restore pairs and both builds after reopening (case %#)',
+      async (run, text, next, outcome) => {
+        const local = writeReport({
+          ...run,
+          restartRecommendation: {
+            ...restartRecommendation,
+            requiredRestores: [...requiredRestores].reverse(),
+          },
+        });
+        const standalone = text.replace(previous.dumpManifestSha256, hash('standalone fixture'));
+        const first = open();
+        await loadReports(first.input, local, standalone);
+        expectUnavailable();
+        checkBuilds(next);
+        const saved = await save();
+        expect(saved).toMatch(outcome);
+        expect(saved).toMatch(/هر ۱۰ سرویس و پایگاه دادهٔ متناظر/);
+        expect(saved).toMatch(/مجوز راه‌اندازی یا استقرار نیست/);
+        expect(saved).toContain(
+          hash(JSON.stringify(['rasta-recovery-review-v1', manifest, inventory, local])),
+        );
+        expect(saved).toContain(hash(JSON.stringify(['rasta-standalone-rollback-v1', standalone])));
+        for (const value of [
+          report.temporary,
+          report.recoveryId,
+          revision,
+          previous.pin,
+          candidate.pin,
+          source,
+          targetDigest,
+          ...databases,
+          'private-build',
+          'sensitive-filename',
+        ]) {
+          expect(saved).not.toContain(value);
+        }
+        first.unmount();
+
+        const second = open();
+        await loadReports(second.input, local, standalone);
+        expectUnavailable();
+        checkBuilds(next);
+        const upload = await screen.findByLabelText(picker);
+        select(upload, new File([saved], 'comparison.txt'));
+        expect(await screen.findByText(confirmed)).toHaveTextContent(
+          /آمادگی بازیابی را ثابت نمی‌کند/,
+        );
+        expect(await axe(second.container)).toHaveNoViolations();
+        select(upload, new File([saved.replace('۱۰', '۲۰')], 'comparison.txt'));
+        expect(await screen.findByText(mismatch)).toBeVisible();
+        expect(screen.queryByText(confirmed)).toBeNull();
+      },
+    );
+
+    it.each([previous.pin, candidate.pin])(
+      'rejects a saved comparison when both reports switch to another checked build (case %#)',
+      async (pin) => {
+        const { input } = open();
+        await loadReports(input);
+        checkBuilds();
+        const saved = new File([await save()], 'comparison.txt');
+        const replacement = hash('different build');
+        select(screen.getByLabelText(reportLabel), file(original.replace(pin, replacement)));
+        select(screen.getByLabelText(label), file(plannedText.replace(pin, replacement)));
+        expectUnavailable();
+        await screen.findByText(sameRequirements);
+        expectUnavailable();
+        checkBuilds(
+          replacedFileLabel,
+          pin === previous.pin ? replacement : previous.pin,
+          pin === candidate.pin ? replacement : candidate.pin,
+        );
+        select(await screen.findByLabelText(picker), saved);
+        expect(await screen.findByText(mismatch)).toBeVisible();
+      },
+    );
+
+    it.each([
+      [reportLabel, original.replace(report.recoveryId, 'c'.repeat(32))],
+      [label, plannedText.replace(previous.dumpManifestSha256, hash('different fixture'))],
+    ])(
+      'binds the exact original evidence even with identical pins and restore pairs (case %#)',
+      async (field, changed) => {
+        const { input } = open();
+        await loadReports(input);
+        checkBuilds();
+        const saved = new File([await save()], 'comparison.txt');
+        select(screen.getByLabelText(field), file(changed));
+        expectUnavailable();
+        await screen.findByText(sameRequirements);
+        checkBuilds();
+        select(await screen.findByLabelText(picker), saved);
+        expect(await screen.findByText(mismatch)).toBeVisible();
+      },
+    );
+
+    it('requires both original lists even when all build files match', async () => {
+      const { input } = open();
+      await loadReports(input, original, plannedText, null);
+      checkBuilds();
+      await screen.findByText(sameRequirements);
+      expect(screen.getAllByText(replacedMatched)).toHaveLength(2);
+      expect(screen.getByText(/هر دو فهرست پشتیبان و بازیابی و گزارش اصلی/)).toBeVisible();
+      expectUnavailable();
+    });
+
+    it.each([expectedPin, standalonePin])(
+      'invalidates an imported comparison when a check becomes manual or incorrect (case %#)',
+      async (field) => {
+        const { input } = open();
+        await loadReports(input);
+        checkBuilds();
+        const saved = new File([await save()], 'comparison.txt');
+        select(screen.getByLabelText(picker), saved);
+        await screen.findByText(confirmed);
+        fireEvent.change(screen.getByLabelText(field), { target: { value: previous.pin } });
+        expectUnavailable();
+        const build = screen.getByLabelText(
+          previousFileLabel + (field === standalonePin ? suffix : ''),
+        );
+        select(build, digestFile(hash('unexpected')));
+        await screen.findByRole('alert');
+        expectUnavailable();
+        select(build, digestFile(previous.pin));
+        await screen.findByLabelText(picker);
+        expect(screen.queryByText(confirmed)).toBeNull();
+      },
+    );
+
+    it.each(['پاک کردن نتیجه', 'پاک کردن گزارش مستقل'])(
+      'clears confirmed and pending imports on reset (case %#)',
+      async (reset) => {
+        const { input } = open();
+        await loadReports(input);
+        checkBuilds();
+        const saved = new File([await save()], 'comparison.txt');
+        const upload = screen.getByLabelText(picker);
+        select(upload, saved);
+        await screen.findByText(confirmed);
+        const finish = selectPendingFile(upload, saved);
+        fireEvent.click(screen.getByRole('button', { name: reset }));
+        expectUnavailable();
+        await act(finish);
+        expectUnavailable();
+        if (reset === 'پاک کردن نتیجه') {
+          select(input, file(manifest), file(inventory));
+          select(await screen.findByLabelText(reportLabel), file(original));
+        } else {
+          select(screen.getByLabelText(label), file(plannedText));
+        }
+        await screen.findByText(sameRequirements);
+        checkBuilds();
+        await screen.findByLabelText(picker);
+        expect(screen.queryByText(confirmed)).toBeNull();
+      },
+    );
+  });
+
   it.each([
     [plannedText, planned],
     [rejectedText, province],

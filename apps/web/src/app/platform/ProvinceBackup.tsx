@@ -22,6 +22,7 @@ import {
   MAX_LIST_BYTES,
   readExactBytes,
   recoveryReference,
+  standaloneReference,
   verifyDestinationSet,
   verifyDump,
   verifyDumpSet,
@@ -283,6 +284,19 @@ const reviewOnly =
   'این چک‌لیست فقط برای بازبینی شواهد تمرین آفلاین است و مجوز بازیابی، راه‌اندازی یا استقرار نیست.';
 
 const reviewCopy = {
+  rollback: {
+    label: 'انتخاب گزارش قبلی تطبیق بازگشت',
+    hint: 'برای ادامهٔ بازبینی، فایل متنی تطبیق بازگشت را بدون ویرایش انتخاب کنید.',
+    messages: {
+      reading: 'در حال تطبیق گزارش قبلی بازگشت…',
+      'choose-one': 'فقط یک فایل گزارش تطبیق بازگشت انتخاب کنید.',
+      unreadable: 'خواندن گزارش تطبیق بازگشت ممکن نشد. فایل اصلی را دوباره انتخاب کنید.',
+      mismatch:
+        'گزارش قبلی تطبیق بازگشت با شواهد فعلی یکسان نیست. هر دو فهرست، گزارش‌های اصلی و فایل‌های چکیدهٔ همان دو ساخت را بررسی کنید.',
+      match:
+        'تمام محتوای گزارش قبلی تطبیق بازگشت با نتیجهٔ فعلی یکسان است. این تطبیق اصالت یا تازگی شواهد و آمادگی بازیابی را ثابت نمی‌کند.',
+    },
+  },
   checklist: {
     label: 'انتخاب چک‌لیست قبلی',
     hint: 'پس از بررسی دوبارهٔ شواهد، فایل متنی چک‌لیست قبلی را بدون ویرایش انتخاب کنید.',
@@ -1588,10 +1602,11 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
     try {
       const result = await inspect(raw);
       if (current !== ticket.current) return;
-      const reference =
-        inventories && 'compareCandidateProfileDigest' in result
-          ? await recoveryReference(inventories, { raw, size: file.size })
-          : null;
+      const report = { raw, size: file.size };
+      let reference: string | null = null;
+      if (inventories && 'compareCandidateProfileDigest' in result)
+        reference = await recoveryReference(inventories, report);
+      else if ('matchesRevision' in result) reference = await standaloneReference(report);
       if (current === ticket.current) {
         options?.onInspected(result, current, file);
         setEvidence({
@@ -1636,6 +1651,86 @@ const standaloneMessages: Record<ReportResult<StandaloneRollback>['kind'], strin
 function comparisonBlocked({ comparisons }: Selection): boolean {
   return Object.values(comparisons).some(
     (value) => value != null && value !== 'match' && value !== 'build-file-match',
+  );
+}
+
+function checkedBuilds({ comparisons }: Selection): boolean {
+  return (
+    comparisons.comparePreviousPin === 'build-file-match' &&
+    comparisons.compareCandidatePin === 'build-file-match'
+  );
+}
+
+function RollbackReview({
+  drill,
+  rollback,
+}: {
+  drill: MatchedDrill & Selection;
+  rollback: StandaloneRollback & Selection;
+}): ReactElement {
+  const hint = useId();
+  const candidate = candidateBuildLabel(rollback.kind);
+  const pending: string[] = [];
+  if (!drill.reference)
+    pending.push(
+      'هر دو فهرست پشتیبان و بازیابی و گزارش اصلی تمرین محلی را با کدگذاری UTF-8 انتخاب کنید.',
+    );
+  if (!rollback.reference)
+    pending.push(
+      'شناسهٔ گزارش مستقل محاسبه نشد. فایل اصلی را با کدگذاری UTF-8 دوباره انتخاب کنید.',
+    );
+  if (!checkedBuilds(drill))
+    pending.push('در بخش «بررسی پوشش پشتیبان» فایل‌های چکیدهٔ هر دو ساخت را تطبیق دهید.');
+  if (!checkedBuilds(rollback))
+    pending.push('در بخش «بررسی گزارش مستقل بازگشت» فایل‌های چکیدهٔ هر دو ساخت را تطبیق دهید.');
+  if (pending.length || !drill.reference || !rollback.reference)
+    return (
+      <div role="status" className="space-y-1">
+        <p className="font-semibold">برای دریافت یا بازبینی گزارش تطبیق بازگشت</p>
+        <ul className="list-inside list-disc">
+          {pending.map((item) => (
+            <li key={item}>{item}</li>
+          ))}
+        </ul>
+      </div>
+    );
+
+  const limit =
+    'این گزارش فقط برای بازبینی تمرین با داده‌های ساختگی است. در این بررسی هیچ بازیابی‌ای انجام نمی‌شود و نتیجه مجوز راه‌اندازی یا استقرار نیست.';
+  const contents = [
+    'گزارش تطبیق بازگشت مستقل با تمرین محلی رستا — نسخهٔ ۱',
+    limit,
+    rollback.kind === 'offline-rollback'
+      ? 'طبق هر دو گزارش، بازگشت به ساخت قبلی برنامه‌ریزی‌شده بود.'
+      : 'طبق هر دو گزارش، ساخت پیشنهادی به‌دلیل خطای مسیر پاداش رد شد. ساخت ردشده را به کار نبرید.',
+    'نسخهٔ کد و نمایه‌های مبدأ و مقصد در دو گزارش یکسان است.',
+    `فایل‌های چکیدهٔ ساخت قبلی و ${candidate} با شناسه‌های متناظر در هر دو گزارش مطابقت دارند.`,
+    `برای بازیابی پیش از راه‌اندازی ساخت قبلی، نام هر ${fa.format(rollback.requiredRestores.length)} سرویس و پایگاه دادهٔ متناظر در هر دو گزارش یکسان است.`,
+    'شناسهٔ بستهٔ تمرین محلی شامل هر دو فهرست و گزارش نسخهٔ ۵ (SHA-256)',
+    drill.reference,
+    'شناسهٔ گزارش مستقل بازگشت (SHA-256)',
+    rollback.reference,
+    'برای بازبینی، هر دو فهرست و هر دو گزارش اصلی را انتخاب کنید. در هر دو بخش فایل‌های چکیدهٔ همان دو ساخت را بررسی و سپس این فایل را بدون ویرایش انتخاب کنید.',
+    'اصالت و تازگی شواهد و مجوزها را جداگانه بررسی کنید.',
+  ].join('\n');
+  return (
+    <div className="space-y-2 border-t border-border pt-3">
+      <p id={hint}>{limit}</p>
+      <ButtonLink
+        tone="secondary"
+        href={'data:text/plain;charset=utf-8,' + encodeURIComponent(contents)}
+        download="rasta-province-rollback-comparison.txt"
+        aria-describedby={hint}
+      >
+        <Download size={17} aria-hidden />
+        دریافت گزارش تطبیق بازگشت
+      </ButtonLink>
+      <ReviewImport
+        key={drill.reference + rollback.reference}
+        scope="rollback"
+        contents={contents}
+      />
+    </div>
   );
 }
 
@@ -1714,7 +1809,11 @@ function StandaloneReview({
             drill={drill}
             services={services}
             blocked={comparisonBlocked(evidence) || (!!drill && comparisonBlocked(drill))}
-          />
+          >
+            {drill && drill.kind !== 'incomplete' && (
+              <RollbackReview drill={drill} rollback={evidence} />
+            )}
+          </ProvinceDrillComparison>
         )}
       </div>
     </details>

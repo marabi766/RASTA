@@ -315,15 +315,26 @@ export async function recoveryReference(
   report: Inventory,
 ): Promise<string | null> {
   if (!dumps || !targets) return null;
+  return reviewReference('rasta-recovery-review-v1', [dumps, targets, report]);
+}
+
+// The standalone fixture has its own manifest. Bind its entire report separately.
+export function standaloneReference(report: Inventory): Promise<string | null> {
+  return reviewReference('rasta-standalone-rollback-v1', [report]);
+}
+
+async function reviewReference(
+  format: string,
+  inputs: readonly Inventory[],
+): Promise<string | null> {
   try {
     const encoder = new TextEncoder();
-    const inputs = [dumps, targets, report];
     // File.text() can strip a BOM or replace malformed UTF-8.
     if (
       inputs.some(({ raw, size }) => raw.includes('\uFFFD') || encoder.encode(raw).length !== size)
     )
       return null;
-    const bundle = JSON.stringify(['rasta-recovery-review-v1', ...inputs.map(({ raw }) => raw)]);
+    const bundle = JSON.stringify([format, ...inputs.map(({ raw }) => raw)]);
     const reference = await sha256(encoder.encode(bundle));
     return digest.test(reference) ? reference : null;
   } catch {

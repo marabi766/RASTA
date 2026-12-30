@@ -1,4 +1,4 @@
-import type { ReactElement } from 'react';
+import type { ReactElement, ReactNode } from 'react';
 import type { BackupTarget } from './province-backup';
 import type { BoundDrill, RollbackDifference, StandaloneRollback } from './province-drill';
 
@@ -17,6 +17,7 @@ type Props = {
   drill: BoundDrill | null;
   services: readonly BackupTarget[];
   blocked: boolean;
+  children: ReactNode;
 };
 
 export function ProvinceDrillComparison({
@@ -24,12 +25,20 @@ export function ProvinceDrillComparison({
   drill,
   services,
   blocked,
+  children,
 }: Props): ReactElement {
   const comparison = drill?.compareRollback(rollback);
   const labels = new Map(services.map(({ service, label }) => [service, label]));
   const names = (ids: string[]): string => ids.map((id) => labels.get(id) ?? id).join('، ');
   const incomplete = drill?.kind === 'incomplete';
-  return (
+  const matches =
+    comparison &&
+    !blocked &&
+    !incomplete &&
+    !comparison.differences.length &&
+    !comparison.missing.length &&
+    !comparison.extra.length;
+  const status = (
     <div
       dir="rtl"
       role="status"
@@ -70,16 +79,12 @@ export function ProvinceDrillComparison({
             </p>
           )}
           {blocked && <p>ابتدا بررسی شناسه‌ها و فایل‌های انتخابی را در هر دو بخش تکمیل کنید.</p>}
-          {!blocked &&
-            !incomplete &&
-            !comparison.differences.length &&
-            !comparison.missing.length &&
-            !comparison.extra.length && (
-              <p>
-                نسخهٔ کد، شناسه‌های هر دو ساخت، نمایه‌ها، سناریو و نیازهای بازیابی هر{' '}
-                {fa.format(rollback.requiredRestores.length)} سرویس در دو گزارش یکسان است.
-              </p>
-            )}
+          {matches && (
+            <p>
+              نسخهٔ کد، شناسه‌های هر دو ساخت، نمایه‌ها، سناریو و نیازهای بازیابی هر{' '}
+              {fa.format(rollback.requiredRestores.length)} سرویس در دو گزارش یکسان است.
+            </p>
+          )}
         </>
       )}
       <p className="text-content-muted">
@@ -87,5 +92,11 @@ export function ProvinceDrillComparison({
         نمی‌کند و هیچ بازیابی‌ای اجرا نمی‌شود.
       </p>
     </div>
+  );
+  return (
+    <>
+      {status}
+      {matches && children}
+    </>
   );
 }
