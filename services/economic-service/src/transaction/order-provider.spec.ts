@@ -1878,8 +1878,12 @@ describe('transaction command replay', () => {
   function confirmation(human = false) {
     const setup = commandFixture(parts, 'retained');
     setup.hold.amountMinor = gross;
+    setup.walletHold.findMany.mockResolvedValue([]);
+    setup.journal.findFirst.mockResolvedValue(null);
     const row = Object.assign(setup.row, {
       status: 'PENDING_SETTLEMENT',
+      heldAt: null,
+      fundsHeld: false,
       grossAmountMinor: gross,
       commissionAmountMinor: 0n,
       netAmountMinor: 0n,
@@ -1924,6 +1928,53 @@ describe('transaction command replay', () => {
     }
     return { ...setup, row, body, replay, expectReadOnly };
   }
+
+  function escrowConfirmation(human = false) {
+    const setup = confirmation(human);
+    Object.assign(setup.row, { heldAt: authorisedAt, fundsHeld: true });
+    const originalHold = { ...setup.hold, wallet: setup.wallet };
+    setup.walletHold.findMany.mockResolvedValue([originalHold]);
+    setup.client.$queryRaw.mockResolvedValue([{ funded: true }]);
+    return { ...setup, originalHold };
+  }
+
+  it.each([
+    ['payer', { organizationId: foreign }],
+    ['wallet owner', { wallet: { id: 'WAL_1', organizationId: foreign, currency: 'IRR' } }],
+    ['wallet identity', { walletId: 'WAL_2' }],
+    ['reference', { reference: 'TX_B' }],
+    ['reference type', { referenceType: 'ORDER' }],
+    ['amount', { amountMinor: gross - 1n }],
+    ['currency', { currency: 'USD' }],
+    ['placement', { placedJournalId: null }],
+  ] as const)('rejects a different hold %s before reading the ledger', async (_, patch) => {
+    const { originalHold, body, replay, expectReadOnly } = escrowConfirmation();
+    Object.assign(originalHold, patch);
+    const result = replay(body);
+    await expect(result).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    await expect(result).rejects.not.toThrow(/ORG-FOREIGN|WAL_2|TX_B|9007199254740992/);
+    expectReadOnly();
+  });
+
+  it.each([0, 2])('rejects %i holds for a previously escrowed authorisation', async (count) => {
+    const { walletHold, originalHold, body, replay, expectReadOnly } = escrowConfirmation();
+    walletHold.findMany.mockResolvedValue(
+      [originalHold, { ...originalHold, id: 'HOLD_2' }].slice(0, count),
+    );
+    await expect(replay(body)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expectReadOnly();
+  });
+
+  it('refuses to treat a surviving deposit as a never-held authorisation', async () => {
+    const { journal, body, replay, expectReadOnly } = confirmation();
+    journal.findFirst.mockResolvedValue({ id: 'JRN_HELD' });
+    await expect(replay(body)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(journal.findFirst).toHaveBeenCalledWith({
+      where: { organizationId: payer, transactionId: id, journalType: 'FUNDS_HELD' },
+      select: { id: true },
+    });
+    expectReadOnly();
+  });
 
   it.each([201, 204, null, 409])(
     'rejects a recorded HTTP %s even with the right body',
@@ -1977,9 +2028,10 @@ describe('transaction command replay', () => {
     { settlementAuthorisedService: 'contract-service' },
     { settlementAuthorisationKey: 'other-key' },
   ])('requires permanent evidence for this caller and key %#', async (patch) => {
-    const { row, body, replay, expectReadOnly } = confirmation();
+    const { row, body, replay, expectReadOnly, walletHold } = confirmation();
     Object.assign(row, patch);
     await expect(replay(body)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    expect(walletHold.findMany).not.toHaveBeenCalled();
     expectReadOnly();
   });
 
@@ -2137,6 +2189,7 @@ describe('transaction command replay', () => {
     Object.assign(row, {
       status: 'HELD',
       heldAt: authorisedAt,
+      fundsHeld: true,
       settlementAuthorisedAt: null,
       settlementAuthorisedBy: null,
       settlementAuthorisationKey: null,
@@ -2536,7 +2589,9 @@ describe('transaction command replay', () => {
         walletRepository,
         wallet,
         hold,
-      } = confirmation(human);
+        client,
+        walletHold,
+      } = escrowConfirmation(human);
       Object.assign(row, resolvedD1, {
         status: 'HELD',
         settlementAuthorisedAt: null,
@@ -2565,6 +2620,7 @@ describe('transaction command replay', () => {
         reference: id,
         referenceType: 'TRANSACTION',
       });
+      expect(walletRepository.isHoldFunded.mock.calls).toEqual([[tx, hold.id]]);
       const calls = [
         repository.lockForUpdate,
         walletRepository.lock,
@@ -2622,12 +2678,17 @@ describe('transaction command replay', () => {
       repository.findByIdForParty.mockResolvedValueOnce(row).mockResolvedValueOnce(null);
       await expect(issue()).rejects.toMatchObject({ code: 'NOT_FOUND' });
       record.responseBody = original;
+      client.$queryRaw.mockResolvedValueOnce([{ funded: false }]);
+      await expect(issue()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
       await expect(issue()).resolves.toStrictEqual(original);
       expect(idempotencyKey.updateMany).toHaveBeenCalledTimes(1);
       expect(idempotencyKey.deleteMany).not.toHaveBeenCalled();
       expect(repository.transition).toHaveBeenCalledTimes(1);
       expect(repository.lockForUpdate).toHaveBeenCalledTimes(1);
-      expect(walletRepository.isHoldFunded.mock.calls).toEqual([[tx, hold.id]]);
+      expect(walletRepository.isHoldFunded.mock.calls).toEqual([
+        [tx, hold.id],
+        ...walletHold.findMany.mock.calls.map(() => [client, hold.id]),
+      ]);
       expect(ledger.enqueue).toHaveBeenCalledTimes(1);
       expect(ledger.post).not.toHaveBeenCalled();
       for (const effect of Object.values(wallets)) expect(effect).not.toHaveBeenCalled();
@@ -2635,7 +2696,7 @@ describe('transaction command replay', () => {
   );
 
   it('projects only the original public fields after a new dispute', async () => {
-    const { row, body, replay, expectReadOnly } = confirmation();
+    const { row, body, replay, expectReadOnly, walletHold, hold } = escrowConfirmation();
     Object.assign(row, {
       status: 'DISPUTED',
       disputeId: 'DSP_2',
@@ -2652,13 +2713,26 @@ describe('transaction command replay', () => {
       ...body,
       legs: [...body.legs].reverse(),
     });
-    expectReadOnly();
+    expect(walletHold.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          organizationId: payer,
+          wallet: { organizationId: payer },
+          reference: id,
+          referenceType: 'TRANSACTION',
+        },
+        take: 2,
+      }),
+    );
+    expectReadOnly(hold.id);
   });
 
   it('preserves a human confirmation across token refresh and later settlement', async () => {
-    const { row, body, replay, expectReadOnly } = confirmation(true);
+    const { row, body, replay, expectReadOnly, originalHold } = escrowConfirmation(true);
+    originalHold.status = 'RELEASED';
     Object.assign(row, {
       status: 'SETTLED',
+      fundsHeld: false,
       settledAt: later,
       netAmountMinor: gross - 1n,
       commissionAmountMinor: 1n,
@@ -2668,7 +2742,7 @@ describe('transaction command replay', () => {
     expect(resolvedDisputeId).toBeNull();
     expect(body.settlementAuthorisation?.idempotencyKey).toBeNull();
     await expect(replay(legacy)).resolves.toStrictEqual(body);
-    expectReadOnly();
+    expectReadOnly(originalHold.id);
   });
 });
 

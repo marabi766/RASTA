@@ -955,7 +955,7 @@ export class TransactionService {
       throw invalid();
     }
     assertTransactionVisible(row);
-    if (dto.holdFunds && !(await this.hasFundedCreationHold(row))) throw invalid();
+    if (dto.holdFunds && !(await this.hasValidReplayFunding(row))) throw invalid();
 
     // Reconstruct the original snapshot. Settlement can change the amounts on
     // the legs, and a later dispute or refund must never appear in a 201.
@@ -976,7 +976,9 @@ export class TransactionService {
   }
 
   /** Release and refund close the hold but preserve its original escrow posting. */
-  private async hasFundedCreationHold(transaction: TransactionRow): Promise<boolean> {
+  private async hasValidReplayFunding(
+    transaction: TransactionRow & { heldAt: Date | null },
+  ): Promise<boolean> {
     const { id: transactionId, organizationId, currency, grossAmountMinor } = transaction;
     if (!transactionId || grossAmountMinor <= 0n) return false;
     const holds = await this.prisma.client.walletHold.findMany({
@@ -999,6 +1001,15 @@ export class TransactionService {
         placedJournalId: true,
       },
     });
+    // A never-escrowed authorisation can pay from spendable funds. A surviving
+    // placement journal still proves escrow was attempted even if the hold is gone.
+    if (transaction.heldAt === null && holds.length === 0) {
+      const placement = await this.prisma.client.journal.findFirst({
+        where: { organizationId, transactionId, journalType: 'FUNDS_HELD' },
+        select: { id: true },
+      });
+      return placement === null;
+    }
     const [hold] = holds;
     if (
       holds.length !== 1 ||
@@ -1194,7 +1205,11 @@ export class TransactionService {
       !transaction.settlementAuthorisedBy ||
       (context.authType === 'SERVICE' && !service) ||
       transaction.settlementAuthorisedService !== service ||
-      transaction.settlementAuthorisationKey !== (service ? key : null)
+      transaction.settlementAuthorisationKey !== (service ? key : null) ||
+      !(await runUnscoped(
+        'verify the authorised transaction’s payer funding on settlement replay',
+        () => this.hasValidReplayFunding(transaction),
+      ))
     ) {
       throw RastaError.internal('Settlement authorisation evidence is inconsistent');
     }
