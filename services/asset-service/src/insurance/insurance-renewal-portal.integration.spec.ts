@@ -756,6 +756,108 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
     expectDispatches(1);
   });
 
+  it('finds only the reviewed price after a lost reply and keeps the successor scoped across rollover', async () => {
+    const first = { ...offer, premiumMinor: '9007199254740992' };
+    const second = { ...offer, premiumMinor: '9007199254740993' };
+    sampleB.quote.mockResolvedValue({ window, offer: first });
+    const earlier = await review(selected.id, first);
+    await expect(confirm(earlier.confirmation)).resolves.toEqual({ ...simulated, offer: first });
+    const firstReceipt = signedReceiptSchema.parse(replies[0]);
+
+    sampleB.quote.mockResolvedValue({ window, offer: second });
+    const lost = await review(selected.id, second);
+    const writes = jest
+      .spyOn(attempts, 'updateMany')
+      .mockRejectedValueOnce(new Error('interrupted'));
+    await expect(confirm(lost.confirmation)).resolves.toEqual({
+      kind: 'RETRY',
+      confirmation: lost.confirmation,
+    });
+    const dispatch = sampleB.simulate.mock.results[1];
+    if (dispatch?.type !== 'return') throw new Error('Missing fixture acknowledgement');
+    const { binding, reference } = await dispatch.value;
+    const secondReference = `SIM-${reference}`;
+    expect(secondReference).not.toBe(firstReceipt.reference);
+    const fresh = await review(selected.id, second);
+    expect(fresh.recoveryReference).not.toBe(lost.recoveryReference);
+    const recover = (token: string, id = selected.id) =>
+      portal.recoverReviewedInsuranceRenewal(session, assetId, id, token);
+    const unknown = { kind: 'UNVERIFIED' };
+    await expect(portal.recoverInsuranceRenewal(session, assetId, selected.id)).resolves.toEqual(
+      unknown,
+    );
+    await expect(recover(fresh.recoveryReference, sibling.id)).resolves.toEqual(unknown);
+    await expect(recover(earlier.recoveryReference)).resolves.toEqual({
+      ...simulated,
+      offer: first,
+    });
+    expect(replies.at(-1)).toMatchObject({
+      status: 'RECOVERED',
+      reference: firstReceipt.reference,
+    });
+    expect(sampleB.lookup).not.toHaveBeenCalled();
+    expect(writes).toHaveBeenCalledTimes(1);
+
+    const recovered = await recover(fresh.recoveryReference);
+    expect(recovered).toEqual({ ...simulated, offer: second });
+    expect(replies.at(-1)).toMatchObject({ status: 'RECOVERED', reference: secondReference });
+    expect(sampleB.lookup).toHaveBeenCalledTimes(1);
+    expect(sampleB.lookup).toHaveBeenCalledWith(binding);
+    expect(writes).toHaveBeenCalledTimes(2);
+    expect(writes.mock.calls[1]).toEqual(writes.mock.calls[0]);
+    expect(sampleB.simulate).toHaveBeenCalledTimes(2);
+    expect(sampleA.simulate).not.toHaveBeenCalled();
+    expectNotDisclosed(recovered, [
+      first.premiumMinor,
+      firstReceipt.reference,
+      secondReference,
+      binding,
+      fresh.binding,
+    ]);
+
+    await app.close();
+    sampleB = adapter(sampleB.adapterId, offer);
+    await startApp();
+    jest.setSystemTime(new Date(window.validFrom));
+    await expect(recover(fresh.recoveryReference)).resolves.toEqual({
+      ...simulated,
+      offer: second,
+    });
+    expect(replies.at(-1)).toMatchObject({ status: 'RECOVERED', reference: secondReference });
+    const successor = {
+      ...selected,
+      id: 'INS-SEED-0007',
+      policyNumber: 'SEED-POL-0007',
+      validFrom: new Date(window.validFrom),
+      validTo: new Date(window.validTo),
+      premiumMinor: BigInt(second.premiumMinor),
+    };
+    policies.unshift(successor);
+    const { policyLookup } = z.object({ policyLookup: z.string() }).parse(recovered);
+    await expect(
+      portal.fetchReceiptPolicies(session, assetId, sibling.id, policyLookup),
+    ).resolves.toBeUndefined();
+    await expect(
+      portal.fetchReceiptPolicies(session, assetId, selected.id, policyLookup),
+    ).resolves.toMatchObject({
+      kind: 'POLICIES',
+      policies: [
+        {
+          policyNumber: successor.policyNumber,
+          period: { kind: 'EXACT' },
+          verificationRefresh: { policyId: successor.id },
+          issuance: 'UNAVAILABLE',
+        },
+      ],
+    });
+    transferAwayAndBack();
+    await expect(recover(fresh.recoveryReference)).resolves.toEqual(unknown);
+    expect(attempts.createMany).toHaveBeenCalledTimes(2);
+    expect(sampleB.quote).not.toHaveBeenCalled();
+    expect(sampleB.simulate).not.toHaveBeenCalled();
+    expect(sampleB.lookup).not.toHaveBeenCalled();
+  });
+
   it('recovers the exact adapter renewal after restart, repricing and rollover', async () => {
     const original = {
       ...offer,
