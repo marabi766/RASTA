@@ -282,14 +282,33 @@ const dumpMessages: Record<DumpCheck | 'reading' | 'choose-one' | 'name-mismatch
 const reviewOnly =
   'این چک‌لیست فقط برای بازبینی شواهد تمرین آفلاین است و مجوز بازیابی، راه‌اندازی یا استقرار نیست.';
 
-const reviewMessages = {
-  reading: 'در حال تطبیق چک‌لیست قبلی…',
-  'choose-one': 'فقط یک فایل چک‌لیست انتخاب کنید.',
-  unreadable: 'خواندن چک‌لیست ممکن نشد. فایل اصلی را دوباره انتخاب کنید.',
-  mismatch:
-    'چک‌لیست قبلی با چک‌لیست این بررسی یکسان نیست. ادامه ندهید و فایل اصلی و شواهد همان تمرین را بررسی کنید.',
-  match:
-    'تمام محتوای چک‌لیست قبلی با چک‌لیست این بررسی یکسان است. این تطبیق اصالت یا تازگی شواهد و آمادگی برای بازیابی را ثابت نمی‌کند.',
+const reviewCopy = {
+  checklist: {
+    label: 'انتخاب چک‌لیست قبلی',
+    hint: 'پس از بررسی دوبارهٔ شواهد، فایل متنی چک‌لیست قبلی را بدون ویرایش انتخاب کنید.',
+    messages: {
+      reading: 'در حال تطبیق چک‌لیست قبلی…',
+      'choose-one': 'فقط یک فایل چک‌لیست انتخاب کنید.',
+      unreadable: 'خواندن چک‌لیست ممکن نشد. فایل اصلی را دوباره انتخاب کنید.',
+      mismatch:
+        'چک‌لیست قبلی با چک‌لیست این بررسی یکسان نیست. ادامه ندهید و فایل اصلی و شواهد همان تمرین را بررسی کنید.',
+      match:
+        'تمام محتوای چک‌لیست قبلی با چک‌لیست این بررسی یکسان است. این تطبیق اصالت یا تازگی شواهد و آمادگی برای بازیابی را ثابت نمی‌کند.',
+    },
+  },
+  destination: {
+    label: 'انتخاب گزارش قبلی تطبیق پشتیبان مقصد',
+    hint: 'برای مقایسه با طرح بازگشت، فهرست و فایل‌های پشتیبان بررسی‌شدهٔ مقصد، گزارش متنی قبلی را بدون ویرایش انتخاب کنید.',
+    messages: {
+      reading: 'در حال تطبیق گزارش قبلی پشتیبان مقصد…',
+      'choose-one': 'فقط یک فایل گزارش تطبیق پشتیبان مقصد انتخاب کنید.',
+      unreadable: 'خواندن گزارش تطبیق پشتیبان مقصد ممکن نشد. فایل اصلی را دوباره انتخاب کنید.',
+      mismatch:
+        'گزارش قبلی با گزارش تطبیق فعلی پشتیبان مقصد یکسان نیست. طرح بازگشت، فهرست و فایل‌های پشتیبان مقصد را دوباره بررسی کنید.',
+      match:
+        'تمام محتوای گزارش قبلی با گزارش تطبیق فعلی پشتیبان مقصد یکسان است. این تطبیق اصالت یا تازگی شواهد و آمادگی برای بازیابی را ثابت نمی‌کند.',
+    },
+  },
 };
 
 async function compareReview(
@@ -308,10 +327,17 @@ async function compareReview(
   }
 }
 
-function RecoveryReviewImport({ contents }: { contents: string }): ReactElement {
+function ReviewImport({
+  contents,
+  scope,
+}: {
+  contents: string;
+  scope: keyof typeof reviewCopy;
+}): ReactElement {
+  const { label, hint, messages } = reviewCopy[scope];
   const picker = useId();
   const ticket = useRef(0);
-  const [status, setStatus] = useState<keyof typeof reviewMessages | null>(null);
+  const [status, setStatus] = useState<keyof typeof messages | null>(null);
 
   async function selectReview(event: ChangeEvent<HTMLInputElement>): Promise<void> {
     const current = ++ticket.current;
@@ -323,14 +349,13 @@ function RecoveryReviewImport({ contents }: { contents: string }): ReactElement 
   }
 
   return (
-    <div className="space-y-2">
+    <div className="w-full space-y-2">
       <p id={picker + '-hint'}>
-        پس از بررسی دوبارهٔ شواهد، فایل متنی چک‌لیست قبلی را بدون ویرایش انتخاب کنید. تمام محتوای
-        فایل در همین مرورگر مقایسه می‌شود و به سرور فرستاده نمی‌شود.
+        {hint} تمام محتوای فایل در همین مرورگر مقایسه می‌شود و به سرور فرستاده نمی‌شود.
       </p>
       <label htmlFor={picker} className={pickerStyle}>
         <Files size={17} aria-hidden />
-        <span id={picker + '-label'}>انتخاب چک‌لیست قبلی</span>
+        <span id={picker + '-label'}>{label}</span>
         <input
           id={picker}
           type="file"
@@ -343,7 +368,7 @@ function RecoveryReviewImport({ contents }: { contents: string }): ReactElement 
         />
       </label>
       <p role="status" id={picker + '-status'} aria-atomic="true">
-        {status && reviewMessages[status]}
+        {status && messages[status]}
       </p>
     </div>
   );
@@ -426,7 +451,7 @@ function RecoveryChecklist({
         <Download size={17} aria-hidden />
         دریافت چک‌لیست بازبینی بازیابی
       </a>
-      <RecoveryReviewImport key={reference} contents={contents} />
+      <ReviewImport key={reference} scope="checklist" contents={contents} />
     </div>
   );
 }
@@ -729,15 +754,18 @@ function DestinationReport({
     destinationLimit,
   ].join('\n');
   return (
-    <ButtonLink
-      tone="secondary"
-      href={'data:text/plain;charset=utf-8,' + encodeURIComponent(contents)}
-      download="rasta-province-reverse-review.txt"
-      aria-describedby={statusId}
-    >
-      <Download size={17} aria-hidden />
-      دریافت گزارش تطبیق پشتیبان مقصد
-    </ButtonLink>
+    <>
+      <ButtonLink
+        tone="secondary"
+        href={'data:text/plain;charset=utf-8,' + encodeURIComponent(contents)}
+        download="rasta-province-reverse-review.txt"
+        aria-describedby={statusId}
+      >
+        <Download size={17} aria-hidden />
+        دریافت گزارش تطبیق پشتیبان مقصد
+      </ButtonLink>
+      <ReviewImport key={check.reference} scope="destination" contents={contents} />
+    </>
   );
 }
 
