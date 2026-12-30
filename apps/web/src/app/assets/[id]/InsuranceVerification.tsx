@@ -538,17 +538,38 @@ export function IssuanceStatus({
   refresh,
   label = 'بررسی دوبارهٔ صدور و نمونه',
   refusalMessage,
+  beneficiaryHref,
+  children,
 }: {
   initial: PolicyIssuanceStatus;
   refresh: Refresh;
   label?: ReactNode;
   refusalMessage?: string;
+  beneficiaryHref?: string | undefined;
+  children?: ReactNode;
 }): ReactNode {
   const context = useContext(Verification);
   const state = policyState(context?.states, refresh)?.issuance;
   return (
-    <span dir="rtl" className="flex flex-col items-start gap-2">
+    <div dir="rtl" className="flex flex-col items-start gap-2">
       <IssuanceEvidence initial={initial} state={state} />
+      {/* A public recheck cannot renew a private beneficiary confirmation. */}
+      {beneficiaryHref &&
+        state?.kind !== 'PENDING' &&
+        issuanceResult(initial, state) !== 'UNAVAILABLE' &&
+        (children ? (
+          state === undefined ? (
+            children
+          ) : (
+            <Button type="button" tone="secondary" onClick={() => window.location.reload()}>
+              بازخوانی پرونده برای بررسی امتیاز صدور
+            </Button>
+          )
+        ) : (
+          <a className="underline underline-offset-4" href={beneficiaryHref}>
+            بررسی امتیاز صدور آفلاین برای من
+          </a>
+        ))}
       {state?.kind === 'REFUSED' && refusalMessage && <span role="alert">{refusalMessage}</span>}
       {state?.kind === 'REFUSED' && <DossierReturn assetId={refresh.assetId} />}
       {context && state?.kind !== 'REFUSED' && (
@@ -562,7 +583,7 @@ export function IssuanceStatus({
           {label}
         </Button>
       )}
-    </span>
+    </div>
   );
 }
 

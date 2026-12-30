@@ -24,6 +24,8 @@ import {
 import { contextHref } from '@/lib/page-context';
 import { documentKindLabel, inspectionResultLabel, policyCoverageLabel } from '@/lib/labels';
 import type { ReadResult } from '@/server/assets';
+import type { WebSession } from '@/server/session';
+import { IssuanceHandoff } from '@/app/rewards/IssuanceHandoff';
 import { localDateTimeToIso } from '@/server/usage';
 import type { ClaimCorrection } from './AssetRecordForms';
 import { ClaimReviewForm } from './ClaimReviewForm';
@@ -44,6 +46,7 @@ import {
   type InspectionSummary,
   type InsuranceClaimRead,
   type InsurancePolicySummary,
+  type PolicyIssuanceSelection,
   type InsuranceQuoteRead,
   type InsuranceReviewForm,
 } from '@/server/asset-records';
@@ -79,6 +82,9 @@ import {
  */
 
 export interface AssetRecordsProps {
+  /** Private inputs for the server-rendered handoff only. */
+  readonly issuance?:
+    { session: WebSession; selected: PolicyIssuanceSelection | undefined } | undefined;
   readonly claimForm?:
     | {
         readonly context: string;
@@ -595,7 +601,49 @@ function receiptRefresh(
   };
 }
 
+function beneficiaryHandoff(
+  issuance: AssetRecordsProps['issuance'],
+  policy: InsurancePolicySummary,
+  assetId: string | undefined,
+  expired: boolean,
+): ReactNode {
+  const selected = issuance?.selected;
+  if (
+    !selected ||
+    selected.assetId !== assetId ||
+    selected.policyId !== policy.id ||
+    selected.historyAnchor !== policy.historyAnchor
+  )
+    return null;
+  if (selected.kind === 'DENIED')
+    return <span role="alert">دسترسی به سابقهٔ امتیاز صدور تأیید نشد.</span>;
+  if (selected.kind === 'STALE_LINK')
+    return (
+      <span role="status">
+        پیوند بررسی رسید معتبر نیست یا مهلت آن گذشته است. سوابق رسید را دوباره بخوانید.
+      </span>
+    );
+  if (selected.kind === 'REPRICED')
+    return (
+      <span role="status">
+        مبلغ‌های ثبت‌شده از زمان بررسی رسید تغییر کرده‌اند. برای بررسی امتیاز، سوابق رسید را دوباره
+        بخوانید.
+      </span>
+    );
+  if (selected.kind !== 'CONFIRMED' || selected.evidence.issuance.status !== policy.issuance)
+    return <span role="status">مدرک آفلاین برای بررسی امتیاز شما تأیید نشد.</span>;
+  return (
+    <>
+      {expired && (
+        <span>اعتبار این پوشش به پایان رسیده است. بررسی امتیاز فقط به سابقهٔ صدور مربوط است.</span>
+      )}
+      <IssuanceHandoff session={issuance.session} evidence={selected.evidence} />
+    </>
+  );
+}
+
 function PolicyList({
+  issuance,
   context,
   policies,
   historyLinks,
@@ -616,6 +664,7 @@ function PolicyList({
   context: string | undefined;
   quoteLinks: AssetRecordsProps['quoteLinks'];
   verificationAssetId: string | undefined;
+  issuance: AssetRecordsProps['issuance'];
   showRenewalDetails: boolean;
   recovery: { assetId: string; csrfToken: string } | undefined;
   rejectedRenewalId: string | undefined;
@@ -750,7 +799,22 @@ function PolicyList({
             ) : null}
             {refresh && policy.issuance ? (
               <Pair term="مدرک صدور بیمه‌نامه">
-                <IssuanceStatus initial={policy.issuance} refresh={refresh} />
+                <IssuanceStatus
+                  initial={policy.issuance}
+                  refresh={refresh}
+                  beneficiaryHref={
+                    historyAnchor && issuance ? historyLinks?.get(policy.id) : undefined
+                  }
+                >
+                  {historyAnchor && historyLinks?.has(policy.id)
+                    ? beneficiaryHandoff(
+                        issuance,
+                        policy,
+                        verificationAssetId,
+                        window === 'EXPIRED',
+                      )
+                    : null}
+                </IssuanceStatus>
               </Pair>
             ) : null}
             {showRenewalDetails && reason ? (
@@ -1373,6 +1437,7 @@ function ClaimRows({
 }
 
 export function AssetRecords({
+  issuance,
   policies,
   claims: claimRead,
   claimForm,
@@ -1564,6 +1629,9 @@ export function AssetRecords({
               now={now}
               quoteLinks={showComparison ? quoteLinks : undefined}
               verificationAssetId={verificationAssetId}
+              issuance={
+                renewal === undefined && !quoteLinks?.requireSelection ? issuance : undefined
+              }
               showRenewalDetails={showRenewalDetails}
               recovery={historyRecovery}
               rejectedRenewalId={rejectedRenewalId}
