@@ -96,18 +96,19 @@ ${reference}
 }
 
 /** @param {import('node:test').TestContext} t */
-async function fixture(t) {
+async function fixture(t, before = previous) {
   const root = mkdtempSync(join(process.cwd(), '.synthetic-private-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  const original = await backup(root, 'original', previous);
-  const destination = await backup(root, 'destination', active);
+  const current = { ...active, provinceId: before.provinceId };
+  const original = await backup(root, 'original', before);
+  const destination = await backup(root, 'destination', current);
   const forward = JSON.stringify({
     format: 'province-change-v1',
     source: original.profileDigest,
-    modules: active.modules,
+    modules: current.modules,
   });
   const reverse = await createReverseSelection(forward, {
-    RASTA_PROVINCE_PROFILE: JSON.stringify(previous),
+    RASTA_PROVINCE_PROFILE: JSON.stringify(before),
     RASTA_PROVINCE_TRUSTED_MANIFESTS: original.trusted,
     RASTA_PROVINCE_DUMPS: original.directory,
   });
@@ -117,7 +118,7 @@ async function fixture(t) {
   const report = companion(plan, destination);
   writeFileSync(review, report, privateFile);
   const env = {
-    RASTA_PROVINCE_PROFILE: JSON.stringify(active),
+    RASTA_PROVINCE_PROFILE: JSON.stringify(current),
     RASTA_PROVINCE_CHANGE_OUTPUT: 'previous',
     RASTA_PROVINCE_REVERSE_REVIEW: review,
     RASTA_PROVINCE_TRUSTED_MANIFESTS: destination.trusted,
@@ -157,6 +158,30 @@ test('a matching companion exports only the previous profile with read-only perm
   const result = run(plan, env);
   assert.equal(result.status, 0, result.stderr);
   assert.equal(result.stdout, JSON.stringify(previous) + '\n');
+  assert.equal(result.stderr, '');
+});
+
+test('the exact v1 pair from ProvinceBackup.spec.tsx permits read-only export', async (t) => {
+  const before = { provinceId: 'private-example', modules: ['parts'] };
+  const { plan, env, review, destination } = await fixture(t, before);
+  const { loadProvinceProfile, provinceServices } =
+    await import('../packages/config/dist/index.js');
+  // The browser fixture assigns the last byte in display order, not manifest order.
+  const services = [...provinceServices(loadProvinceProfile(env))];
+  for (const [index, service] of services.entries()) {
+    const path = join(destination.directory, 'rasta_' + service.replaceAll('-', '_') + '.dump');
+    writeFileSync(path, Buffer.from([0, 255, 13, 10, 128, 42, index]));
+  }
+  destination.record();
+  const report = companion(plan, destination);
+  assert.equal(
+    sha(JSON.stringify([plan, report])),
+    'fc0e345b80ad5ba1ac9f5bfb94e3f505f95c88bb9da735eaae1f6be8c9d00397',
+  );
+  writeFileSync(review, report);
+  const result = run(plan, env);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, JSON.stringify(before) + '\n');
   assert.equal(result.stderr, '');
 });
 
