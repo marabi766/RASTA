@@ -5,13 +5,23 @@ import { z } from 'zod';
 
 import { readShipmentOrder } from '@/app/orders/[id]/OrderDetailScreen';
 import { CSRF_FIELD, REPLAY_FIELD } from '@/lib/form-fields';
-import { isWarehouseId } from '@/lib/inventory-fields';
+import { STOCK_ITEM_ID_PATTERN } from '@/lib/inventory-commands';
+import { isWarehouseId, MAX_STOCK_QUANTITY } from '@/lib/inventory-fields';
 import { verifyCsrf } from '@/server/csrf';
 import { currentSession } from '@/server/current-session';
 import { fetchWarehouse } from '@/server/inventory';
-import { reserveStock, type StockReservation } from '@/server/inventory-reservations';
+import { inventoryReplayWindowSeconds } from '@/server/inventory-replay';
+import {
+  fetchReservation,
+  issueReservation,
+  mintReservationSubmission,
+  reserveStock,
+  type StockReservation,
+} from '@/server/inventory-reservations';
+import type { OrderDetail } from '@/server/orders';
 import { RETURN_ORDER_ID_PATTERN } from '@/server/returns';
-import { verifyPayload } from '@/server/signed-payload';
+import type { WebSession } from '@/server/session';
+import { signPayload, verifyPayload } from '@/server/signed-payload';
 
 import type { ReservationResult } from './reservation-form-state';
 import {
@@ -21,28 +31,44 @@ import {
   SHIPMENT_RESERVATION,
 } from './shipment-stock';
 
-const target = z.object({
+const SHIPMENT_SELECTION = 'shipment-reservation-select/v1';
+const SHIPMENT_ISSUE = 'shipment-reservation-issue/v1';
+
+const origin = z.object({
   orderId: z.string().regex(RETURN_ORDER_ID_PATTERN),
   orderTag: z.string().min(1),
   warehouseId: z.string().refine(isWarehouseId),
+});
+const target = origin.extend({
   stockTag: z.string().min(1),
   submission: z.string().min(1),
 });
+const selection = origin.extend({
+  id: z.string().min(1),
+  stockItemId: z.string().regex(STOCK_ITEM_ID_PATTERN),
+  quantity: z.number().int().positive().max(MAX_STOCK_QUANTITY),
+  createdAt: z.string().min(1),
+  expiresAt: z.string().min(1).nullable(),
+  version: z.number().int().positive(),
+});
+const issue = selection.extend({ submission: z.string().min(1) });
 
-export type ShipmentReservationResult =
-  | Extract<ReservationResult, { kind: 'REFUSED' | 'UNCONFIRMED' }>
-  | { kind: 'RECEIPT'; reservations: Pick<StockReservation, 'id' | 'stockItemId' | 'quantity'>[] };
+type Failure = Extract<ReservationResult, { kind: 'REFUSED' | 'UNCONFIRMED' }>;
+type ReceiptRow = Pick<StockReservation, 'id' | 'stockItemId' | 'quantity'> & { select?: string };
+export type ShipmentReservationResult = Failure | { kind: 'RECEIPT'; reservations: ReceiptRow[] };
+export type ShipmentIssueResult = Failure | { kind: 'READY'; replay: string } | { kind: 'ISSUED' };
 
 const refused = {
   kind: 'REFUSED',
   message:
     'امکان رزرو نیست. صفحه را تازه کنید و دسترسی، سفارش و موجودی انبار را دوباره بررسی کنید.',
 } as const;
+const issueRefused = {
+  kind: 'REFUSED',
+  message: 'امکان تأیید خروج این رزرو نیست. دسترسی، سفارش و وضعیت رزرو را در انبار بررسی کنید.',
+} as const;
 
-/** Rebuild the entire request from authorized reads, including on replay. */
-export async function submitShipmentReservation(
-  form: FormData,
-): Promise<ShipmentReservationResult> {
+async function formSession(form: FormData): Promise<WebSession | null> {
   const session = await currentSession();
   if (
     !session ||
@@ -52,16 +78,32 @@ export async function submitShipmentReservation(
     form.getAll(REPLAY_FIELD).length !== 1 ||
     Array.from(form.keys()).some((key) => key !== CSRF_FIELD && key !== REPLAY_FIELD)
   )
-    return refused;
+    return null;
+  return session;
+}
 
-  const stamp = verifyPayload(session, SHIPMENT_RESERVATION, form.get(REPLAY_FIELD), target);
-  if (!stamp) return refused;
+async function readOrigin(
+  session: WebSession,
+  stamp: z.infer<typeof origin>,
+): Promise<OrderDetail | null> {
   const order = await readShipmentOrder(session, stamp.orderId);
   if (!order || order.id !== stamp.orderId || reservationOrderTag(order) !== stamp.orderTag)
-    return refused;
-
+    return null;
   const warehouse = await fetchWarehouse(session, stamp.warehouseId);
-  if (warehouse.kind !== 'OK' || warehouse.data.id !== stamp.warehouseId) return refused;
+  return warehouse.kind === 'OK' && warehouse.data.id === stamp.warehouseId ? order : null;
+}
+
+/** Rebuild the entire request from authorized reads, including on replay. */
+export async function submitShipmentReservation(
+  form: FormData,
+  receipt: 'summary' | 'selectable' = 'summary',
+): Promise<ShipmentReservationResult> {
+  const session = await formSession(form);
+  if (!session || (receipt !== 'summary' && receipt !== 'selectable')) return refused;
+  const stamp = verifyPayload(session, SHIPMENT_RESERVATION, form.get(REPLAY_FIELD), target);
+  if (!stamp) return refused;
+  const order = await readOrigin(session, stamp);
+  if (!order) return refused;
   const products = await readShipmentStock(session, stamp.warehouseId, order.lines);
   const snapshot = reservationLines(stamp.warehouseId, products);
   if (!snapshot || snapshot.stockTag !== stamp.stockTag) return refused;
@@ -72,33 +114,107 @@ export async function submitShipmentReservation(
     { orderReference: order.id, lines: snapshot.lines },
     stamp.submission,
   );
+  if (result.kind !== 'CREATED') return failure(result, refused);
+  const { reservations } = result.data;
+  if (reservations.some((row) => row.warehouseId !== stamp.warehouseId))
+    return { kind: 'UNCONFIRMED' };
+  revalidatePath('/inventory');
+  // Even a replayed creation receipt may select a row for a read. It never authorizes a write.
+  return {
+    kind: 'RECEIPT',
+    reservations: reservations.map(
+      ({ id, stockItemId, quantity, createdAt, expiresAt, version }) => {
+        const row = { id, stockItemId, quantity };
+        if (receipt === 'summary') return row;
+        const select = signPayload(
+          session,
+          SHIPMENT_SELECTION,
+          {
+            ...row,
+            createdAt,
+            expiresAt,
+            version,
+            orderId: order.id,
+            orderTag: stamp.orderTag,
+            warehouseId: stamp.warehouseId,
+          },
+          inventoryReplayWindowSeconds(),
+        );
+        return { ...row, select };
+      },
+    ),
+  };
+}
+
+// Free stock changes when the order is reserved. Compare the selected hold itself
+// against the signed receipt, both when offering the action and at confirmation.
+async function activeSelection(
+  session: WebSession,
+  stamp: z.infer<typeof selection>,
+): Promise<StockReservation | null> {
+  if (!(await readOrigin(session, stamp))) return null;
+  const current = await fetchReservation(session, stamp.id);
+  if (current.kind !== 'OK') return null;
+  const row = current.data;
+  return row.status === 'ACTIVE' &&
+    row.orderReference === stamp.orderId &&
+    row.warehouseId === stamp.warehouseId &&
+    row.stockItemId === stamp.stockItemId &&
+    row.quantity === stamp.quantity &&
+    row.createdAt === stamp.createdAt &&
+    row.expiresAt === stamp.expiresAt &&
+    row.version === stamp.version
+    ? row
+    : null;
+}
+
+export async function reviewShipmentReservation(form: FormData): Promise<ShipmentIssueResult> {
+  const session = await formSession(form);
+  if (!session) return issueRefused;
+  const stamp = verifyPayload(session, SHIPMENT_SELECTION, form.get(REPLAY_FIELD), selection);
+  if (!stamp) return issueRefused;
+  const reservation = await activeSelection(session, stamp);
+  if (!reservation) return issueRefused;
+  const submission = mintReservationSubmission(session, { action: 'issue', reservation });
+  if (!submission) return issueRefused;
+  return {
+    kind: 'READY',
+    replay: signPayload(
+      session,
+      SHIPMENT_ISSUE,
+      { ...stamp, submission },
+      inventoryReplayWindowSeconds(),
+    ),
+  };
+}
+
+export async function issueShipmentReservation(form: FormData): Promise<ShipmentIssueResult> {
+  const session = await formSession(form);
+  if (!session) return issueRefused;
+  const stamp = verifyPayload(session, SHIPMENT_ISSUE, form.get(REPLAY_FIELD), issue);
+  if (!stamp || !(await activeSelection(session, stamp))) return issueRefused;
+  const result = await issueReservation(session, stamp.submission);
+  if (result.kind !== 'CREATED') return failure(result, issueRefused);
+  revalidatePath('/inventory');
+  return { kind: 'ISSUED' };
+}
+
+function failure(
+  result: Exclude<Awaited<ReturnType<typeof issueReservation>>, { kind: 'CREATED' }>,
+  fallback: Extract<Failure, { kind: 'REFUSED' }>,
+): Failure {
   switch (result.kind) {
-    case 'CREATED': {
-      const { reservations } = result.data;
-      if (reservations.some((row) => row.warehouseId !== stamp.warehouseId))
-        return { kind: 'UNCONFIRMED' };
-      revalidatePath('/inventory');
-      // Replays carry creation receipts. They cannot authorize issuing or releasing stock.
-      return {
-        kind: 'RECEIPT',
-        reservations: reservations.map(({ id, stockItemId, quantity }) => ({
-          id,
-          stockItemId,
-          quantity,
-        })),
-      };
-    }
     case 'IN_PROGRESS':
       return { kind: 'UNCONFIRMED', retryAfterSeconds: result.retryAfterSeconds };
     case 'UNKNOWN_OUTCOME':
       return { kind: 'UNCONFIRMED' };
     case 'INVALID':
     case 'INVALID_INPUT':
-      return { kind: 'REFUSED', message: result.message ?? refused.message };
+      return { kind: 'REFUSED', message: result.message ?? fallback.message };
     case 'INVALID_SUBMISSION':
     case 'FORBIDDEN':
     case 'NOT_FOUND':
     case 'UNAVAILABLE':
-      return refused;
+      return fallback;
   }
 }

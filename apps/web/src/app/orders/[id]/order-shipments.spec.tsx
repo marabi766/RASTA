@@ -4,7 +4,11 @@ import type { ReactNode } from 'react';
 
 import InventoryPage from '@/app/inventory/page';
 import { submitInventoryCommand } from '@/app/inventory/inventory-actions';
-import { submitShipmentReservation } from '@/app/inventory/shipment-reservation-action';
+import {
+  issueShipmentReservation,
+  reviewShipmentReservation,
+  submitShipmentReservation,
+} from '@/app/inventory/shipment-reservation-action';
 import { IDLE_INVENTORY_FORM } from '@/app/inventory/inventory-form-state';
 import { CONSIGNEE_FIELD, ORDER_FIELD, legField } from '@/lib/inventory-commands';
 import { saveUnresolvedInventory, clearUnresolvedInventory } from '@/lib/unresolved-inventory';
@@ -1253,6 +1257,267 @@ describe('reserving confirmed order stock from the selected warehouse', () => {
     return { selected, session, form, fields };
   }
 
+  describe('issuing a single reservation from the receipt', () => {
+    const first = accepted().data.reservations[0]!;
+    const held = accepted().data.reservations[1]!;
+    const consumed = { ...held, status: 'CONSUMED', endedAt: held.createdAt, version: 2 };
+    const path = `/v1/stock/reservations/${held.id}`;
+    const review = { name: 'بررسی رزرو برای خروج' };
+    const confirm = { name: 'تأیید خروج از انبار' };
+    const retry = { name: 'پیگیری همان درخواست خروج' };
+
+    function readHold(data: object): void {
+      gateway.mockImplementation(async (request) => {
+        const correlationId = 'test-hold';
+        if (request.path === orderPath) return { data: supplier.current, correlationId };
+        if (request.path === originPath) return { data: origin, correlationId };
+        if (request.path === path) return { data, correlationId };
+        throw new Error('Unexpected read');
+      });
+    }
+
+    async function receipt() {
+      const { selected, session, form } = await ready();
+      expectedWrites = 1;
+      write.mockResolvedValueOnce(accepted());
+      fireEvent.submit(form);
+      const row = await selected.findByRole('group', { name: `خروج رزرو ${held.id}` });
+      expect(row.closest('[dir]')).toHaveAttribute('dir', 'rtl');
+      expect(selected.queryByRole('button', confirm)).toBeNull();
+      gateway.mockClear();
+      readHold(held);
+      return { selected, session, row: within(row) };
+    }
+
+    it('confirms only the selected quantity once, without creating or advancing a shipment', async () => {
+      const { selected, session, row } = await receipt();
+      const check = row.getByRole('button', review);
+      act(() => {
+        fireEvent.click(check);
+        fireEvent.click(check);
+      });
+      const issue = await row.findByRole('button', confirm);
+      expect(
+        row.getByText(/۲۰ واحد از موجودی این انبار کم می‌شود.*وضعیت محموله تغییر نمی‌کند/),
+      ).toBeVisible();
+      expect(write).toHaveBeenCalledTimes(1);
+      expectedWrites = 2;
+      write.mockResolvedValueOnce({ data: consumed, correlationId: 'issued' });
+      act(() => {
+        fireEvent.click(issue);
+        fireEvent.click(issue);
+      });
+      expect(await selected.findByText('خروج ۲۰ واحد از انبار ثبت شد.')).toBeVisible();
+      expect(selected.queryByRole('button', confirm)).toBeNull();
+      expect(selected.getByRole('button', review)).toBeVisible();
+      expect(selected.getByRole('form', { name: 'ایجاد محموله' })).toBeVisible();
+      expect(gateway.mock.calls.map(([r]) => r.path)).toEqual([
+        orderPath,
+        originPath,
+        path,
+        orderPath,
+        originPath,
+        path,
+      ]);
+      expect(write.mock.calls.map(([r]) => r.path)).toEqual([
+        '/v1/stock/reservations',
+        `${path}/issue`,
+      ]);
+      const request = write.mock.calls[1]![0];
+      expect(request.method).toBe('POST');
+      expect(request.body).toEqual({ expectedVersion: held.version });
+      expect(request.idempotencyKey).toEqual(expect.any(String));
+      expect(request.idempotencyKey).not.toBe(write.mock.calls[0]![0].idempotencyKey);
+      expect(request.replayDeadline).toEqual(expect.any(Number));
+      for (const { credential } of [request, ...gateway.mock.calls.map(([r]) => r)]) {
+        expect(credentialHeaders(credential)).toEqual({
+          authorization: `Bearer ${session.accessToken}`,
+          'x-organization-id': SUPPLIER,
+        });
+      }
+    });
+
+    it('allows cancellation and refuses a hold released after review', async () => {
+      const { row } = await receipt();
+      fireEvent.click(row.getByRole('button', review));
+      fireEvent.click(await row.findByRole('button', { name: 'انصراف' }));
+      fireEvent.click(await row.findByRole('button', review));
+      const issue = await row.findByRole('button', confirm);
+      readHold({ ...consumed, status: 'RELEASED' });
+      fireEvent.click(issue);
+      expect(await row.findByText(/امکان تأیید خروج این رزرو نیست/)).toBeVisible();
+      expect(row.queryByRole('button', confirm)).toBeNull();
+    });
+
+    it('withholds success on a mismatched reply and retries only the same signed issue', async () => {
+      const { selected, row } = await receipt();
+      expectedWrites = 3;
+      write
+        .mockResolvedValueOnce({
+          data: { ...consumed, quantity: first.quantity },
+          correlationId: 'wrong',
+        })
+        .mockResolvedValueOnce({ data: consumed, correlationId: 'issued' });
+      fireEvent.click(row.getByRole('button', review));
+      fireEvent.click(await row.findByRole('button', confirm));
+      const again = await row.findByRole('button', retry);
+      expect(row.getByText(/نتیجهٔ خروج مشخص نیست/)).toBeVisible();
+      expect(row.queryByRole('button', confirm)).toBeNull();
+      expect(selected.queryByText(/از انبار ثبت شد/)).toBeNull();
+      fireEvent.click(again);
+      expect(await selected.findByText('خروج ۲۰ واحد از انبار ثبت شد.')).toBeVisible();
+      const original = write.mock.calls[1]![0];
+      expect(write.mock.calls[2]![0]).toMatchObject({
+        path: `${path}/issue`,
+        idempotencyKey: original.idempotencyKey,
+        replayDeadline: original.replayDeadline,
+        body: original.body,
+      });
+    });
+
+    it('ignores a queued retry when the first retry receives a server delay', async () => {
+      const { row } = await receipt();
+      expectedWrites = 3;
+      write
+        .mockResolvedValueOnce({ data: null, correlationId: 'lost' })
+        .mockRejectedValueOnce(
+          new GatewayRequestError(409, 'busy', { code: 'CONFLICT', message: 'private' }, 30),
+        );
+      fireEvent.click(row.getByRole('button', review));
+      fireEvent.click(await row.findByRole('button', confirm));
+      const again = await row.findByRole('button', retry);
+      await act(async () => {
+        fireEvent.click(again);
+        fireEvent.click(again);
+      });
+      expect(row.getByRole('button', { name: 'در حال بررسی خروج…' })).toBeDisabled();
+      expect(row.queryByText(/private/)).toBeNull();
+      expect(write.mock.calls[2]![0].idempotencyKey).toBe(write.mock.calls[1]![0].idempotencyKey);
+    });
+
+    it('does not reissue or claim success when a lost reply is followed by a consumed hold', async () => {
+      const { row } = await receipt();
+      expectedWrites = 2;
+      write.mockResolvedValueOnce({ data: null, correlationId: 'lost' });
+      fireEvent.click(row.getByRole('button', review));
+      fireEvent.click(await row.findByRole('button', confirm));
+      const again = await row.findByRole('button', retry);
+      readHold(consumed);
+      fireEvent.click(again);
+      expect(await row.findByText(/پیگیری از این فرم دیگر ممکن نیست/)).toBeVisible();
+      expect(row.queryByRole('button')).toBeNull();
+    });
+
+    async function signedActions() {
+      const { session, fields } = await ready();
+      expectedWrites = 1;
+      write.mockResolvedValueOnce(accepted());
+      const result = await submitShipmentReservation(fields, 'selectable');
+      if (result.kind !== 'RECEIPT' || !result.reservations[1]?.select)
+        throw new Error('Missing receipt selection');
+      const selection = new FormData();
+      selection.set('csrf', session.csrfToken);
+      selection.set('replay', result.reservations[1].select);
+      readHold(held);
+      const action = await reviewShipmentReservation(selection);
+      if (action.kind !== 'READY') throw new Error('Missing issue action');
+      const confirmation = new FormData();
+      confirmation.set('csrf', session.csrfToken);
+      confirmation.set('replay', action.replay);
+      gateway.mockClear();
+      return { session, selection, confirmation };
+    }
+
+    it.each([
+      ['consumed', consumed],
+      ['released', { ...consumed, status: 'RELEASED' }],
+      ['another tenant', { ...held, organizationId: STRANGER, holderOrganizationId: STRANGER }],
+      ['another holder', { ...held, holderOrganizationId: STRANGER }],
+      ['another order', { ...held, orderReference: 'ORD_01J0000000000000000000000B' }],
+      ['unlinked', { ...held, orderReference: null }],
+      ['another warehouse', { ...held, warehouseId: otherWarehouse }],
+      ['another reservation', { ...held, id: first.id }],
+      ['another stock item', { ...held, stockItemId: first.stockItemId }],
+      ['changed quantity', { ...held, quantity: first.quantity }],
+      ['changed version', { ...held, version: 2 }],
+      ['changed creation', { ...held, createdAt: '2021-02-01T00:00:00.000Z' }],
+      ['changed expiry', { ...held, expiresAt: '2099-12-31T00:00:00.000Z' }],
+    ] as const)('rejects %s at review and confirmation', async (_, changed) => {
+      const { selection, confirmation } = await signedActions();
+      readHold(changed);
+      expect(await reviewShipmentReservation(selection)).toMatchObject({ kind: 'REFUSED' });
+      expect(await issueShipmentReservation(confirmation)).toMatchObject({ kind: 'REFUSED' });
+    });
+
+    it('requires the original eligible order and warehouse before reading the hold again', async () => {
+      const { confirmation } = await signedActions();
+      gateway.mockResolvedValueOnce({
+        data: { ...supplier.current, availableActions: [] },
+        correlationId: 'changed',
+      });
+      expect(await issueShipmentReservation(confirmation)).toMatchObject({ kind: 'REFUSED' });
+      expect(gateway.mock.calls.map(([r]) => r.path)).toEqual([orderPath]);
+      gateway.mockClear();
+      gateway
+        .mockResolvedValueOnce({ data: supplier.current, correlationId: 'order' })
+        .mockResolvedValueOnce({
+          data: { ...origin, organizationId: STRANGER },
+          correlationId: 'other',
+        });
+      expect(await issueShipmentReservation(confirmation)).toMatchObject({ kind: 'REFUSED' });
+      expect(gateway.mock.calls.map(([r]) => r.path)).toEqual([orderPath, originPath]);
+    });
+
+    it('rejects an expired selection and confirmation before any new reads', async () => {
+      const { selection, confirmation } = await signedActions();
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 24 * 60 * 60 * 1000);
+      try {
+        expect(await reviewShipmentReservation(selection)).toMatchObject({ kind: 'REFUSED' });
+        expect(await issueShipmentReservation(confirmation)).toMatchObject({ kind: 'REFUSED' });
+        expect(gateway).not.toHaveBeenCalled();
+      } finally {
+        clock.mockRestore();
+      }
+    });
+
+    it('rejects switched purposes, added inputs, bad CSRF and lost authority before reads', async () => {
+      const { selection, confirmation, session } = await signedActions();
+      expect(await issueShipmentReservation(selection)).toMatchObject({ kind: 'REFUSED' });
+      expect(await reviewShipmentReservation(confirmation)).toMatchObject({ kind: 'REFUSED' });
+      for (const [action, fields] of [
+        [reviewShipmentReservation, selection],
+        [issueShipmentReservation, confirmation],
+      ] as const) {
+        for (const name of ['csrf', 'replay']) {
+          const value = String(fields.get(name));
+          fields.set(name, value + 'x');
+          expect(await action(fields)).toMatchObject({ kind: 'REFUSED' });
+          fields.set(name, value);
+          fields.append(name, value);
+          expect(await action(fields)).toMatchObject({ kind: 'REFUSED' });
+          fields.set(name, value);
+        }
+        fields.set('id', first.id);
+        expect(await action(fields)).toMatchObject({ kind: 'REFUSED' });
+        fields.delete('id');
+        for (const next of [
+          null,
+          { ...session, subject: 'USR_ANOTHER' },
+          { ...session, accessToken: actingAccessToken(SUPPLIER, ['SUPPLIER']) },
+          {
+            ...session,
+            organizationId: STRANGER,
+            accessToken: actingAccessToken(STRANGER, supplier.roles),
+          },
+        ]) {
+          jest.mocked(currentSession).mockResolvedValueOnce(next);
+          expect(await action(fields)).toMatchObject({ kind: 'REFUSED' });
+        }
+      }
+      expect(gateway).not.toHaveBeenCalled();
+    });
+  });
+
   it('sends one complete order-linked request and retries a lost reply with the very same key', async () => {
     const { selected, form, session } = await ready();
     expectedWrites = 2;
@@ -1372,6 +1637,24 @@ describe('reserving confirmed order stock from the selected warehouse', () => {
     expect(selected.getByRole('button', { name: 'در حال بررسی رزرو…' })).toBeDisabled();
     expect(selected.queryByText(/private/)).toBeNull();
     expect(selected.queryByRole('form', formName)).toBeNull();
+  });
+
+  it('also honors the server delay on a double-clicked reservation retry', async () => {
+    const { selected, form } = await ready();
+    expectedWrites = 2;
+    write
+      .mockResolvedValueOnce({ data: null, correlationId: 'lost' })
+      .mockRejectedValueOnce(
+        new GatewayRequestError(409, 'busy', { code: 'CONFLICT', message: 'private' }, 30),
+      );
+    fireEvent.submit(form);
+    const retry = await selected.findByRole('button', retryName);
+    await act(async () => {
+      fireEvent.click(retry);
+      fireEvent.click(retry);
+    });
+    expect(selected.getByRole('button', { name: 'در حال بررسی رزرو…' })).toBeDisabled();
+    expect(write.mock.calls[1]![0].idempotencyKey).toBe(write.mock.calls[0]![0].idempotencyKey);
   });
 
   it('keeps the original outcome uncertain when balances change after a lost reply', async () => {
