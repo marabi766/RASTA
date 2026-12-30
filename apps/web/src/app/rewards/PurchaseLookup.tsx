@@ -16,6 +16,7 @@ import { controlClassName } from '@/ui/form/Field';
 import {
   findPurchasePoints,
   submitPurchaseReceipt,
+  type PurchaseLookupActionResult,
   type PurchaseReceiptActionResult,
 } from './actions';
 import {
@@ -104,7 +105,7 @@ type FoundStatement = Extract<PurchaseStatementResult, { kind: 'found' }>;
 type Totals = FoundStatement['totals'];
 type Statement = {
   intent: PurchaseLookupIntent;
-  result: PurchaseLookupResult | { kind: 'loading' };
+  result: PurchaseLookupActionResult | { kind: 'loading' };
   previous: FoundStatement | null;
 };
 
@@ -113,6 +114,7 @@ function statementLabel(intent: PurchaseLookupIntent, statement: Statement | nul
   switch (statement?.intent === intent ? statement.result.kind : undefined) {
     case 'loading':
       return 'در حال دریافت…';
+    case 'REFUSED':
     case 'unavailable':
       if (intent === 'outcome') return 'تلاش دوباره برای دریافت نتیجهٔ خرید';
       return breakdown
@@ -183,6 +185,8 @@ export function PurchaseOutcomeSummary({
 
 function PurchaseStatement({ intent, result, previous }: Statement): React.JSX.Element | null {
   if (result.kind === 'loading') return null;
+  if (result.kind === 'REFUSED')
+    return <p role="alert">{SESSION_REFUSAL_MESSAGES[result.reason]}</p>;
   if ('status' in result)
     return (
       <div role="status" className="space-y-2 rounded-md bg-surface-sunken p-3">
@@ -262,7 +266,7 @@ export function PurchaseLookup({
     const request: Statement = { intent, result: { kind: 'loading' }, previous };
     setStatement(request);
     setEdited(true);
-    let result: PurchaseLookupResult;
+    let result: PurchaseLookupActionResult;
     try {
       result = await findPurchasePoints(form, intent);
       if (intent === 'breakdown' && result.kind === 'found')
@@ -272,7 +276,10 @@ export function PurchaseLookup({
       result = { kind: 'unavailable' };
     }
     // Only a transient failure can carry the last successful read into a retry.
-    const baseline = result.kind === 'found' || result.kind === 'unavailable' ? previous : null;
+    const baseline =
+      result.kind === 'found' || result.kind === 'unavailable' || result.kind === 'REFUSED'
+        ? previous
+        : null;
     setStatement((current) =>
       current === request ? { intent, result, previous: baseline } : current,
     );

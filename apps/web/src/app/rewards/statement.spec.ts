@@ -124,6 +124,7 @@ beforeEach(() => {
   });
   gateway.mockReset();
   jest.mocked(currentSession).mockReset().mockResolvedValue(member());
+  jest.mocked(missingSessionReason).mockReset();
 });
 afterEach(() => {
   if (originalFixture === undefined) delete process.env.WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE;
@@ -346,7 +347,7 @@ it.each([
   expect(gateway).not.toHaveBeenCalled();
 });
 
-it.each([
+const privatePurchaseLookups = [
   { intent: 'statement', payload: fixture, expected: { kind: 'found', totals }, body: { orderId } },
   {
     intent: 'outcome',
@@ -360,7 +361,28 @@ it.each([
     expected: { kind: 'found', totals: breakdownTotals, lines: breakdown.lines },
     body: { orderId, includeLineRefs: true },
   },
-] as const)(
+] as const;
+
+it.each(privatePurchaseLookups)(
+  'keeps the private $intent local during a session outage and checks the session again on retry',
+  async ({ intent, payload, expected }) => {
+    const form = submission();
+    jest.mocked(currentSession).mockResolvedValueOnce(null);
+    jest.mocked(missingSessionReason).mockResolvedValueOnce('SESSION_UNAVAILABLE');
+    await expect(findPurchasePoints(form, intent)).resolves.toEqual({
+      kind: 'REFUSED',
+      reason: 'SESSION_UNAVAILABLE',
+    });
+    expect(gateway).not.toHaveBeenCalled();
+
+    gateway.mockResolvedValueOnce(Response.json(payload));
+    await expect(findPurchasePoints(form, intent)).resolves.toEqual(expected);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(currentSession).toHaveBeenCalledTimes(2);
+  },
+);
+
+it.each(privatePurchaseLookups)(
   'retries the private $intent with the session tenant and server-selected fields',
   async ({ intent, payload, expected, body: expectedBody }) => {
     const session = member();
@@ -571,6 +593,12 @@ it('cannot replay a successful breakdown after switching tenant, user, or login'
     totals: breakdownTotals,
     lines: breakdown.lines,
   });
+  jest.mocked(currentSession).mockResolvedValueOnce(null);
+  jest.mocked(missingSessionReason).mockResolvedValueOnce('SESSION_UNAVAILABLE');
+  await expect(findPurchasePoints(form, 'breakdown')).resolves.toEqual({
+    kind: 'REFUSED',
+    reason: 'SESSION_UNAVAILABLE',
+  });
   const nextUser = {
     ...member(),
     subject: 'other',
@@ -584,7 +612,10 @@ it('cannot replay a successful breakdown after switching tenant, user, or login'
     await expect(attempt).rejects.not.toThrow(orderId);
   }
   jest.mocked(currentSession).mockResolvedValue(null);
-  await expect(findPurchasePoints(form, 'breakdown')).rejects.toThrow('/login?returnTo=/rewards');
+  jest.mocked(missingSessionReason).mockResolvedValueOnce('NO_SESSION');
+  await expect(findPurchasePoints(form, 'breakdown')).rejects.toThrow(
+    new Error('/login?returnTo=/rewards'),
+  );
   expect(gateway).toHaveBeenCalledTimes(1);
 });
 

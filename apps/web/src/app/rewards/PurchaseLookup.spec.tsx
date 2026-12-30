@@ -1,11 +1,11 @@
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
-import type {
-  PurchaseLookupIntent,
-  PurchaseLookupResult,
-  PurchaseStatementResult,
-} from '@/server/rewards';
-import { findPurchasePoints, submitPurchaseReceipt } from './actions';
+import type { PurchaseLookupIntent, PurchaseStatementResult } from '@/server/rewards';
+import {
+  findPurchasePoints,
+  submitPurchaseReceipt,
+  type PurchaseLookupActionResult,
+} from './actions';
 import { PurchaseDetailLookup, PurchaseLookup } from './PurchaseLookup';
 import { PurchaseReversalLookup } from './ReviewedPurchases';
 
@@ -14,7 +14,7 @@ jest.mock('./actions', () => ({ findPurchasePoints: jest.fn(), submitPurchaseRec
 const lookupAction: (
   form: FormData,
   intent: PurchaseLookupIntent,
-) => Promise<PurchaseLookupResult> = findPurchasePoints;
+) => Promise<PurchaseLookupActionResult> = findPurchasePoints;
 const lookup = jest.mocked(lookupAction);
 const readReceipt = jest.mocked(submitPurchaseReceipt);
 const orderId = 'ORD_' + '1'.repeat(26);
@@ -85,6 +85,35 @@ beforeEach(() => {
   readReceipt.mockReset();
 });
 
+it('hides stale points during a session outage and retries the same private order', async () => {
+  lookup
+    .mockResolvedValueOnce(award)
+    .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'SESSION_UNAVAILABLE' })
+    .mockResolvedValueOnce(compensated);
+  const input = openStatement();
+  expect((await screen.findByText('امتیاز خالص')).nextElementSibling).toHaveTextContent(/^۵$/);
+  fireEvent.click(screen.getByRole('button', { name: recheck }));
+  expect(await screen.findByRole('alert')).toHaveTextContent(
+    'نشست شما همین حالا در دسترس نیست و درخواست ارسال نشد',
+  );
+  expect(screen.queryByRole('status')).toBeNull();
+  expect(screen.queryByText('امتیاز خالص')).toBeNull();
+  expect(input).toHaveValue(orderId);
+  expect(document.body).not.toHaveTextContent(orderId);
+  expect(window.location.href).not.toContain(orderId);
+  expect(lookup).toHaveBeenCalledTimes(2);
+
+  fireEvent.click(screen.getByRole('button', { name: 'تلاش دوباره برای دریافت صورت‌حساب' }));
+  expect(await screen.findByRole('status')).toHaveTextContent('۵ امتیاز آزمایشی بابت اصلاح');
+  expect(screen.getByText('امتیاز خالص').nextElementSibling).toHaveTextContent(/^۰$/);
+  expect(screen.queryByRole('alert')).toBeNull();
+  expect(lookup).toHaveBeenCalledTimes(3);
+  for (const [form, intent] of lookup.mock.calls) {
+    expectOrderForm(form);
+    expect(intent).toBe('statement');
+  }
+});
+
 describe('personal purchase outcome', () => {
   const open = 'نتیجهٔ آزمایشی خرید';
   const refresh = 'بررسی دوبارهٔ نتیجهٔ خرید';
@@ -142,7 +171,7 @@ describe('personal purchase outcome', () => {
   });
 
   it('drops late and duplicate responses when the organization changes', async () => {
-    let finish: (result: PurchaseLookupResult) => void;
+    let finish: (result: PurchaseLookupActionResult) => void;
     lookup
       .mockReturnValueOnce(
         new Promise((resolve) => {
