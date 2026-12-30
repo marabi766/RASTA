@@ -6770,14 +6770,21 @@
   },
   {
     "file": "services/supplier-service/src/supplier/supplier.repository.ts",
-    "line": 528,
+    "line": 524,
+    "hash": "977dfed9b1de3ed26fbe1444b5c4683a88a0980deb72200e69eec5472ca93e21",
+    "occurrence": 0,
+    "decision": "has bound organization predicate"
+  },
+  {
+    "file": "services/supplier-service/src/supplier/supplier.repository.ts",
+    "line": 629,
     "hash": "1d4cf4939680856a2f4fa0f8b4bdaa594880c1ee781ff8c258daf1b6ec56557c",
     "occurrence": 0,
     "decision": "platform-wide: obtains the database clock; no domain rows accessed"
   },
   {
     "file": "services/supplier-service/src/supplier/supplier.repository.ts",
-    "line": 566,
+    "line": 667,
     "hash": "81ce96343c289e3477f27d7c92a1ecca5fee2b1f698aa5b9899dc2d61a4ec574",
     "occurrence": 0,
     "decision": "platform-wide: obtains the database clock; no domain rows accessed"
