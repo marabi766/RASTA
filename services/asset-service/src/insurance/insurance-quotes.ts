@@ -11,6 +11,8 @@ import {
   type InsuranceWindow,
 } from '@rasta/contracts/dist/common/insurance-quotes';
 import {
+  COMPARISON_ONLY,
+  SIMULATION,
   InsuranceQuoteComparison,
   type InsuranceProvider,
   type LocalInsuranceQuoteAdapters,
@@ -45,16 +47,42 @@ export const newSaleSelectionSchema = z.strictObject({
 });
 export type NewSaleSelection = z.infer<typeof newSaleSelectionSchema>;
 
-export const insuranceQuoteResponseSchema = insuranceComparisonSchema.extend({
-  ownershipBinding: ownershipBindingSchema.optional(),
-  saleBindings: z
-    .strictObject({
-      sampleA: ownershipBindingSchema,
-      sampleB: ownershipBindingSchema,
-    })
-    .optional(),
-  coverageOverlap: newSaleSelectionSchema.shape.coverageOverlap,
-});
+const capability = z.enum([COMPARISON_ONLY, SIMULATION]);
+const saleCapabilitiesSchema = z.strictObject({ sampleA: capability, sampleB: capability });
+const saleBinding = z.union([ownershipBindingSchema, z.literal(COMPARISON_ONLY)]);
+const saleBindingsSchema = z
+  .strictObject({ sampleA: saleBinding, sampleB: saleBinding })
+  .refine(({ sampleA, sampleB }) => sampleA === COMPARISON_ONLY || sampleA !== sampleB);
+
+function matchesCapabilities(
+  bindings: z.infer<typeof saleBindingsSchema>,
+  capabilities?: z.infer<typeof saleCapabilitiesSchema>,
+): boolean {
+  return (['sampleA', 'sampleB'] as const).every(
+    (sample) =>
+      (bindings[sample] === COMPARISON_ONLY) === (capabilities?.[sample] === COMPARISON_ONLY),
+  );
+}
+
+export function readSaleBindings(
+  value: unknown,
+  capabilities: z.infer<typeof saleCapabilitiesSchema> | undefined,
+): z.infer<typeof saleBindingsSchema> | undefined {
+  const bindings = saleBindingsSchema.safeParse(value).data;
+  return bindings && matchesCapabilities(bindings, capabilities) ? bindings : undefined;
+}
+
+export const insuranceQuoteResponseSchema = insuranceComparisonSchema
+  .extend({
+    ownershipBinding: ownershipBindingSchema.optional(),
+    saleBindings: saleBindingsSchema.optional(),
+    saleCapabilities: saleCapabilitiesSchema.optional(),
+    coverageOverlap: newSaleSelectionSchema.shape.coverageOverlap,
+  })
+  .refine(
+    ({ saleBindings, saleCapabilities }) =>
+      !saleBindings || matchesCapabilities(saleBindings, saleCapabilities),
+  );
 export type InsuranceQuoteResponse = z.infer<typeof insuranceQuoteResponseSchema>;
 
 // Fixtures accept only UTC midnight. Never round back into existing coverage.

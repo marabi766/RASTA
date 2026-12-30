@@ -48,6 +48,7 @@ import {
   type InsurancePolicySummary,
   type PolicyIssuanceSelection,
   type InsuranceQuoteRead,
+  type InsuranceQuoteView,
   type InsuranceReviewForm,
 } from '@/server/asset-records';
 import {
@@ -1159,7 +1160,7 @@ function InsuranceQuotes({
   data,
   baseline,
 }: {
-  data: InsuranceComparison;
+  data: InsuranceQuoteView;
   baseline: ReturnType<typeof expiredPolicyBaseline>;
 }) {
   const premium = baseline?.premium;
@@ -1188,6 +1189,12 @@ function InsuranceQuotes({
           return (
             <li key={id} className="flex flex-col gap-3 rounded-lg border border-border p-4">
               <h3 className="font-medium text-content">{samples[id]}</h3>
+              {offer.status === 'AVAILABLE' &&
+                data.saleCapabilities?.[id] === 'COMPARISON_ONLY' && (
+                  <p className="text-sm text-content-muted">
+                    فقط برای مقایسه. امکان شبیه‌سازی برای این پیشنهاد وجود ندارد.
+                  </p>
+                )}
               {offer.status === 'AVAILABLE' ? (
                 <dl className="grid gap-3">
                   <Pair term="حق بیمه">{formatMoney(offer.premiumMinor)}</Pair>
@@ -1520,7 +1527,11 @@ export function AssetRecords({
     insuranceComparisonSchemaFor(() => now, renewal).safeParse(quotes.data).success;
   const newSale =
     validComparison && renewal === undefined
-      ? { window: quotes.data.window, offers: quotes.data.offers }
+      ? {
+          window: quotes.data.window,
+          offers: quotes.data.offers,
+          saleCapabilities: quotes.data.saleCapabilities,
+        }
       : undefined;
   const review =
     quoteLinks &&

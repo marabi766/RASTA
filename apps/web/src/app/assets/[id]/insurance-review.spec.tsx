@@ -556,6 +556,29 @@ describe('new sale after losing the tab receipt', () => {
     return page;
   }
 
+  it('compares a recovered receipt even if its provider now only quotes, ignoring a stale token', async () => {
+    await recoverForComparison();
+    refreshOffers.mockResolvedValueOnce({
+      ...currentOffers,
+      quote: {
+        ...currentOffers.quote,
+        saleCapabilities: { sampleA: 'SIMULATION', sampleB: 'COMPARISON_ONLY' },
+      },
+    });
+    fireEvent.click(screen.getByRole('button', compare));
+    const label = await screen.findByText(/پیشنهاد تازهٔ بیمه‌گر نمونهٔ ب فقط برای مقایسه است/);
+    expect(label).toHaveTextContent(formatMoney(changedOffer.premiumMinor));
+    expect(label).toHaveTextContent(formatMoney(changedOffer.deductibleMinor));
+    expect(screen.queryByRole('button', selectFreshSecond)).toBeNull();
+    expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+    expect(screen.queryByRole('radio', { name: samples.sampleB })).toBeNull();
+    expect(screen.getByRole('radio', { name: samples.sampleA })).not.toBeChecked();
+    setCeiling(premiumLabel, '1');
+    expect(screen.queryByRole('button', adjustB)).toBeNull();
+    expect(screen.getByRole('button', adjustA)).toBeVisible();
+    expect(action).not.toHaveBeenCalled();
+  });
+
   it('compares a lost simulated sale on demand and reviews only the explicitly selected fresh offer', async () => {
     recovery.mockResolvedValueOnce(receipt);
     refreshOffers.mockResolvedValueOnce(currentOffers);
@@ -3030,6 +3053,43 @@ describe.each([null, policyId])('current offer comparison (policy %s)', (renewal
       />
     );
   }
+
+  it('keeps the cheaper comparison-only offer visible and adjusts limits only for the eligible one', async () => {
+    const terms = {
+      offers: pair,
+      window: coverageWindow,
+      saleCapabilities: { sampleA: 'COMPARISON_ONLY', sampleB: 'SIMULATION' },
+    } as const;
+    render(
+      <InsuranceReview
+        samples={samples}
+        requireSelection
+        newSale={renewalPolicyId ? undefined : terms}
+        review={{
+          ...review,
+          renewalPolicyId,
+          tokens: { sampleB: review.tokens.sampleB },
+          ...(renewalPolicyId && { preview: { ...preview, ...terms } }),
+        }}
+      />,
+    );
+    fireEvent.click(screen.getByText(toggle));
+    const table = within(await screen.findByRole('table', comparison));
+    expect(table.getAllByText(formatMoney(lower))).toHaveLength(2);
+    expect(table.getAllByText(formatMoney(high))).toHaveLength(2);
+    expect(screen.getByText(`پیشنهاد ${samples.sampleA} فقط برای مقایسه است.`)).toBeVisible();
+    expect(
+      screen.queryByRole('button', { name: `انتخاب پیشنهاد ${samples.sampleA} برای بررسی` }),
+    ).toBeNull();
+    setCeiling(premiumLabel, lower);
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.queryByRole('button', adjustA)).toBeNull();
+    fireEvent.click(screen.getByRole('button', adjustB));
+    expect(screen.getByRole('textbox', { name: premiumLabel })).toHaveValue(high);
+    expect(screen.getByRole('radio', { name: samples.sampleB })).not.toBeChecked();
+    expect(screen.queryByRole('radio', { name: samples.sampleA })).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+  });
 
   it.each(['sampleA', 'sampleB'] as const)(
     'requires fresh review and explicit confirmation when choosing %s over reviewed B',

@@ -5271,6 +5271,44 @@ describe('fixture comparison', () => {
     expect(screen.queryByRole('link')).toBeNull();
   });
 
+  it('compares both exact premiums but submits only the simulation-capable offer', async () => {
+    const action = jest
+      .mocked(submitInsuranceReview)
+      .mockClear()
+      .mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+    const saleCapabilities = { sampleA: 'COMPARISON_ONLY', sampleB: 'SIMULATION' } as const;
+    render(
+      <AssetRecords
+        policies={ok([])}
+        inspections={ok([])}
+        now={NOW}
+        quoteLinks={{ ...quoteLinks, requireSelection: true }}
+        quotes={{
+          ...ok({ ...bothAvailable, saleCapabilities }),
+          review: { ...selectable.review, tokens: { sampleB: 'second' } },
+        }}
+      />,
+    );
+    const section = within(screen.getByRole('region', { name: title }));
+    const first = section.getByText(/فقط برای مقایسه\. امکان شبیه‌سازی/).closest('li');
+    expect(first).toHaveTextContent('بیمه‌گر نمونهٔ الف');
+    expect(first).toHaveTextContent('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۷ ریال');
+    expect(
+      section.getByRole('heading', { name: 'بیمه‌گر نمونهٔ ب' }).closest('li'),
+    ).toHaveTextContent('۹٬۲۲۳٬۳۷۲٬۰۳۶٬۸۵۴٬۷۷۵٬۸۰۶ ریال');
+    expect(section.getByText(differences)).toBeVisible();
+    expect(section.getAllByRole('radio')).toHaveLength(1);
+    expect(section.queryByRole('radio', { checked: true })).toBeNull();
+    expect(section.queryByRole('button', { name: /بررسی پیشنهاد/ })).toBeNull();
+    fireEvent.click(section.getByRole('radio', { name: 'بیمه‌گر نمونهٔ ب' }));
+    fireEvent.click(section.getByRole('button', { name: 'بررسی پیشنهاد بیمه‌گر نمونهٔ ب' }));
+    expect(await section.findByText(/بررسی این پیشنهاد در دسترس نیست/)).toBeVisible();
+    expect(action).toHaveBeenCalledTimes(1);
+    const [, , , form] = action.mock.calls[0]!;
+    expect(form.getAll(BASELINE_FIELD)).toEqual(['second']);
+    expect(form.getAll(CSRF_FIELD)).toEqual(['csrf']);
+  });
+
   it('compares each amount independently when one or both are tied', () => {
     const { sampleA, sampleB } = bothAvailable.offers;
     const view = (deductibleMinor: string) => (

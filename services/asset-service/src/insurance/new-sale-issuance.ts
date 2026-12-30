@@ -18,15 +18,20 @@ import {
   type Simulation,
 } from './new-sale-attempt-store';
 import {
+  COMPARISON_ONLY,
   saleAdapterBinding,
+  saleCapabilities,
+  simulationProvider,
   type NewSaleProvider,
   type SaleAdapters,
 } from './insurance-quote-comparison';
 import {
   fixtureOffers,
   fixtureSaleWindow,
+  insuranceQuoteResponseSchema,
   newSaleSelectionSchema,
   ownershipBindingSchema,
+  readSaleBindings,
   type InsuranceQuoteResponse,
   type NewSaleSelection,
 } from './insurance-quotes';
@@ -428,6 +433,8 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
       throw RastaError.notFound('Asset', assetId);
     }
     if (target.data && target.data.ownershipBinding !== ownershipBinding) return unverified;
+    const bindings = readSaleBindings(saleBindings, saleCapabilities(this.saleAdapters));
+    if (!bindings) return unverified;
     const selected = target.data && hashRequest(target.data.selection);
 
     // The claim predates dispatch. Only older or fixed fixture claims can
@@ -445,13 +452,14 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
           const window = fixtureSaleWindow(createdAt);
           return (['sampleA', 'sampleB'] as const)
             .flatMap((sample): NewSaleSelection[] => {
+              if (bindings[sample] === COMPARISON_ONLY) return [];
               const selection: NewSaleSelection = {
                 kind: 'REVIEWED',
                 sample,
                 window,
                 offer: offer ?? fixtureOffers[sample],
               };
-              const bound = { ...selection, adapterBinding: saleBindings[sample] };
+              const bound = { ...selection, adapterBinding: bindings[sample] };
               // Older fixture receipts have no adapter binding. Their complete
               // request hash must still match this actor and ownership history.
               return this.saleAdapters ? [bound] : [bound, selection];
@@ -508,13 +516,14 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     if (!ownershipBinding || !ownershipBindingSchema.safeParse(ownershipBinding).success) {
       throw RastaError.notFound('Asset', assetId);
     }
-    const provider = this.saleAdapters?.[selection.sample];
-    const legacy = !provider && selection.adapterBinding === undefined;
+    const provider = simulationProvider(this.saleAdapters, selection.sample);
+    const legacy = this.saleAdapters === undefined && selection.adapterBinding === undefined;
     const expected = saleAdapterBinding(ownershipBinding, selection.sample, provider);
     const checkAdapter = (bindings: InsuranceQuoteResponse['saleBindings']): void => {
       if (
         (!legacy && selection.adapterBinding !== expected) ||
-        bindings?.[selection.sample] !== expected
+        readSaleBindings(bindings, saleCapabilities(this.saleAdapters))?.[selection.sample] !==
+          expected
       ) {
         throw RastaError.businessRule('Insurance offer changed or unavailable');
       }
@@ -535,11 +544,16 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
       if (legacy && ownershipGeneration !== 0) {
         throw RastaError.businessRule('Insurance offer changed or unavailable');
       }
+      const current = insuranceQuoteResponseSchema.safeParse(
+        await this.insurance.compareQuotes(assetId, undefined, ownershipBinding, true),
+      ).data;
+      if (!current) throw RastaError.businessRule('Insurance offer changed or unavailable');
       const {
         saleBindings: bindings,
+        saleCapabilities: _capabilities,
         coverageOverlap,
         ...comparison
-      } = await this.insurance.compareQuotes(assetId, undefined, ownershipBinding, true);
+      } = current;
       checkAdapter(bindings);
       if (coverageOverlap !== selection.coverageOverlap) {
         throw RastaError.businessRule('Insurance offer changed or unavailable');

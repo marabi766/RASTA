@@ -9,6 +9,7 @@ import type { InsuranceWindow } from '@rasta/contracts/dist/common/insurance-quo
 import {
   InsuranceQuoteComparison,
   saleAdapterBinding,
+  saleCapabilities,
   type LocalInsuranceQuoteAdapters,
   type SaleAdapters,
 } from './insurance-quote-comparison';
@@ -547,6 +548,9 @@ export class InsuranceService {
     this.assertInsuranceEnabled();
     const { organizationId, quotes } = this.comparisonAccess();
     const adapters = renewalPolicyId === undefined ? this.newSaleAdapters : undefined;
+    const capabilities = saleCapabilities(
+      renewalPolicyId === undefined ? adapters : this.renewalAdapters,
+    );
     const bindSale = renewalPolicyId === undefined && (includeOverlap || !!adapters);
     const request = {
       organizationId,
@@ -586,6 +590,7 @@ export class InsuranceService {
       ...(current.coverageOverlap && { coverageOverlap: true }),
       ...(bindOwnership && { ownershipBinding: current.ownershipBinding }),
       ...(bindings && { saleBindings: bindings }),
+      ...(capabilities && { saleCapabilities: capabilities }),
     };
   }
 
@@ -739,6 +744,7 @@ export class InsuranceService {
     // Both renewal offers share one opaque review binding. Pin the ordered
     // pair before a sample is chosen.
     const pair = policy ? this.renewalAdapters : undefined;
+    const capabilities = saleCapabilities(pair);
     const ownershipBinding = createHash('sha256')
       .update(
         JSON.stringify([
@@ -752,6 +758,7 @@ export class InsuranceService {
             : null,
           asset.transfers.map(({ id }) => id),
           ...(pair ? [pair.sampleA.adapterId, pair.sampleB.adapterId] : []),
+          ...(capabilities ? [capabilities] : []),
         ]),
       )
       .digest('base64url');

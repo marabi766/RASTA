@@ -18,6 +18,7 @@ import {
 } from '../../test/insurance-portal';
 import type { AssetRepository } from '../asset/asset.repository';
 import type { AssetService } from '../asset/asset.service';
+import type { LocalQuoteAdapter } from './insurance-quote-comparison';
 import { fixtureOffers, fixtureSaleWindow, insuranceQuoteResponseSchema } from './insurance-quotes';
 import { createInsuranceService } from './insurance.service';
 import { NewSaleAttemptStore } from './new-sale-attempt-store';
@@ -84,7 +85,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     transfers.push({ id: 'private-outbound' }, { id: 'private-return' });
   }
 
-  async function start(selected?: Adapter): Promise<void> {
+  async function start(selected?: Adapter, first: LocalQuoteAdapter = sampleA): Promise<void> {
     fixtureQuotes = selected === undefined;
     const repository = {
       client: {
@@ -131,14 +132,14 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       undefined,
       selected ? undefined : { simulate: sampleB.simulate, lookup: sampleB.lookup },
       undefined,
-      selected && { sampleA, sampleB: selected },
+      selected && { sampleA: first, sampleB: selected },
     );
     app = await createInsurancePortalApp(repository, insurance);
   }
 
-  async function replace(selected?: Adapter): Promise<void> {
+  async function replace(selected?: Adapter, first: LocalQuoteAdapter = sampleA): Promise<void> {
     await app.close();
-    await start(selected);
+    await start(selected, first);
   }
 
   beforeEach(async () => {
@@ -334,6 +335,77 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       session.accessToken,
       confirmation,
     ]);
+  });
+
+  it('keeps both prices across a capability change, retires the old review and recovers only the signed sale', async () => {
+    sampleA.quote.mockResolvedValue({ window, offer: highPremium });
+    const offers = { sampleA: highPremium, sampleB: offer };
+    const previous = await comparison(offers);
+    const stale = await reviewToken(previous.tokens.sampleA, highPremium, 'sampleA');
+    const comparisonOnly = {
+      adapterId: sampleA.adapterId,
+      quote: sampleA.quote,
+      capability: 'COMPARISON_ONLY' as const,
+    };
+    await replace(sampleB, comparisonOnly);
+    await expect(
+      portal.reviewInsuranceQuote(session, assetId, null, previous.tokens.sampleA),
+    ).resolves.toEqual({ kind: 'CHANGED' });
+    await expect(confirm(stale.confirmation)).resolves.toEqual({ kind: 'CHANGED' });
+    expect(posts).toHaveLength(0);
+    noDispatch();
+
+    const fresh = await portal.fetchInsuranceQuotes(session, assetId);
+    expect(fresh).toEqual({
+      kind: 'OK',
+      data: {
+        source: 'FIXTURE',
+        window,
+        offers,
+        saleCapabilities: { sampleA: 'COMPARISON_ONLY', sampleB: 'SIMULATION' },
+      },
+      review: {
+        assetId,
+        renewalPolicyId: null,
+        csrfToken: session.csrfToken,
+        recoveryKey: expect.any(String),
+        tokens: { sampleB: expect.any(String) },
+      },
+    });
+    expectNotDisclosed(fresh, [
+      sampleA.adapterId,
+      sampleB.adapterId,
+      ...bindings,
+      session.accessToken,
+    ]);
+    const {
+      review: { tokens, recoveryKey },
+    } = z
+      .object({
+        review: z.object({
+          tokens: z.strictObject({ sampleB: z.string().min(1) }),
+          recoveryKey: z.string(),
+        }),
+      })
+      .parse(fresh);
+    const { confirmation, recoveryReference } = await reviewToken(tokens.sampleB, offer);
+    await expectIdempotentSimulation(confirmation);
+
+    jest.setSystemTime(tomorrow);
+    await replace(sampleB, comparisonOnly);
+    const beforeExpiryCheck = posts.length;
+    await expect(confirm(confirmation)).resolves.toEqual({ kind: 'CHANGED' });
+    expect(posts).toHaveLength(beforeExpiryCheck);
+    const reads = bindings.length;
+    await expect(status(recoveryReference)).resolves.toEqual(simulated);
+    await expect(portal.recoverInsuranceNewSale(session, assetId, recoveryKey)).resolves.toEqual(
+      simulated,
+    );
+    expect(bindings).toHaveLength(reads);
+    expect(sampleA.simulate).not.toHaveBeenCalled();
+    expect(sampleA.lookup).not.toHaveBeenCalled();
+    expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+    expect(attempts.createMany).toHaveBeenCalledTimes(1);
   });
 
   describe('two available local sale offers', () => {

@@ -280,6 +280,10 @@ describe('asynchronous local comparisons', () => {
     for (const sampleB of [
       { ...sampleA, adapterId: 'offline-b', lookup: undefined },
       { ...sampleA, adapterId: 'bad id' },
+      { ...sampleA, adapterId: 'offline-b', capability: 'COMPARISON_ONLY' },
+      { ...sampleA, adapterId: 'offline-b', capability: 'unknown' },
+      { quote: jest.fn(), capability: 'COMPARISON_ONLY' },
+      { adapterId: 'offline-b', quote: jest.fn(), capability: 'SIMULATION' },
     ]) {
       const invalid = { sampleA, sampleB } as unknown as LocalInsuranceQuoteAdapters;
       expect(() => FixtureInsuranceComparison.forProfile(profile, invalid)).toThrow(

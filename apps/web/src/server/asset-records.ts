@@ -380,17 +380,32 @@ export function canPreviewRenewal(policy: InsurancePolicySummary, now: Date): bo
   );
 }
 
+const COMPARISON_ONLY = 'COMPARISON_ONLY';
+const saleCapability = z.enum([COMPARISON_ONLY, 'SIMULATION']);
 const publicQuoteSchema = insuranceComparisonSchema.extend({
   coverageOverlap: z.literal(true).optional(),
+  saleCapabilities: z.strictObject({ sampleA: saleCapability, sampleB: saleCapability }).optional(),
 });
+export type InsuranceQuoteView = z.infer<typeof publicQuoteSchema>;
 const opaqueBinding = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
-const quoteResponseSchema = publicQuoteSchema.extend({
-  ownershipBinding: opaqueBinding.optional(),
-  saleBindings: z
-    .strictObject({ sampleA: opaqueBinding, sampleB: opaqueBinding })
-    .refine(({ sampleA, sampleB }) => sampleA !== sampleB)
-    .optional(),
-});
+const saleBinding = z.union([opaqueBinding, z.literal(COMPARISON_ONLY)]);
+const quoteResponseSchema = publicQuoteSchema
+  .extend({
+    ownershipBinding: opaqueBinding.optional(),
+    saleBindings: z
+      .strictObject({ sampleA: saleBinding, sampleB: saleBinding })
+      .refine(({ sampleA, sampleB }) => sampleA === COMPARISON_ONLY || sampleA !== sampleB)
+      .optional(),
+  })
+  .refine(
+    ({ saleBindings, saleCapabilities }) =>
+      !saleBindings ||
+      (['sampleA', 'sampleB'] as const).every(
+        (sample) =>
+          (saleBindings[sample] === COMPARISON_ONLY) ===
+          (saleCapabilities?.[sample] === COMPARISON_ONLY),
+      ),
+  );
 type InsuranceQuoteResponse = z.infer<typeof quoteResponseSchema>;
 
 function renewalStart(validTo: string): number {
@@ -482,7 +497,9 @@ async function readInsuranceQuotes(
   return readFromGateway(
     session,
     `/v1/assets/${encodeURIComponent(assetId)}/insurance-quotes${query}`,
-    insuranceComparisonSchemaFor(() => new Date(), renewal),
+    insuranceComparisonSchemaFor(() => new Date(), renewal).refine(
+      ({ saleCapabilities, saleBindings }) => !!renewal || !saleCapabilities || !!saleBindings,
+    ),
   );
 }
 
@@ -1580,7 +1597,7 @@ export interface InsuranceReviewForm {
   readonly renewalPolicyId: string | null;
   readonly csrfToken: string;
   readonly tokens: Partial<Record<Sample, string>>;
-  readonly preview?: Pick<InsuranceComparison, 'window' | 'offers'> & {
+  readonly preview?: Pick<InsuranceQuoteView, 'window' | 'offers' | 'saleCapabilities'> & {
     current: ReturnType<typeof currentTerms>;
   };
 }
@@ -1708,7 +1725,10 @@ function selectedAdapter(
   data: InsuranceQuoteResponse | RestoredTerms,
   sample: Sample,
 ): string | undefined {
-  if ('offers' in data) return data.saleBindings?.[sample];
+  if ('offers' in data) {
+    const binding = data.saleBindings?.[sample];
+    return binding === COMPARISON_ONLY ? undefined : binding;
+  }
   return 'adapterBinding' in data ? data.adapterBinding : undefined;
 }
 
@@ -1747,6 +1767,7 @@ function matchesReview(
   // Existing signed references predate the insurer and policy number binding.
   // They still require the same policy ID, ownership and original monetary terms.
   return (
+    (!('offers' in data) || data.saleCapabilities?.[selection.sample] !== COMPARISON_ONLY) &&
     termsDigest(data, selection.sample, renewal, original) === selection.terms &&
     (selection.source === undefined ||
       (renewal !== undefined &&
@@ -1762,7 +1783,8 @@ function signReviewSelection(
   renewal?: InsurancePolicySummary,
 ): string | undefined {
   const offer = data.offers[sample];
-  if (offer.status !== 'AVAILABLE') return undefined;
+  if (offer.status !== 'AVAILABLE' || data.saleCapabilities?.[sample] === COMPARISON_ONLY)
+    return undefined;
   return signPayload(
     session,
     REVIEW_PURPOSE,
@@ -1830,10 +1852,11 @@ export async function fetchInsuranceQuotes(
   if (result.kind !== 'OK') return review ? { ...result, review } : result;
 
   // The binding stays on the server. Only its digest belongs in a signed form.
-  const { source, window, offers, coverageOverlap } = result.data;
+  const { source, window, offers, coverageOverlap, saleCapabilities } = result.data;
+  const quote = { window, offers, ...(saleCapabilities && { saleCapabilities }) };
   const comparison = {
     ...result,
-    data: { source, window, offers, ...(coverageOverlap && { coverageOverlap }) },
+    data: { source, ...quote, ...(coverageOverlap && { coverageOverlap }) },
   };
   if (!review) return comparison;
 
@@ -1844,7 +1867,7 @@ export async function fetchInsuranceQuotes(
   if (!renewal || !Object.keys(review.tokens).length) return { ...comparison, review };
   return {
     ...comparison,
-    review: { ...review, preview: { current: currentTerms(renewal), window, offers } },
+    review: { ...review, preview: { current: currentTerms(renewal), ...quote } },
   };
 }
 
