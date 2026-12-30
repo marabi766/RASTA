@@ -1098,6 +1098,9 @@ export class TransactionService {
           entry.account.currency === currency,
       );
     if (!hasLeg('DEBIT', 'ESCROW') || !hasLeg('CREDIT', 'WALLET')) throw invalid();
+
+    // The refund legs prove the return. Verify the original escrow deposit for this payer hold.
+    if (!(await this.walletRepository.isHoldFunded(this.prisma.client, hold.id))) throw invalid();
   }
 
   /** Permanent evidence of the original confirmation, even after settlement or dispute (D-053). */
