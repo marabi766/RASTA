@@ -3,9 +3,11 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
+  closeSync,
   copyFileSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readdirSync,
   readFileSync,
   renameSync,
@@ -106,19 +108,31 @@ const planner = fileURLToPath(new URL('./province-bundle-plan.mjs', import.meta.
 
 /**
  * @param {string[]} args
- * @param {string} input
+ * @param {string | Buffer} input
+ * @param {NodeJS.ProcessEnv} env
+ * @param {'pipe' | number} [stdout]
+ */
+function runOffline(args, input, env, stdout = 'pipe') {
+  const result = spawnSync(process.execPath, ['--permission', '--allow-fs-read=.', ...args], {
+    env,
+    input,
+    stdio: ['pipe', stdout, 'pipe'],
+    encoding: 'utf8',
+    timeout: 15000,
+  });
+  assert.ifError(result.error);
+  return result;
+}
+
+/**
+ * @param {string[]} args
+ * @param {string | Buffer} input
  * @param {NodeJS.ProcessEnv} env
  * @param {number} [status]
  * @param {string} [error]
  */
 function offline(args, input, env, status = 0, error = currentFailure) {
-  const result = spawnSync(process.execPath, ['--permission', '--allow-fs-read=.', ...args], {
-    env,
-    input,
-    encoding: 'utf8',
-    timeout: 15000,
-  });
-  assert.ifError(result.error);
+  const result = runOffline(args, input, env);
   assert.equal(result.status, status);
   assert.equal(result.stderr, status === 0 ? '' : error + '\n');
   if (status !== 0) assert.equal(result.stdout, '');
@@ -579,7 +593,7 @@ async function checkPartsActivation(t, added, enabled) {
   const activeDigest = profileDigest(enabled);
   assert.equal(
     reverse,
-    JSON.stringify({ ...example, source: activeDigest, modules: current.modules }) + '\n',
+    JSON.stringify({ ...example, source: activeDigest, modules: current.modules }),
   );
   const evidence = offline([script], proposal, { ...original.env, ...evidenceMode });
   assert.deepEqual(await verifyChangeEvidence(evidence, original.env), { error: mismatch });
@@ -612,11 +626,10 @@ async function checkPartsActivation(t, added, enabled) {
     assert.equal(preview.rollbackBackup, 'verified');
   }
 
-  const plan = reversePlanBytes(reverse);
   const rollback = {
     ...active,
     RASTA_PROVINCE_CHANGE_OUTPUT: 'previous',
-    RASTA_PROVINCE_REVERSE_REVIEW: writeReview(plan, next),
+    RASTA_PROVINCE_REVERSE_REVIEW: writeReview(reverse, next),
     RASTA_PROVINCE_ORIGINAL_TRUSTED_MANIFESTS: original.trusted,
     RASTA_PROVINCE_ORIGINAL_DUMPS: original.directory,
   };
@@ -631,11 +644,17 @@ async function checkPartsActivation(t, added, enabled) {
     1,
     staleProposal,
   );
-  offline([script], plan, { ...rollback, RASTA_PROVINCE_PROFILE: foreignTarget }, 1, staleProposal);
+  offline(
+    [script],
+    reverse,
+    { ...rollback, RASTA_PROVINCE_PROFILE: foreignTarget },
+    1,
+    staleProposal,
+  );
   const neighbor = { RASTA_PROVINCE_PROFILE: foreignTarget };
   assert.deepEqual(await verifyChangeEvidence(evidence, neighbor), { error: mismatch });
 
-  const previous = offline([script], plan, rollback);
+  const previous = offline([script], reverse, rollback);
   assert.equal(previous, JSON.stringify(current) + '\n');
   const restored = { RASTA_PROVINCE_PROFILE: previous };
   assert.deepEqual(await provinceBundlePlan(restored), before.plan);
@@ -695,7 +714,7 @@ test('reverse export round-trips the exact module selection with independent bac
       format: 'province-change-v1',
       source: profileDigest(upgraded),
       modules: ['inventory', 'parts'],
-    }) + '\n',
+    }),
   );
   const preview = await checkProvinceChange(reverse, next.env);
   assert.ok(!('error' in preview));
@@ -710,7 +729,7 @@ test('reverse export round-trips the exact module selection with independent bac
     newlyRequired: [retiring],
     retiring: [required],
   });
-  assert.equal(offline([script], reverse, { ...next.env, ...exportMode }), upgrade + '\n');
+  assert.equal(offline([script], reverse, { ...next.env, ...exportMode }), upgrade);
 
   // A matching upgraded digest cannot make an edited, incomplete selection valid.
   const edited = JSON.stringify({ ...JSON.parse(reverse), modules: ['rfq'] });
@@ -767,17 +786,6 @@ test('reverse export requires a valid change and a complete verified backup, eve
 });
 
 /**
- * The CLI terminates stdout with LF. The reviewed file is the exact JSON payload.
- * @param {string} output
- * @returns {string}
- */
-function reversePlanBytes(output) {
-  const plan = JSON.stringify(JSON.parse(output));
-  assert.equal(output, plan + '\n');
-  return plan;
-}
-
-/**
  * @param {string | Buffer} bytes
  * @returns {string}
  */
@@ -787,7 +795,7 @@ function sha256(bytes) {
 
 /**
  * Build the browser's companion independently from the selected fixture files.
- * @param {string} plan
+ * @param {string | Buffer} plan
  * @param {ReturnType<typeof fixture>} destination
  * @returns {string}
  */
@@ -825,22 +833,31 @@ function previousFixture(t, modules = upgraded.modules, database = required) {
   const original = fixture(t);
   const proposal = JSON.stringify({ ...example, modules });
   const current = offline([script], proposal, { ...original.env, ...forwardMode });
-  const reverse = reversePlanBytes(offline([script], proposal, { ...original.env, ...exportMode }));
+  const path = join(original.root, 'reverse.json');
+  const fd = openSync(path, 'wx', 0o600);
+  try {
+    const result = runOffline([script], proposal, { ...original.env, ...exportMode }, fd);
+    assert.equal(result.status, 0);
+    assert.equal(result.stderr, '');
+  } finally {
+    closeSync(fd);
+  }
+  const reverseBytes = readFileSync(path);
   const next = fixture(t, JSON.parse(current), [...retained, database]);
   const env = {
     ...next.env,
     RASTA_PROVINCE_PROFILE: current,
     RASTA_PROVINCE_CHANGE_OUTPUT: 'previous',
-    RASTA_PROVINCE_REVERSE_REVIEW: writeReview(reverse, next),
+    RASTA_PROVINCE_REVERSE_REVIEW: writeReview(reverseBytes, next),
     RASTA_PROVINCE_ORIGINAL_TRUSTED_MANIFESTS: original.trusted,
     RASTA_PROVINCE_ORIGINAL_DUMPS: original.directory,
   };
-  return { env, original, next, reverse };
+  return { env, original, next, reverseBytes, reverse: reverseBytes.toString('utf8') };
 }
 
-test('upgrade then previous export restores the exact province, modules and service plan', async (t) => {
-  const { env, original, reverse } = previousFixture(t);
-  const profile = offline([script], reverse, env);
+test('reviewed redirected bytes and both backups reproduce the exact previous profile and service plan', async (t) => {
+  const { env, original, reverseBytes } = previousFixture(t);
+  const profile = offline([script], reverseBytes, env);
   assert.equal(profile, JSON.stringify({ ...base, modules: ['inventory', 'parts'] }) + '\n');
   const prior = { RASTA_PROVINCE_PROFILE: profile };
   const bundle = await prepareBundle(prior);
@@ -883,10 +900,14 @@ test('previous export refuses a missing review even with two valid backups', (t)
 
 test('previous export refuses a review for different plan bytes', (t) => {
   const { env, next, reverse } = previousFixture(t);
+  offline([script], reverse.replace('{', '{ '), env, 1, reviewFailure);
   const other = JSON.stringify({ ...JSON.parse(reverse), modules: ['parts'] });
   const stale = { ...env, RASTA_PROVINCE_REVERSE_REVIEW: writeReview(other, next) };
   offline([script], reverse, stale, 1, reviewFailure);
-  offline([script], reverse + '\n', env, 1, reviewFailure);
+  const padded = reverse + '\n';
+  offline([script], padded, env, 1, reviewFailure);
+  const paddedReview = { ...env, RASTA_PROVINCE_REVERSE_REVIEW: writeReview(padded, next) };
+  offline([script], padded, paddedReview, 1, reviewFailure);
 });
 
 test('previous export refuses an edited review even when the digests are intact', (t) => {
