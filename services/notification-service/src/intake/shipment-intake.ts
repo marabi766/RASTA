@@ -31,18 +31,35 @@ export type ShipmentIntakeDecision =
   | { readonly kind: 'DUPLICATE' }
   | { readonly kind: 'GAP'; readonly expectedSeq: number };
 
+export type ShipmentScope = Pick<ShipmentCursor, 'organizationId' | 'shipmentId'>;
+
+interface PreparedShipmentIntake {
+  readonly scope: ShipmentScope;
+  decide(previous: ShipmentCursor | null): ShipmentIntakeDecision;
+}
+
 /**
- * ADR-056 § 6. Pure transition for one owner and shipment. The caller supplies the
- * service context and last committed cursor (null at creation). Only ACCEPTED can
- * advance it, atomically against the previous sequence. A gap needs redelivery.
- * No broker subscription, recipient selection or notification intent.
+ * ADR-056 § 6. Without a cursor, validate the owner and stream before accessing
+ * storage and defer the pure transition until the caller holds the lock.
+ * An explicit null means the locked stream has no committed cursor yet.
  */
 export function decideShipmentIntake(
   raw: unknown,
   delivery: EventDelivery,
   source: RequestContext | undefined,
+): PreparedShipmentIntake;
+export function decideShipmentIntake(
+  raw: unknown,
+  delivery: EventDelivery,
+  source: RequestContext | undefined,
   previous: ShipmentCursor | null,
-): ShipmentIntakeDecision {
+): ShipmentIntakeDecision;
+export function decideShipmentIntake(
+  raw: unknown,
+  delivery: EventDelivery,
+  source: RequestContext | undefined,
+  previous?: ShipmentCursor | null,
+): ShipmentIntakeDecision | PreparedShipmentIntake {
   const parsed = legacyParse(eventEnvelopeSchema, raw);
   if (!parsed.success) {
     throw new PoisonEventError(POISON_REASONS.PAYLOAD_INVALID, 'Invalid shipment envelope');
@@ -79,10 +96,7 @@ export function decideShipmentIntake(
     source.callerService !== envelope.producer ||
     source.organizationId !== organizationId ||
     !legacyParse(organizationIdSchema, organizationId).success ||
-    envelope.tenantId !== organizationId ||
-    (previous &&
-      (previous.organizationId !== organizationId ||
-        previous.consigneeOrganizationId !== consigneeOrganizationId))
+    envelope.tenantId !== organizationId
   ) {
     throw new PoisonEventError(POISON_REASONS.TENANT_MISMATCH, 'Shipment tenant mismatch');
   }
@@ -92,37 +106,56 @@ export function decideShipmentIntake(
     envelope.streamKey !== shipmentId ||
     delivery.key !== shipmentId ||
     envelope.streamSeq !== shipmentVersion ||
-    (envelope.aggregateVersion !== undefined && envelope.aggregateVersion !== shipmentVersion) ||
-    (previous &&
-      (previous.shipmentId !== shipmentId ||
-        previous.originWarehouseId !== originWarehouseId ||
-        previous.events.length !== previous.streamSeq))
+    (envelope.aggregateVersion !== undefined && envelope.aggregateVersion !== shipmentVersion)
   ) {
     throw new PoisonEventError(POISON_REASONS.PAYLOAD_INVALID, 'Shipment stream mismatch');
   }
 
-  const events = previous?.events ?? [];
-  if (
-    events.some(
-      (event, index) =>
-        index + 1 !== shipmentVersion &&
-        (event.eventId === envelope.eventId || event.trackingEventId === trackingEventId),
-    )
-  ) {
-    throw new PoisonEventError(POISON_REASONS.PAYLOAD_INVALID, 'Reused shipment stage identity');
+  const { eventId } = envelope;
+  function decide(current: ShipmentCursor | null): ShipmentIntakeDecision {
+    if (
+      current &&
+      (current.organizationId !== organizationId ||
+        current.consigneeOrganizationId !== consigneeOrganizationId)
+    ) {
+      throw new PoisonEventError(POISON_REASONS.TENANT_MISMATCH, 'Shipment tenant mismatch');
+    }
+    if (
+      current &&
+      (current.shipmentId !== shipmentId ||
+        current.originWarehouseId !== originWarehouseId ||
+        current.events.length !== current.streamSeq)
+    ) {
+      throw new PoisonEventError(POISON_REASONS.PAYLOAD_INVALID, 'Shipment stream mismatch');
+    }
+
+    const events = current?.events ?? [];
+    if (
+      events.some(
+        (event, index) =>
+          index + 1 !== shipmentVersion &&
+          (event.eventId === eventId || event.trackingEventId === trackingEventId),
+      )
+    ) {
+      throw new PoisonEventError(POISON_REASONS.PAYLOAD_INVALID, 'Reused shipment stage identity');
+    }
+    if (shipmentVersion <= events.length) return { kind: 'DUPLICATE' };
+    const expectedSeq = events.length + 1;
+    if (shipmentVersion !== expectedSeq) return { kind: 'GAP', expectedSeq };
+    return {
+      kind: 'ACCEPTED',
+      cursor: {
+        organizationId,
+        shipmentId,
+        originWarehouseId,
+        consigneeOrganizationId,
+        streamSeq: shipmentVersion,
+        events: [...events, { eventId, trackingEventId }],
+      },
+    };
   }
-  if (shipmentVersion <= events.length) return { kind: 'DUPLICATE' };
-  const expectedSeq = events.length + 1;
-  if (shipmentVersion !== expectedSeq) return { kind: 'GAP', expectedSeq };
-  return {
-    kind: 'ACCEPTED',
-    cursor: {
-      organizationId,
-      shipmentId,
-      originWarehouseId,
-      consigneeOrganizationId,
-      streamSeq: shipmentVersion,
-      events: [...events, { eventId: envelope.eventId, trackingEventId }],
-    },
-  };
+
+  return previous === undefined
+    ? { scope: { organizationId, shipmentId }, decide }
+    : decide(previous);
 }

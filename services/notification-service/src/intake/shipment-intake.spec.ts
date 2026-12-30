@@ -1,4 +1,5 @@
 import {
+  ERROR_CODES,
   INVENTORY_SHIPMENT_EVENTS,
   retryTopicFor,
   SHIPMENT_AGGREGATE,
@@ -12,7 +13,12 @@ import { createSystemContext } from '@rasta/nest-common';
 import { ulid } from 'ulid';
 import { SOURCE_TOPICS } from '../rules/rules';
 import { decideIntake, POISON_REASONS, PoisonEventError } from './intake';
-import { decideShipmentIntake, type ShipmentCursor } from './shipment-intake';
+import { decideShipmentIntake, type ShipmentCursor, type ShipmentScope } from './shipment-intake';
+import {
+  ShipmentIntakeCaller,
+  type ShipmentCursorStore,
+  type ShipmentCursorTransaction,
+} from './shipment-intake-caller';
 
 const facts = {
   shipmentId: 'SHP_' + ulid(),
@@ -231,5 +237,176 @@ describe('isolated shipment intake', () => {
         decideShipmentIntake(dispatched, delivery, source, { ...first, ...patch }),
       ).toThrow(PoisonEventError);
     }
+  });
+});
+
+/** Test-only transaction boundary, shared by independent callers even before the first insert. */
+class TestShipmentCursors implements ShipmentCursorStore {
+  readonly scopes: ShipmentScope[] = [];
+  readonly commits: ShipmentCursor[] = [];
+  private readonly pending = new Map<string, Promise<void>>();
+  failCommit = false;
+
+  transaction<T>(
+    scope: ShipmentScope,
+    work: (tx: ShipmentCursorTransaction) => Promise<T>,
+  ): Promise<T> {
+    this.scopes.push(scope);
+    const { organizationId, shipmentId } = scope;
+    const key = JSON.stringify([organizationId, shipmentId]);
+    const prior = this.pending.get(key) ?? Promise.resolve();
+    const run = prior.then(async () => {
+      const current = this.commits.findLast(
+        (row) => row.organizationId === organizationId && row.shipmentId === shipmentId,
+      );
+      const staged: ShipmentCursor[] = [];
+      const result = await work({
+        current: current ?? null,
+        advance(next) {
+          staged.push(next);
+          return Promise.resolve();
+        },
+      });
+      if (this.failCommit) throw new Error(facts.orderReference);
+      this.commits.push(...staged);
+      return result;
+    });
+    this.pending.set(
+      key,
+      run.then(
+        () => undefined,
+        () => undefined,
+      ),
+    );
+    return run;
+  }
+}
+
+describe('transactional shipment intake caller', () => {
+  const scope = { organizationId: facts.organizationId, shipmentId: facts.shipmentId };
+  const retry = { ...delivery, topic: retryTopicFor('inventory') };
+
+  it('commits only the private cursor for each contiguous stage and returns no row data', async () => {
+    const store = new TestShipmentCursors();
+    const caller = new ShipmentIntakeCaller(store);
+    const stages = [created, dispatched, delivered];
+    for (const stage of stages) {
+      await expect(caller.handle(stage, delivery, source)).resolves.toStrictEqual({
+        kind: 'ACCEPTED',
+      });
+    }
+    expect(store.scopes).toStrictEqual([scope, scope, scope]);
+    expect(store.commits.map((row) => row.streamSeq)).toEqual([1, 2, 3]);
+    expect(store.commits.at(-1)).toStrictEqual({
+      ...scope,
+      originWarehouseId: facts.originWarehouseId,
+      consigneeOrganizationId: facts.consigneeOrganizationId,
+      streamSeq: 3,
+      events: stages.map(({ eventId, payload }) => ({
+        eventId,
+        trackingEventId: payload.trackingEventId,
+      })),
+    });
+  });
+
+  it('applies concurrent first deliveries and later replays once across callers', async () => {
+    const store = new TestShipmentCursors();
+    const first = new ShipmentIntakeCaller(store);
+    const second = new ShipmentIntakeCaller(store);
+    for (const stage of [created, dispatched]) {
+      const results = await Promise.all([
+        first.handle(stage, delivery, source),
+        second.handle(stage, retry, source),
+      ]);
+      expect(results.map(({ kind }) => kind).sort()).toEqual(['ACCEPTED', 'DUPLICATE']);
+    }
+    await expect(second.handle(created, retry, source)).resolves.toEqual({ kind: 'DUPLICATE' });
+    expect(store.commits.map((row) => row.streamSeq)).toEqual([1, 2]);
+  });
+
+  it('leaves a gap eligible for the same delivery after each missing stage arrives', async () => {
+    const store = new TestShipmentCursors();
+    const caller = new ShipmentIntakeCaller(store);
+    await expect(caller.handle(delivered, delivery, source)).resolves.toEqual({
+      kind: 'GAP',
+      expectedSeq: 1,
+    });
+    expect(store.commits).toHaveLength(0);
+    await caller.handle(created, delivery, source);
+    await expect(caller.handle(delivered, retry, source)).resolves.toEqual({
+      kind: 'GAP',
+      expectedSeq: 2,
+    });
+    expect(store.commits).toHaveLength(1);
+    await caller.handle(dispatched, delivery, source);
+    await expect(caller.handle(delivered, retry, source)).resolves.toEqual({ kind: 'ACCEPTED' });
+    expect(store.commits.map((row) => row.streamSeq)).toEqual([1, 2, 3]);
+  });
+
+  it('rejects foreign claims before reading and conflicting identities under the lock', async () => {
+    const store = new TestShipmentCursors();
+    const caller = new ShipmentIntakeCaller(store);
+    await caller.handle(created, delivery, source);
+    const foreign = { ...source, organizationId: facts.consigneeOrganizationId };
+    await expect(caller.handle(created, delivery, foreign)).rejects.toThrow(
+      POISON_REASONS.TENANT_MISMATCH,
+    );
+    await expect(
+      caller.handle(dispatched, { ...delivery, key: 'SHP_' + ulid() }, source),
+    ).rejects.toThrow(PoisonEventError);
+    expect(store.scopes).toStrictEqual([scope]);
+    for (const patch of [
+      { consigneeOrganizationId: 'ORG_' + ulid() },
+      { originWarehouseId: 'WHS_' + ulid() },
+    ]) {
+      const event = { ...dispatched, payload: { ...dispatched.payload, ...patch } };
+      await expect(caller.handle(event, delivery, source)).rejects.toThrow(PoisonEventError);
+    }
+    expect(store.scopes).toStrictEqual([scope, scope, scope]);
+    expect(store.commits).toStrictEqual([accept(created, null)]);
+    await expect(caller.handle(dispatched, delivery, source)).resolves.toEqual({
+      kind: 'ACCEPTED',
+    });
+  });
+
+  it('isolates another owner of the same shipment ID and another shipment of the same owner', async () => {
+    const store = new TestShipmentCursors();
+    const caller = new ShipmentIntakeCaller(store);
+    await caller.handle(created, delivery, source);
+    const otherOwner = { ...scope, organizationId: 'ORG_' + ulid() };
+    const otherShipment = { ...scope, shipmentId: 'SHP_' + ulid() };
+    for (const { organizationId, shipmentId } of [otherOwner, otherShipment]) {
+      const event = {
+        ...dispatched,
+        eventId: ulid(),
+        tenantId: organizationId,
+        aggregateId: shipmentId,
+        streamKey: shipmentId,
+        payload: {
+          ...dispatched.payload,
+          organizationId,
+          shipmentId,
+          trackingEventId: 'TRK_' + ulid(),
+        },
+      };
+      await expect(
+        caller.handle(event, { ...delivery, key: shipmentId }, { ...source, organizationId }),
+      ).resolves.toEqual({ kind: 'GAP', expectedSeq: 1 });
+    }
+    expect(store.scopes).toStrictEqual([scope, otherOwner, otherShipment]);
+    expect(store.commits).toStrictEqual([accept(created, null)]);
+  });
+
+  it('does not acknowledge a failed commit or expose storage details and can retry', async () => {
+    const store = new TestShipmentCursors();
+    const caller = new ShipmentIntakeCaller(store);
+    store.failCommit = true;
+    await expect(caller.handle(created, delivery, source)).rejects.toEqual(
+      new Error(`${ERROR_CODES.INTERNAL_ERROR}: Shipment cursor transaction failed`),
+    );
+    expect(store.commits).toHaveLength(0);
+    store.failCommit = false;
+    await expect(caller.handle(created, retry, source)).resolves.toEqual({ kind: 'ACCEPTED' });
+    expect(store.commits).toStrictEqual([accept(created, null)]);
   });
 });
