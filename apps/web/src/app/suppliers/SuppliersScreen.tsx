@@ -1,6 +1,6 @@
 import { OrganizationReference } from '@/app/OrganizationReference';
 import Link from 'next/link';
-import type { ReactNode } from 'react';
+import type { ReactElement, ReactNode } from 'react';
 
 import {
   ButtonLink,
@@ -50,11 +50,10 @@ const HTTP_SERVER_ERROR_MIN = 500;
 export interface SuppliersScreenProps {
   readonly result: ReadResult<SupplierPage>;
   readonly query: InContext<SupplierDirectoryQuery>;
-  /**
-   * The organization this session acts for: its own row is marked, because the
-   * API has no "my supplier" lookup and this is the only way to find it.
-   */
+  /** Mark the acting organization's row when it is on this page. */
   readonly ownOrganizationId?: string | null;
+  /** Verified record outside the current results, independent of the directory counts. */
+  readonly ownerPath?: string | null;
   readonly supplierScope?: SupplierRecordScope;
   /** The registration form, when the page found the person may register (`page.tsx`). */
   readonly register?: ReactNode;
@@ -171,11 +170,30 @@ export function SuppliersScreen({
   result,
   query,
   ownOrganizationId = null,
+  ownerPath,
   supplierScope,
   register = null,
-}: SuppliersScreenProps) {
+}: SuppliersScreenProps): ReactElement {
   return (
     <div className="flex flex-col gap-4">
+      {ownerPath ? (
+        <div dir="rtl">
+          <ButtonLink
+            href={contextHref(
+              query.context,
+              `${ownerPath}#supplier-performance`,
+              supplierDirectoryParams(query),
+              {
+                bindPath: true,
+              },
+            )}
+            tone="secondary"
+            referrerPolicy="no-referrer"
+          >
+            پرونده و عملکرد تأمین‌کنندهٔ سازمان شما
+          </ButtonLink>
+        </div>
+      ) : null}
       {register ? (
         <Section headingId="supplier-register" title="ثبت پرونده تأمین‌کننده برای سازمان شما">
           {register}
