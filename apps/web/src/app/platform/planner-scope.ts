@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
+  PROVINCE_MODULE_REGISTRY,
   provinceServices,
   type ProvinceModule,
   type ProvinceProfile,
@@ -28,6 +29,8 @@ interface PlannerScope {
     entryKey: string;
     liveHref: string | null;
   }[];
+  editorKey: string;
+  sessionKey: string;
   plannerKey: string;
 }
 
@@ -38,13 +41,14 @@ function navigationKey(item: PortalItem): string {
     .digest('hex');
 }
 
-// The public source matches scripts/province-start.mjs. Only the private review
-// key also binds the administrator, installation companions and permitted operations.
+// The public source matches scripts/province-start.mjs. Local review keys are
+// separate so neither administrator identity nor permissions enter the export.
 export function plannerScope(
   profile: ProvinceProfile,
   operatorScope: string | undefined,
   navigation: readonly PortalItem[],
   visibleNavigation: readonly PortalItem[] = [],
+  csrfToken?: string,
 ): PlannerScope {
   const enabled = new Set(profile.modules);
   const source = createHash('sha256')
@@ -84,13 +88,28 @@ export function plannerScope(
       liveHref: active ? (live.get(entryKey) ?? null) : null,
     });
   }
-  // Remount the whole planner, including file reviews, on operator or access changes.
-  // Keep the scope out of the client props and the canonical export fingerprint.
+  // A new catalog or menu invalidates the editor, including imported evidence.
   const permitted = scoped
     .map(({ liveHref, ...item }) => JSON.stringify([item, liveHref !== null]))
     .sort();
-  const plannerKey = createHash('sha256')
-    .update(JSON.stringify([operatorScope, source, [...companions].sort(), permitted]))
+  const catalog = dependencies.map(({ id, services }) => [
+    id,
+    [...PROVINCE_MODULE_REGISTRY[id]].sort(),
+    [...services].sort(),
+  ]);
+  const editorKey = createHash('sha256')
+    .update(JSON.stringify([source, catalog, [...companions].sort(), permitted]))
     .digest('hex');
-  return { enabled, source, companions, dependencies, scoped, plannerKey };
+  const plannerKey = createHash('sha256')
+    .update(JSON.stringify([operatorScope, editorKey]))
+    .digest('hex');
+  // Only an explicit review may carry module edits across editor versions.
+  // The operator scope already binds the acting organization and verified account.
+  const sessionKey =
+    operatorScope && csrfToken
+      ? createHash('sha256')
+          .update(JSON.stringify([operatorScope, profile.provinceId, csrfToken]))
+          .digest('hex')
+      : plannerKey;
+  return { enabled, source, companions, dependencies, scoped, editorKey, sessionKey, plannerKey };
 }
