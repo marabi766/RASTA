@@ -905,6 +905,8 @@ export class TransactionService {
     const organizationId = getOrganizationId();
     this.assertCanCreate(dto);
     const row = await this.repository.findByIdempotencyKey(organizationId, key);
+    const invalid = (): RastaError =>
+      RastaError.internal('Inconsistent transaction creation evidence');
     if (
       !row ||
       row.organizationId !== organizationId ||
@@ -917,12 +919,14 @@ export class TransactionService {
       row.counterpartyOrganizationId !== (dto.counterpartyOrganizationId ?? null) ||
       row.grossAmountMinor !== parseMinor(dto.grossAmountMinor, 'grossAmountMinor') ||
       row.currency !== (dto.currency ?? 'IRR') ||
-      (dto.holdFunds && (row.status === 'CREATED' || !row.counterpartyOrganizationId)) ||
+      (dto.holdFunds &&
+        (row.status === 'CREATED' || !row.counterpartyOrganizationId || !row.heldAt)) ||
       (dto.occurredAt !== undefined && row.occurredAt.getTime() !== Date.parse(dto.occurredAt))
     ) {
-      throw RastaError.internal('Inconsistent transaction creation evidence');
+      throw invalid();
     }
     assertTransactionVisible(row);
+    if (dto.holdFunds && !(await this.hasFundedCreationHold(row))) throw invalid();
 
     // Reconstruct the original snapshot. Settlement can change the amounts on
     // the legs, and a later dispute or refund must never appear in a 201.
@@ -940,6 +944,49 @@ export class TransactionService {
       disputeResolution: null,
       failureReason: null,
     };
+  }
+
+  /** Release and refund close the hold but preserve its original escrow posting. */
+  private async hasFundedCreationHold(transaction: TransactionRow): Promise<boolean> {
+    const { id: transactionId, organizationId, currency, grossAmountMinor } = transaction;
+    if (!transactionId || grossAmountMinor <= 0n) return false;
+    const holds = await this.prisma.client.walletHold.findMany({
+      where: {
+        organizationId,
+        wallet: { organizationId },
+        reference: transactionId,
+        referenceType: 'TRANSACTION',
+      },
+      take: 2,
+      select: {
+        id: true,
+        organizationId: true,
+        reference: true,
+        referenceType: true,
+        walletId: true,
+        wallet: { select: { id: true, organizationId: true, currency: true } },
+        amountMinor: true,
+        currency: true,
+        placedJournalId: true,
+      },
+    });
+    const [hold] = holds;
+    if (
+      holds.length !== 1 ||
+      !hold?.id ||
+      hold.organizationId !== organizationId ||
+      hold.reference !== transactionId ||
+      hold.referenceType !== 'TRANSACTION' ||
+      !hold.walletId ||
+      hold.wallet?.id !== hold.walletId ||
+      hold.wallet.organizationId !== organizationId ||
+      hold.wallet.currency !== currency ||
+      hold.amountMinor !== grossAmountMinor ||
+      hold.currency !== currency ||
+      !hold.placedJournalId
+    )
+      return false;
+    return this.walletRepository.isHoldFunded(this.prisma.client, hold.id);
   }
 
   /** Both outcomes are terminal. The authorised row still records the original command. */
