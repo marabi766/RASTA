@@ -617,21 +617,33 @@ export function openClaimBaseline(
   return payload;
 }
 
+export const CLAIM_FORM_ID = 'insurance-claim-form';
 const CLAIM_DOCUMENT_RETURN_PURPOSE = 'insurance-claim-document-return';
+const FILING_SELECTION_PURPOSE = 'insurance-claim-filing-selection';
+const claimDocumentToken = z
+  .string()
+  .regex(/^[\w-]{43}$/, formMessage('سند را از پروندهٔ همین دارایی انتخاب کنید.'));
 const claimDocumentReturnSchema = z.object({
   assetId: assetIdSchema,
-  claimAnchor: claimBaselineSchema.shape.claimAnchor.unwrap(),
+  claimAnchor: claimBaselineSchema.shape.claimAnchor,
+  filingKey: claimDocumentToken.optional(),
+});
+const filingSelectionSchema = z.object({
+  filingKey: claimDocumentToken,
+  value: claimDocumentToken,
 });
 
 export function sealClaimDocumentReturn(
   session: WebSession,
   assetId: string,
-  claimAnchor: string,
+  target: string | { filingKey: string },
 ): string {
   return signPayload(
     session,
     CLAIM_DOCUMENT_RETURN_PURPOSE,
-    { assetId, claimAnchor },
+    typeof target === 'string'
+      ? { assetId, claimAnchor: target }
+      : { assetId, claimAnchor: null, filingKey: target.filingKey },
     Math.min(webServerEnv().WEB_SESSION_MAX_AGE_SECONDS, CLAIM_FORM_MAX_AGE_SECONDS),
   );
 }
@@ -660,10 +672,34 @@ export function claimDocumentReturn(
   }
   const parsed = reviewDocument.safeParse(file);
   if (!parsed.success || parsed.data.title !== file.title) return undefined;
+  if (target.claimAnchor === null) {
+    if (!target.filingKey) return undefined;
+    // Both fields are opaque and bound to this login, tenant and asset. Never
+    // put a submission token, document identifier or incident in navigation.
+    return {
+      claimFocus: CLAIM_FORM_ID,
+      claimDocument: signPayload(
+        session,
+        FILING_SELECTION_PURPOSE,
+        { filingKey: target.filingKey, value: filingDocumentChoice(session, assetId, parsed.data) },
+        Math.min(webServerEnv().WEB_SESSION_MAX_AGE_SECONDS, CLAIM_FORM_MAX_AGE_SECONDS),
+      ),
+    };
+  }
   return {
     claimFocus: target.claimAnchor,
     claimDocument: claimDocumentChoice(session, assetId, target.claimAnchor, parsed.data),
   };
+}
+
+/** A return can only select an option that survived both current dossier reads. */
+export function filingDocumentReturn(
+  session: WebSession,
+  token: unknown,
+  options: readonly ClaimOption[],
+): z.infer<typeof filingSelectionSchema> | null {
+  const hint = verifyPayload(session, FILING_SELECTION_PURPOSE, token, filingSelectionSchema);
+  return hint && options.some(({ value }) => value === hint.value) ? hint : null;
 }
 
 const claimStatus = z.enum(['SUBMITTED', 'UNDER_REVIEW', 'APPROVED', 'REJECTED', 'SETTLED']);
@@ -881,6 +917,19 @@ function documentTitleKey({ title }: Pick<AssetDocumentSummary, 'title'>): strin
   return normalizePersianText(title.normalize('NFC').replaceAll('\u200c', ''));
 }
 
+function filingDocumentChoice(
+  session: WebSession,
+  assetId: string,
+  { id, documentId, kind, title, issuedAt, expiresAt }: AssetDocumentSummary,
+): string {
+  return insuranceDigest(
+    'claim-filing-document',
+    session,
+    assetId,
+    JSON.stringify([id, documentId, kind, title, issuedAt, expiresAt]),
+  ).toString('base64url');
+}
+
 // Only the title is visible at filing. A duplicate label, padded alias or
 // relinked file must not silently change which document the claimant chose.
 function filingDocumentChoices(
@@ -903,14 +952,8 @@ function filingDocumentChoices(
       !byTitle.get(documentTitleKey(file))
     )
       return [];
-    const { id, documentId, kind, title, issuedAt, expiresAt } = parsed.data;
-    const value = insuranceDigest(
-      'claim-filing-document',
-      session,
-      assetId,
-      JSON.stringify([id, documentId, kind, title, issuedAt, expiresAt]),
-    ).toString('base64url');
-    return [{ value, label: title, documentId }];
+    const value = filingDocumentChoice(session, assetId, parsed.data);
+    return [{ value, label: parsed.data.title, documentId: parsed.data.documentId }];
   });
 }
 
@@ -2757,10 +2800,6 @@ export type ClaimField = (typeof CLAIM_FIELDS)[number] | 'claimDocument';
 export type ClaimFormValues = Record<(typeof CLAIM_FIELDS)[number] | 'baseline', string> & {
   claimDocument?: string;
 };
-
-const claimDocumentToken = z
-  .string()
-  .regex(/^[\w-]{43}$/, formMessage('سند را از پروندهٔ همین دارایی انتخاب کنید.'));
 
 export function recordClaimFormValues(form: FormData): ClaimFormValues {
   const fields = readFields(form, ['baseline', ...CLAIM_FIELDS]);
