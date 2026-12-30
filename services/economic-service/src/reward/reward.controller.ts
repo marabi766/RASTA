@@ -83,6 +83,7 @@ import {
   type PersonalPurchaseStatementItem,
   type PurchaseDetail,
   type PurchaseDetails,
+  type PurchaseDraftPreview,
   MAX_PURCHASE_LOOKUPS,
   type PurchaseLookup,
   type PurchaseLookups,
@@ -138,6 +139,7 @@ import {
   updateRewardRuleSchema,
   type CreateParticipationRuleDto,
   type CreateRecognitionRuleDto,
+  type CreateRewardRuleDto,
   type MyParticipationQuery,
   type ParticipationPreviewView,
   type PreviewParticipationRuleQuery,
@@ -941,6 +943,34 @@ function rulePreviewApiSchema(
 ): ApiResponseSchemaHost['schema'] {
   // Zod's generic output type also covers 3.1. The 3.0 target emits a single schema type.
   return z.toJSONSchema(schema, { target: 'openapi-3.0', io }) as ApiResponseSchemaHost['schema'];
+}
+
+// Describe the accepted subset in OpenAPI. Both routes parse the full creation
+// schema below, including its recursive condition and paired cap refinement.
+const purchaseDraftApi = z
+  .strictObject({
+    ...createRewardRuleSchema.shape,
+    organizationId: createRewardRuleSchema.shape.organizationId.unwrap(),
+    triggerEvent: z.literal(PURCHASE_TRIGGER),
+    rewardType: z.literal('POINTS').prefault('POINTS'),
+    status: z.literal('INACTIVE'),
+    condition: z
+      .record(z.string(), z.unknown())
+      .describe('Same condition as creation. Use decimal strings for numeric comparisons.')
+      .optional(),
+  })
+  .omit({ creditPerPointMinor: true });
+const purchaseDraftPreviewApi = z.strictObject({
+  previewOnly: z.literal(true),
+  proposed: purchaseDraftApi,
+});
+const purchaseDraftPreviewQuery = z.strictObject({});
+
+function parseRewardRule(raw: unknown): CreateRewardRuleDto {
+  return zodPipe(createRewardRuleSchema).transform(
+    canonicalPipe(createRewardRuleSchema).transform(raw, { type: 'body' }),
+    { type: 'body' },
+  );
 }
 
 function participationScoreView({
@@ -2625,6 +2655,36 @@ export class RewardController {
     };
   }
 
+  @Post('rules/preview')
+  @HttpCode(200)
+  @Roles(...RULE_ADMIN_ROLES)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'Preview an inactive ORDER_COMPLETED points draft for the current organization',
+    description:
+      'Uses the creation validators. Supply periodCap and periodType together or omit both. ' +
+      'Returns previewOnly=true and normalized terms in proposed. An omitted validFrom stays ' +
+      'unset until creation. Submit proposed to POST /v1/rewards/rules with an Idempotency-Key. ' +
+      'Preview stores no key or rule, grants no points and posts no journal or event.',
+  })
+  @ApiBody({ schema: rulePreviewApiSchema(purchaseDraftApi, 'input') })
+  @ApiOkResponse({
+    schema: rulePreviewApiSchema(purchaseDraftPreviewApi, 'output'),
+    description: 'Normalized terms only. An omitted validFrom is determined at creation.',
+  })
+  @ApiBadRequestResponse({ description: 'Invalid reward terms or unexpected query parameters.' })
+  @ApiForbiddenResponse({
+    description: 'Requires a draft administrator, current organization and inactive points only.',
+  })
+  previewRule(
+    @Body() raw: unknown,
+    @Query(zodPipe(purchaseDraftPreviewQuery)) _query: z.infer<typeof purchaseDraftPreviewQuery>,
+  ): PurchaseDraftPreview {
+    this.assertAccess();
+    return this.rewards.previewRule(parseRewardRule(raw));
+  }
+
   @Post('rules')
   @HttpCode(201)
   @Roles('SYSTEM_ADMIN')
@@ -2669,10 +2729,7 @@ export class RewardController {
       );
       if (retained) return legacy.stored();
     }
-    const dto = zodPipe(createRewardRuleSchema).transform(
-      canonicalPipe(createRewardRuleSchema).transform(raw, { type: 'body' }),
-      { type: 'body' },
-    );
+    const dto = parseRewardRule(raw);
     this.rewards.assertRuleCreationAllowed(dto, key);
 
     return this.idempotency.run(
