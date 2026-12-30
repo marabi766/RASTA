@@ -9,6 +9,7 @@ import {
   IsolatedText,
   PageHeader,
   Section,
+  StatusBadge,
   TableScroll,
   TopBar,
 } from '@/ui';
@@ -17,13 +18,14 @@ import { contextHref } from '@/lib/page-context';
 import {
   INVENTORY_COMMANDS,
   PRODUCT_ID_PATTERN,
+  shipmentStatusLabel,
   type InventoryScope,
 } from '@/lib/inventory-commands';
 import { formatQuantity, isWarehouseId } from '@/lib/inventory-fields';
 import { currentSession } from '@/server/current-session';
 import { webServerEnv } from '@/server/env';
 import { readFlash } from '@/server/flash';
-import { mintInventoryStamp, mintInventorySubmission } from '@/server/inventory-replay';
+import { mintInventorySubmission } from '@/server/inventory-replay';
 import { inventoryCallerOf, mayOperateInventory } from '@/server/inventory-commands';
 import type { WebSession } from '@/server/session';
 import {
@@ -35,7 +37,7 @@ import {
   shipmentFilter,
   type ReadResult,
 } from '@/server/inventory';
-import { mintSubmissionId, submissionBinding } from '@/server/submission';
+import { submissionBinding } from '@/server/submission';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 
@@ -51,6 +53,7 @@ import {
   type InventoryWriteView,
 } from './InventoryScreen';
 import { ShipmentReservation } from './ShipmentReservation';
+import { mintPreparedShipment, readShipmentPreparation } from './shipment-preparation';
 import { mintShipmentReservation, readShipmentStock, type ShipmentStock } from './shipment-stock';
 import { shipmentNavigation } from './shipment-navigation';
 import { actingScope } from '@/server/session-organization';
@@ -162,12 +165,13 @@ async function prepareShipment(
   const order = await readShipmentOrder(session, params.shipmentOrder);
   const { shipmentContext } = params;
   if (!order || shipmentContext !== shipmentOrderTag(order)) return unavailable;
-  const href = (warehouse?: string, wcursor?: string): string =>
+  const href = (warehouse?: string, wcursor?: string, additionalShipment?: string): string =>
     pageHref(session, '/inventory', {
       shipmentOrder: order.id,
       shipmentContext,
       warehouse,
       wcursor,
+      additionalShipment,
     });
   const summary = (
     <p className="text-sm">
@@ -230,6 +234,65 @@ async function prepareShipment(
   const warehouse = await fetchWarehouse(session, chosen);
   if (warehouse.kind !== 'OK') return originFailure(warehouse, href(chosen));
 
+  const origin = (
+    <>
+      {summary}
+      <div className="my-3 flex flex-wrap items-center gap-2">
+        <IsolatedText>{warehouse.data.name}</IsolatedText> <Identifier>{chosen}</Identifier>
+        <ButtonLink tone="quiet" href={href()} referrerPolicy="no-referrer">
+          تغییر انبار
+        </ButtonLink>
+      </div>
+    </>
+  );
+  const preparation = await readShipmentPreparation(session, order, chosen);
+  if (!preparation || (params.additionalShipment !== undefined && !preparation.additional)) {
+    return (
+      <Section title="انبار مبدأ" headingId="shipment-origin">
+        {origin}
+        <Alert tone="warning">
+          فهرست محموله‌های سفارش تغییر کرده یا بررسی کامل آن ممکن نیست. پیش از ایجاد محموله دوباره
+          بررسی کنید.
+        </Alert>
+        <ButtonLink href={href(chosen)} referrerPolicy="no-referrer">
+          بررسی دوبارهٔ محموله‌های سفارش
+        </ButtonLink>
+      </Section>
+    );
+  }
+  const { items, additional } = preparation;
+  if (additional && params.additionalShipment !== additional) {
+    return (
+      <Section title="انبار مبدأ" headingId="shipment-origin">
+        {origin}
+        <Alert tone="warning">
+          برای این سفارش قبلاً محموله ثبت شده است. برای ادامه، محمولهٔ مورد نظر را انتخاب کنید.
+        </Alert>
+        <ul className="my-3 divide-y divide-border">
+          {items.map(({ id, status, href: shipmentHref }) => (
+            <li key={id} className="flex flex-wrap items-center justify-between gap-2 py-2">
+              <ButtonLink
+                href={`${shipmentHref}#${status === 'DELIVERED' ? 'shipment-tracking' : 'shipment-next'}`}
+                referrerPolicy="no-referrer"
+              >
+                {status === 'DELIVERED' ? 'بررسی محموله' : 'ادامهٔ محموله'}{' '}
+                <Identifier>{id}</Identifier>
+              </ButtonLink>
+              <StatusBadge status={status} label={shipmentStatusLabel(status)} />
+            </li>
+          ))}
+        </ul>
+        <ButtonLink
+          tone="secondary"
+          href={href(chosen, undefined, additional)}
+          referrerPolicy="no-referrer"
+        >
+          آماده‌سازی محمولهٔ دیگر
+        </ButtonLink>
+      </Section>
+    );
+  }
+
   const products = await readShipmentStock(session, chosen, order.lines);
   const reservation = mintShipmentReservation(session, order, chosen, products);
   const binding = submissionBinding(session);
@@ -239,23 +302,18 @@ async function prepareShipment(
     consigneeOrganizationId: order.buyerOrganizationId,
     warehouseHref: pageHref(session, '/inventory', { warehouse: chosen }),
   };
-  const id = mintSubmissionId(session);
-  const command = 'CREATE_SHIPMENT';
-  // Sign the locked fields together with the submission. Only id goes to the gateway.
-  const replay = mintInventoryStamp(
-    session,
-    { scope, command, expectedVersion: null },
-    JSON.stringify([id, shipmentOrder.orderReference, shipmentOrder.consigneeOrganizationId]),
-  );
+  const submission = mintPreparedShipment(session, scope, order, additional);
   return (
     <Section title="انبار مبدأ" headingId="shipment-origin">
-      {summary}
-      <div className="my-3 flex flex-wrap items-center gap-2">
-        <IsolatedText>{warehouse.data.name}</IsolatedText> <Identifier>{chosen}</Identifier>
-        <ButtonLink tone="quiet" href={href()} referrerPolicy="no-referrer">
-          تغییر انبار
-        </ButtonLink>
-      </div>
+      {origin}
+      {additional && (
+        <Alert tone="warning">
+          در حال آماده‌سازی محمولهٔ دیگری برای همین سفارش هستید.{' '}
+          <a href={href(chosen)} referrerPolicy="no-referrer" className="underline">
+            بازگشت به محموله‌های سفارش
+          </a>
+        </Alert>
+      )}
       {shipmentStockPreview(products)}
       <InventoryCommands
         key={binding.session}
@@ -268,7 +326,7 @@ async function prepareShipment(
           />
         }
         scope={scope}
-        offered={[{ command, submission: { id, replay }, shipmentOrder }]}
+        offered={[{ command: 'CREATE_SHIPMENT', submission, shipmentOrder }]}
         csrfToken={session.csrfToken}
         binding={binding}
         sessionMaxAgeSeconds={webServerEnv().WEB_SESSION_MAX_AGE_SECONDS}

@@ -55,6 +55,7 @@ import { signPayload, verifyPayload } from '@/server/signed-payload';
 import { isBoundSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
 
 import { afterRetry, type InventoryFormState } from './inventory-form-state';
+import { readShipmentPreparation, verifyPreparedShipment } from './shipment-preparation';
 import {
   RESERVATION_ACTION_FIELD,
   RESERVATION_ID_FIELD,
@@ -99,40 +100,37 @@ async function gated(
   const csrf = verifyCsrf(session, form);
   if (!csrf.ok) return { kind: 'REFUSED', reason: 'CSRF' };
 
-  const submissionId = form.get(SUBMISSION_FIELD);
+  const submissionId = single(form, SUBMISSION_FIELD);
   if (!isBoundSubmissionId(submissionId, session)) return { kind: 'REFUSED', reason: 'SUBMISSION' };
 
   // On every send under this key — the first and each retry — against the
   // deadline and the binding signed when the form was drawn.
-  const token = form.get(REPLAY_FIELD);
+  const token = single(form, REPLAY_FIELD);
   const stamp = verifyInventoryStamp(session, token, scope, submissionId);
   if (stamp) return attempt(session, stamp, submissionId, form);
 
   // A prepared shipment can never fall back to a free-form reference, even if
   // the browser removes the locked fields. Reject duplicate values before parsing.
   const refused = { kind: 'REFUSED', reason: 'REPLAY' } as const;
-  if (scope.kind !== 'WAREHOUSE') return refused;
-  const [reference, ...otherReferences] = form.getAll(ORDER_FIELD);
-  const [buyer, ...otherBuyers] = form.getAll(CONSIGNEE_FIELD);
+  if (scope.kind !== 'WAREHOUSE' || !token) return refused;
+  const reference = single(form, ORDER_FIELD);
+  const buyer = single(form, CONSIGNEE_FIELD);
   if (
-    otherReferences.length ||
-    otherBuyers.length ||
-    typeof reference !== 'string' ||
+    !reference ||
     !RETURN_ORDER_ID_PATTERN.test(reference) ||
-    typeof buyer !== 'string' ||
+    !buyer ||
     !CONSIGNEE_PATTERN.test(buyer)
   )
     return refused;
-  const prepared = verifyInventoryStamp(
-    session,
-    token,
-    scope,
-    JSON.stringify([submissionId, reference, buyer]),
-  );
-  if (prepared?.command !== 'CREATE_SHIPMENT') return refused;
+  const prepared = verifyPreparedShipment(session, scope, token, submissionId, reference, buyer);
+  if (!prepared) return refused;
   const order = await readShipmentOrder(session, reference);
   if (!order || order.buyerOrganizationId !== buyer) return { kind: 'REFUSED', reason: 'COMMAND' };
   if (Date.now() >= prepared.until) return refused;
+  const current = await readShipmentPreparation(session, order, scope.warehouseId);
+  if (Date.now() >= prepared.until) return refused;
+  if (!current || current.additional !== prepared.additional)
+    return { kind: 'REFUSED', reason: 'SHIPMENTS' };
   return attempt(session, prepared, submissionId, form);
 }
 

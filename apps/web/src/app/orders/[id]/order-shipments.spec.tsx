@@ -822,6 +822,7 @@ async function openInventory(link: HTMLAnchorElement) {
 async function startPreparation(
   stock: (productId: string) => object = () => page([]),
   current = supplier.current,
+  outbound: (path: string) => object = () => page([]),
 ) {
   const session = await visit([page([])], { ...supplier, current });
   const link = screen.getByRole<HTMLAnchorElement>('link', { name: /انتخاب انبار/ });
@@ -831,6 +832,9 @@ async function startPreparation(
     if (path === `/v1/orders/${ORDER_ID}`) return { data: current, correlationId };
     if (path.startsWith('/v1/warehouses?')) return { data: page([origin]), correlationId };
     if (path === `/v1/warehouses/${origin.id}`) return { data: origin, correlationId };
+    if (path === outboundPath || path.startsWith(outboundPath + '&cursor=')) {
+      return { data: outbound(path), correlationId };
+    }
     if (path.startsWith('/v1/stock?')) {
       const product = new URL(path, 'http://portal.test').searchParams.get('productId');
       if (product) return { data: stock(product), correlationId };
@@ -844,6 +848,7 @@ const retryOrigin = { name: /تلاش دوباره برای خواندن/ };
 const warehouseCursor = 'next+/=&page';
 const orderPath = `/v1/orders/${ORDER_ID}`;
 const originPath = `/v1/warehouses/${origin.id}`;
+const outboundPath = '/v1/shipments?limit=20&side=origin';
 
 async function originOutage(step: 'list' | 'selected') {
   const { session, link } = await startPreparation();
@@ -1059,13 +1064,16 @@ it('rejects a selected warehouse link after switching tenants before any read', 
   expect(selected.queryByRole('form')).toBeNull();
 });
 
-async function prepare() {
-  const { session, link } = await startPreparation();
+async function selectOrigin(outbound?: (path: string) => object) {
+  const { session, link } = await startPreparation(undefined, undefined, outbound);
   const picker = await openInventory(link);
   expect(picker.queryByRole('form')).toBeNull();
-  const selected = await openInventory(
-    picker.getByRole<HTMLAnchorElement>('link', { name: /انبار نمونه/ }),
-  );
+  const warehouse = picker.getByRole<HTMLAnchorElement>('link', { name: /انبار نمونه/ });
+  return { session, warehouse, selected: await openInventory(warehouse) };
+}
+
+async function prepare(outbound?: (path: string) => object) {
+  const { session, warehouse, selected } = await selectOrigin(outbound);
   const form = await selected.findByRole<HTMLFormElement>('form', { name: 'ایجاد محموله' });
   expect(selected.getByDisplayValue(BUYER)).toHaveAttribute('readonly');
   expect(selected.getByDisplayValue(ORDER_ID)).toHaveAttribute('readonly');
@@ -1073,8 +1081,154 @@ async function prepare() {
   const fields = new FormData(form);
   fields.set(legField(0, 'carrierName'), 'باربری نمونه');
   gateway.mockClear();
-  return { session, fields };
+  return { session, fields, warehouse, selected, form };
 }
+
+const existing = { ...created, originWarehouseId: origin.id };
+const recheck = { name: 'بررسی دوبارهٔ محموله‌های سفارش' };
+const another = { name: 'آماده‌سازی محمولهٔ دیگر' };
+
+it('stops a stale first shipment and lets the seller resume the concurrent one', async () => {
+  let appeared = false;
+  const { session, selected, form } = await prepare((path) => {
+    if (!appeared) return page([]);
+    return path === outboundPath ? page([], 'next') : page([existing]);
+  });
+  appeared = true;
+  fireEvent.change(form.elements.namedItem(legField(0, 'carrierName')) as HTMLInputElement, {
+    target: { value: 'باربری نمونه' },
+  });
+  fireEvent.submit(form);
+  const refresh = await selected.findByRole<HTMLAnchorElement>('link', recheck);
+  expect(selected.queryByRole('form', { name: 'ایجاد محموله' })).toBeNull();
+  expect(gateway.mock.calls.map(([r]) => r.path)).toEqual([
+    orderPath,
+    outboundPath,
+    outboundPath + '&cursor=next',
+  ]);
+  for (const { credential, method } of inventoryReads()) {
+    expect(method ?? 'GET').toBe('GET');
+    expect(credentialHeaders(credential)).toEqual({
+      authorization: `Bearer ${session.accessToken}`,
+      'x-organization-id': SUPPLIER,
+    });
+  }
+  const review = await openInventory(refresh);
+  const resume = review.getByRole('link', { name: /ادامهٔ محموله/ });
+  expect(resume).toHaveAttribute(
+    'href',
+    `/inventory/shipments/${existing.id}?from=order&${CONTEXT_PARAM}=${pageContext(session)}#shipment-next`,
+  );
+  expect(resume).toHaveAttribute('referrerpolicy', 'no-referrer');
+  expect(review.queryByRole('form')).toBeNull();
+  expect(review.getByRole('link', another)).toBeVisible();
+  expect(review.queryByText('private-carrier')).toBeNull();
+});
+
+it('allows a deliberate additional shipment for the same reviewed set in any order', async () => {
+  let matches: object[] = [existing, delivered];
+  const { selected } = await selectOrigin(() => page(matches));
+  expect(selected.queryByRole('form')).toBeNull();
+  expect(selected.getByRole('link', { name: /بررسی محموله/ })).toHaveAttribute(
+    'href',
+    expect.stringContaining('#shipment-tracking'),
+  );
+  const extra = selected.getByRole<HTMLAnchorElement>('link', another);
+  expect(extra.href).not.toContain(existing.id);
+  expect(extra).toHaveAttribute('referrerpolicy', 'no-referrer');
+  matches = [delivered, existing];
+  const confirmed = await openInventory(extra);
+  expect(confirmed.getByText(/در حال آماده‌سازی محمولهٔ دیگری/)).toBeVisible();
+  const fields = new FormData(
+    await confirmed.findByRole<HTMLFormElement>('form', { name: 'ایجاد محموله' }),
+  );
+  fields.set(legField(0, 'carrierName'), 'باربری نمونه');
+  expect(callGatewayWrite).not.toHaveBeenCalled();
+  gateway.mockClear();
+  const token = String(fields.get('replay'));
+  fields.set('replay', token.slice(token.indexOf(':') + 1));
+  expect(await submitInventoryCommand(scope, IDLE_INVENTORY_FORM, fields)).toMatchObject({
+    kind: 'REFUSED',
+    reason: 'REPLAY',
+  });
+  expect(gateway).not.toHaveBeenCalled();
+  fields.set('replay', token);
+  for (const changed of [[existing, inTransit], [delivered, existing, inTransit], []]) {
+    matches = changed;
+    expect(await submitInventoryCommand(scope, IDLE_INVENTORY_FORM, fields)).toMatchObject({
+      kind: 'REFUSED',
+      reason: 'SHIPMENTS',
+    });
+    expect((await openInventory(extra)).queryByRole('form')).toBeNull();
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  }
+  matches = [existing, delivered];
+  const newId = 'SHP_01J0000000000000000000000D';
+  const write = jest.mocked(callGatewayWrite);
+  write.mockResolvedValueOnce({ data: null, correlationId: 'unknown' });
+  write.mockResolvedValueOnce({ data: { id: newId, status: 'CREATED' }, correlationId: 'created' });
+  expectedWrites = 2;
+  const first = await submitInventoryCommand(scope, IDLE_INVENTORY_FORM, fields);
+  expect(first).toMatchObject({ kind: 'UNCONFIRMED', replay: { token } });
+  await expect(submitInventoryCommand(scope, first, fields)).rejects.toThrow(
+    `NEXT_REDIRECT:/inventory/shipments/${newId}`,
+  );
+  for (const [request] of write.mock.calls) {
+    expect(request).toMatchObject({
+      path: '/v1/shipments',
+      method: 'POST',
+      idempotencyKey: fields.get('submission'),
+      body: {
+        orderReference: ORDER_ID,
+        consigneeOrganizationId: BUYER,
+        originWarehouseId: origin.id,
+      },
+    });
+  }
+});
+
+it.each([
+  [
+    'unavailable',
+    () => {
+      throw new GatewayRequestError(503, 'outbound');
+    },
+  ],
+  ['foreign', () => page([{ ...existing, organizationId: STRANGER }])],
+  ['incomplete', () => ({ ...page([existing]), hasMore: true })],
+] as const)(
+  'blocks %s outbound evidence at selection and submission',
+  async (_reason, evidence) => {
+    let changed = false;
+    const { fields, warehouse } = await prepare(() => (changed ? evidence() : page([])));
+    changed = true;
+    const closed = await openInventory(warehouse);
+    expect(closed.getByRole('link', recheck)).toBeVisible();
+    expect(closed.queryByRole('link', another)).toBeNull();
+    expect(closed.queryByRole('form')).toBeNull();
+    expect(closed.queryByText(existing.id)).toBeNull();
+    expect(gateway.mock.calls.some(([r]) => r.path.startsWith('/v1/stock'))).toBe(false);
+    expect(await submitInventoryCommand(scope, IDLE_INVENTORY_FORM, fields)).toMatchObject({
+      kind: 'REFUSED',
+      reason: 'SHIPMENTS',
+    });
+  },
+);
+
+it('keeps a lost reply unresolved when the outbound list changes before retry', async () => {
+  let appeared = false;
+  const { fields } = await prepare(() => page(appeared ? [existing] : []));
+  jest.mocked(callGatewayWrite).mockResolvedValueOnce({ data: null, correlationId: 'unknown' });
+  expectedWrites = 1;
+  const first = await submitInventoryCommand(scope, IDLE_INVENTORY_FORM, fields);
+  expect(first.kind).toBe('UNCONFIRMED');
+  appeared = true;
+  expect(await submitInventoryCommand(scope, first, fields)).toMatchObject({
+    kind: 'UNCONFIRMED',
+    retryRefused: true,
+  });
+  expect(redirect).not.toHaveBeenCalled();
+});
 
 it('returns from creation through the order to the signed dispatch form for the same shipment', async () => {
   const { fields } = await prepare();
@@ -1231,7 +1385,13 @@ it('only sends on explicit submission and retries a lost reply with the same key
   await expect(submitInventoryCommand(scope, blocked, fields)).rejects.toThrow(
     `NEXT_REDIRECT:/inventory/shipments/${created.id}`,
   );
-  expect(gateway.mock.calls.map(([r]) => r.path)).toEqual(Array(3).fill(`/v1/orders/${ORDER_ID}`));
+  expect(gateway.mock.calls.map(([r]) => r.path)).toEqual([
+    orderPath,
+    outboundPath,
+    orderPath,
+    orderPath,
+    outboundPath,
+  ]);
   expect(stored.size).toBe(1);
   for (const [request] of write.mock.calls) {
     expect(request).toMatchObject({
@@ -1252,24 +1412,29 @@ it('only sends on explicit submission and retries a lost reply with the same key
   }
 });
 
-it('does not send if the replay deadline expires while checking the order', async () => {
-  const { fields } = await prepare();
-  const afterWindow = Date.now() + 24 * 60 * 60 * 1000;
-  const clock = jest.spyOn(Date, 'now');
-  gateway.mockImplementationOnce(async () => {
-    clock.mockReturnValue(afterWindow);
-    return { data: supplier.current, correlationId: 'slow' };
-  });
-  try {
-    expect(await submitInventoryCommand(scope, IDLE_INVENTORY_FORM, fields)).toMatchObject({
-      kind: 'REFUSED',
-      reason: 'REPLAY',
+it.each(['order', 'outbound list'])(
+  'does not send if the replay deadline expires while checking the %s',
+  async (step) => {
+    const { fields } = await prepare();
+    const afterWindow = Date.now() + 24 * 60 * 60 * 1000;
+    const clock = jest.spyOn(Date, 'now');
+    if (step === 'outbound list')
+      gateway.mockResolvedValueOnce({ data: supplier.current, correlationId: 'ok' });
+    gateway.mockImplementationOnce(async () => {
+      clock.mockReturnValue(afterWindow);
+      return { data: step === 'order' ? supplier.current : page([]), correlationId: 'slow' };
     });
-    expect(gateway).toHaveBeenCalledTimes(1);
-  } finally {
-    clock.mockRestore();
-  }
-});
+    try {
+      expect(await submitInventoryCommand(scope, IDLE_INVENTORY_FORM, fields)).toMatchObject({
+        kind: 'REFUSED',
+        reason: 'REPLAY',
+      });
+      expect(gateway).toHaveBeenCalledTimes(step === 'order' ? 1 : 2);
+    } finally {
+      clock.mockRestore();
+    }
+  },
+);
 
 it.each([
   { status: 'CANCELLED' },
@@ -1299,7 +1464,7 @@ it('rejects altered, omitted or repeated bindings and a different origin before 
       fields,
     ),
   ).toMatchObject({ kind: 'REFUSED' });
-  for (const key of [ORDER_FIELD, CONSIGNEE_FIELD, 'csrf']) {
+  for (const key of [ORDER_FIELD, CONSIGNEE_FIELD, 'csrf', 'replay', 'submission']) {
     const value = String(fields.get(key));
     fields.set(key, key === ORDER_FIELD ? ORDER_ID.slice(0, -1) + 'B' : STRANGER);
     await send();
