@@ -31,6 +31,7 @@ import {
 } from '@/lib/offer-supplier-standing';
 import { formatMoney, toPersianDigits } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
+import { PLACE_ORDER_LIMITS } from '@/lib/place-order-fields';
 import { fingerprintOf } from '@/lib/record-fingerprint';
 import type { Offer, OffersPage, Product, ReadResult } from '@/server/marketplace';
 import type { SupplierSummary } from '@/server/suppliers';
@@ -375,6 +376,7 @@ const NO_SUPPLIERS: ReadonlyMap<string, SupplierSummary> = new Map();
 // contextHref leaves a bare path unbound. Even an unfiltered retry belongs to this organization.
 const OFFERS_NAVIGATION = { from: 'offers' } as const;
 const RETRY_STANDING = 'تلاش دوباره برای بررسی وضعیت تأمین‌کنندگان';
+const RECHECK_QUANTITY = 'بررسی پیشنهادها با تعداد جدید';
 
 export function OffersScreen({
   context,
@@ -474,22 +476,23 @@ export function OffersScreen({
     product.data.kind === 'GOOD' &&
     rows.some(({ standing }) => standing.state === 'UNKNOWN');
   // Only expose row controls for the same offers the server will sign for checkout.
-  const orderable =
+  const canCompareForOrder =
     ordering &&
     product.kind === 'OK' &&
     product.data.kind === 'GOOD' &&
     demoMode === 'SIMULATED' &&
-    offers.kind === 'OK'
-      ? rows.filter(
-          ({ offer, standing }) =>
-            offer.supplierOrganizationId !== ordering.organizationId &&
-            confirmedForOrder(offer, standing.state),
-        )
-      : [];
+    offers.kind === 'OK';
+  const orderable = canCompareForOrder
+    ? rows.filter(
+        ({ offer, standing }) =>
+          offer.supplierOrganizationId !== ordering.organizationId &&
+          confirmedForOrder(offer, standing.state),
+      )
+    : [];
   // Recheck the requested rank against the independently confirmed directory.
   // The client must also match this exact version and supplier to the one it saw.
   const leaders =
-    pick && ordering
+    ordering && (pick || quantity)
       ? offerLeaders(
           orderable.map(({ offer }) => offer),
           ordering.organizationId,
@@ -506,6 +509,50 @@ export function OffersScreen({
           leaders[pick],
         )
       : null;
+
+  // Only a sort can remember a seller. Recheck the live count when available,
+  // or let the buyer edit it here when no checkout can supply one.
+  const recheckForm = (label: string): React.JSX.Element => (
+    <form
+      method="get"
+      action={comparisonPath}
+      rel="noreferrer"
+      aria-label={label}
+      className="flex flex-wrap items-end gap-4"
+    >
+      <ContextField context={context} />
+      {filters}
+      {sort && <input type="hidden" name={sortName} value={sort} />}
+      {orderable.length > 0 ? (
+        <SortQuantity />
+      ) : (
+        <label
+          htmlFor="recheck-quantity"
+          className="flex flex-col gap-1 text-sm text-content-muted"
+        >
+          <span id="recheck-quantity-label">تعداد برای مقایسه</span>
+          <input
+            key={quantity}
+            id="recheck-quantity"
+            aria-labelledby="recheck-quantity-label"
+            name="quantity"
+            type="number"
+            inputMode="numeric"
+            dir="ltr"
+            min={1}
+            max={PLACE_ORDER_LIMITS.quantity.max}
+            autoComplete="off"
+            required
+            defaultValue={quantity}
+            className={CONTROL}
+          />
+        </label>
+      )}
+      <Button type="submit" tone="secondary">
+        {label}
+      </Button>
+    </form>
+  );
   // Only the offer sort and edited quantity may change on this GET.
   const sortScope =
     ordering && orderable.length && product.kind === 'OK'
@@ -607,6 +654,31 @@ export function OffersScreen({
             preservedQuantity={orderable.length === 0 ? quantity : undefined}
           />
           {orderable.length > 0 && <ComparisonQuantity />}
+          {canCompareForOrder && quantity && !leaders && (
+            <Alert
+              tone="info"
+              actions={
+                <>
+                  {recheckForm(RECHECK_QUANTITY)}
+                  <ButtonLink
+                    href={contextHref(
+                      context,
+                      comparisonPath,
+                      { ...reviewParams, quantity: undefined },
+                      { bindPath: true },
+                    )}
+                    referrerPolicy="no-referrer"
+                    tone="quiet"
+                  >
+                    پاک کردن تعداد
+                  </ButtonLink>
+                </>
+              }
+            >
+              برای تعداد درخواستی اولیه ({toPersianDigits(quantity)} واحد) در این صفحه پیشنهاد قابل
+              سفارشی پیدا نشد. تعداد را تغییر دهید یا پاک کنید.
+            </Alert>
+          )}
           {pick !== undefined &&
             ordering &&
             demoMode === 'SIMULATED' &&
@@ -621,25 +693,7 @@ export function OffersScreen({
             <Alert
               tone="info"
               actions={
-                orderable.length > 0 ? (
-                  // Mixed results have a live quantity. Read it without submitting the order form.
-                  <form
-                    method="get"
-                    action={comparisonPath}
-                    rel="noreferrer"
-                    aria-label={RETRY_STANDING}
-                  >
-                    <ContextField context={context} />
-                    {filters}
-                    {sort && <input type="hidden" name={sortName} value={sort} />}
-                    <SortQuantity />
-                    <Button type="submit" tone="secondary">
-                      {RETRY_STANDING}
-                    </Button>
-                  </form>
-                ) : (
-                  retryLink(RETRY_STANDING)
-                )
+                orderable.length > 0 ? recheckForm(RETRY_STANDING) : retryLink(RETRY_STANDING)
               }
             >
               وضعیت صلاحیت برخی تأمین‌کنندگان مشخص نیست. پیشنهادهای آن‌ها فقط برای مقایسه نمایش داده
