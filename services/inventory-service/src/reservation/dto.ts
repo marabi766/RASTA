@@ -11,6 +11,8 @@ export const MAX_RESERVATION_LINES = 50;
 
 export const RESERVATION_STATES = ['ACTIVE', 'CONSUMED', 'RELEASED', 'EXPIRED'] as const;
 
+const orderReferenceSchema = z.string().regex(/^(ORD|PO)_[0-9A-HJKMNP-TV-Z]{26}$/);
+
 /** `POST /v1/stock/reservations`: all lines or none, of one warehouse. */
 export const reserveStockSchema = z
   .object({
@@ -23,9 +25,7 @@ export const reserveStockSchema = z
         'Who the stock is held for. In this version the owner only — the organization the ' +
           'request acts for, and the default (Q-104); any other is 422 HOLDER_NOT_OWNER.',
       ),
-    orderReference: z
-      .string()
-      .regex(/^(ORD|PO)_[0-9A-HJKMNP-TV-Z]{26}$/)
+    orderReference: orderReferenceSchema
       .optional()
       .describe('Optional opaque `ORD_`/`PO_` reference of the order the stock is held for.'),
     expiresAt: z
@@ -63,6 +63,9 @@ export const listReservationsQuerySchema = cursorPaginationSchema
   .extend({
     status: z.enum(RESERVATION_STATES).optional(),
     stockItemId: z.string().min(1).max(64).optional(),
+    orderReference: orderReferenceSchema
+      .optional()
+      .describe('Exact `ORD_` or `PO_` reference, applied before pagination.'),
   })
   .strict();
 export type ListReservationsQuery = z.infer<typeof listReservationsQuerySchema>;

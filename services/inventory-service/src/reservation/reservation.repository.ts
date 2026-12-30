@@ -241,15 +241,17 @@ export class ReservationRepository {
     filter: {
       status?: StockReservationStatus;
       stockItemId?: string;
+      orderReference?: string;
       cursor?: string;
       limit: number;
     },
-  ) {
+  ): Promise<StockReservation[]> {
     return this.prisma.client.stockReservation.findMany({
       where: {
         organizationId,
         ...(filter.status === undefined ? {} : { status: filter.status }),
         ...(filter.stockItemId === undefined ? {} : { stockItemId: filter.stockItemId }),
+        ...(filter.orderReference === undefined ? {} : { orderReference: filter.orderReference }),
         ...(filter.cursor === undefined ? {} : { id: { lt: filter.cursor } }),
       },
       orderBy: { id: 'desc' },

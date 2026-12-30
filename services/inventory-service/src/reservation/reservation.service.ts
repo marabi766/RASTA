@@ -435,6 +435,7 @@ export class ReservationService {
     const rows = await this.reservations.list(organizationId, {
       ...(query.status === undefined ? {} : { status: query.status }),
       ...(query.stockItemId === undefined ? {} : { stockItemId: query.stockItemId }),
+      ...(query.orderReference === undefined ? {} : { orderReference: query.orderReference }),
       ...(query.cursor === undefined ? {} : { cursor: query.cursor }),
       limit: query.limit,
     });
