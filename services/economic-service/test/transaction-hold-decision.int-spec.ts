@@ -1354,6 +1354,70 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
       expect(await money(transactionId)).toEqual({ ...balances, status: 'PENDING_SETTLEMENT' });
     });
 
+    const replayState = async (transactionId: string) => ({
+      authorisation: await authorisationState(transactionId),
+      balances: await money(transactionId),
+      // Include wallet and settlement effects even if they use another aggregate id.
+      effects: await asRuntime(async (client) => {
+        const where = { organizationId: { in: [payer, payee] } };
+        return {
+          entries: await client.ledgerEntry.count({ where }),
+          messages: await client.outboxMessage.count({ where }),
+        };
+      }),
+    });
+
+    it.each<[boolean, string, string[]]>([
+      [true, 'SETTLED', ['RELEASED']],
+      [true, 'DISPUTED', ['ACTIVE']],
+      [false, 'SETTLED', []],
+    ])(
+      'replays the original authorisation (holdFunds=%s) after %s without effects',
+      async (holdFunds, status, holds) => {
+        const transactionId = await order(holdFunds);
+        const key = id('thd-authorise-replay');
+        const first = await authorise(transactionId, key);
+        expect(first.body).toMatchObject({ id: transactionId, status: 'PENDING_SETTLEMENT' });
+        if (status === 'SETTLED') await settle(transactionId).expect(201);
+        else await raiseDispute(transactionId);
+
+        const before = await replayState(transactionId);
+        expect(before.balances).toMatchObject({ status, holds });
+        expect((await authorise(transactionId, key)).body).toEqual(first.body);
+        expect(await replayState(transactionId)).toEqual(before);
+      },
+    );
+
+    // Keep a real completed key and its original response. Only the historical
+    // funding evidence changes, so neither the fingerprint nor the caller can mask it.
+    const expectRejectedAuthorisationReplay = async (
+      seed: (transactionId: string) => Promise<unknown>,
+    ): Promise<void> => {
+      const transactionId = await order(false);
+      const key = id('thd-invalid-replay');
+      await authorise(transactionId, key);
+      await seed(transactionId);
+      const before = await replayState(transactionId);
+      const refused = await requestAuthorisation(transactionId, key).expect(500);
+      expect(refused.body.code).toBe('INTERNAL_ERROR');
+      expect(await replayState(transactionId)).toEqual(before);
+    };
+
+    it('rejects a previously held authorisation with no surviving payer hold', async () => {
+      await expectRejectedAuthorisationReplay(async (transactionId) => {
+        await setStatus(transactionId, 'HELD');
+        await setStatus(transactionId, 'PENDING_SETTLEMENT');
+      });
+    });
+
+    it('rejects an orphaned escrow posting on authorisation replay', async () => {
+      await expectRejectedAuthorisationReplay((row) => journalFor(row));
+    });
+
+    it('rejects a funded payer hold short of the authorised amount on replay', async () => {
+      await expectRejectedAuthorisationReplay((row) => fundedHold(row, AMOUNT - 1n));
+    });
+
     it('refuses an orphan and a balanced hold short of the obligation without any effects', async () => {
       const transactionId = await bare('HELD');
       await expectRejectedAuthorisation(transactionId);
@@ -1408,6 +1472,12 @@ describe('an unresolved hold decision proves nothing (FU-138, #762 r3 F2; real d
         (row) => journalFor(row, { credit: 'ESCROW', debit: 'ESCROW' }),
       ],
     ])('a hold for exactly its terms naming %s', (_case, journal) => {
+      it('refuses authorisation replay without ledger or outbox effects', async () => {
+        await expectRejectedAuthorisationReplay(async (row) =>
+          handHold(row, AMOUNT, 'IRR', await journal(row)),
+        );
+      });
+
       it.each(['on no list', 'HELD_UNPROVEN'])(
         '%s: proves nothing, and is not settled or refunded',
         async (listing) => {
