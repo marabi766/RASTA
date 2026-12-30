@@ -17,6 +17,7 @@ import { purchaseSnapshotReader } from './purchase-snapshot';
 
 interface ReservationDependencies {
   db: Pick<PrismaService, 'transaction'>;
+  platformOrganizationId: string | undefined;
   /** Authenticated tenant-bound owner read, including explicit return clearance. */
   marketplace: Pick<PurchasePointsReader, 'order'>;
   profile: ProvinceProfileInput;
@@ -78,6 +79,7 @@ export async function lockPurchaseSubject(
 export function lockedPurchaseReader(
   tx: ExtendedPrismaClient,
   marketplace: ReservationDependencies['marketplace'],
+  platformOrganizationId: ReservationDependencies['platformOrganizationId'],
 ): Pick<PurchasePointsReader, 'order' | 'settlement'> {
   return {
     order: (tenant, orderId) => marketplace.order(tenant, orderId),
@@ -92,7 +94,7 @@ export function lockedPurchaseReader(
         FOR UPDATE OF t, s
       `;
       if (locked.length !== 1) return null;
-      return purchaseSettlementReader(tx)(tenant, orderId);
+      return purchaseSettlementReader(tx, platformOrganizationId)(tenant, orderId);
     },
   };
 }
@@ -103,7 +105,14 @@ export function lockedPurchaseReader(
  */
 export async function reservePurchasePoints(
   event: unknown,
-  { db, marketplace, profile, onReserved, requireExisting }: ReservationDependencies,
+  {
+    db,
+    marketplace,
+    platformOrganizationId,
+    profile,
+    onReserved,
+    requireExisting,
+  }: ReservationDependencies,
   asOf: Date,
 ): Promise<PurchasePointsDecision> {
   try {
@@ -114,7 +123,7 @@ export async function reservePurchasePoints(
     return await db.transaction(async (tx) => {
       let subject: Subject | undefined;
       const reader: PurchasePointsReader = {
-        ...lockedPurchaseReader(tx, marketplace),
+        ...lockedPurchaseReader(tx, marketplace, platformOrganizationId),
         async snapshot(...verified) {
           subject = verified;
           return lockedSnapshot(tx, ...verified);

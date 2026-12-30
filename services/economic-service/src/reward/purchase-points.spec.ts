@@ -26,6 +26,7 @@ const completedAt = '2026-03-01T00:00:00.000Z';
 const at = new Date(completedAt);
 const before = new Date(at.getTime() - 1);
 const after = new Date(at.getTime() + 1);
+const platformOrganizationId = 'ORG-TEST-PLATFORM';
 const payload = {
   orderId,
   settlementId,
@@ -143,6 +144,10 @@ describe('purchase settlement reader and composed preview', () => {
   };
   const row = {
     ...amounts,
+    legCount: 3n,
+    payerLegs: 1n,
+    payeeLegs: 1n,
+    commissionLegs: 1n,
     id: settlementId,
     transactionId,
     payerOrganizationId: buyer,
@@ -204,7 +209,7 @@ describe('purchase settlement reader and composed preview', () => {
           tx as unknown as ExtendedPrismaClient,
           claim,
           key,
-          { marketplace, profile },
+          { marketplace, platformOrganizationId, profile },
           after,
         );
       return { marketplace, tx, inspect, read: () => runWithContext(principal, inspect) };
@@ -365,7 +370,7 @@ describe('purchase settlement reader and composed preview', () => {
         const marketplace = { order: jest.fn() };
         const db = { transaction: jest.fn() };
         const run = (): ReturnType<typeof reservePurchasePoints> =>
-          reservePurchasePoints(event, { marketplace, db, profile }, after);
+          reservePurchasePoints(event, { marketplace, db, platformOrganizationId, profile }, after);
         await expect(caller ? runWithContext(caller, run) : run()).resolves.toStrictEqual(
           unconfirmed,
         );
@@ -419,7 +424,11 @@ describe('purchase settlement reader and composed preview', () => {
         rollback,
         reserve: (claim = event) =>
           runWithContext(principal, () =>
-            reservePurchasePoints(claim, { marketplace, db, profile, onReserved }, after),
+            reservePurchasePoints(
+              claim,
+              { marketplace, db, platformOrganizationId, profile, onReserved },
+              after,
+            ),
           ),
       };
     }
@@ -437,6 +446,7 @@ describe('purchase settlement reader and composed preview', () => {
             provide: ENV,
             useValue: {
               RASTA_PROVINCE_PROFILE: profile,
+              ECONOMIC_PLATFORM_ORGANIZATION_ID: platformOrganizationId,
               MARKETPLACE_SERVICE_URL: 'https://marketplace.invalid',
               ECONOMIC_PURCHASE_REWARD_MODE: 'POINTS',
               INTERNAL_TOKEN_SECRET: 'x'.repeat(40),
@@ -521,6 +531,30 @@ describe('purchase settlement reader and composed preview', () => {
         ]);
       },
     );
+
+    it.each([
+      ['missing debit', { legCount: 2n, payerLegs: 0n }],
+      ['diverted supplier credit', { payeeLegs: 0n }],
+      ['diverted platform credit', { commissionLegs: 0n }],
+      ['duplicate supplier credit', { legCount: 4n, payeeLegs: 2n }],
+      ['extra unmatched leg', { legCount: 4n }],
+      ['unbalanced split', { netAmountMinor: amounts.netAmountMinor - 1n }],
+      ['missing posting evidence', { legCount: undefined }],
+    ] as const)('rejects a %s before reserving, including on redelivery', async (_, patch) => {
+      const { reserve, tx, onReserved, marketplace } = reservationFixture();
+      tx.$queryRaw.mockReset();
+      for (const claim of [event, { ...event, eventId: 'EVT_00000000000000000000000005' }]) {
+        tx.$queryRaw
+          .mockResolvedValueOnce([])
+          .mockResolvedValueOnce([{ id: transactionId }])
+          .mockResolvedValueOnce([{ ...row, ...patch }]);
+        await expect(reserve(claim)).resolves.toStrictEqual(unconfirmed);
+      }
+      expect(marketplace.order).toHaveBeenCalledTimes(2);
+      expect(tx.$queryRaw).toHaveBeenCalledTimes(6);
+      expect(tx.$executeRaw).not.toHaveBeenCalled();
+      expect(onReserved).not.toHaveBeenCalled();
+    });
 
     it('refuses two locked settlements before reserving or posting points', async () => {
       const { reserve, marketplace, tx, onReserved } = reservationFixture();
@@ -721,7 +755,12 @@ describe('purchase settlement reader and composed preview', () => {
       query: db.$queryRaw,
       snapshot,
       expectReadsOnly,
-      breakdown: () => previewPurchasePointsBreakdown(event, { db, marketplace, profile }, after),
+      breakdown: () =>
+        previewPurchasePointsBreakdown(
+          event,
+          { db, marketplace, platformOrganizationId, profile },
+          after,
+        ),
       preview: (organizationId = buyer, claim = event) =>
         runWithContext(
           createSystemContext({
@@ -729,7 +768,12 @@ describe('purchase settlement reader and composed preview', () => {
             callerService,
             correlationId: event.correlationId,
           }),
-          () => previewPurchasePoints(claim, { db, marketplace, profile }, after),
+          () =>
+            previewPurchasePoints(
+              claim,
+              { db, marketplace, platformOrganizationId, profile },
+              after,
+            ),
         ),
     };
   }
@@ -943,9 +987,33 @@ describe('purchase settlement reader and composed preview', () => {
 
   it('refuses another buyer before querying', async () => {
     const $queryRaw = jest.fn();
-    const read = purchaseSettlementReader({ $queryRaw });
+    const read = purchaseSettlementReader({ $queryRaw }, platformOrganizationId);
     await expect(runWithContext(context, () => read(supplier, orderId))).resolves.toBeNull();
     expect($queryRaw).not.toHaveBeenCalled();
+  });
+
+  it('requires a trusted platform for fees and no commission leg for a free settlement', async () => {
+    const zeroFee = {
+      ...row,
+      netAmountMinor: amounts.grossAmountMinor,
+      commissionAmountMinor: 0n,
+      legCount: 2n,
+      commissionLegs: 0n,
+    };
+    const $queryRaw = jest
+      .fn()
+      .mockResolvedValueOnce([row])
+      .mockResolvedValueOnce([{ ...zeroFee, legCount: 3n, commissionLegs: 1n }])
+      .mockResolvedValueOnce([zeroFee]);
+    const read = purchaseSettlementReader({ $queryRaw }, undefined);
+    await runWithContext(context, async () => {
+      await expect(read(buyer, orderId)).resolves.toBeNull();
+      await expect(read(buyer, orderId)).resolves.toBeNull();
+      await expect(read(buyer, orderId)).resolves.toMatchObject({
+        netAmountMinor: amounts.grossAmountMinor,
+        commissionAmountMinor: 0n,
+      });
+    });
   });
 
   it('requires a single matching row and preserves both exact money views', async () => {
@@ -954,7 +1022,7 @@ describe('purchase settlement reader and composed preview', () => {
       .mockResolvedValueOnce([row])
       .mockResolvedValueOnce([row, row])
       .mockResolvedValueOnce([]);
-    const read = purchaseSettlementReader({ $queryRaw });
+    const read = purchaseSettlementReader({ $queryRaw }, platformOrganizationId);
     await runWithContext(context, async () => {
       await expect(read(buyer, orderId)).resolves.toStrictEqual(settlement);
       await expect(read(buyer, orderId)).resolves.toBeNull();
@@ -964,9 +1032,12 @@ describe('purchase settlement reader and composed preview', () => {
 
   it('keeps database errors retryable without exposing them or reading caps', async () => {
     const { reader } = fixture();
-    const settlement = purchaseSettlementReader({
-      $queryRaw: jest.fn().mockRejectedValue(new Error('private')),
-    });
+    const settlement = purchaseSettlementReader(
+      {
+        $queryRaw: jest.fn().mockRejectedValue(new Error('private')),
+      },
+      platformOrganizationId,
+    );
     await expect(
       runWithContext(context, () =>
         decidePurchasePoints(event, profile, { ...reader, settlement }, after),

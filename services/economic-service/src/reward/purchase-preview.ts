@@ -14,6 +14,7 @@ import { purchaseSnapshotReader } from './purchase-snapshot';
 
 interface PreviewDependencies {
   db: Pick<Prisma.TransactionClient, '$queryRaw'>;
+  platformOrganizationId: string;
   /** Authenticated owner read with signed tenant and explicit return clearance (ADR-061). */
   marketplace: Pick<PurchasePointsReader, 'order'>;
   profile: ProvinceProfileInput;
@@ -43,7 +44,7 @@ export function previewPurchasePointsBreakdown(
 }
 
 function previewReader(
-  { db, marketplace }: PreviewDependencies,
+  { db, marketplace, platformOrganizationId }: PreviewDependencies,
   canRead: (organizationId: string) => boolean,
 ): PurchasePointsReader {
   return {
@@ -52,7 +53,7 @@ function previewReader(
       if (!canRead(organizationId)) return null;
       return marketplace.order(organizationId, orderId);
     },
-    settlement: purchaseSettlementReader(db),
+    settlement: purchaseSettlementReader(db, platformOrganizationId),
     snapshot: purchaseSnapshotReader(db),
   };
 }

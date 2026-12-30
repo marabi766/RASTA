@@ -56,6 +56,7 @@ export async function inspectPurchaseReservationInTransaction(
   ruleId: string,
   dependencies: {
     marketplace: Pick<PurchasePointsReader, 'order'>;
+    platformOrganizationId: string;
     profile: ProvinceProfileInput;
   },
   asOf: Date,
@@ -79,7 +80,7 @@ export async function inspectPurchaseReservationInTransaction(
     const verified = await verifyPurchaseCompletion(
       envelope.data,
       dependencies.profile,
-      lockedPurchaseReader(tx, dependencies.marketplace),
+      lockedPurchaseReader(tx, dependencies.marketplace, dependencies.platformOrganizationId),
     );
     if ('reason' in verified)
       return verified.reason === 'DISABLED' || verified.reason === 'UPSTREAM_UNAVAILABLE'

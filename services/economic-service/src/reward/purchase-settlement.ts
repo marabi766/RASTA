@@ -19,12 +19,19 @@ type PurchaseRow = Pick<
   Pick<
     Transaction,
     'sourceType' | 'sourceReference' | 'transactionType' | 'businessLine' | 'status'
-  >;
+  > & {
+    legCount: bigint;
+    payerLegs: bigint;
+    payeeLegs: bigint;
+    commissionLegs: bigint;
+  };
 
 /** Check purchase evidence and exclusions in one snapshot. */
 export function purchaseSettlementReader(
   db: Pick<Prisma.TransactionClient, '$queryRaw'>,
+  platformOrganizationId: string | undefined,
 ): PurchasePointsReader['settlement'] {
+  const platform = platformOrganizationId?.trim() ? platformOrganizationId : null;
   return async (organizationId, orderId) => {
     // Raw SQL needs both the caller check and explicit scope on every relation.
     if (!organizationId || !orderId || getOrganizationId() !== organizationId) return null;
@@ -37,7 +44,8 @@ export function purchaseSettlementReader(
              s.commission_amount_minor AS "commissionAmountMinor",
              s.net_amount_minor AS "netAmountMinor", s.currency,
              t.source_type AS "sourceType", t.source_reference AS "sourceReference",
-             t.transaction_type AS "transactionType", t.business_line AS "businessLine", t.status
+             t.transaction_type AS "transactionType", t.business_line AS "businessLine", t.status,
+             posting.*
         FROM "transaction" t
         JOIN settlement s ON s.transaction_id = t.id
          AND s.organization_id = ${organizationId}
@@ -48,7 +56,6 @@ export function purchaseSettlementReader(
          AND s.net_amount_minor = t.net_amount_minor
          AND s.currency = t.currency
          AND s.settled_at = t.settled_at
-        -- Settlement creation proves the other parties' legs at commit.
         JOIN journal j ON j.id = s.journal_id AND j.organization_id = ${organizationId}
          AND j.transaction_id = t.id AND j.journal_type = 'SETTLEMENT'
          AND j.reverses_id IS NULL AND j.id <> ''
@@ -58,6 +65,34 @@ export function purchaseSettlementReader(
         -- would let an unresolved hold fall through to the direct wallet path.
         LEFT JOIN wallet_hold h ON h.organization_id = ${organizationId}
          AND h.reference_type = 'TRANSACTION' AND h.reference = t.id
+        -- Count the entire buyer-owned journal. A foreign or unmatched leg
+        -- must still count against the exact posting, even if its account
+        -- is outside the parties we can verify for this settlement.
+        CROSS JOIN LATERAL (
+          SELECT COUNT(*) AS "legCount",
+                 COUNT(*) FILTER (
+                   WHERE e.direction = 'DEBIT' AND e.amount_minor = t.gross_amount_minor
+                     AND a.organization_id = ${organizationId} AND a.account_type = 'LIABILITY'
+                     AND ((h.id IS NULL AND a.purpose = 'WALLET')
+                       OR (h.id IS NOT NULL AND a.purpose = 'ESCROW'))
+                 ) AS "payerLegs",
+                 COUNT(*) FILTER (
+                   WHERE e.direction = 'CREDIT' AND e.amount_minor = t.net_amount_minor
+                     AND a.organization_id = s.payee_organization_id
+                     AND a.purpose = 'WALLET' AND a.account_type = 'LIABILITY'
+                 ) AS "payeeLegs",
+                 COUNT(*) FILTER (
+                   WHERE e.direction = 'CREDIT' AND e.amount_minor = t.commission_amount_minor
+                     AND a.organization_id = ${platform}
+                     AND a.purpose = 'COMMISSION_REVENUE' AND a.account_type = 'REVENUE'
+                 ) AS "commissionLegs"
+            FROM ledger_entry e
+            LEFT JOIN ledger_account a ON a.id = e.account_id
+             AND a.organization_id = e.organization_id
+             AND a.organization_id IN (${organizationId}, s.payee_organization_id, ${platform})
+             AND a.currency = e.currency AND e.currency = t.currency AND e.posted_at = j.posted_at
+           WHERE e.journal_id = j.id AND j.organization_id = ${organizationId}
+        ) posting
        WHERE t.organization_id = ${organizationId}
          AND t.source_type = ${ORDER_SOURCE_TYPE}
          AND t.source_reference = ${orderId}
@@ -74,17 +109,10 @@ export function purchaseSettlementReader(
          AND t.transaction_type = ${ORDER_OBLIGATION_TYPE}::"TransactionType"
          AND t.business_line = 'PARTS' AND t.status = 'SETTLED' AND t.currency = 'IRR'
          AND (
-           -- A direct settlement has no hold history (including legacy
-           -- reconciliation) and no payer escrow leg on its posting.
+           -- A direct wallet debit must have no hold history.
            (t.held_at IS NULL AND h.id IS NULL
             AND NOT EXISTS (
               SELECT 1 FROM transaction_hold_reconciliation c WHERE c.transaction_id = t.id
-            )
-            AND NOT EXISTS (
-              SELECT 1 FROM ledger_entry e
-              JOIN ledger_account a ON a.id = e.account_id AND a.organization_id = ${organizationId}
-              WHERE e.organization_id = ${organizationId} AND e.journal_id = j.id
-                AND a.purpose = 'ESCROW'
             ))
            OR
            (h.status = 'RELEASED' AND h.resolved_journal_id = j.id AND h.wallet_id <> ''
@@ -118,10 +146,11 @@ export function purchaseSettlementReader(
                   SELECT COUNT(*) = 2
                      AND COUNT(*) FILTER (WHERE e.direction = 'DEBIT' AND e.account_id = cash.id) = 1
                      AND COUNT(*) FILTER (WHERE e.direction = 'CREDIT' AND e.account_id = escrow.id) = 1
-                     AND COUNT(*) FILTER (WHERE e.currency = t.currency
+                     AND COUNT(*) FILTER (WHERE e.organization_id = ${organizationId}
+                       AND e.currency = t.currency AND e.posted_at = placement.posted_at
                        AND e.amount_minor = t.gross_amount_minor) = 2
                   FROM ledger_entry e
-                  WHERE e.organization_id = ${organizationId} AND e.journal_id = placement.id
+                  WHERE placement.organization_id = ${organizationId} AND e.journal_id = placement.id
                 )
                 AND (
                   SELECT COUNT(*) = 1 AND bool_and(e.account_id = escrow.id
@@ -164,8 +193,28 @@ export function purchaseSettlementReader(
       transactionType,
       businessLine,
       status,
+      legCount,
+      payerLegs,
+      payeeLegs,
+      commissionLegs,
       ...money
     } = row;
+    const { grossAmountMinor: gross, netAmountMinor: net, commissionAmountMinor: fee } = money;
+    const expectedPayee = net > 0n ? 1n : 0n;
+    const expectedCommission = fee > 0n ? 1n : 0n;
+    if (
+      gross <= 0n ||
+      net < 0n ||
+      fee < 0n ||
+      gross !== net + fee ||
+      (fee > 0n && !platform) ||
+      payerLegs !== 1n ||
+      payeeLegs !== expectedPayee ||
+      commissionLegs !== expectedCommission ||
+      legCount !== 1n + expectedPayee + expectedCommission
+    )
+      return null;
+
     return {
       ...money,
       id,

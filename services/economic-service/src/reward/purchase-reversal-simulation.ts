@@ -41,7 +41,10 @@ const savedOffsets = z.array(
 const compensationReferenceVersion = 'purchase-compensation-v1';
 type Scope = z.infer<typeof scopeSchema>;
 type Grant = z.infer<typeof purchaseFixtureGrant>;
-export type ReversalReader = Pick<Prisma.TransactionClient, '$queryRaw'>;
+export type ReversalReader = Pick<Prisma.TransactionClient, '$queryRaw'> & {
+  /** Isolated economic adapter configuration. A fee cannot be verified without it. */
+  readonly platformOrganizationId?: string;
+};
 export type PurchaseRefusal = {
   status: 'REFUSED';
   reason: 'SOURCE_UNCONFIRMED' | 'UPSTREAM_UNAVAILABLE';
@@ -288,7 +291,10 @@ export class PurchaseReversalSimulation {
     if (this.compensation || !this.permits(this.purchase)) return false;
     const { organizationId, orderId, settlementId } = this.purchase;
     const settlement = clearedSettlement.safeParse(
-      await purchaseSettlementReader(this.db)(organizationId, orderId),
+      await purchaseSettlementReader(this.db, this.db.platformOrganizationId)(
+        organizationId,
+        orderId,
+      ),
     ).data;
     return (
       settlement?.id === settlementId &&
