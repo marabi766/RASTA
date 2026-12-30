@@ -1,12 +1,14 @@
 import { canPresent } from '@/server/presentation-view';
 import { Sidebar } from '@/ui';
 import { canReadFleetInsights } from '@/server/fleet-insights';
+import { pageContext } from '@/server/page-context';
 import { hasSellerRole, portalNavForPlan, portalNavForSession } from '@/server/portal-nav';
 import { provincePageEnabled } from '@/server/province';
 import { globalRealmRoles } from '@/server/realm-roles';
 import { canRegisterProduct } from '@/server/seller-products';
 import type { WebSession } from '@/server/session';
 import { actingOrganizationId, sessionRoles } from '@/server/session-organization';
+import { PLATFORM_ROLES } from '@/server/supplier-commands';
 
 import { PageThemeOwner } from './PageThemeOwner';
 import {
@@ -18,11 +20,17 @@ import {
   PORTAL_HELP_NAV_ITEM,
   PRESENTATION_NAV_ITEM,
   SELLER_NEW_PRODUCT,
+  SUPPLIERS_ITEM,
   WORK_REPORT_NAV_ITEM,
   type PortalItem,
   portalNavAppearance,
   provinceNavigationHref,
 } from './nav';
+import {
+  REVIEW_PATH,
+  reviewsHref,
+  supplierReviewsAvailable,
+} from './suppliers/reviews/review-navigation';
 
 export function visiblePortalNavigation(
   session: WebSession,
@@ -61,6 +69,19 @@ function scopedPortalNavigation(
     }
     return true;
   });
+  // The scoped directory already requires a tenant and excludes auditors.
+  const directory = scopedItems.findIndex(({ href }) => href === SUPPLIERS_ITEM.href);
+  if (
+    directory !== -1 &&
+    roles.some((role) => PLATFORM_ROLES.includes(role)) &&
+    (planning || supplierReviewsAvailable())
+  ) {
+    scopedItems.splice(directory + 1, 0, {
+      destination: REVIEW_PATH,
+      href: reviewsHref(pageContext(session)),
+      label: 'صف بررسی صلاحیت تأمین‌کنندگان',
+    });
+  }
   const canReadWorkReport =
     !roles.includes('AUDITOR') &&
     (isSystemAdmin || (hasOrganization && roles.includes('UNION_ADMIN')));

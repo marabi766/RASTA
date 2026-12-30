@@ -8,6 +8,7 @@ import {
   ChartNoAxesCombined,
   CircleGauge,
   CircleHelp,
+  ClipboardCheck,
   ClipboardPenLine,
   ClipboardList,
   Construction,
@@ -76,7 +77,7 @@ const TENDERS_ITEM: SidebarItem = { href: '/tenders', label: 'مناقصه‌ه�
 const CONTRACTS_ITEM: SidebarItem = { href: '/contracts', label: 'قراردادها' };
 
 /** Shown only to a role that may read the supplier directory (`server/portal-nav.ts`). */
-const SUPPLIERS_ITEM: SidebarItem = { href: '/suppliers', label: 'تأمین‌کنندگان' };
+export const SUPPLIERS_ITEM: SidebarItem = { href: '/suppliers', label: 'تأمین‌کنندگان' };
 
 /** Shown only to a role procurement-service admits to demands (`server/demand-commands.ts`). */
 export const DEMANDS_NAV_ITEM: SidebarItem = {
@@ -250,6 +251,7 @@ const NAVIGATION_APPEARANCE: Readonly<Partial<Record<string, NavigationAppearanc
   '/inventory': { icon: Warehouse, group: PROCUREMENT_GROUP },
   [INCOMING_SHIPMENTS]: { icon: Truck, group: PROCUREMENT_GROUP },
   '/suppliers': { icon: Handshake, group: PROCUREMENT_GROUP },
+  '/suppliers/reviews': { icon: ClipboardCheck, group: PROCUREMENT_GROUP },
   '/procurement/demands': { icon: ClipboardList, group: PROCUREMENT_GROUP },
   [AGGREGATIONS]: { icon: Files, group: PROCUREMENT_GROUP },
   [BUYER_RFQS]: { icon: FileText, group: PROCUREMENT_GROUP },

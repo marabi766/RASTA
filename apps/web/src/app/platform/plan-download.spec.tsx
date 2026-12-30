@@ -2,8 +2,10 @@ import { createHash } from 'node:crypto';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 
 import { prospectivePortalNavigation, visiblePortalNavigation } from '@/app/PortalSidebar';
+import { REVIEW_PATH, reviewsHref } from '@/app/suppliers/reviews/review-navigation';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite } from '@/server/gateway';
+import { pageContext } from '@/server/page-context';
 import { currentReviewProfile, provinceProfile } from '@/server/province';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
@@ -68,6 +70,9 @@ const supplier = { name: 'باز کردن تأمین‌کنندگان در زب�
 const destinationChoice = { name: 'مقصد ضروری استان' };
 const removeRequirement = { name: 'برداشتن الزام حفظ مقصد' };
 const directOrders = { name: 'سفارش مستقیم قطعات' };
+const groupedDemands = { name: 'تجمیع تقاضاها' };
+const reviewerInbox = 'صف بررسی صلاحیت تأمین‌کنندگان';
+const openInbox = { name: `باز کردن ${reviewerInbox} در زبانهٔ جدید`, exact: true };
 
 function session(
   organizationId = 'ORG-TEST-A',
@@ -305,6 +310,85 @@ it('keeps a shared supplier destination while another provider remains selected'
   );
 });
 
+it.each([
+  { remaining: 'parts', last: directOrders },
+  { remaining: 'procurement', last: groupedDemands },
+])(
+  'keeps the reviewer inbox through a refresh to $remaining alone and blocks its removal',
+  async ({ remaining, last }) => {
+    usePortalMenus();
+    const { files, rerender } = await openDraft();
+    await retainDestination(reviewerInbox);
+    expectReviewReads();
+    loadBundle([remaining]);
+    await requestDownload();
+    expect(files).toHaveLength(0);
+    await refreshPlanner(rerender);
+    expectReviewReads();
+    fireEvent.click(screen.getByRole('button', resume));
+    expect(screen.getByText(`مقصد ضروری شما «${reviewerInbox}» است.`)).toBeVisible();
+    gateway.mockClear();
+    fireEvent.click(screen.getByRole('checkbox', last));
+    expect(screen.getByText('مقصد ضروری در پیشنهاد شما در دسترس نیست.')).toBeVisible();
+    expect(screen.queryByRole('button', download)).toBeNull();
+    expect(screen.queryByRole('button', openInbox)).toBeNull();
+    expect(gateway).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('checkbox', last));
+    await requestDownload(openInbox);
+    expectReviewReads();
+    expect(files[0]).toHaveAttribute('href', reviewsHref(pageContext(session())));
+    expect(document.body.innerHTML).not.toContain(REVIEW_PATH);
+    gateway.mockClear();
+    await requestDownload();
+    expectReviewReads();
+    expect(files).toHaveLength(2);
+    const plan = decodeURIComponent(files[1]!.href);
+    expect(plan).toContain(JSON.stringify(['insurance', remaining]));
+    expect(plan).not.toMatch(/ctx=|ORG-TEST|suppliers|صلاحیت/);
+  },
+);
+
+it.each([
+  { change: 'reviewer authority', next: () => session(undefined, []) },
+  { change: 'tenant', next: () => session('ORG-TEST-B') },
+  {
+    change: 'auditor restriction',
+    next: () => ({
+      ...session(),
+      accessToken: actingAccessToken('ORG-TEST-A', ['AUDITOR'], {
+        sub: 'test-reader',
+        realm_access: { roles: ['SYSTEM_ADMIN'] },
+      }),
+    }),
+  },
+])('withdraws the retained reviewer inbox when the $change changes', async ({ next }) => {
+  usePortalMenus();
+  const links = await review();
+  await retainDestination(reviewerInbox);
+  current.mockResolvedValue(next());
+  await requestDownload(openInbox);
+  expect(links).toHaveLength(0);
+  expect(screen.getByRole('button', refresh)).toBeVisible();
+  expect(screen.queryByRole('button', openInbox)).toBeNull();
+  expect(screen.queryByRole('button', removeRequirement)).toBeNull();
+  expect(screen.queryByRole('button', download)).toBeNull();
+  expect(document.body.innerHTML).not.toMatch(/ctx=|ORG-TEST|\/suppliers/);
+});
+
+it.each([
+  ['unbound', REVIEW_PATH, REVIEW_PATH],
+  ['foreign tenant', REVIEW_PATH + '?ctx=here', REVIEW_PATH + '?ctx=elsewhere'],
+  ['filtered', REVIEW_PATH + '?state=APPROVED&ctx=here', REVIEW_PATH + '?state=APPROVED&ctx=here'],
+])('never offers an inbox link that is %s', async (_, candidate, live) => {
+  const entry = { label: reviewerInbox, destination: REVIEW_PATH };
+  jest.mocked(prospectivePortalNavigation).mockReturnValue([{ ...entry, href: candidate }]);
+  jest.mocked(visiblePortalNavigation).mockReturnValue([{ ...entry, href: live }]);
+  await review();
+  expect(screen.queryByRole('button', openInbox)).toBeNull();
+  expect(screen.queryByRole('combobox', destinationChoice)).toBeNull();
+  expect(document.body.innerHTML).not.toContain(REVIEW_PATH);
+});
+
 it('rebases an authorized RFQ destination and previews its grouped demand prerequisite without opening it', async () => {
   const label = 'استعلام‌های خرید';
   const buyer = { label, href: '/procurement/discovery?view=buyer&ctx=first' };
@@ -328,7 +412,6 @@ it('rebases an authorized RFQ destination and previews its grouped demand prereq
       name: 'پیش‌نمایش بازگرداندن «استعلام محرمانهٔ قیمت» برای مقصد ضروری',
     }),
   );
-  const groupedDemands = { name: 'تجمیع تقاضاها' };
   expect(screen.getByRole('checkbox', groupedDemands)).not.toBeChecked();
   expect(screen.getByRole('checkbox', rfq)).not.toBeChecked();
   fireEvent.click(screen.getByRole('button', { name: 'افزودن ماژول و پیش‌نیازها به پیش‌نویس' }));

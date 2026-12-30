@@ -15,6 +15,7 @@ const additions = 'گزینه‌هایی که با اجرای طرح اضافه 
 const parts = { name: 'سفارش مستقیم قطعات' };
 const procurement = { name: 'تجمیع تقاضاها' };
 const rfq = { name: 'استعلام محرمانهٔ قیمت' };
+const reviewerInbox = 'صف بررسی صلاحیت تأمین‌کنندگان';
 const procurementLabels =
   /نیازهای تدارکات|تجمیع نیازهای خرید|استعلام‌های خرید|دعوت‌نامه‌های استعلام قیمت/;
 
@@ -60,14 +61,30 @@ it('previews newly eligible parts destinations until deselected, leaving live ac
   expect(added).toHaveTextContent('بازار');
   expect(added).toHaveTextContent('ثبت کالا یا خدمت جدید');
   expect(added).toHaveTextContent('تأمین‌کنندگان');
+  expect(added).toHaveTextContent(reviewerInbox);
   expect(added).toHaveTextContent('کیف پول');
   expect(within(group).queryByRole('link')).toBeNull();
   expect(visiblePortalNavigation(session).some(({ href }) => href === '/orders')).toBe(false);
+  expect(visiblePortalNavigation(session).some(({ label }) => label === reviewerInbox)).toBe(false);
+  expect(provinceApiEnabled('/v1/suppliers/qualifications')).toBe(false);
   expect(provincePageEnabled('/orders')).toBe(false);
   expect(provinceApiEnabled('/v1/orders')).toBe(false);
   fireEvent.click(screen.getByRole('checkbox', parts));
   expect(screen.queryByText(additions)).toBeNull();
   expect(screen.queryByText(/سفارش‌ها/)).toBeNull();
+  expect(screen.queryByText(new RegExp(reviewerInbox))).toBeNull();
+});
+
+it('projects only the supplier providers for an acting union reviewer without exposing its link', () => {
+  const navigation = prospectivePortalNavigation(actor(['UNION_ADMIN']));
+  const { props } = ProvinceConfiguration({ navigation });
+  const projected = (props as { navigation: readonly NavigationFunction[] }).navigation;
+  expect(projected).toContainEqual({
+    label: reviewerInbox,
+    providers: ['parts', 'procurement'],
+    service: 'تأمین‌کنندگان',
+  });
+  expect(JSON.stringify(projected)).not.toMatch(/ctx=|ORG-A|UNION_ADMIN|\/suppliers/);
 });
 
 it('only previews buyer views after confirming the RFQ dependency and drops them on undo', () => {
@@ -104,6 +121,7 @@ it('keeps supplier and buyer views separate as grouped demands and RFQ are enabl
   const projected = (props as { navigation: readonly NavigationFunction[] }).navigation;
   expect(projected).toContainEqual({ label: 'دعوت‌نامه‌های استعلام قیمت', providers: ['rfq'] });
   expect(projected.some(({ label }) => label === 'استعلام‌های خرید')).toBe(false);
+  expect(projected.some(({ label }) => label === reviewerInbox)).toBe(false);
   expect(JSON.stringify(projected)).not.toMatch(/href|destination|ORG-A|SUPPLIER|context|view=/);
   openPlanner(session);
   fireEvent.click(screen.getByRole('checkbox', procurement));
