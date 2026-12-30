@@ -11,14 +11,17 @@ import { actingOrganizationId, sessionRoles } from '@/server/session-organizatio
 import { PageThemeOwner } from './PageThemeOwner';
 import {
   ACTIVITY_NAV_ITEMS,
+  DEMANDS_NAV_ITEM,
   FLEET_INSIGHTS_NAV_ITEM,
   PLATFORM_ADMIN_NAV_ITEM,
   PLATFORM_ORGANIZATIONS_NAV_ITEM,
   PORTAL_HELP_NAV_ITEM,
+  PRESENTATION_NAV_ITEM,
   SELLER_NEW_PRODUCT,
   WORK_REPORT_NAV_ITEM,
   type PortalItem,
   portalNavAppearance,
+  provinceNavigationHref,
 } from './nav';
 
 export function visiblePortalNavigation(
@@ -62,10 +65,16 @@ export function visiblePortalNavigation(
 
   return [
     ...scopedItems,
-    ...(provincePageEnabled('/fleet-insights') && canPresent(session) && provincePageEnabled('/procurement/demands')
-      ? [{ href: '/presentation', label: 'نقشه و گزارش استان' }] : []),
-    ...(provincePageEnabled('/fleet-insights') && hasOrganization && scopedItems.some(i => (i.destination ?? i.href) === '/procurement/demands')
-      ? [{ href: '/procurement/insights', label: 'تحلیل خرید تجمیعی' }] : []),
+    ...(provincePageEnabled(FLEET_INSIGHTS_NAV_ITEM.href) &&
+    canPresent(session) &&
+    provincePageEnabled(provinceNavigationHref(PRESENTATION_NAV_ITEM))
+      ? [PRESENTATION_NAV_ITEM]
+      : []),
+    ...(provincePageEnabled(FLEET_INSIGHTS_NAV_ITEM.href) &&
+    hasOrganization &&
+    scopedItems.some((item) => (item.destination ?? item.href) === DEMANDS_NAV_ITEM.href)
+      ? [{ href: '/procurement/insights', label: 'تحلیل خرید تجمیعی' }]
+      : []),
     ...(hasOrganization || isSystemAdmin ? ACTIVITY_NAV_ITEMS : []),
     { href: '/my-forms', label: 'فرم‌های من' },
     PORTAL_HELP_NAV_ITEM,
@@ -103,7 +112,9 @@ export function PortalSidebar({
       <PageThemeOwner subject={session.subject} />
       <Sidebar
         items={navigation}
-        currentHref={navigation.find((item) => item.destination === currentHref)?.href ?? currentHref}
+        currentHref={
+          navigation.find((item) => item.destination === currentHref)?.href ?? currentHref
+        }
         collapsible
       />
     </>
