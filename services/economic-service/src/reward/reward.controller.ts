@@ -13,10 +13,12 @@ import {
 import {
   ApiBadRequestResponse,
   ApiBody,
+  ApiConflictResponse,
   ApiForbiddenResponse,
   ApiOkResponse,
   ApiOperation,
   ApiQuery,
+  ApiServiceUnavailableResponse,
   type ApiResponseOptions,
   type ApiResponseSchemaHost,
   ApiTags,
@@ -100,8 +102,13 @@ import {
 import { ParticipationService } from './participation.service';
 import { toParticipationRuleApiView, toParticipationView } from './participation-views';
 import { RecognitionService } from './recognition.service';
-import { toRecognitionRuleApiView, toRecognitionView } from './recognition-views';
-import { assertNotAuditor } from '../access/access';
+import {
+  type RecognitionPreviewView,
+  toRecognitionPreviewView,
+  toRecognitionRuleApiView,
+  toRecognitionView,
+} from './recognition-views';
+import { assertNotAuditor, RULE_ADMIN_ROLES } from '../access/access';
 import { IdempotencyStore, targeted } from '../shared/idempotency';
 import { canonicalBodyPipe, canonicalPipe } from '../shared/canonical';
 import { requireIdempotencyKey } from '../wallet/wallet.controller';
@@ -921,6 +928,39 @@ function reversalPageResponse(view: keyof typeof reversalPageItems): ApiResponse
     },
   };
 }
+
+function recognitionApiSchema(
+  schema: z.ZodType,
+  io: 'input' | 'output',
+): ApiResponseSchemaHost['schema'] {
+  // Zod's generic output type also covers 3.1. The 3.0 target emits a single schema type.
+  return z.toJSONSchema(schema, { target: 'openapi-3.0', io }) as ApiResponseSchemaHost['schema'];
+}
+
+const previewOutcome = z.strictObject({
+  status: z.enum(['NO_BASIS', 'EVALUATED']),
+  basis: z.strictObject({
+    kind: createRecognitionRuleSchema.shape.basis,
+    value: z.number().int().nullable(),
+    participationRuleVersion: z.number().int().positive().nullable(),
+  }),
+  level: createRecognitionRuleSchema.shape.levels.element
+    .extend({ rank: z.number().int().positive() })
+    .nullable(),
+  badges: createRecognitionRuleSchema.shape.badges,
+});
+const previewResponse = z.strictObject({
+  previewOnly: z.literal(true),
+  organizationId: z.string(),
+  userId: z.string(),
+  asOf: z.iso.datetime(),
+  currentVersion: createRecognitionRuleSchema.shape.expectedCurrentVersion,
+  current: previewOutcome.extend({
+    status: z.enum(['NO_RULE', ...previewOutcome.shape.status.options]),
+    basis: previewOutcome.shape.basis.nullable(),
+  }),
+  proposed: previewOutcome,
+}) satisfies z.ZodType<RecognitionPreviewView>;
 
 /**
  * The reward API (docs/06 § 6.10, docs/10 § 10.8).
@@ -2330,6 +2370,43 @@ export class RewardController {
     this.assertAccess();
     const rows = await this.recognition.listRules();
     return { items: rows.map(toRecognitionRuleApiView) };
+  }
+
+  @Post('recognition-rules/preview')
+  @HttpCode(200)
+  @Roles(...RULE_ADMIN_ROLES)
+  @RequirePlatformUserId()
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'Preview an author’s own recognition before submitting a version',
+    description:
+      'Uses the same body as creation. Set expectedCurrentVersion to the latest version or 0 ' +
+      'when none exists. Both outcomes use the caller’s verified facts in the active organization ' +
+      'at one asOf instant. No rule, approval, award or idempotency key is recorded.',
+  })
+  @ApiBody({ schema: recognitionApiSchema(createRecognitionRuleSchema, 'input') })
+  @ApiOkResponse({
+    schema: recognitionApiSchema(previewResponse, 'output'),
+    description:
+      'previewOnly is true. currentVersion identifies the version compared. current and proposed ' +
+      'each include status, basis, level and badges as in me/recognition. NO_RULE means no ' +
+      'current version. NO_BASIS means a participation rule is unavailable.',
+  })
+  @ApiBadRequestResponse({
+    description: 'Invalid recognition terms or unexpected query parameters.',
+  })
+  @ApiConflictResponse({
+    description: 'OPTIMISTIC_LOCK_FAILED if expectedCurrentVersion is stale.',
+  })
+  @ApiServiceUnavailableResponse({ description: 'The evidence could not be read.' })
+  async previewRecognitionRule(
+    @Body(canonicalBodyPipe(createRecognitionRuleSchema)) dto: CreateRecognitionRuleDto,
+    @Query(zodPipe(myRecognitionQuerySchema)) _query: MyRecognitionQuery,
+  ): Promise<RecognitionPreviewView> {
+    this.assertAccess();
+    const result = await this.recognition.previewRule(dto);
+    assertOwnRewardRows([result]);
+    return toRecognitionPreviewView(result);
   }
 
   @Post('recognition-rules')

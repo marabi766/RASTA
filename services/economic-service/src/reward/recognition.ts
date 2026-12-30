@@ -89,25 +89,24 @@ export type RecognitionBasisValue =
       participationRuleVersion: number | null;
     };
 
-export type Recognition =
-  | { status: 'NO_RULE'; asOf: Date }
+export type RecognitionOutcome =
   | {
       /** The version's basis cannot be measured: no participation rule exists. */
       status: 'NO_BASIS';
-      asOf: Date;
-      rule: RecognitionRuleView;
       basis: RecognitionBasisValue;
     }
   | {
       status: 'EVALUATED';
-      asOf: Date;
-      rule: RecognitionRuleView;
       basis: RecognitionBasisValue;
       /** The highest level whose threshold the value meets, or null. */
       level: RecognitionLevel | null;
       /** Every badge whose threshold the value meets, in the version's order. */
       badges: RecognitionBadge[];
     };
+
+export type Recognition =
+  | { status: 'NO_RULE'; asOf: Date }
+  | (RecognitionOutcome & { asOf: Date; rule: RecognitionRuleView });
 
 /**
  * What the person holds under `rule`, given their basis value.
@@ -122,10 +121,18 @@ export function recognise(input: {
 }): Recognition {
   const { rule, asOf, basis } = input;
   if (!rule) return { status: 'NO_RULE', asOf };
+  return { asOf, rule, ...recogniseTerms(rule, basis) };
+}
+
+/** A proposal uses the same thresholds as a published rule without acquiring a version. */
+export function recogniseTerms(
+  rule: Pick<RecognitionRuleView, 'basis' | 'levels' | 'badges'>,
+  basis: RecognitionBasisValue | null,
+): RecognitionOutcome {
   if (!basis || basis.basis !== rule.basis) {
-    throw new Error(`recognition rule ${rule.id} is read on ${rule.basis}, not ${basis?.basis}`);
+    throw new Error(`recognition rule is read on ${rule.basis}, not ${basis?.basis}`);
   }
-  if (basis.value === null) return { status: 'NO_BASIS', asOf, rule, basis };
+  if (basis.value === null) return { status: 'NO_BASIS', basis };
 
   const value = basis.value;
   let level: RecognitionLevel | null = null;
@@ -134,8 +141,6 @@ export function recognise(input: {
   }
   return {
     status: 'EVALUATED',
-    asOf,
-    rule,
     basis,
     level,
     badges: rule.badges.filter((badge) => badge.threshold <= value),

@@ -607,6 +607,40 @@ describe('levels and badges (COM-012 criterion 2)', () => {
       // Not the 25 reward points: the basis is the version's.
       expect(response.body.basis.value).not.toBe(25);
 
+      // The author can compare a points draft against the very same verified usage.
+      // Alice's fact in B counts there too, but only A has granted her points.
+      const before = await changeRecords(created.body.id as string);
+      for (const [organizationId, value, rank] of [
+        [orgA, 25, 2],
+        [orgB, 0, 1],
+      ] as const) {
+        const preview = await request(http)
+          .post('/v1/rewards/recognition-rules/preview')
+          .set('authorization', as(ALICE, organizationId, ['SYSTEM_ADMIN']))
+          .send({ ...POINTS_VERSION, expectedCurrentVersion: created.body.version })
+          .expect(200);
+        expect(preview.body).toMatchObject({
+          previewOnly: true,
+          organizationId,
+          userId: ALICE,
+          currentVersion: created.body.version,
+          current: {
+            status: 'EVALUATED',
+            basis: response.body.basis,
+            level: response.body.level,
+            badges: response.body.badges,
+          },
+          proposed: {
+            status: 'EVALUATED',
+            basis: { kind: POINTS_VERSION.basis, value, participationRuleVersion: null },
+            level: { rank },
+            badges: value ? [{ code: 'SAMPLE_FIVE' }] : [],
+          },
+        });
+      }
+      expect(await currentVersion()).toBe(created.body.version);
+      expect(await changeRecords(created.body.id as string)).toEqual(before);
+
       // Bob has no fact: a score of zero holds nothing under this version.
       const bob = await recognition(as(BOB, orgA)).expect(200);
       expect(bob.body).toMatchObject({
