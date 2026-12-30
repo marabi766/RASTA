@@ -1,5 +1,5 @@
 import { MAX_AMOUNT_MINOR } from '@rasta/contracts';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import type { ReactNode } from 'react';
 import { BASELINE_FIELD, FLASH_PARAM, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { formatMoney } from '@/lib/format';
@@ -388,6 +388,8 @@ it.each([{ limit: '101' }, { limit: ['50', '100'] }])(
 
 async function selectSecondPart(session: WebSession = seller) {
   prepareSearch([first, second]);
+  // clearAllMocks resets call counts but leaves queued gateway responses behind.
+  jest.mocked(callGatewayWrite).mockReset();
   jest.mocked(currentSession).mockResolvedValue(session);
   const view = await renderSearch('لنت');
   const submit = screen.getByRole<HTMLButtonElement>('button', { name: 'ثبت و انتشار پیشنهاد' });
@@ -576,13 +578,18 @@ it('keeps a draft private on retry after a lost response and rejects a publicati
     .mocked(callGatewayWrite)
     .mockRejectedValueOnce(new GatewayOutcomeUnknownError(503, 'test-lost', 'TRANSPORT'))
     .mockResolvedValueOnce(response(saved));
-  withSubmitter(draft, () => fireEvent.click(draft));
+  await act(async () => {
+    withSubmitter(draft, () => fireEvent.click(draft));
+  });
+  expect(callGatewayWrite).toHaveBeenCalledTimes(1);
   const retry = await screen.findByRole('button', { name: 'تلاش دوباره با همین مقادیر' });
   expect(screen.queryByRole('link', { name: reviewLabel })).toBeNull();
   expect(screen.queryByRole('button', { name: 'ثبت و انتشار پیشنهاد' })).toBeNull();
   expect(choice).toBeDisabled();
   expect(new FormData(form).getAll('publish')).toEqual(['no']);
-  fireEvent.click(retry);
+  await act(async () => {
+    fireEvent.click(retry);
+  });
   await screen.findByRole('button', { name: 'تلاش دوباره با همین مقادیر' });
   expect(screen.getByText('درخواست ذخیرهٔ پیش‌نویس')).toBeInTheDocument();
   expect(callGatewayWrite).toHaveBeenCalledTimes(2);
@@ -595,12 +602,17 @@ it('keeps a draft private on retry after a lost response and rejects a publicati
 it('locks the selected product and reuses the same key after a mismatched reply', async () => {
   const { fields, form, submit, choice } = await selectSecondPart();
   jest.mocked(callGatewayWrite).mockResolvedValue(response({ ...saved, productId: first.id }));
-  withSubmitter(submit, () => fireEvent.click(submit));
+  await act(async () => {
+    withSubmitter(submit, () => fireEvent.click(submit));
+  });
+  expect(callGatewayWrite).toHaveBeenCalledTimes(1);
   const retry = await screen.findByRole('button', { name: 'تلاش دوباره با همین مقادیر' });
   expect(choice).toBeDisabled();
   expect(screen.getByRole('radio', { name: /PAD-A/ })).toBeDisabled();
   expect(new FormData(form).getAll('productId')).toEqual([second.id]);
-  fireEvent.click(retry);
+  await act(async () => {
+    fireEvent.click(retry);
+  });
   await screen.findByRole('button', { name: 'تلاش دوباره با همین مقادیر' });
   expect(callGatewayWrite).toHaveBeenCalledTimes(2);
   for (const [call] of jest.mocked(callGatewayWrite).mock.calls) {
