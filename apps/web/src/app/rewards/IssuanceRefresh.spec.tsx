@@ -590,6 +590,18 @@ const recheckFirst = { name: 'بررسی دوبارهٔ ابطال ۱' };
 const checkReceipts = { name: 'بررسی رسیدهای انتخاب‌شده' };
 const openAll = { name: 'نمایش همهٔ ابطال‌های صدور' };
 const allRevocations = { name: 'همهٔ ابطال‌های صدور بیمه‌نامه' };
+const restartHistory = { name: 'شروع دوباره از صفحهٔ پاداش‌ها' };
+
+function restartParams(region: HTMLElement, session: WebSession): Record<string, string> {
+  const link = within(region).getByRole('link', restartHistory);
+  if (!(link instanceof HTMLAnchorElement)) throw new Error('Missing issuance restart link');
+  const url = new URL(link.href);
+  expect(url.origin).toBe(window.location.origin);
+  expect(url.pathname + url.hash).toBe('/rewards#issuance');
+  const params = Object.fromEntries(url.searchParams);
+  expect(params).toEqual({ ctx: pageContext(session), issuanceRetry: expect.any(String) });
+  return params;
+}
 
 describe('all personal issuance outcomes', () => {
   const outcomes = { name: 'همهٔ نتایج صدور بیمه‌نامه' };
@@ -645,6 +657,7 @@ describe('all personal issuance outcomes', () => {
     fireEvent.click(list.getByRole('button', previous));
     fireEvent.click(await list.findByRole('button', next));
     expect(await list.findByRole('alert')).toHaveTextContent('از صفحهٔ اول شروع کنید');
+    expect(list.queryByRole('link', restartHistory)).toBeNull();
     expect(list.queryByRole('button', previous)).toBeNull();
     expect(list.queryByRole('button', retry)).toBeNull();
     fireEvent.click(list.getByRole('button', { name: 'صفحهٔ اول نتایج صدور' }));
@@ -719,6 +732,99 @@ describe('all personal issuance outcomes', () => {
     );
     expect(list.queryByRole('button')).toBeNull();
     expect(region).not.toHaveTextContent(/۱۲٬۳۴۵|۲٬۰۰۱/);
+  });
+
+  it('restarts on page one under the new login and ignores a late receipt from the refused page', async () => {
+    const owner = member();
+    const view = render(await page(empty, owner));
+    const region = screen.getByRole('region', outcomes);
+    const list = within(region);
+    let finish!: (response: Response) => void;
+    gateway
+      .mockClear()
+      .mockResolvedValueOnce(json(firstIssuanceOutcomes))
+      .mockResolvedValueOnce(json(lastRevokedOutcomes))
+      .mockImplementationOnce(
+        () =>
+          new Promise<Response>((resolve) => {
+            finish = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(json({}, { status: 403 }));
+    fireEvent.click(list.getByRole('button', open));
+    fireEvent.click(await list.findByRole('button', next));
+    const receiptButton = await list.findByRole('button', { name: 'مشاهدهٔ رسید کسر امتیاز ۲۶' });
+    await act(async () => {
+      fireEvent.click(receiptButton);
+    });
+    fireEvent.click(list.getByRole('button', { name: 'به‌روزرسانی فهرست نتایج صدور' }));
+    expect(await list.findByRole('alert')).toHaveTextContent(
+      'دسترسی به فهرست نتایج صدور تأیید نشد',
+    );
+    expect(list.queryByRole('list', { hidden: true })).toBeNull();
+    expect(list.queryByRole('button', { hidden: true })).toBeNull();
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+      issuanceOutcomesUrl,
+      continuation,
+      issuanceUrl + '/compensation-receipt',
+      continuation,
+    ]);
+
+    const params = restartParams(region, owner);
+    const restored = { ...member('ORG-B'), csrfToken: 'new-login', issuedAt: owner.issuedAt + 1 };
+    jest.mocked(currentSession).mockResolvedValue(restored);
+    stubReads(gateway.mockClear(), restored, empty, 200, json);
+    view.rerender(await RewardsPage({ searchParams: Promise.resolve(params) }));
+    const fresh = within(screen.getByRole('region', outcomes));
+    expect(
+      gateway.mock.calls.map(([url]) => String(url)).filter((url) => url.startsWith(issuanceUrl)),
+    ).toEqual([issuancePageUrl]);
+    expect(fresh.queryByRole('list', { hidden: true })).toBeNull();
+    gateway
+      .mockClear()
+      .mockResolvedValueOnce(
+        json({ source: 'FIXTURE', items: firstRevokedOutcomes.items.slice(0, 1) }),
+      );
+    fireEvent.click(fresh.getByRole('button', open));
+    const first = await fresh.findByRole('listitem');
+    expect(first).toHaveTextContent(/صدور ۱ · ابطال پیش از ثبت/);
+    const receiptRef = 'ab'.repeat(32);
+    await act(async () => {
+      finish(json({ source: 'FIXTURE', receipt: { ...issuedAfterCompensation, receiptRef } }));
+    });
+    expect(first).toBeVisible();
+    expect(fresh.queryByRole('button', previous)).toBeNull();
+    expect(view.container.innerHTML).not.toContain(receiptRef);
+    expect(view.container).not.toHaveTextContent(/۱۲٬۳۴۵|۲٬۰۰۱|صدور ۲۶/);
+    expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([issuanceOutcomesUrl]);
+    expect(new Headers(gateway.mock.calls[0]![1].headers).get('x-organization-id')).toBe('ORG-B');
+  });
+
+  it('requires a new page read after each denial even for the same login', async () => {
+    const owner = member();
+    const view = render(await page(empty, owner));
+    let previousRetry: string | undefined;
+    for (const status of [200, 403]) {
+      const region = screen.getByRole('region', outcomes);
+      const list = within(region);
+      gateway.mockClear().mockResolvedValueOnce(json({}, { status: 403 }));
+      fireEvent.click(list.getByRole('button', open));
+      expect(await list.findByRole('alert')).toHaveTextContent(
+        'دسترسی به فهرست نتایج صدور تأیید نشد',
+      );
+      expect(list.queryByRole('button', { hidden: true })).toBeNull();
+      expect(list.queryByRole('list', { hidden: true })).toBeNull();
+      expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([issuanceOutcomesUrl]);
+      const params = restartParams(region, owner);
+      expect(params.issuanceRetry).not.toBe(previousRetry);
+      previousRetry = params.issuanceRetry;
+      stubReads(gateway.mockClear(), owner, empty, status, json);
+      view.rerender(await RewardsPage({ searchParams: Promise.resolve(params) }));
+      expect(gateway.mock.calls.map(([url]) => String(url))).not.toContain(issuanceOutcomesUrl);
+    }
+    expect(issuanceRegion()).toHaveTextContent('سابقهٔ شبیه‌سازی در دسترس نیست');
+    expect(screen.queryByRole('region', outcomes)).toBeNull();
+    expect(screen.queryByRole('link', restartHistory)).toBeNull();
   });
 
   it('reads mixed statements in page order, checks only compensated receipts and refreshes a later offset', async () => {
@@ -1226,6 +1332,7 @@ it('reads only a compensated revocation receipt and clears all list evidence on 
   );
   fireEvent.click(button);
   expect(await list.findByRole('alert')).toHaveTextContent('تأیید نشد');
+  expect(list.getByRole('link', restartHistory)).toBeVisible();
   expect(region).not.toHaveTextContent(receiptRef);
   expect(region).not.toHaveTextContent(/۲٬۰۰۱|۵٬۰۰۰/);
   expect(list.queryByRole('list', { hidden: true })).toBeNull();
@@ -1508,8 +1615,10 @@ it.each(['NO_SESSION', 'NO_ORGANIZATION'] as const)(
     );
     expect(list.queryByRole('list', { hidden: true })).toBeNull();
     expect(list.getByRole('button', retryRevocations)).toBeVisible();
+    expect(list.queryByRole('link', restartHistory)).toBeNull();
     fireEvent.click(list.getByRole('button', previousRevocations));
     expect(await list.findByRole('alert')).toHaveTextContent(SESSION_REFUSAL_MESSAGES[reason]);
+    expect(list.getByRole('link', restartHistory)).toBeVisible();
     expect(list.queryByRole('list', { hidden: true })).toBeNull();
     expect(list.queryByRole('button', { hidden: true })).toBeNull();
     expect(gateway).not.toHaveBeenCalled();

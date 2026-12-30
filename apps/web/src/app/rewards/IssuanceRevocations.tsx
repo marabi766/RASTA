@@ -5,7 +5,7 @@ import { unstable_rethrow } from 'next/navigation';
 import { useState } from 'react';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
-import { Button } from '@/ui/action/Button';
+import { Button, ButtonLink } from '@/ui/action/Button';
 import {
   type IssuanceRevocationsActionResult,
   type IssuanceStatementsActionResult,
@@ -310,11 +310,13 @@ export function IssuanceRevocations({
   csrf,
   submission,
   scope,
+  restartHref,
   receiptLimit,
 }: {
   csrf: string;
   submission: string;
   scope: string;
+  restartHref: string;
   receiptLimit: number;
 }): React.JSX.Element | null {
   // Keep only sealed positions for previous pages. Always reread their rows from the owner.
@@ -322,7 +324,7 @@ export function IssuanceRevocations({
   const allIssuances = view?.list.view === 'outcomes';
   const label = allIssuances ? 'نتایج صدور' : 'ابطال‌ها';
   const messages = {
-    forbidden: `دسترسی به فهرست ${label} تأیید نشد. صفحهٔ پاداش‌ها را دوباره باز کنید.`,
+    forbidden: `دسترسی به فهرست ${label} تأیید نشد. پس از بررسی دسترسی، فهرست را از صفحهٔ اول باز کنید.`,
     stale: `این صفحه از فهرست ${label} دیگر معتبر نیست. از صفحهٔ اول شروع کنید.`,
     unavailable: `دریافت فهرست ${label} ممکن نشد. کمی بعد دوباره تلاش کنید.`,
     malformed: `پاسخ فهرست ${label} معتبر نبود. کمی بعد دوباره تلاش کنید.`,
@@ -428,10 +430,14 @@ export function IssuanceRevocations({
             صفحهٔ اول {label}
           </Button>
         )}
-        {(canRetry(result) || result.kind === 'stale') && (
+        {canRetry(result) || result.kind === 'stale' ? (
           <Button type="button" tone="quiet" onClick={() => setView(null)}>
             بستن فهرست {label}
           </Button>
+        ) : (
+          <ButtonLink href={restartHref} tone="secondary">
+            شروع دوباره از صفحهٔ پاداش‌ها
+          </ButtonLink>
         )}
       </>
     );

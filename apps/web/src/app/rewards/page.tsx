@@ -1788,7 +1788,11 @@ export default async function RewardsPage({
               >
                 {lookupRead && (
                   <IssuanceRevocations
+                    key={`revocations-${lookupRead.readId}`}
                     scope={lookupRead.scope}
+                    restartHref={pageHref(session, '/rewards#issuance', {
+                      issuanceRetry: lookupRead.readId,
+                    })}
                     receiptLimit={ISSUANCE_OUTCOME_LIMIT}
                     csrf={session.csrfToken}
                     submission={mintSubmissionId(session)}
