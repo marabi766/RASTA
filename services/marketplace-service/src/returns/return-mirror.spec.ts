@@ -645,6 +645,35 @@ describe('ReturnMirrorConsumer without a database', () => {
     };
   }
 
+  it.each([
+    [1, 'RETURN_SHIPMENT_RECEIVED', 'receivedAt', PAYLOADS.RETURN_SHIPMENT_DISPATCHED.dispatchedAt],
+    [2, 'RETURN_SHIPMENT_INSPECTED', 'inspectedAt', PAYLOADS.RETURN_SHIPMENT_RECEIVED.receivedAt],
+    [3, 'RETURN_SHIPMENT_RESOLVED', 'resolvedAt', PAYLOADS.RETURN_SHIPMENT_INSPECTED.inspectedAt],
+  ] as const)(
+    'rejects a backwards inventory timestamp after step %i and accepts an equal instant once',
+    async (index, name, field, previous) => {
+      const f = fixture();
+      const consumer = f.mirror(profile(...required));
+      for (const prior of backlog.slice(0, index)) await consumer.handle(prior);
+      const early = envelope(name, { [field]: new Date(Date.parse(previous) - 1).toISOString() });
+      await expect(consumer.handle(early)).rejects.toMatchObject({
+        reason: DLQ_REASONS.BUSINESS_RULE_VIOLATION,
+      });
+      expect(f.marked.has(early.eventId)).toBe(false);
+      const writes = [
+        f.repository.advance,
+        f.repository.insertHistory,
+        f.processedEvent.create,
+        f.events.enqueue,
+      ];
+      for (const write of writes) expect(write).toHaveBeenCalledTimes(index);
+      const corrected = envelope(name, { [field]: previous });
+      await expect(consumer.handle(corrected)).resolves.toBeUndefined();
+      await expect(f.mirror(profile(...required)).handle(corrected)).resolves.toBe('SKIPPED');
+      for (const write of writes) expect(write).toHaveBeenCalledTimes(index + 1);
+    },
+  );
+
   const ownLine = {
     ...request().lines[0]!,
     id: 'RLN_1',

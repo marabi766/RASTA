@@ -373,18 +373,28 @@ describe('return mirror (RUN-005 PR 3)', () => {
       const invalid = event(f, 'RESOLVED');
       await expectRefused(invalid, DLQ_REASONS.BUSINESS_RULE_VIOLATION);
       await expectRefused(invalid, DLQ_REASONS.BUSINESS_RULE_VIOLATION);
+      const balanced = {
+        dispositions: [{ orderLineId: f.lineId, disposition: 'RESTOCK', quantity: 1 }],
+      };
+      const premature = event(
+        f,
+        'RESOLVED',
+        { ...balanced, resolvedAt: '2026-10-16T11:59:59.999Z' },
+        { eventId: invalid.eventId },
+      );
+      await expectRefused(premature, DLQ_REASONS.BUSINESS_RULE_VIOLATION);
       expect(await stored(f)).toMatchObject({ status: 'INSPECTED', version: 5 });
       expect(await history(f)).toHaveLength(5);
       expect(await published(f)).toHaveLength(5);
-      const corrected = event(
-        f,
-        'RESOLVED',
-        {
-          dispositions: [{ orderLineId: f.lineId, disposition: 'RESTOCK', quantity: 1 }],
-        },
-        { eventId: invalid.eventId },
-      );
+      const corrected = event(f, 'RESOLVED', balanced, { eventId: invalid.eventId });
       await deliver(corrected);
+      const resolved = await stored(f);
+      expect(resolved).toMatchObject({ status: 'RESOLVED', version: 6 });
+      const restarted = mirrorWith(STRICT);
+      await expect(deliver(corrected, restarted)).resolves.toBe('SKIPPED');
+      await expect(deliver(invalid, restarted)).resolves.toBe('SKIPPED');
+      expect(await stored(f)).toEqual(resolved);
+      expect(await history(f)).toHaveLength(6);
       expect(await marked(corrected.eventId)).toBe(true);
       expect(await published(f)).toHaveLength(6);
     });

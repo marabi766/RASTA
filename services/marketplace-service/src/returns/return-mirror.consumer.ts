@@ -476,6 +476,12 @@ export class ReturnMirrorConsumer {
       ...stepColumns(step),
     };
     const expected = { ...before, ...change, lines: before.lines.map((line) => ({ ...line })) };
+    if (!orderedInventoryTimes(expected, step)) {
+      throw new UnprocessableEventError(
+        DLQ_REASONS.BUSINESS_RULE_VIOLATION,
+        `Return event ${envelope.eventId} conflicts with the inventory timeline`,
+      );
+    }
     const moved = await this.repository.advance(tx, locked, { ...change });
     if (!moved) throw new Error(`Return request ${locked.id} changed under its own lock`);
 
@@ -569,6 +575,17 @@ export class ReturnMirrorConsumer {
   private count(envelope: EventEnvelope, result: string): void {
     returnMirrorEventsTotal.inc({ service: SERVICE_NAME, event: envelope.eventName, result });
   }
+}
+
+/** Match inventory's shipment constraint without comparing clocks across services. */
+function orderedInventoryTimes(row: ReturnRequestRow, step: MirrorStep): boolean {
+  const times = [row.inTransitAt, row.receivedAt, row.inspectedAt, row.resolvedAt];
+  let previous: Date | null = null;
+  for (const time of times.slice(0, step.seq)) {
+    if (!time || !Number.isFinite(time.getTime()) || (previous && time < previous)) return false;
+    previous = time;
+  }
+  return true;
 }
 
 /** The request columns a step writes: the shipment once, and the step's own instant. */
