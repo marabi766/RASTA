@@ -122,6 +122,12 @@ const rollbackFailure = {
   signals: [],
   provinceFailure: { ...interrupted.provinceFailure, phase: 'rollback verification' },
 };
+const recoveryFailure = {
+  ...rollbackFailure,
+  provinceInputs: undefined,
+  provinceRecoveryInputs: rollbackFailure.provinceInputs,
+  provinceFailure: { ...interrupted.provinceFailure, phase: 'recovery verification' },
+};
 const later = {
   ...report,
   project: 'restore-drill-1234567890abcdef',
@@ -214,9 +220,56 @@ it('requires a clean rollback stop with complete private inputs and no claimed r
   }
 });
 
+it('binds only a final, clean recovery verification stop with complete reviewed inputs', () => {
+  const { provinceRecoveryInputs, provinceFailure } = recoveryFailure;
+  const inspect = (changes: unknown) =>
+    inspectDrillDetails(JSON.stringify(changes), hash(manifest), source, services);
+  expect(inspect(recoveryFailure)).toEqual({
+    kind: 'unfinished',
+    stoppedAtRecovery: true,
+    recheck: { target: null, accepts: expect.any(Function) },
+  });
+  for (const changes of [
+    { provinceRecoveryInputs: undefined },
+    { provinceInputs: rollbackFailure.provinceInputs },
+    { province: interrupted.province },
+    { provinceFailure: rollbackFailure.provinceFailure },
+    { provinceFailure: boundFailure.provinceFailure },
+    { provinceFailure: { ...provinceFailure, database: databases[0] } },
+    { provinceFailure: { ...provinceFailure, steps: [] } },
+    { project: undefined },
+    { recoveryId: 'invalid' },
+    { finishedAt: undefined },
+    { interrupted: true, signals: interrupted.signals },
+    { cleanup: { passed: false } },
+    { cleanup: { passed: true, leftovers: ['volume'] } },
+    { cleanup: { passed: true, orphanRetry: { retried: [123], remaining: [123] } } },
+    { processGroups: [123] },
+    { orphanProcessGroups: [123] },
+    { reportWriteFailures: ['private'] },
+    ...[
+      { databases: databases.slice(1) },
+      { databases: [...databases, databases[0]] },
+      { databases: [...databases.slice(1), 'other'] },
+      { candidate: undefined },
+      { candidate: { ...candidate, revision: '1'.repeat(40) } },
+      { action: undefined },
+      { profileDigest: hash('other') },
+      { dumpManifestSha256: hash('other') },
+    ].map((change) => ({ provinceRecoveryInputs: { ...provinceRecoveryInputs, ...change } })),
+  ]) {
+    const result = inspect({ ...recoveryFailure, ...changes });
+    expect(result).not.toHaveProperty('recheck');
+    expect(result).not.toHaveProperty('comparePreviousPin');
+  }
+  expect(inspect({ ...checkpoint, provinceRecoveryInputs }).kind).toBe('unverified');
+  expect(inspect({ ...report, provinceRecoveryInputs }).kind).toBe('unverified');
+});
+
 it.each([
   { reason: boundFailure.provinceFailure.phase, attempt: boundFailure, kind: 'unfinished' },
   { reason: rollbackFailure.provinceFailure.phase, attempt: rollbackFailure, kind: 'unfinished' },
+  { reason: recoveryFailure.provinceFailure.phase, attempt: recoveryFailure, kind: 'unfinished' },
   { reason: 'missing database checks', attempt: coverageGap, kind: 'incomplete' },
 ])(
   'binds a later complete replacement after $reason to the same inputs and rollback scenario',
@@ -1890,6 +1943,12 @@ describe('local recovery review checklist', () => {
     error: 'private diagnostics',
   };
   const stopped = JSON.stringify(failedAttempt);
+  const stoppedRecovery = {
+    ...failedAttempt,
+    provinceInputs: undefined,
+    provinceRecoveryInputs: failedAttempt.provinceInputs,
+    provinceFailure: recoveryFailure.provinceFailure,
+  };
   const rerunEvidence = {
     ...province,
     recovery: { ...recovery, dumpManifestSha256: hash(backup) },
@@ -1899,6 +1958,7 @@ describe('local recovery review checklist', () => {
   it.each([
     ['unbound', { provinceInputs: undefined }, unfinished],
     ['unclean', { cleanup: { passed: false } }, unfinished],
+    ['unclean recovery', { ...stoppedRecovery, cleanup: { passed: false } }, unfinished],
     [
       'rollback interrupted during cleanup',
       {
@@ -1925,18 +1985,26 @@ describe('local recovery review checklist', () => {
     expect(container.textContent).not.toMatch(/private|rasta_|restart now|archive restore/);
   });
 
-  it('requires the full dump set again and a fresh matching drill after a rollback stop', async () => {
+  it.each(['rollback', 'recovery'])('rechecks all dumps after a %s stop', async (phase) => {
     const { input, container } = open();
     const picker = await load(input);
     compare();
     await verifySet();
     expect(link()).toBeVisible();
-    select(
-      picker,
-      file(JSON.stringify({ ...failedAttempt, provinceFailure: rollbackFailure.provinceFailure })),
-    );
+    const attempt =
+      phase === 'recovery'
+        ? stoppedRecovery
+        : { ...failedAttempt, provinceFailure: rollbackFailure.provinceFailure };
+    select(picker, file(JSON.stringify(attempt)));
     const replacement = await screen.findByLabelText(replacementLabel);
     expect(replacement).toBeDisabled();
+    if (phase === 'recovery') {
+      expect(screen.getByText(/در مرحلهٔ بررسی بازیابی متوقف شد/)).toHaveTextContent(
+        'هم شناسهٔ پروژه و هم شناسهٔ بازیابی باید تازه باشند',
+      );
+      expect(screen.getByText(unfinished)).toBeVisible();
+      expect(container.textContent).not.toContain('recovery verification');
+    }
     expect(screen.getByText(/ابتدا همهٔ فایل‌های پشتیبان/)).toBeVisible();
     expect(screen.queryByLabelText('سرویس فایل پشتیبان')).toBeNull();
     expect(screen.queryByLabelText('انتخاب فایل پشتیبان')).toBeNull();
