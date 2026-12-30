@@ -977,6 +977,118 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
     await expect(recover()).resolves.toEqual({ kind: 'UNVERIFIED' });
   });
 
+  it('reconfirms owner repricing once and recovers only that policy after a lost acknowledgement', async () => {
+    const original = { ...offer, premiumMinor: '9007199254740992' };
+    const fresh = { ...original, premiumMinor: '9007199254740993' };
+    sampleB.quote.mockResolvedValue({ window, offer: original });
+    const first = await review(selected.id, original);
+    // The portal's final read still agrees. Only the owner sees the increase.
+    sampleB.quote
+      .mockResolvedValueOnce({ window, offer: original })
+      .mockResolvedValue({ window, offer: fresh });
+    const changed = await portal.confirmInsuranceSimulation(
+      session,
+      assetId,
+      selected.id,
+      first.confirmation,
+      'CONFIRM',
+    );
+    expect(changed).toMatchObject({
+      kind: 'CHANGED',
+      replacement: { kind: 'COMPARISON', quote: { window, offers: { sampleB: fresh } } },
+    });
+    expect(posts).toMatchObject([{ status: 422, body: { operation: 'RENEWAL_SIMULATION' } }]);
+    expectNotDisclosed(changed, [first.binding, first.confirmation, sampleB.adapterId]);
+    const { replacement } = z
+      .object({ replacement: z.object({ tokens: z.object({ sampleB: z.string() }) }) })
+      .parse(changed);
+    expect(replacement.tokens.sampleB).not.toBe(first.token);
+    const reviewed = await portal.reviewInsuranceQuote(
+      session,
+      assetId,
+      selected.id,
+      replacement.tokens.sampleB,
+    );
+    expect(reviewed).toMatchObject({ kind: 'REVIEWED', ...terms, offer: fresh });
+    const { confirmation, recoveryReference } = z
+      .object({ confirmation: z.string(), recoveryReference: z.string() })
+      .parse(reviewed);
+    expect(posts).toHaveLength(1);
+    expectDispatches(0);
+
+    jest
+      .spyOn(attempts, 'updateMany')
+      .mockRejectedValueOnce(new Error('receipt write interrupted'));
+    await expect(
+      portal.confirmInsuranceSimulation(session, assetId, selected.id, confirmation, 'CONFIRM'),
+    ).resolves.toEqual({ kind: 'RETRY', confirmation });
+    expectDispatches(1);
+    expect(posts[1]?.key).not.toBe(posts[0]?.key);
+    await expect(status(recoveryReference, sibling.id)).resolves.toBeUndefined();
+    const recovered = await status(recoveryReference);
+    expect(recovered).toEqual({ ...simulated, offer: fresh });
+    expect(posts.slice(1)).toMatchObject([
+      { body: { operation: 'RENEWAL_SIMULATION', selection: { offer: fresh } } },
+      {
+        key: posts[1]?.key,
+        status: 200,
+        body: { operation: 'RENEWAL_STATUS', selection: { offer: fresh } },
+      },
+    ]);
+
+    jest.setSystemTime(new Date(window.validFrom));
+    const successor = {
+      ...selected,
+      id: 'INS-SEED-0007',
+      policyNumber: 'SEED-POL-0007',
+      validFrom: new Date(window.validFrom),
+      validTo: new Date(window.validTo),
+      premiumMinor: BigInt(fresh.premiumMinor),
+    };
+    policies.unshift(successor);
+    const { policyLookup } = z.object({ policyLookup: z.string() }).parse(recovered);
+    await expect(
+      portal.fetchReceiptPolicies(session, assetId, sibling.id, policyLookup),
+    ).resolves.toBeUndefined();
+    await expect(
+      portal.fetchReceiptPolicies(session, assetId, selected.id, policyLookup),
+    ).resolves.toMatchObject({
+      kind: 'POLICIES',
+      policies: [
+        {
+          policyNumber: successor.policyNumber,
+          period: { kind: 'EXACT' },
+          verificationRefresh: { policyId: successor.id },
+        },
+      ],
+    });
+    expectDispatches(1, 1);
+  });
+
+  it('keeps the original status reference when prices change after provider dispatch', async () => {
+    const { confirmation, recoveryReference } = await review();
+    const simulate = sampleB.simulate.getMockImplementation()!;
+    sampleB.simulate.mockImplementationOnce(async (key) => {
+      const receipt = await simulate(key);
+      sampleB.quote.mockResolvedValue({
+        window,
+        offer: { ...offer, deductibleMinor: '9007199254740993' },
+      });
+      return receipt;
+    });
+    await expect(
+      portal.confirmInsuranceSimulation(session, assetId, selected.id, confirmation, 'CONFIRM'),
+    ).resolves.toEqual({ kind: 'RETRY', confirmation });
+    expect(posts).toMatchObject([{ status: 422 }]);
+    expectNotDisclosed(replies.at(-1), ['RENEWAL_REPRICED_BEFORE_CLAIM', '9007199254740993']);
+    await expect(status(recoveryReference)).resolves.toEqual(simulated);
+    expect(posts[1]).toMatchObject({
+      key: posts[0]?.key,
+      body: { operation: 'RENEWAL_STATUS', selection: { offer } },
+    });
+    expectDispatches(1, 1);
+  });
+
   it('requires a new review for a one-rial increase beyond safe integer precision', async () => {
     const original = { ...offer, premiumMinor: '9007199254740992' };
     sampleB.quote.mockResolvedValue({ window, offer: original });

@@ -508,6 +508,7 @@ const HTTP_UNPROCESSABLE_ENTITY = 422;
 // new-sale-issuance refuses a stale offer even after the portal's final read.
 const STALE_SALE_OFFER = 'Insurance offer changed or unavailable';
 const STALE_SALE_REFUSAL = 'شرایط پیشنهاد تغییر کرده یا دیگر در دسترس نیست.';
+const REPRICED_RENEWAL = 'مبلغ پیشنهاد تمدید پیش از ثبت درخواست تغییر کرد.';
 const WITHHELD_SALE_RECEIPT = 'Insurance sale receipt unavailable';
 const SALE_RECEIPT_RETRY = 'نتیجهٔ شبیه‌سازی را دوباره پیگیری کنید.';
 const REVIEW_PURPOSE = 'insurance-fixture-review';
@@ -2386,6 +2387,35 @@ async function comparisonAfterSaleRefusal(
   return replacement ? { kind: 'CHANGED', replacement } : { kind: 'UNAVAILABLE' };
 }
 
+async function comparisonAfterRenewalRepricing(
+  session: WebSession,
+  selection: z.infer<typeof simulationSelection>,
+): Promise<ReviewFailure | undefined> {
+  const { assetId, renewalPolicyId, source, sample, original } = selection;
+  if (!renewalPolicyId || !source || !original) return { kind: 'UNAVAILABLE' };
+  const fresh = await freshReviewContext(session, assetId, renewalPolicyId);
+  if (!fresh) return undefined;
+  if (fresh.kind !== 'OK' || !fresh.renewal) return { kind: 'UNAVAILABLE' };
+  const { renewal } = fresh;
+  const quotes = await readInsuranceQuotes(session, assetId, renewal);
+  if (!quotes || quotes.kind === 'FORBIDDEN' || quotes.kind === 'NOT_FOUND') return undefined;
+  // The refusal contains no prices. Replacing just the amounts with those
+  // signed at review must reproduce the same policy, ownership and window.
+  if (
+    quotes.kind !== 'OK' ||
+    !quotes.data.ownershipBinding ||
+    quotes.data.offers[sample].status !== 'AVAILABLE' ||
+    !matchesReview(session, selection, quotes.data, renewal, original) ||
+    matchesReview(session, selection, quotes.data, renewal)
+  )
+    return { kind: 'UNAVAILABLE' };
+  const replacement = comparisonForReview(
+    presentInsuranceQuotes(session, assetId, quotes, renewal),
+    renewal,
+  );
+  return replacement?.tokens[sample] ? { kind: 'CHANGED', replacement } : { kind: 'UNAVAILABLE' };
+}
+
 export async function confirmInsuranceSimulation(
   session: WebSession,
   assetId: string,
@@ -2510,12 +2540,14 @@ export async function confirmInsuranceSimulation(
       }),
     },
     submissionId,
-    // The asset service rechecks eligibility even after saving a renewal receipt.
-    // A refusal at submission or bound lookup must keep the original status reference.
-    unresolvedOn422: !!renewal && (operation === 'CONFIRM' || !!restored),
+    // Only the explicit consent action can consume the owner's pre-claim signal.
+    // A lookup can be refused even after a renewal receipt was saved.
+    unresolvedOn422:
+      !!renewal && (operation === 'CONFIRM' ? reviewAction !== 'CONFIRM' : !!restored),
     schema: simulationReceipt,
     mapping: {
-      paths: {},
+      paths: { 'selection.offer': 'renewalOffer' },
+      byDetailCode: { RENEWAL_REPRICED_BEFORE_CLAIM: REPRICED_RENEWAL },
       messages: {
         [STALE_SALE_OFFER]: STALE_SALE_REFUSAL,
         [WITHHELD_SALE_RECEIPT]: SALE_RECEIPT_RETRY,
@@ -2559,6 +2591,11 @@ export async function confirmInsuranceSimulation(
     case 'INVALID':
       // Only a proven refusal of this confirmation permits a new selection.
       // A lookup cannot establish that an earlier dispatch never happened.
+      if (renewal && reviewAction === 'CONFIRM') {
+        return result.message === null && result.fieldErrors.renewalOffer === REPRICED_RENEWAL
+          ? comparisonAfterRenewalRepricing(session, selection)
+          : retry;
+      }
       if (operation === 'CONFIRM' && !renewal) {
         if (result.message === SALE_RECEIPT_RETRY) return retry;
         if (reviewAction === 'CONFIRM' && result.message === STALE_SALE_REFUSAL)

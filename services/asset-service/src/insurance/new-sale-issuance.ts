@@ -225,16 +225,26 @@ export abstract class FixtureIssuanceAdapter<
   protected assertFresh(
     comparison: unknown,
     selection: z.infer<typeof fixtureCommandSchema>['selection'],
+    onRepriced?: () => RastaError,
   ): void {
     const fresh = insuranceComparisonSchema.safeParse(comparison);
     const offer = fresh.data?.offers[selection.sample];
-    if (
-      !fresh.data ||
-      offer?.status !== 'AVAILABLE' ||
-      hashRequest([fresh.data.window, offer]) !== hashRequest([selection.window, selection.offer])
-    ) {
+    if (!fresh.data || offer?.status !== 'AVAILABLE') {
       throw RastaError.businessRule('Insurance offer changed or unavailable');
     }
+    if (
+      hashRequest([fresh.data.window, offer]) === hashRequest([selection.window, selection.offer])
+    )
+      return;
+    if (
+      onRepriced &&
+      hashRequest(fresh.data.window) === hashRequest(selection.window) &&
+      (offer.premiumMinor !== selection.offer.premiumMinor ||
+        offer.deductibleMinor !== selection.offer.deductibleMinor)
+    ) {
+      throw onRepriced();
+    }
+    throw RastaError.businessRule('Insurance offer changed or unavailable');
   }
 
   private async resolveAttempt(
@@ -243,14 +253,17 @@ export abstract class FixtureIssuanceAdapter<
   ): Promise<Simulation> {
     const { request } = prepared;
     let prior = await this.attempts.read(request);
-    if (prepared.validateWithoutReceipt && prior?.outcome?.status !== 'SIMULATED') {
-      await prepared.validateWithoutReceipt();
+    const beforeClaim = !prior && operation === 'simulate' ? prepared.beforeClaim : undefined;
+    // An unresolved replay still requires its usual validation. Only a
+    // missing claim can use the more specific pre-claim refusal below.
+    if (!beforeClaim && prior?.outcome?.status !== 'SIMULATED') {
+      await prepared.validateWithoutReceipt?.();
     }
     if (!prior && operation === 'lookup') return unverified;
     let claimedAt: Date | undefined;
-    if (!prior && prepared.beforeClaim) {
+    if (beforeClaim) {
       try {
-        await prepared.beforeClaim();
+        await beforeClaim();
         claimedAt = new Date();
         prepared.assertSaleWindow?.(claimedAt);
       } catch (error) {

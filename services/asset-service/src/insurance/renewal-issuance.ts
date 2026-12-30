@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { Logger } from '@nestjs/common';
 import { z } from 'zod';
-import { isoDateTime } from '@rasta/contracts';
+import { ERROR_CODES, isoDateTime } from '@rasta/contracts';
 import { getContext, getOrganizationId, RastaError } from '@rasta/nest-common';
 import type { AssetRepository } from '../asset/asset.repository';
 import { hashRequest, requiredIdempotencyKey } from '../asset/idempotency';
@@ -57,6 +57,22 @@ function renewalHash(
   review: BoundReview & { ownershipGeneration?: number; adapterId?: string },
 ): string {
   return hashRequest({ scope, userId, ...review });
+}
+
+function repricedBeforeClaim(): RastaError {
+  return new RastaError(
+    ERROR_CODES.BUSINESS_RULE_VIOLATION,
+    'Insurance offer changed or unavailable',
+    {
+      details: [
+        {
+          path: 'selection.offer',
+          code: 'RENEWAL_REPRICED_BEFORE_CLAIM',
+          message: 'Renewal offer repriced before claim',
+        },
+      ],
+    },
+  );
 }
 
 // ADR-046: isolated fixture only. No issuance, policy write, event or payment.
@@ -207,7 +223,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
       ownershipBinding,
       ...('ownershipGeneration' in review && provider && { adapterId: provider.adapterId }),
     });
-    const validateTerms = async (): Promise<void> => {
+    const validateTerms = async (onRepriced?: () => RastaError): Promise<void> => {
       const { saleCapabilities, ...current } = await this.insurance.compareQuotes(
         assetId,
         renewalPolicyId,
@@ -217,7 +233,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
       if (saleCapabilities?.[selection.sample] === COMPARISON_ONLY) {
         throw RastaError.businessRule('Insurance offer changed or unavailable');
       }
-      this.assertFresh(current, selection);
+      this.assertFresh(current, selection, onRepriced);
     };
     // Only explicit bound status can outlive policy eligibility. On a retry the
     // stored request hash proves the original terms, never current ownership.
@@ -254,6 +270,10 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
         recheckRenewal: recheck,
       },
       ...(!boundLookup && { validateWithoutReceipt: validateTerms }),
+      ...(operation === 'simulate' &&
+        typeof ownership === 'string' && {
+          beforeClaim: () => validateTerms(repricedBeforeClaim),
+        }),
       beforeDispatch: recheck,
       recheckReceipt,
     };
