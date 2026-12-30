@@ -1,6 +1,13 @@
 'use client';
 
-import { startTransition, useActionState, useState, type ReactNode } from 'react';
+import {
+  createContext,
+  startTransition,
+  useActionState,
+  useContext,
+  useState,
+  type ReactNode,
+} from 'react';
 
 import { Alert, Button, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
 import { UnconfirmedWriteAlert } from '@/app/UnconfirmedWriteAlert';
@@ -408,9 +415,36 @@ function focusStep(node: HTMLElement | null): void {
 // Submit a qualification
 // ---------------------------------------------------------------------------
 
+export interface QualificationCorrection {
+  readonly id: string;
+  readonly capability: SupplierCapability;
+  readonly reason: string | null;
+  readonly previousDocuments: readonly string[];
+}
+
+const CorrectionContext = createContext<{
+  readonly corrections: readonly QualificationCorrection[];
+  readonly start: (capability: SupplierCapability) => void;
+} | null>(null);
+
+export function CorrectQualificationButton({ id }: { id: string }): ReactNode {
+  const context = useContext(CorrectionContext);
+  const source = context?.corrections.find((item) => item.id === id);
+  if (!context || !source) return null;
+  return (
+    <div className="mt-3">
+      <Button type="button" tone="secondary" onClick={() => context.start(source.capability)}>
+        اصلاح درخواست {supplierCapabilityLabel(source.capability)}
+      </Button>
+    </div>
+  );
+}
+
 interface QualificationProps extends SupplierBoundIdentity {
   /** The capabilities the page found open: none awaiting a decision, none approved. */
   readonly capabilities: readonly SupplierCapability[];
+  readonly corrections?: readonly QualificationCorrection[];
+  readonly children?: ReactNode;
 }
 
 type QualificationReply = SupplierFormState<SubmitFormValues, SubmitField>;
@@ -453,36 +487,74 @@ export function SubmitQualificationForm(props: QualificationProps): ReactNode {
     props.csrfToken,
     props.held === true,
     props.capabilities,
+    props.corrections,
   ]);
   return <QualificationSteps key={scope} {...props} />;
 }
 
-function QualificationSteps({ capabilities, ...identity }: QualificationProps): ReactNode {
+function QualificationSteps({
+  capabilities,
+  corrections = [],
+  children,
+  ...identity
+}: QualificationProps): ReactNode {
   const [rows, setRows] = useState(INITIAL_EVIDENCE_ROWS);
+
+  function correctionFor(capability: string): QualificationCorrection | undefined {
+    return corrections.find((item) => item.capability === capability);
+  }
 
   function advance(
     current: QualificationStep,
-    intent: ReviewIntent<QualificationStep>,
+    intent:
+      | ReviewIntent<QualificationStep>
+      | { kind: 'SELECT'; from: QualificationStep; capability: string },
   ): QualificationStep | Promise<QualificationStep> {
     // A queued second press cannot confirm a new review or repeat a completed attempt.
     if (intent.from !== current || blocked(identity, current.reply)) return current;
     if (intent.kind === 'EDIT') return { ...current, reply: IDLE_SUPPLIER_FORM, review: null };
+    if (intent.kind === 'SELECT') {
+      if (
+        current.review ||
+        (intent.capability && !capabilities.some((c) => c === intent.capability))
+      ) {
+        return current;
+      }
+      return {
+        ...qualificationEditor(IDLE_SUPPLIER_FORM, current.submissionId),
+        values: { ...EMPTY_SUBMIT_FORM, capability: intent.capability },
+      };
+    }
 
     const { form } = intent;
     const reason = proofRefusal(form, identity, current.submissionId);
     if (reason) return qualificationEditor({ kind: 'REFUSED', reason }, identity.submissionId);
     if (!current.review) {
       const parsed = parseSubmitForm(submitFormValues(form));
-      if (parsed.ok && !capabilities.includes(parsed.body.capability)) {
+      const editor = {
+        ...qualificationEditor(IDLE_SUPPLIER_FORM, current.submissionId),
+        values: qualificationDraft(form, rows),
+      };
+      if (!parsed.ok) return { ...editor, errors: parsed.fieldErrors };
+      const { capability, evidence } = parsed.body;
+      const source = correctionFor(current.values.capability);
+      if (!capabilities.includes(capability) || correctionFor(capability) !== source) {
         return qualificationEditor({ kind: 'REFUSED', reason: 'BASELINE' }, identity.submissionId);
       }
-      return {
-        reply: IDLE_SUPPLIER_FORM,
-        submissionId: current.submissionId,
-        values: qualificationDraft(form, rows),
-        errors: parsed.ok ? {} : parsed.fieldErrors,
-        review: parsed.ok ? parsed.body : null,
-      };
+      if (
+        source &&
+        (evidence.length === 0 ||
+          evidence.some((item) => source.previousDocuments.includes(item.documentId)))
+      ) {
+        return {
+          ...editor,
+          errors: {
+            evidence:
+              'برای اصلاح درخواست، شناسه سند تازه وارد کنید. سندهای درخواست‌های ردشده این دسته را دوباره نفرستید.',
+          },
+        };
+      }
+      return { ...editor, review: parsed.body };
     }
 
     // Rebuild only what was reviewed. The server still checks the bound supplier and all proofs.
@@ -529,19 +601,59 @@ function QualificationSteps({ capabilities, ...identity }: QualificationProps): 
   );
   const { reply, values, errors, review } = step;
   const disabled = pending || blocked(identity, reply);
+  const correction = correctionFor(values.capability);
+  const correctionNotice = correction ? (
+    <div className="flex flex-col gap-2 rounded-md border border-border p-4 text-sm">
+      <p className="font-bold">اصلاح درخواست {supplierCapabilityLabel(correction.capability)}</p>
+      <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+        دلیل رد پیشین:{' '}
+        <IsolatedText>{correction.reason ?? 'دلیلی روی این پرونده ثبت نشده است.'}</IsolatedText>
+      </p>
+      <p>درخواست تازه برای بررسی فرستاده می‌شود و سابقه رد قبلی باقی می‌ماند.</p>
+    </div>
+  ) : null;
+
+  function selectCategory(capability: string): void {
+    startTransition(() => dispatch({ from: step, kind: 'SELECT', capability }));
+  }
+
+  function withHistory(form: ReactNode): ReactNode {
+    if (!children) return form;
+    return (
+      <>
+        <CorrectionContext.Provider
+          value={
+            disabled || review
+              ? null
+              : {
+                  corrections: corrections.filter((item) => item !== correction),
+                  start: selectCategory,
+                }
+          }
+        >
+          {children}
+        </CorrectionContext.Provider>
+        <div className="mt-6 border-t border-border pt-4">
+          <h3 className="mb-3 text-base font-semibold text-content">ارسال درخواست صلاحیت</h3>
+          {form}
+        </div>
+      </>
+    );
+  }
 
   function submit(form: FormData): void {
     dispatch({ from: step, kind: 'SUBMIT', form });
   }
 
   if (review) {
-    return (
+    return withHistory(
       <form key="review" action={submit} aria-busy={pending} className="flex flex-col gap-4">
         <Hidden {...identity} submissionId={step.submissionId} />
         <h3 ref={focusStep} tabIndex={-1} className="font-bold">
           بازبینی درخواست صلاحیت
         </h3>
         <Banner state={reply} />
+        {correctionNotice}
         <dl className="flex min-w-0 flex-col gap-3 rounded-md border border-border p-4">
           <div>
             <dt className="text-sm text-content-muted">دسته</dt>
@@ -585,14 +697,20 @@ function QualificationSteps({ capabilities, ...identity }: QualificationProps): 
             {pending ? 'در حال ارسال…' : 'ارسال درخواست صلاحیت'}
           </Button>
         </div>
-      </form>
+      </form>,
     );
   }
 
-  return (
-    <form key="edit" action={submit} aria-busy={pending} className="flex flex-col gap-4">
+  return withHistory(
+    <form
+      key={correction ? `edit-${correction.id}` : 'edit'}
+      action={submit}
+      aria-busy={pending}
+      className="flex flex-col gap-4"
+    >
       <Hidden {...identity} submissionId={step.submissionId} />
       <Banner state={reply} />
+      {correctionNotice}
       <Consequence command="SUBMIT_QUALIFICATION" />
 
       <Field label="دسته" required error={errors.capability}>
@@ -603,7 +721,12 @@ function QualificationSteps({ capabilities, ...identity }: QualificationProps): 
             {...control}
             ref={values === EMPTY_SUBMIT_FORM ? undefined : focusStep}
             name="capability"
+            disabled={disabled}
             defaultValue={values.capability}
+            onChange={(event) => {
+              const capability = event.currentTarget.value;
+              if (correction || correctionFor(capability)) selectCategory(capability);
+            }}
             className={controlClassName}
           >
             <option value="">انتخاب کنید…</option>
@@ -634,10 +757,15 @@ function QualificationSteps({ capabilities, ...identity }: QualificationProps): 
       </Field>
 
       <fieldset className="flex flex-col gap-3">
-        <legend className="text-sm font-medium">سند پیوست (اختیاری)</legend>
+        <legend className="text-sm font-medium">
+          {correction ? 'سند تازه (الزامی)' : 'سند پیوست (اختیاری)'}
+        </legend>
         <p className="text-xs text-content-muted">
-          فقط شناسه سند در سرویس اسناد را بنویسید؛ این صفحه سند را نمی‌گشاید. هیچ سندی اجباری نیست و
-          بازبین تصمیم می‌گیرد چه چیزی کافی است. حداکثر {MAX_EVIDENCE_ITEMS} سند.
+          فقط شناسه سند در سرویس اسناد را بنویسید؛ این صفحه سند را نمی‌گشاید.{' '}
+          {correction
+            ? 'دست‌کم یک سند تازه وارد کنید.'
+            : 'هیچ سندی اجباری نیست و بازبین تصمیم می‌گیرد چه چیزی کافی است.'}{' '}
+          حداکثر {MAX_EVIDENCE_ITEMS} سند.
         </p>
         {Array.from({ length: rows }, (_, index) => {
           const row = values.evidence[index];
@@ -688,7 +816,7 @@ function QualificationSteps({ capabilities, ...identity }: QualificationProps): 
           بازبینی درخواست صلاحیت
         </Button>
       </div>
-    </form>
+    </form>,
   );
 }
 

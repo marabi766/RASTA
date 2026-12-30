@@ -1,5 +1,5 @@
 import { OrganizationReference } from '@/app/OrganizationReference';
-import type { ReactNode } from 'react';
+import { cloneElement, isValidElement, type ComponentProps, type ReactNode } from 'react';
 
 import {
   Alert,
@@ -7,6 +7,7 @@ import {
   EmptyState,
   ErrorState,
   Identifier,
+  IsolatedText,
   NoAccessState,
   Section,
   StatusBadge,
@@ -16,10 +17,16 @@ import {
   qualificationStateLabel,
   supplierCapabilityLabel,
   supplierStatusLabel,
+  type SupplierCapability,
 } from '@/lib/supplier-fields';
 import { SUPPLIER_NOTICE_TEXT, type SupplierNotice } from '@/lib/supplier-commands';
 import type { SupplierComparison } from '../supplier-record-link';
 import { NO_COMMANDS, type SupplierCommandsView } from './SupplierCommands';
+import {
+  CorrectQualificationButton,
+  SubmitQualificationForm,
+  type QualificationCorrection,
+} from '../SupplierForms';
 import type {
   QualificationRecord,
   ReadResult,
@@ -170,6 +177,7 @@ export function SupplierDetailScreen({
         </ButtonLink>
       ) : null}
       <QualificationsSection
+        supplierId={supplier.id}
         qualifications={supplier.qualifications}
         decisions={commands.decisions}
         submit={commands.submit}
@@ -202,9 +210,11 @@ function EvidenceList({ evidence }: { evidence: QualificationRecord['evidence'] 
 function QualificationRow({
   qualification,
   decision,
+  owner,
 }: {
   qualification: QualificationRecord;
   decision: ReactNode;
+  owner: boolean;
 }) {
   return (
     <li className="rounded-lg border border-border bg-surface-raised p-4">
@@ -220,11 +230,17 @@ function QualificationRow({
       </p>
       {qualification.statement ? <p className="mt-2 text-sm">{qualification.statement}</p> : null}
       {qualification.state === 'REJECTED' ? (
-        <p className="mt-2 text-sm">
-          دلیل رد: {qualification.rejectionReason ?? 'دلیلی روی این پرونده ثبت نشده است.'}
-        </p>
+        <>
+          <p className="mt-2 text-sm [overflow-wrap:anywhere]">
+            دلیل رد:{' '}
+            <IsolatedText>
+              {qualification.rejectionReason ?? 'دلیلی روی این پرونده ثبت نشده است.'}
+            </IsolatedText>
+          </p>
+          {owner ? <CorrectQualificationButton id={qualification.id} /> : null}
+        </>
       ) : null}
-      {qualification.decisionNote ? (
+      {!owner && qualification.decisionNote ? (
         <p className="mt-2 text-sm text-content-muted">
           یادداشت خصوصی بازبین (فقط بازبینان پلتفرم می‌بینند): {qualification.decisionNote}
         </p>
@@ -245,39 +261,73 @@ function QualificationRow({
   );
 }
 
+// Narrow the server's offer against the entire history. Only the latest rejection
+// starts a correction, but an older attachment is not fresh evidence either.
+function qualificationOptions(
+  offered: readonly SupplierCapability[],
+  qualifications: readonly QualificationRecord[],
+): { capabilities: SupplierCapability[]; corrections: QualificationCorrection[] } {
+  const capabilities: SupplierCapability[] = [];
+  const corrections: QualificationCorrection[] = [];
+  for (const capability of offered) {
+    const history = qualifications.filter((q) => q.capability === capability);
+    if (history.some((q) => q.state !== 'REJECTED' || q.current)) continue;
+    capabilities.push(capability);
+    const latest = history.sort((a, b) => Date.parse(b.submittedAt) - Date.parse(a.submittedAt))[0];
+    if (latest) {
+      corrections.push({
+        capability,
+        id: latest.id,
+        reason: latest.rejectionReason,
+        previousDocuments: history.flatMap((q) => q.evidence.map((item) => item.documentId.trim())),
+      });
+    }
+  }
+  return { capabilities, corrections };
+}
+
 function QualificationsSection({
+  supplierId,
   qualifications,
   decisions,
   submit,
 }: {
+  supplierId: string;
   qualifications: readonly QualificationRecord[];
   decisions: Readonly<Record<string, ReactNode>>;
   submit: ReactNode;
 }) {
+  const history =
+    qualifications.length === 0 ? (
+      <EmptyState
+        title="هیچ درخواست صلاحیتی ثبت نشده"
+        description="این تأمین‌کننده هنوز برای هیچ دسته‌ای صلاحیت ارسال نکرده است."
+      />
+    ) : (
+      <ul className="flex flex-col gap-3">
+        {qualifications.map((qualification) => (
+          <QualificationRow
+            key={qualification.id}
+            qualification={qualification}
+            owner={Boolean(submit)}
+            decision={ownValue(decisions, qualification.id) ?? null}
+          />
+        ))}
+      </ul>
+    );
+  // Keep the single bound command, including its proof, submission id and hold.
+  let content = history;
+  if (
+    isValidElement<ComponentProps<typeof SubmitQualificationForm>>(submit) &&
+    submit.type === SubmitQualificationForm &&
+    submit.props.supplierId === supplierId
+  ) {
+    const options = qualificationOptions(submit.props.capabilities, qualifications);
+    if (options.capabilities.length > 0) content = cloneElement(submit, options, history);
+  }
   return (
     <Section headingId="supplier-qualifications" title="صلاحیت‌ها">
-      {qualifications.length === 0 ? (
-        <EmptyState
-          title="هیچ درخواست صلاحیتی ثبت نشده"
-          description="این تأمین‌کننده هنوز برای هیچ دسته‌ای صلاحیت ارسال نکرده است."
-        />
-      ) : (
-        <ul className="flex flex-col gap-3">
-          {qualifications.map((qualification) => (
-            <QualificationRow
-              key={qualification.id}
-              qualification={qualification}
-              decision={ownValue(decisions, qualification.id) ?? null}
-            />
-          ))}
-        </ul>
-      )}
-      {submit ? (
-        <div className="mt-6 border-t border-border pt-4">
-          <h3 className="mb-3 text-base font-semibold text-content">ارسال درخواست صلاحیت</h3>
-          {submit}
-        </div>
-      ) : null}
+      {content}
     </Section>
   );
 }

@@ -991,6 +991,175 @@ describe('what a decided qualification shows (Codex review of PR 366, findings 1
     ],
   });
 
+  const correct = 'اصلاح درخواست تأمین کالا';
+  const review = 'بازبینی درخواست صلاحیت';
+  const confirm = 'ارسال درخواست صلاحیت';
+  const publicReason = 'پروانه کسب منقضی شده است';
+
+  it('starts a clean correction from the rejection and sends only the confirmed new evidence', async () => {
+    act_.mockResolvedValueOnce({ kind: 'FORBIDDEN', correlationId: 'corr-denied' });
+    const privateNote = 'پیگیری داخلی بازبین';
+    const { container } = drawn(REJECTED({ decisionNote: privateNote }), SUPPLIER_ORG, [
+      'SUPPLIER',
+    ]);
+    const row = screen.getByText(/دلیل رد:/).closest('li')!;
+    expect(within(row).getByRole('button', { name: correct })).toBeEnabled();
+    expect(container.innerHTML).not.toContain(privateNote);
+    const submission = field(container, SUBMISSION_FIELD).value;
+    const baseline = field(container, BASELINE_FIELD).value;
+    await press(correct);
+    expect(field(container, 'capability')).toHaveValue('GOODS_SUPPLY');
+    expect(field(container, 'statement')).toHaveValue('');
+    expect(field(container, 'evidenceDocumentId_0')).toHaveValue('');
+    const editor = container.querySelector('form')!;
+    expect(editor).toHaveTextContent(publicReason);
+    expect(editor).not.toHaveTextContent('DOC_LICENCE_1');
+    await press(review);
+    expect(screen.getByRole('alert')).toHaveTextContent(/سند تازه/);
+    fireEvent.change(field(container, 'evidenceDocumentId_0'), {
+      target: { value: ' DOC_LICENCE_1 ' },
+    });
+    await press(review);
+    expect(screen.getByRole('alert')).toHaveTextContent(/سند تازه/);
+    fireEvent.change(field(container, 'evidenceDocumentId_0'), { target: { value: ' DOC_NEW ' } });
+    await press(review);
+    const preview = container.querySelector('form')!;
+    expect(preview).toHaveTextContent(publicReason);
+    expect(preview).toHaveTextContent('DOC_NEW');
+    expect(preview).not.toHaveTextContent('DOC_LICENCE_1');
+    expect(act_).not.toHaveBeenCalled();
+    await press('ویرایش درخواست');
+    expect(field(container, 'evidenceDocumentId_0')).toHaveValue(' DOC_NEW ');
+    await press(review);
+    await press(confirm);
+    expect(act_).toHaveBeenCalledTimes(1);
+    const [command, body, supplierId] = act_.mock.calls[0]!;
+    expect([command, supplierId]).toEqual(['submit', SUPPLIER_ID]);
+    expect(Array.from(body.entries())).toEqual([
+      [CSRF_FIELD, CSRF],
+      [SUBMISSION_FIELD, submission],
+      [BASELINE_FIELD, baseline],
+      ['capability', 'GOODS_SUPPLY'],
+      ['evidenceDocumentId_0', 'DOC_NEW'],
+    ]);
+    expect(screen.getByRole('alert')).toHaveTextContent('corr-denied');
+    expect(row).toHaveTextContent(publicReason);
+    expect(row).toHaveTextContent('DOC_LICENCE_1');
+    expect(container.innerHTML).not.toContain(privateNote);
+  });
+
+  it('uses the latest reason on manual selection and rejects evidence from any earlier attempt', async () => {
+    const older = REJECTED({
+      id: 'QUA_EARLIER',
+      submittedAt: '2026-08-20T08:00:00.000Z',
+      decidedAt: '2026-08-21T08:00:00.000Z',
+      rejectionReason: 'سند ناخوانا است',
+      evidence: [{ documentId: 'DOC_EARLIER', label: null }],
+      evidenceCount: 1,
+    });
+    const detail = REJECTED({});
+    const { container } = drawn(
+      { ...detail, qualifications: [...older.qualifications, ...detail.qualifications] },
+      SUPPLIER_ORG,
+      ['SUPPLIER'],
+    );
+    expect(screen.getByRole('button', { name: correct }).closest('li')).toHaveTextContent(
+      publicReason,
+    );
+    const select = async (value: string): Promise<void> => {
+      await act(async () => {
+        fireEvent.change(field(container, 'capability'), { target: { value } });
+      });
+    };
+    await select('GOODS_SUPPLY');
+    expect(container.querySelector('form')).toHaveTextContent(publicReason);
+    fireEvent.change(field(container, 'evidenceDocumentId_0'), { target: { value: 'DOC_NEW' } });
+    fireEvent.change(field(container, 'evidenceDocumentId_1'), {
+      target: { value: 'DOC_EARLIER' },
+    });
+    await press(review);
+    expect(screen.getByRole('alert')).toHaveTextContent(/سند تازه/);
+    await select('CONTRACTING');
+    expect(container.querySelector('form')).not.toHaveTextContent(publicReason);
+    expect(field(container, 'evidenceDocumentId_0')).toHaveValue('');
+    expect(field(container, 'evidenceDocumentId_1')).toHaveValue('');
+    await press(review);
+    expect(screen.getByRole('button', { name: confirm })).toBeEnabled();
+    expect(screen.getByText('سندی پیوست نشده است.')).toBeInTheDocument();
+    expect(act_).not.toHaveBeenCalled();
+  });
+
+  it('keeps corrections blocked on a held command or after an unconfirmed submission', async () => {
+    const detail = REJECTED({});
+    const session = sessionFor(tokenFor(SUPPLIER_ORG, ['SUPPLIER']));
+    const view = (held: boolean) => (
+      <SupplierDetailScreen
+        result={{ kind: 'OK', data: detail }}
+        commands={supplierCommandsFor(session, detail, held)}
+      />
+    );
+    const { container, rerender } = render(view(true));
+    expect(screen.queryByRole('button', { name: correct })).toBeNull();
+    expect(screen.getByRole('button', { name: review })).toBeDisabled();
+    rerender(view(false));
+    act_.mockResolvedValueOnce({ kind: 'UNCONFIRMED', correlationId: 'corr-pending' });
+    await press(correct);
+    fireEvent.change(field(container, 'evidenceDocumentId_0'), { target: { value: 'DOC_NEW' } });
+    await press(review);
+    await press(confirm);
+    expect(screen.queryByRole('button', { name: correct })).toBeNull();
+    expect(screen.getByRole('button', { name: confirm })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'ویرایش درخواست' })).toBeDisabled();
+    await send(container);
+    expect(act_).toHaveBeenCalledTimes(1);
+    expect(container).toHaveTextContent('corr-pending');
+  });
+
+  it.each(['SUBMITTED', 'APPROVED'])(
+    'retires a reviewed correction once the category is %s',
+    async (state) => {
+      const detail = REJECTED({});
+      const session = sessionFor(tokenFor(SUPPLIER_ORG, ['SUPPLIER']));
+      const commands = supplierCommandsFor(session, detail, false);
+      const view = (data: SupplierDetail) => (
+        <SupplierDetailScreen result={{ kind: 'OK', data }} commands={commands} />
+      );
+      const { container, rerender } = render(view(detail));
+      await press(correct);
+      fireEvent.change(field(container, 'evidenceDocumentId_0'), { target: { value: 'DOC_NEW' } });
+      await press(review);
+      expect(screen.getByRole('button', { name: confirm })).toBeEnabled();
+      // Even a previously minted form must narrow to the latest history.
+      rerender(
+        view({
+          ...detail,
+          qualifications: [
+            ...detail.qualifications,
+            { ...DETAIL.qualifications[1]!, id: 'QUA_NEW', state },
+          ],
+        }),
+      );
+      expect(screen.queryByRole('button', { name: correct })).toBeNull();
+      expect(screen.queryByRole('button', { name: confirm })).toBeNull();
+      expect(screen.queryByRole('option', { name: 'تأمین کالا' })).toBeNull();
+      expect(container).not.toHaveTextContent('DOC_NEW');
+      expect(container).toHaveTextContent(publicReason);
+      expect(act_).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ['ORG-OTHER', ['SUPPLIER']],
+    ['ORG-UNION', ['UNION_ADMIN']],
+    [SUPPLIER_ORG, ['FLEET_MANAGER']],
+    [SUPPLIER_ORG, ['SUPPLIER', 'AUDITOR']],
+  ] as const)('offers no correction to %s with roles %j', (org, roles) => {
+    drawn(REJECTED({}), org, [...roles]);
+    expect(screen.queryByRole('button', { name: correct })).toBeNull();
+    expect(screen.queryByRole('button', { name: review })).toBeNull();
+    expect(act_).not.toHaveBeenCalled();
+  });
+
   it('shows the rejection reason written for the supplier', () => {
     render(<SupplierDetailScreen result={{ kind: 'OK', data: REJECTED({}) }} />);
     expect(screen.getByText(/دلیل رد:/)).toHaveTextContent('پروانه کسب منقضی شده است');
