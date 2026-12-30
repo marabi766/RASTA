@@ -140,6 +140,7 @@ function fixture(
     });
   const receipt = ({
     role = 'SYSTEM_ADMIN',
+    paymentIntentId = id,
     requestKey = key,
     submittedReason = reason,
     userId = 'user-sample',
@@ -147,6 +148,7 @@ function fixture(
     expectedEscalatedAt = reviewed.expectedEscalatedAt,
   }: {
     role?: Role;
+    paymentIntentId?: string;
     requestKey?: string;
     submittedReason?: string;
     userId?: string;
@@ -155,7 +157,7 @@ function fixture(
   } = {}): Promise<unknown> =>
     asResolver<unknown>(role, userId, () => {
       if (route === 'requeue') {
-        return controller.requeueReceipt(id, requestKey, {
+        return controller.requeueReceipt(paymentIntentId, requestKey, {
           ...reviewed,
           expectedTaskId,
           expectedEscalatedAt,
@@ -163,15 +165,15 @@ function fixture(
         });
       }
       if (route === 'propose') {
-        return controller.proposalReceipt(id, requestKey, {
+        return controller.proposalReceipt(paymentIntentId, requestKey, {
           ...reviewedProposal,
           reason: submittedReason,
         });
       }
       const decision = { reason: submittedReason };
       return route === 'approve'
-        ? controller.approvalReceipt(id, resolutionId, requestKey, decision)
-        : controller.rejectionReceipt(id, resolutionId, requestKey, decision);
+        ? controller.approvalReceipt(paymentIntentId, resolutionId, requestKey, decision)
+        : controller.rejectionReceipt(paymentIntentId, resolutionId, requestKey, decision);
     });
 
   function expectNoStoreAccess(): void {
@@ -571,6 +573,19 @@ it('reads the original requeue after a later escalation and completion without e
       },
     }),
   );
+  f.expectNoRepeat();
+});
+
+it('rejects the original requeue key and body for another accessible intent', async () => {
+  const f = await lostResponse('requeue');
+  const otherIntent = { id: 'other-intent', organizationId };
+  f.readIntent.mockImplementationOnce(lookup(otherIntent));
+
+  await expect(f.receipt({ paymentIntentId: otherIntent.id })).rejects.toMatchObject({
+    code: 'IDEMPOTENCY_KEY_REUSED',
+  });
+  expect(f.readIntent).toHaveBeenLastCalledWith({ where: otherIntent, select: { id: true } });
+  expect(f.client.paymentReconciliationRequeue.findFirst).not.toHaveBeenCalled();
   f.expectNoRepeat();
 });
 
