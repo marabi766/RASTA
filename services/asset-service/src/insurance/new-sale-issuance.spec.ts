@@ -105,6 +105,7 @@ function setup(
   return {
     issue,
     status,
+    idempotencyKey,
     simulate,
     lookup,
     acknowledge,
@@ -666,6 +667,45 @@ describe('isolated new-sale simulation', () => {
     }
     expect(simulate).not.toHaveBeenCalled();
     expect(record).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { state: 'IN_PROGRESS' },
+    { responseStatus: 500 },
+    { responseBody: { status: 'TIMED_OUT' } },
+  ])('blocks recovery if a sealed pre-dispatch refusal disagrees with %j', async (damage) => {
+    const { idempotencyKey: attempts, issue, input, adapters, insurance } = await pairedSale();
+    const { sampleA } = adapters;
+    sampleA.quote
+      .mockResolvedValueOnce({ window, offer: offers.sampleA })
+      .mockRejectedValueOnce(new Error('withdrawn'));
+    await expect(issue(input)).rejects.toMatchObject({ status: 422 });
+    const scope = {
+      organizationId: originalAsset.organizationId,
+      endpoint: 'insurance:new-sale:fixture:v1',
+    };
+    const [row] = await attempts.findMany({ where: scope, take: 1 });
+    if (!row) throw new Error('Missing refusal');
+    expect(row.responseBody).toEqual({ status: 'UNVERIFIED' });
+
+    await expect(issue({ ...input, idempotencyKey: 'another-key' })).resolves.toMatchObject({
+      status: 'SIMULATED',
+    });
+    const recover = () => runWithContext(actor, () => insurance.recoverNewSale(input.assetId));
+    await expect(recover()).resolves.toMatchObject({
+      status: 'RECOVERED',
+      selection: input.selection,
+    });
+    const { key, requestHash, claimToken, state } = row;
+    await expect(
+      attempts.updateMany({
+        where: { ...scope, key, requestHash, claimToken, state },
+        data: damage,
+      }),
+    ).resolves.toEqual({ count: 1 });
+    await expect(recover()).resolves.toEqual({ status: 'UNVERIFIED' });
+    expect(sampleA.simulate).toHaveBeenCalledTimes(1);
+    expect(sampleA.lookup).not.toHaveBeenCalled();
   });
 
   it('requires the selected quote before claiming and again before dispatch', async () => {

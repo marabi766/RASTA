@@ -345,13 +345,16 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       policies.push(overlappingPolicy);
       sampleA.quote.mockResolvedValue({ window, offer: first });
       sampleB.quote.mockResolvedValue({ window, offer: second });
-      const { tokens } = await comparison({ sampleA: first, sampleB: second }, disclosure);
+      const { tokens, recoveryKey } = await comparison(
+        { sampleA: first, sampleB: second },
+        disclosure,
+      );
       expect(sampleA.quote).toHaveBeenCalledWith(window);
       expect(sampleB.quote).toHaveBeenCalledWith(window);
       expect(firstBindings[0]).not.toBe(bindings[0]);
       expect(tokens.sampleA).not.toBe(tokens.sampleB);
       const reviewed = await reviewToken(tokens.sampleB, second);
-      return { tokens, ...reviewed };
+      return { tokens, recoveryKey, ...reviewed };
     }
 
     it('binds the second premium and overlap disclosure to one simulated dispatch on replay', async () => {
@@ -390,7 +393,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       const rewrites = jest.spyOn(attempts, 'updateMany');
 
       // Collide the submission IDs while the portal signs a genuine review of the other offer.
-      const crypto = jest.requireActual<typeof import('node:crypto')>('node:crypto');
+      const crypto = jest.requireActual<{ randomUUID: typeof randomUUID }>('node:crypto');
       const uuid = jest
         .spyOn(crypto, 'randomUUID')
         .mockReturnValue(key as ReturnType<typeof randomUUID>);
@@ -459,6 +462,101 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       expect(posts).toHaveLength(0);
       noDispatch();
     });
+
+    it.each(['withdrawn', 'repriced'] as const)(
+      'recovers the separately reviewed first offer after the claimed second offer is %s',
+      async (change) => {
+        const { tokens, confirmation, recoveryReference, recoveryKey } = await reviewSecond();
+        const diagnostics = jest.spyOn(console, 'error').mockImplementation(() => undefined);
+        sampleB.quote
+          .mockResolvedValueOnce({ window, offer: second })
+          .mockResolvedValueOnce({ window, offer: second });
+        if (change === 'withdrawn') sampleB.quote.mockRejectedValue(new Error('private outage'));
+        else
+          sampleB.quote.mockResolvedValue({
+            window,
+            offer: { ...second, premiumMinor: first.premiumMinor },
+          });
+        await expect(confirm(confirmation)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+        expect(posts).toEqual([
+          { key: expect.any(String), body: submission(second, disclosure), status: 422 },
+        ]);
+        expect(attempts.createMany).toHaveBeenCalledTimes(1);
+        expect(sampleA.simulate).not.toHaveBeenCalled();
+        expect(sampleB.simulate).not.toHaveBeenCalled();
+
+        await replace(sampleB);
+        const stale = await confirm(confirmation);
+        const { premiumMinor, deductibleMinor } = second;
+        expect(stale).toEqual(
+          change === 'withdrawn'
+            ? { kind: 'CHANGED' }
+            : {
+                kind: 'CHANGED',
+                repricing: {
+                  sample: 'sampleB',
+                  original: { premiumMinor, deductibleMinor },
+                  fresh: { premiumMinor: first.premiumMinor, deductibleMinor },
+                },
+                restartToken: expect.any(String),
+              },
+        );
+        expect(posts).toHaveLength(1);
+        await expect(status(recoveryReference)).resolves.toEqual({
+          kind: 'UNVERIFIED',
+          confirmation: recoveryReference,
+        });
+        const sibling = await reviewToken(tokens.sampleA, first, 'sampleA');
+        jest
+          .spyOn(NewSaleAttemptStore.prototype, 'finish')
+          .mockRejectedValueOnce(new Error('interrupted'));
+        await expect(confirm(sibling.confirmation)).resolves.toEqual({
+          kind: 'RETRY',
+          confirmation: sibling.confirmation,
+        });
+        expect(posts.at(-1)).toEqual({
+          key: expect.any(String),
+          body: submission(first, disclosure, firstBindings[0], 'sampleA'),
+          status: 500,
+        });
+        expect(posts.at(-1)?.key).not.toBe(posts[0]?.key);
+
+        const currentB = change === 'withdrawn' ? adapter('replacement-b') : sampleB;
+        await replace(currentB);
+        jest.setSystemTime(tomorrow);
+        sampleA.quote.mockClear().mockRejectedValue(new Error('expired'));
+        const beforeExpiryCheck = posts.length;
+        await expect(confirm(sibling.confirmation)).resolves.toEqual({ kind: 'CHANGED' });
+        expect(posts).toHaveLength(beforeExpiryCheck);
+        expect(sampleA.quote).toHaveBeenCalledWith(fixtureSaleWindow(tomorrow));
+        expect(sampleA.lookup).not.toHaveBeenCalled();
+        for (const local of [sampleA, sampleB, currentB]) local.quote.mockClear();
+        const recover = () => portal.recoverInsuranceNewSale(session, assetId, recoveryKey);
+        const receipt = { ...simulated, sample: 'sampleA', offer: first };
+        await expect(recover()).resolves.toEqual(receipt);
+        await expect(recover()).resolves.toEqual(receipt);
+        expect(sampleA.quote).not.toHaveBeenCalled();
+        expect(sampleA.simulate).toHaveBeenCalledTimes(1);
+        expect(sampleA.lookup.mock.calls).toEqual(sampleA.simulate.mock.calls);
+        for (const other of [sampleB, currentB]) {
+          expect(other.quote).not.toHaveBeenCalled();
+          expect(other.simulate).not.toHaveBeenCalled();
+          expect(other.lookup).not.toHaveBeenCalled();
+        }
+        expect(attempts.createMany).toHaveBeenCalledTimes(2);
+        expectNotDisclosed(diagnostics.mock.calls, [
+          'private outage',
+          ...firstBindings,
+          ...bindings,
+          first.premiumMinor,
+          second.premiumMinor,
+          session.accessToken,
+          confirmation,
+          sibling.confirmation,
+          recoveryKey,
+        ]);
+      },
+    );
 
     it('rejects withdrawal after the final portal read before claiming either offer', async () => {
       const { confirmation } = await reviewSecond();

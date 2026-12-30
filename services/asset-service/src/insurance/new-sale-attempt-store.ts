@@ -28,6 +28,7 @@ export const simulationSchema = z.union([
 // The v1 TIMED_OUT seal means dispatch without a trustworthy acknowledgement.
 // UNVERIFIED rows include pre-dispatch refusals and must remain terminal.
 export const unresolvedDispatch = Object.freeze({ status: 'TIMED_OUT' } as const);
+export const preDispatchRefusal = Object.freeze({ status: 'UNVERIFIED' } as const);
 
 const outcomeSchema = z.discriminatedUnion('status', [
   ...simulationSchema.options,
@@ -55,7 +56,12 @@ type RecoverySearch<T> = { tag: (key: string) => string } & (
       matches: (row: Candidate, offer?: string) => T[];
       acceptsReview?: (review: T) => boolean;
     }
-  | { kind: 'newSale'; matches: (row: Candidate & { createdAt: Date }, offer?: string) => T[] }
+  | {
+      kind: 'newSale';
+      // Undefined means a damaged protected offer. An empty list can instead
+      // mean a retired adapter, even for an authenticated refusal.
+      matches: (row: Candidate & { createdAt: Date }, offer?: string) => T[] | undefined;
+    }
 );
 
 // Scope is independent of the reviewed terms. Salt each tag with its
@@ -117,13 +123,21 @@ function seal(
   tag: string | undefined,
   offer?: string,
 ): string {
+  return storedSeal({ ...scope(request), requestHash: request.requestHash }, outcome, tag, offer);
+}
+
+function storedSeal(
+  identity: ReturnType<typeof scope> & Candidate,
+  outcome: Outcome,
+  tag: string | undefined,
+  offer?: string,
+): string {
   // Keep the v1 seal stable across restarts. The live guard is never serialized.
   const value = hashRequest({
-    ...scope(request),
-    requestHash: request.requestHash,
+    ...identity,
     ...(tag && { recoveryTag: tag }),
     ...(offer && { offer }),
-    ...('recheckRenewal' in request ? { renewal: true } : {}),
+    ...(identity.endpoint === renewalEndpoint ? { renewal: true } : {}),
     responseStatus,
     outcome,
   });
@@ -162,17 +176,31 @@ export class NewSaleAttemptStore {
           take,
         });
         if (page.length !== take) return undefined;
+        const refusals: (Candidate & { claimToken: string })[] = [];
         for (const row of page) {
-          const { key, requestHash } = row;
+          const { key, requestHash, claimToken } = row;
           if (!digest.test(key) || !digest.test(requestHash) || (after && key <= after))
             return undefined;
           if (search.kind === 'newSale' && !Number.isFinite(row.createdAt?.getTime()))
             return undefined;
           after = key;
-          const claim = parseClaim(row.claimToken);
+          const claim = parseClaim(claimToken);
           if (!claim) return undefined;
           if (claim.tag !== undefined && claim.tag !== search.tag(key)) continue;
           const reviews = search.matches(row, claim.offer);
+          if (!reviews) return undefined;
+          // A priced new sale can seal UNVERIFIED only before dispatch. A lost
+          // reply leaves a nonce or TIMED_OUT, both of which must still count.
+          if (
+            search.kind === 'newSale' &&
+            claim.offer !== undefined &&
+            digest.test(claim.value) &&
+            claimToken ===
+              storedSeal({ ...where, key, requestHash }, preDispatchRefusal, claim.tag, claim.offer)
+          ) {
+            refusals.push({ key, requestHash, claimToken });
+            continue;
+          }
           // A scoped attempt with unreconstructable terms still counts.
           // Untagged v1 attempts can only be identified by their exact hash.
           if (claim.tag !== undefined && reviews.length === 0) return undefined;
@@ -184,6 +212,20 @@ export class NewSaleAttemptStore {
             if (found) return undefined;
             found = { key, requestHash, review };
           }
+        }
+        // Check the sealed refusals as a batch, without reading other actors'
+        // response bodies. A missing, changed or inconsistent row fails closed.
+        if (refusals.length) {
+          const verified = await attempts.count({
+            where: {
+              ...where,
+              OR: refusals,
+              state: 'COMPLETED',
+              responseStatus,
+              responseBody: { equals: preDispatchRefusal },
+            },
+          });
+          if (verified !== refusals.length) return undefined;
         }
       }
       if (!found || (await attempts.count({ where })) !== total) return undefined;
