@@ -648,6 +648,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
 
       // Rebuild only the synthetic owner evidence. Each delivery group starts
       // with the JSONB checkpoint committed by the preceding transaction.
+      const receipts: { reversalId: string; receiptRef: string }[] = [];
       async function recover(
         status: 'PARTIALLY_REVERSED' | 'REVERSED',
         history: readonly (typeof first & { counterEntryOwner?: string })[],
@@ -667,7 +668,9 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
             const { grantId, snapshot } = rows[0]!;
             const store = PurchasePostingFixtureStore.restore(tx, purchase, snapshot);
             if (!store) throw new Error('Expected a recoverable posting');
-            expect(store.checkpoint(purchase)).toStrictEqual(snapshot);
+            const restored = store.checkpoint(purchase);
+            expect(restored).toStrictEqual(snapshot);
+            expect(restored?.partialRefunds).toStrictEqual(receipts.length ? receipts : undefined);
             await tx.$executeRaw`
               INSERT INTO pg_temp.reward (id, organization_id, rule_id, trigger_event, source_reference,
                 points, monetised, credit_amount_minor, journal_id, currency, user_id)
@@ -740,6 +743,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
             expect(await writes(tx)).toBe(before);
             const saved = store.checkpoint(purchase);
             expect(saved?.grants).toEqual([{ id: grantId, ruleId, points: 5 }]);
+            expect(saved?.partialRefunds).toStrictEqual(receipts.length ? receipts : undefined);
             expect(
               await tx.$executeRaw`UPDATE ${schema}.fixture SET snapshot = ${JSON.stringify(saved)}::jsonb
               WHERE organization_id = ${buyer} AND order_id = ${orderId} AND grant_id = ${grantId}`,
@@ -760,16 +764,28 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         await recover('PARTIALLY_REVERSED', history, async (handler, store) => {
           const reversal = store.reversal(purchase);
           const prior = store.checkpoint(purchase);
-          for (const { event } of deliveries) {
+          for (const { event, reversalId } of deliveries) {
             expect(await handler.deliver(event)).toBeNull();
             expect(reversal?.balance(purchase)).toEqual(opening);
+            const current = store.checkpoint(purchase);
+            // Pin the first verified reference for each case across duplicate
+            // deliveries, transaction boundaries and eventual compensation.
+            if (!receipts.some((receipt) => receipt.reversalId === reversalId)) {
+              const reference = current?.partialRefunds?.[receipts.length]?.receiptRef;
+              if (!reference) throw new Error('Missing verified partial refund receipt');
+              expect(reference).toMatch(/^[a-f0-9]{64}$/);
+              expect(receipts.map((receipt) => receipt.receiptRef)).not.toContain(reference);
+              receipts.push({ reversalId, receiptRef: reference });
+            }
+            expect(current).toStrictEqual({ ...prior, partialRefunds: receipts });
           }
           expect(await handler.deliver(replay)).toBeNull();
           expect(await reversal?.reconcile(purchase)).toEqual({
             status: 'UNRESOLVED',
             compensatedGrants: null,
           });
-          expect(store.checkpoint(purchase)).toStrictEqual(prior);
+          expect(reversal?.balance(purchase)).toEqual(opening);
+          expect(store.checkpoint(purchase)).toStrictEqual({ ...prior, partialRefunds: receipts });
         });
       }
 
@@ -792,10 +808,15 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       const foreignCounter = [first, { ...second, counterEntryOwner: foreign }, last];
       await recover('REVERSED', foreignCounter, async (handler, store) => {
         expect(store.reversal(purchase)?.balance(purchase)).toEqual(opening);
+        const prior = store.checkpoint(purchase);
         // The last case is documented, but its event has not arrived yet.
         expect(await handler.deliver(replay)).toEqual({ addedPoints: 0 });
         const saved = store.checkpoint(purchase);
-        expect(saved?.offsets).toEqual([{ grantId: saved?.grants[0]?.id, points: '-5' }]);
+        expect(saved).toStrictEqual({
+          ...prior,
+          compensationRef: expect.stringMatching(/^[a-f0-9]{64}$/),
+          offsets: [{ grantId: prior?.grants[0].id, points: '-5' }],
+        });
         expect(await handler.deliver(settled)).toEqual({ addedPoints: 0 });
         expect(await handler.compensate(buyer, first.reversalId)).toBe(0);
         expect(store.checkpoint(purchase)).toStrictEqual(saved);

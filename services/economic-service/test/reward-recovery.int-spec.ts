@@ -994,18 +994,17 @@ describe('issuance checkpoint recovery', () => {
       const { delivery, posted, issued, beforeRefund } = await postMixedAwards();
       const settled = delivery.purchases[0].payload;
       const receiptRef = expectedCompensationRef(purchase, posted.grants);
-      const compensated = {
-        ...posted,
-        offsets: [{ grantId: posted.grants[0].id, points: String(-points) }],
-        compensationRef: receiptRef,
-      };
+      expect(posted.partialRefunds).toBeUndefined();
+      let expected = posted;
+      let previous = open().readPurchases(organizationId);
 
-      for (const phase of ['partial', 'unavailable', 'foreign', 'confirmed', 'replay']) {
+      const phases = ['partial', 'duplicate', 'unavailable', 'foreign', 'confirmed', 'replay'];
+      for (const phase of phases) {
         // Discovery always returns the original 40 of 100. Only the aggregate
         // can confirm the remaining refund. Rebuild both stores from disk.
         const partial = new Set([orderId]);
         const fresh = missedAwards(partial, [row], undefined, issuanceOpening);
-        if (phase !== 'partial') partial.clear();
+        if (phase !== 'partial' && phase !== 'duplicate') partial.clear();
         fresh.readIssuance.mockResolvedValue(active);
         if (phase === 'unavailable') fresh.query.mockRejectedValueOnce(new Error('Unavailable'));
         if (phase === 'foreign') {
@@ -1022,6 +1021,7 @@ describe('issuance checkpoint recovery', () => {
         }
         const reopened = new RewardFixtureJournal(open(), fixtureEnv);
         const store = fresh.reopenPurchases(reopened);
+        expect(store.checkpoint(purchase)).toStrictEqual(expected);
         const { owner: reader } = fresh.issuanceStore;
         const saved = reopened.restoreIssuances(tenant, reader, asOf, fresh.resolveFixture);
         if (!saved) throw new Error('Missing posted issuance');
@@ -1044,13 +1044,13 @@ describe('issuance checkpoint recovery', () => {
               payload: {},
             }),
           ).toStrictEqual([]);
-          const previous = open().readPurchases(organizationId);
           if (phase === 'replay') {
-            expect(store.checkpoint(purchase)).toStrictEqual(compensated);
             // Both completed sources are already in the durable histories.
             expect(reopened.stage(delivery, beforeRefund)).toBe(false);
             expect(open().read(organizationId)).toBeNull();
             expect(await fresh.purchases.deliver(settled)).toStrictEqual({ addedPoints: 0 });
+          }
+          if (phase === 'duplicate' || phase === 'replay') {
             const refund = {
               ...settled,
               eventId: 'test-split-refund',
@@ -1060,11 +1060,10 @@ describe('issuance checkpoint recovery', () => {
               payload: { reversalId, status: 'APPLIED' },
             };
             const duplicate = () => fresh.purchases.deliver(refund);
-            expect(await Promise.all([duplicate(), duplicate()])).toStrictEqual([
-              { compensatedGrants: 0 },
-              { compensatedGrants: 0 },
-            ]);
-            expect(store.checkpoint(purchase)).toStrictEqual(compensated);
+            const reply = phase === 'duplicate' ? null : { compensatedGrants: 0 };
+            expect(await Promise.all([duplicate(), duplicate()])).toStrictEqual([reply, reply]);
+            expect(store.checkpoint(purchase)).toStrictEqual(expected);
+            fresh.query.mockClear();
           }
           const result = await service.restartLocalFixtures(
             open(),
@@ -1089,8 +1088,28 @@ describe('issuance checkpoint recovery', () => {
           if (phase === 'foreign') expect(fresh.query).toHaveBeenCalledTimes(2);
           expect(fresh.db.$executeRaw).not.toHaveBeenCalled();
           expect(open().read(organizationId)).toEqual(refunded ? null : expect.any(String));
-          expect(store.checkpoint(purchase)).toStrictEqual(refunded ? compensated : posted);
-          if (phase !== 'confirmed') expect(open().readPurchases(organizationId)).toBe(previous);
+          const current = store.checkpoint(purchase);
+          if (phase === 'partial') {
+            const reference = current?.partialRefunds?.[0].receiptRef;
+            if (!reference) throw new Error('Missing verified partial refund receipt');
+            expect(reference).toMatch(/^[a-f0-9]{64}$/);
+            expected = { ...posted, partialRefunds: [{ reversalId, receiptRef: reference }] };
+          } else if (phase === 'confirmed') {
+            expected = {
+              ...expected,
+              offsets: [{ grantId: posted.grants[0].id, points: String(-points) }],
+              compensationRef: receiptRef,
+            };
+          }
+          expect(current).toStrictEqual(expected);
+          const durable = new RewardFixtureJournal(open(), fixtureEnv);
+          expect(durable.restorePurchases(tenant, fresh.db)?.checkpoint(purchase)).toStrictEqual(
+            expected,
+          );
+          const persisted = open().readPurchases(organizationId);
+          if (phase === 'partial' || phase === 'confirmed') expect(persisted).not.toBe(previous);
+          else expect(persisted).toBe(previous);
+          previous = persisted;
           expect(open().readIssuances(organizationId)).toBe(issued);
           checkStatements(service, refunded ? { source: 'purchase', receiptRef } : undefined);
         } finally {
