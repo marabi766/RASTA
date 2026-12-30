@@ -2383,10 +2383,13 @@ export async function confirmInsuranceSimulation(
   assetId: string,
   renewalPolicyId: string | null,
   token: unknown,
-  operation: 'CONFIRM' | 'NEW_SALE_STATUS' | 'RENEWAL_STATUS' = 'CONFIRM',
+  reviewAction?: 'CONFIRM' | 'NEW_SALE_STATUS' | 'RENEWAL_STATUS',
 ): Promise<InsuranceSimulationResult | undefined> {
   if (typeof token !== 'string' || !canReviewInsurance(session, assetId) || !insuranceEnabled())
     return undefined;
+  // A standalone confirmation may submit the reviewed terms. Only an explicit
+  // review action can start another comparison after the owner refuses them.
+  const operation = reviewAction === undefined ? 'CONFIRM' : reviewAction;
   const status = renewalPolicyId === null ? 'NEW_SALE_STATUS' : 'RENEWAL_STATUS';
   if (operation !== 'CONFIRM' && operation !== status) return undefined;
   const signed = verifyPayload(session, SIMULATION_PURPOSE, token, confirmationSelection);
@@ -2550,7 +2553,7 @@ export async function confirmInsuranceSimulation(
       // A lookup cannot establish that an earlier dispatch never happened.
       if (operation === 'CONFIRM' && !renewal) {
         if (result.message === SALE_RECEIPT_RETRY) return retry;
-        if (result.message === STALE_SALE_REFUSAL)
+        if (reviewAction === 'CONFIRM' && result.message === STALE_SALE_REFUSAL)
           return comparisonAfterSaleRefusal(session, selection);
       }
       return { kind: 'UNAVAILABLE' };

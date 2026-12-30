@@ -737,6 +737,34 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       confirmation,
     ]);
     noDispatch(replaceOnPost);
+    expect(replaceOnPost.quote).not.toHaveBeenCalled();
+  });
+
+  it('lets the interactive review offer fresh terms after refusal without replaying the sale', async () => {
+    const { tokens, confirmation } = await review();
+    jest.spyOn(console, 'error').mockImplementation(() => undefined);
+    replaceOnPost = adapter('replacement-b');
+    const result = await portal.confirmInsuranceSimulation(
+      session,
+      assetId,
+      null,
+      confirmation,
+      'CONFIRM',
+    );
+    expect(result).toMatchObject({
+      kind: 'CHANGED',
+      replacement: { kind: 'COMPARISON', tokens: { sampleB: expect.any(String) } },
+    });
+    expectNotDisclosed(result, [
+      ...bindings,
+      sampleB.adapterId,
+      replaceOnPost.adapterId,
+      tokens.sampleB,
+      confirmation,
+    ]);
+    expect(posts).toEqual([{ key: expect.any(String), body: submission(), status: 422 }]);
+    expect(replaceOnPost.quote).toHaveBeenCalledTimes(1);
+    noDispatch(replaceOnPost);
   });
 
   it('requires fresh review for a one-rial increase beyond the safe integer range', async () => {
