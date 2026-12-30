@@ -590,15 +590,18 @@ describe('ReturnMirrorConsumer without a database', () => {
         }),
       },
     };
+    const committedEvents: Parameters<EventPublisher['enqueue']>[1][] = [];
     const prisma = {
       transaction: jest.fn(async (work: (client: typeof tx) => Promise<unknown>) => {
         const before = row;
+        const outboxSize = committedEvents.length;
         const previousHistory = new Map(history);
         const previousMarkers = new Map(marked);
         try {
           return await work(tx);
         } catch (error) {
           row = before;
+          committedEvents.length = outboxSize;
           history = previousHistory;
           marked.clear();
           previousMarkers.forEach((value, key) => marked.set(key, value));
@@ -626,7 +629,11 @@ describe('ReturnMirrorConsumer without a database', () => {
       insertHistory: jest.fn(persisted.insertHistory.bind(persisted)),
       mirrorLineHash: persisted.mirrorLineHash.bind(persisted),
     };
-    const events = { enqueue: jest.fn<void, Parameters<EventPublisher['enqueue']>>() };
+    const events = {
+      enqueue: jest.fn<void, Parameters<EventPublisher['enqueue']>>((_tx, event) => {
+        committedEvents.push(event);
+      }),
+    };
     const subscription = { start: jest.fn(), stop: jest.fn() };
     const build = jest.fn((_handler: EventHandler) => subscription);
     const mirror = (raw: string): ReturnMirrorConsumer =>
@@ -653,6 +660,7 @@ describe('ReturnMirrorConsumer without a database', () => {
       processedEvent,
       marked,
       events,
+      committedEvents,
       subscription,
       build,
       get row() {
@@ -751,6 +759,217 @@ describe('ReturnMirrorConsumer without a database', () => {
         () => consumer.reconcileReceipt(id),
       );
     }
+
+    const reservationId = 'RDR_' + ULID;
+    const dispatchId = '01JBQ0000000000000000000AE';
+    function reserved() {
+      const f = fixture();
+      Object.assign(f.row, {
+        inTransitAt: null,
+        dispatchReservationId: reservationId,
+        dispatchReservedBy: 'inventory-service',
+        dispatchReservedAt: new Date('2026-10-16T09:00:00.000Z'),
+        dispatchReservedCorrelationId: 'original-reservation',
+      });
+      const dispatch = {
+        reservationId,
+        event: envelope(
+          'RETURN_SHIPMENT_DISPATCHED',
+          { dispatchedBy: 'USR-SENDER' },
+          {
+            eventId: dispatchId,
+            actor: { type: 'USER', id: 'USR-SENDER' },
+            correlationId: 'original-dispatch',
+            streamKey: SHIPMENT,
+            streamSeq: 1,
+          },
+        ),
+      };
+      const pair = { ...original(), dispatch };
+      f.goods.receiptEvidence.mockResolvedValue(pair);
+      return { f, consumer: f.mirror(profile(...required)), pair };
+    }
+
+    function stillReserved(f: ReturnType<typeof fixture>): void {
+      expect(f.row).toMatchObject({
+        status: 'AUTHORIZED',
+        version: 2,
+        returnShipmentId: null,
+        inTransitAt: null,
+        receivedAt: null,
+      });
+      expect(f.history.size).toBe(0);
+      expect(f.marked.size).toBe(0);
+      expect(f.committedEvents).toEqual([]);
+    }
+
+    it.each(['repair', 'receipt', 'inspection'] as const)(
+      'recovers a reserved dispatch before receipt via %s once, with no refund on replay',
+      async (via) => {
+        const { f, consumer, pair } = reserved();
+        if (via === 'repair') await repair(consumer);
+        else await consumer.handle(via === 'inspection' ? inspection : pair.event);
+        await repair(consumer);
+        await expect(consumer.handle(pair.dispatch.event)).resolves.toBe('SKIPPED');
+        await expect(consumer.handle(pair.event)).resolves.toBe('SKIPPED');
+        expect(f.goods.receiptEvidence).toHaveBeenCalledTimes(1);
+        expect(f.goods.receiptEvidence).toHaveBeenCalledWith(SUPPLIER, REQUEST, true);
+        expect(f.row).toMatchObject({
+          status: via === 'inspection' ? 'INSPECTED' : 'RECEIVED',
+          version: via === 'inspection' ? 5 : 4,
+          returnShipmentId: SHIPMENT,
+          inTransitAt: new Date(pair.dispatchedAt),
+          receivedAt: new Date(received.receivedAt),
+        });
+        expect(f.historyResult.mock.calls[0]![0]).toMatchObject({
+          fromStatus: 'AUTHORIZED',
+          toStatus: 'IN_TRANSIT',
+          actorId: 'USR-SENDER',
+          correlationId: 'original-dispatch',
+          organizationId: BUYER,
+          version: 3,
+        });
+        expect(f.historyResult.mock.calls[1]![0]).toMatchObject({
+          fromStatus: 'IN_TRANSIT',
+          toStatus: 'RECEIVED',
+          actorId: received.receivedBy,
+          correlationId: 'original-receipt',
+          organizationId: BUYER,
+          version: 4,
+        });
+        expect(f.marked.get(dispatchId)).toBe(RETURN_MIRROR_CONSUMER);
+        expect(f.marked.get(ULID)).toBe(RETURN_MIRROR_CONSUMER);
+        expect(f.committedEvents.map((event) => [event.eventName, event.causationId])).toEqual([
+          ['RETURN_IN_TRANSIT', dispatchId],
+          ['RETURN_RECEIVED', ULID],
+          ...(via === 'inspection' ? [['RETURN_INSPECTED', inspection.eventId]] : []),
+        ]);
+      },
+    );
+
+    it.each([
+      ['missing dispatch', original()],
+      ['missing originals', null],
+      ['foreign receipt', original({ buyerOrganizationId: SUPPLIER })],
+      [
+        'wrong product',
+        original({ lines: [{ ...line, productId: 'PRD_2', receivedQuantity: 1 }] }),
+      ],
+      [
+        'different expected count',
+        original({ lines: [{ ...line, expectedQuantity: 1, receivedQuantity: 1 }] }),
+      ],
+    ] as const)('leaves no committed dispatch for %s', async (reason, source) => {
+      const { f, consumer, pair } = reserved();
+      f.goods.receiptEvidence.mockResolvedValueOnce(
+        !source || reason === 'missing dispatch' ? source : { ...source, dispatch: pair.dispatch },
+      );
+      await expect(repair(consumer)).rejects.toBeInstanceOf(RastaError);
+      stillReserved(f);
+      if (reason === 'different expected count')
+        expect(f.repository.advance).toHaveBeenCalledTimes(1);
+      await repair(consumer);
+      expect(f.row.status).toBe('RECEIVED');
+    });
+
+    it.each([
+      { buyerOrganizationId: SUPPLIER },
+      { organizationId: BUYER },
+      { lines: [{ ...line, productId: 'PRD_2' }] },
+      { lines: [{ ...line, expectedQuantity: 3 }] },
+    ])('refuses another tenant or inconsistent dispatch lines %#', async (changes) => {
+      const { f, consumer, pair } = reserved();
+      f.goods.receiptEvidence.mockResolvedValueOnce({
+        ...pair,
+        dispatch: { reservationId, event: envelope('RETURN_SHIPMENT_DISPATCHED', changes) },
+      });
+      await expect(repair(consumer)).rejects.toBeInstanceOf(RastaError);
+      stillReserved(f);
+    });
+
+    it('does not request original deliveries for an unreserved authorization', async () => {
+      const { f, consumer } = reserved();
+      Object.assign(f.row, {
+        dispatchReservationId: null,
+        dispatchReservedBy: null,
+        dispatchReservedAt: null,
+        dispatchReservedCorrelationId: null,
+      });
+      await expect(repair(consumer)).rejects.toBeInstanceOf(RastaError);
+      expect(f.goods.receiptEvidence).not.toHaveBeenCalled();
+      stillReserved(f);
+    });
+
+    it('rejects original deliveries belonging to a different reservation', async () => {
+      const { f, consumer, pair } = reserved();
+      f.goods.receiptEvidence.mockResolvedValueOnce({
+        ...pair,
+        dispatch: { ...pair.dispatch, reservationId: 'RDR_' + dispatchId },
+      });
+      await expect(repair(consumer)).rejects.toBeInstanceOf(RastaError);
+      expect(f.repository.advance).not.toHaveBeenCalled();
+      stillReserved(f);
+    });
+
+    it('rechecks the reservation after the owner lookup under the request lock', async () => {
+      const { f, consumer, pair } = reserved();
+      f.goods.receiptEvidence.mockImplementationOnce(async () => {
+        Object.assign(f.row, { dispatchReservationId: 'RDR_' + dispatchId });
+        return pair;
+      });
+      await expect(repair(consumer)).rejects.toBeInstanceOf(RastaError);
+      stillReserved(f);
+      expect(f.repository.advance).not.toHaveBeenCalled();
+    });
+
+    it('accepts a matching concurrent dispatch only with the original processed marker', async () => {
+      const { f, consumer, pair } = reserved();
+      f.goods.receiptEvidence.mockImplementationOnce(async () => {
+        await consumer.handle(pair.dispatch.event);
+        return pair;
+      });
+      await repair(consumer);
+      expect(f.committedEvents.map((event) => event.eventName)).toEqual([
+        'RETURN_IN_TRANSIT',
+        'RETURN_RECEIVED',
+      ]);
+    });
+
+    it('leaves a concurrent dispatch alone when its original event id differs', async () => {
+      const { f, consumer, pair } = reserved();
+      f.goods.receiptEvidence.mockImplementationOnce(async () => {
+        await consumer.handle({ ...pair.dispatch.event, eventId: '01JBQ0000000000000000000AF' });
+        return pair;
+      });
+      await expect(repair(consumer)).rejects.toBeInstanceOf(RastaError);
+      onlyDispatch(f);
+      expect(f.committedEvents.map((event) => event.eventName)).toEqual(['RETURN_IN_TRANSIT']);
+    });
+
+    it('does not repeat either transition when both deliveries win the race', async () => {
+      const { f, consumer, pair } = reserved();
+      f.goods.receiptEvidence.mockImplementationOnce(async () => {
+        await consumer.handle(pair.dispatch.event);
+        await consumer.handle(pair.event);
+        return pair;
+      });
+      await repair(consumer);
+      expect(f.row).toMatchObject({ status: 'RECEIVED', version: 4 });
+      expect(f.repository.advance).toHaveBeenCalledTimes(2);
+      expect(f.marked.size).toBe(2);
+      expect(f.committedEvents.map((event) => event.eventName)).toEqual([
+        'RETURN_IN_TRANSIT',
+        'RETURN_RECEIVED',
+      ]);
+    });
+
+    it('does not use a different receipt delivery to trigger repair', async () => {
+      const { f, consumer, pair } = reserved();
+      await expect(consumer.handle({ ...pair.event, eventId: dispatchId })).rejects.toBeInstanceOf(
+        UnprocessableEventError,
+      );
+      stillReserved(f);
+    });
 
     function onlyDispatch(f: ReturnType<typeof fixture>): void {
       expect(f.row).toMatchObject({ status: 'IN_TRANSIT', version: 3, receivedAt: null });

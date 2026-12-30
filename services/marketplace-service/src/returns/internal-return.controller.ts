@@ -71,7 +71,9 @@ export class InternalReturnController {
     summary: 'Recover a missing physical receipt from inventory history (internal)',
     description:
       `${CALLER_RULE} Requires the return mirror to be enabled. Accepts no receipt data. ` +
-      'Replays the original inventory event for an IN_TRANSIT shipment under the request lock. ' +
+      'Under the request lock, replays the original receipt for an IN_TRANSIT shipment. ' +
+      'For a reserved AUTHORIZED request, verifies and replays its original dispatch first ' +
+      'in the same transaction. ' +
       'Already received requests are unchanged. Missing or conflicting evidence cannot advance ' +
       'the request. Does not approve or issue a refund.',
   })

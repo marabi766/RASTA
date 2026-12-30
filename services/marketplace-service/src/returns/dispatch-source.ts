@@ -71,7 +71,7 @@ function unverifiedReservation(): RastaError {
 }
 
 /** A retry must reuse the whole reservation, including its original audit attribution. */
-function hasConsistentReservation(row: ReturnRequestRow): boolean {
+export function hasConsistentReservation(row: ReturnRequestRow): boolean {
   if (row.dispatchReservedAt === null) {
     return (
       row.dispatchReservationId === null &&
