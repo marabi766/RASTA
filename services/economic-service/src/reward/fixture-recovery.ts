@@ -1,9 +1,13 @@
 import { createHash } from 'node:crypto';
 import { parseProvinceProfile } from '@rasta/config';
-import { insuranceIssuanceSignalSchema, organizationIdSchema } from '@rasta/contracts';
+import {
+  insuranceIssuanceSignalSchema,
+  organizationIdSchema,
+  userIdSchema,
+} from '@rasta/contracts';
 import { z } from 'zod';
 import { type EconomicEnv, moduleSelected } from '../config/env';
-import type { RewardFixtureJournal } from './fixture-journal';
+import type { PostedPurchaseConfirmation, RewardFixtureJournal } from './fixture-journal';
 import type { LocalPendingFixtureStore } from './fixture-store';
 import { LocalIssuanceDispatcher } from './issuance-dispatcher';
 import {
@@ -16,8 +20,10 @@ import {
   completionRecord,
   LocalPurchaseDispatcher,
   matchesCompletion,
+  type PurchaseFixture,
 } from './purchase-dispatcher';
 import {
+  earlyRefund,
   type EarlyRefund,
   type PurchaseCompletionResult,
   purchaseHistoryRequest,
@@ -40,6 +46,32 @@ const start = z.strictObject({
   issuanceLimit: issuanceHistoryRequest.shape.limit.unwrap().prefault(issuanceHistoryDefaultLimit),
 });
 export const tenantScope = start.pick({ organizationId: true });
+
+export const postedPurchaseScope = earlyRefund
+  .omit({ status: true })
+  .extend({ userId: userIdSchema });
+export type PostedPurchaseOwner = Pick<
+  PurchaseFixture,
+  'resolveSettlement' | 'readReversal' | 'reversalDb'
+>;
+
+/** Reopen after an uncertain acknowledgment. No delivery, grant evaluation or
+ * rule resolver is available here, even when the original write never landed. */
+export async function recoverPostedPurchaseAward(
+  journal: RewardFixtureJournal,
+  owner: PostedPurchaseOwner,
+  input: unknown,
+): Promise<PostedPurchaseConfirmation | null> {
+  const scope = postedPurchaseScope.safeParse(input).data;
+  if (
+    process.env.NODE_ENV !== 'test' ||
+    !scope ||
+    !canAccessPurchaseReservation(scope.organizationId)
+  )
+    return null;
+  return journal.confirmPostedPurchase(scope, owner);
+}
+
 // Check length before Zod walks the array, including sparse or invalid batches.
 function boundedSignals<T extends z.ZodType>(limit: number, signal: T) {
   return z

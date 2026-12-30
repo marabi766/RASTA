@@ -11,6 +11,8 @@ import {
   distinctSignals,
   type FixtureEnv,
   pageBudget,
+  type PostedPurchaseOwner,
+  postedPurchaseScope,
   queuedDeliveries,
   recoveryCheckpoint,
   remainingSignals,
@@ -46,7 +48,7 @@ import {
   PurchasePostingFixtureStore,
 } from './purchase-posting-simulation';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
-import type { ReversalReader } from './purchase-reversal-simulation';
+import type { PurchaseRefusal, ReversalReader } from './purchase-reversal-simulation';
 
 /** A fixed historical cutoff or a synchronous clock supplied by the local worker. */
 export type IssuanceEvaluationTime = Date | (() => Date);
@@ -59,6 +61,39 @@ type PostedIssuanceRevocation = {
 export type PostedIssuanceConfirmation =
   | { status: 'REPLAY'; addedPoints: 0; frozenPoints: number }
   | { status: 'REFUSED'; reason: 'SOURCE_UNCONFIRMED' | 'UPSTREAM_UNAVAILABLE' };
+
+export type PostedPurchaseConfirmation =
+  { status: 'REPLAY'; addedPoints: 0; frozenPoints: number } | PurchaseRefusal;
+
+/** Recheck the entire settlement, including the independent route, before
+ * trusting a settled reversal state. Applied cases belong to reconciliation. */
+async function checkPurchaseOwner(
+  owner: PostedPurchaseOwner,
+  { purchase, claim }: NonNullable<ReturnType<PurchasePostingFixtureStore['checkpoint']>>,
+): Promise<PurchaseRefusal | null> {
+  const unconfirmed: PurchaseRefusal = { status: 'REFUSED', reason: 'SOURCE_UNCONFIRMED' };
+  const { organizationId, settlementId } = purchase;
+  const { journalId, settledAt } = claim;
+  try {
+    const source = await owner.resolveSettlement(organizationId, settlementId);
+    if (
+      !canAccessPurchaseReservation(organizationId) ||
+      !isDeepStrictEqual(source, { ...purchase, journalId, settledAt, claim })
+    )
+      return unconfirmed;
+    assertWorkerActive();
+    const reversal = owner.readReversal({ ...purchase });
+    const settled = { ...purchase, status: 'SETTLED', fullyReversed: false };
+    if (
+      !isDeepStrictEqual(reversal, { ...settled, cases: [] }) &&
+      !isDeepStrictEqual(reversal, { ...settled, cases: ['REJECTED'] })
+    )
+      return unconfirmed;
+    return null;
+  } catch {
+    return { status: 'REFUSED', reason: 'UPSTREAM_UNAVAILABLE' };
+  }
+}
 
 type PostingChange = { expected: string | null; record: string | null };
 type ReconcileRevocations = (
@@ -351,6 +386,61 @@ export class RewardFixtureJournal {
     }
   }
 
+  #purchaseScopeUnchanged(organizationId: string, provinceId: string, insurance: boolean): boolean {
+    const current = this.env.RASTA_PROVINCE_PROFILE;
+    return (
+      this.#allowed(organizationId) &&
+      current.provinceId === provinceId &&
+      moduleSelected(current, 'parts') &&
+      moduleSelected(current, 'insurance') === insurance
+    );
+  }
+
+  /** Confirm only a complete, uncompensated posting. A missing grant must
+   * never turn a lost acknowledgment into a new reservation or a partial replay. */
+  async confirmPostedPurchase(
+    input: unknown,
+    owner: PostedPurchaseOwner,
+  ): Promise<PostedPurchaseConfirmation | null> {
+    try {
+      const scope = postedPurchaseScope.safeParse(input).data;
+      if (process.env.NODE_ENV !== 'test' || !scope) return null;
+      const { organizationId } = scope;
+      const profile = this.env.RASTA_PROVINCE_PROFILE;
+      if (!this.#allowed(organizationId) || !moduleSelected(profile, 'parts')) return null;
+      const { provinceId } = profile;
+      assertWorkerActive();
+      const snapshot = this.store.readIdlePostings?.(organizationId);
+      if (!snapshot) return null;
+      const histories = this.#postingHistories(organizationId, provinceId, snapshot);
+      if (!histories?.purchases) return null;
+      const store = PurchasePostingFixtureStore.restoreTenant(
+        owner.reversalDb,
+        { organizationId },
+        histories.purchases.checkpoint,
+      );
+      if (!store?.restoreRefunds(organizationId, histories.refunds)) return null;
+      const posting = store.checkpoint(scope);
+      if (!posting || posting.offsets.length || posting.grants.length !== posting.details.length)
+        return null;
+      const { grossAmountMinor, commissionAmountMinor, netAmountMinor } = posting.claim;
+      if (BigInt(grossAmountMinor) !== BigInt(commissionAmountMinor) + BigInt(netAmountMinor))
+        return null;
+      const frozenPoints = posting.grants.reduce((total, grant) => total + grant.points, 0);
+      if (!Number.isSafeInteger(frozenPoints) || frozenPoints <= 0) return null;
+
+      const refusal = await checkPurchaseOwner(owner, posting);
+      if (
+        !this.#purchaseScopeUnchanged(organizationId, provinceId, histories.insurance) ||
+        !this.#confirmReplay(organizationId, histories.matches)
+      )
+        return null;
+      return refusal ?? { status: 'REPLAY', addedPoints: 0, frozenPoints };
+    } catch {
+      return null;
+    }
+  }
+
   /** Stage one verified purchase or refund privately. Only the winning save
    * can expose it to statement readers. Never sweep siblings on delivery. */
   async dispatchPurchase(input: unknown, fixture: PurchaseFixture): Promise<PurchaseDelivery> {
@@ -377,14 +467,7 @@ export class RewardFixtureJournal {
         : new PurchasePostingFixtureStore(fixture.reversalDb);
       if (!store || !store.restoreRefunds(organizationId, refunds)) return null;
       const result = await dispatchVerifiedPurchase(signal, store, fixture, this.env);
-      const current = this.env.RASTA_PROVINCE_PROFILE;
-      if (
-        !this.#allowed(organizationId) ||
-        current.provinceId !== provinceId ||
-        !moduleSelected(current, 'parts') ||
-        moduleSelected(current, 'insurance') !== insurance
-      )
-        return null;
+      if (!this.#purchaseScopeUnchanged(organizationId, provinceId, insurance)) return null;
       if (!result) return null;
       if ('status' in result && result.status === 'EARLY_REFUND') {
         const { refund } = result;
