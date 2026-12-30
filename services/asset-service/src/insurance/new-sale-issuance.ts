@@ -172,6 +172,8 @@ export type PreparedSimulation = {
 
 type PreparedAttempt = PreparedSimulation | { request: AttemptKey; savedOnly: true };
 
+export type NewSaleStatus = Simulation | Readonly<{ status: 'PRE_DISPATCH_REFUSED' }>;
+
 export abstract class FixtureIssuanceAdapter<
   TInsurance extends Pick<InsuranceService, 'compareQuotes'> = Pick<
     InsuranceService,
@@ -180,7 +182,7 @@ export abstract class FixtureIssuanceAdapter<
 > {
   // Coalesce overlapping calls here only. The database owns every decision
   // to dispatch, including on another replica or after a restart.
-  private readonly inFlight = new Map<string, Promise<Simulation>>();
+  private readonly inFlight = new Map<string, Promise<NewSaleStatus>>();
 
   constructor(
     protected readonly insurance: TInsurance,
@@ -208,6 +210,15 @@ export abstract class FixtureIssuanceAdapter<
     prepared: PreparedAttempt,
     operation: Operation,
   ): Promise<Simulation> {
+    // Issuance and receipt-only reads cannot authorize a replacement.
+    const result = await this.inspectAttempt(prepared, operation);
+    return result.status === 'PRE_DISPATCH_REFUSED' ? unverified : result;
+  }
+
+  protected async inspectAttempt(
+    prepared: PreparedAttempt,
+    operation: Operation,
+  ): Promise<NewSaleStatus> {
     try {
       // A retired simulator can only replay owner evidence. Never join a
       // running dispatch or reconcile an unresolved claim through a fallback.
@@ -228,7 +239,7 @@ export abstract class FixtureIssuanceAdapter<
       const result = await pending;
       // Share the durable outcome, never the caller's authorization. A transfer
       // can happen during provider I/O, the completion write or a replay read.
-      if (result.status === 'SIMULATED') {
+      if (result.status === 'SIMULATED' || result.status === 'PRE_DISPATCH_REFUSED') {
         await (prepared.recheckReceipt?.() ?? recheckAccess(prepared.request));
       }
       return result;
@@ -266,7 +277,7 @@ export abstract class FixtureIssuanceAdapter<
   private async resolveAttempt(
     prepared: PreparedSimulation,
     operation: Operation,
-  ): Promise<Simulation> {
+  ): Promise<NewSaleStatus> {
     const { request } = prepared;
     let prior = await this.attempts.read(request);
     const beforeClaim = !prior && operation === 'simulate' ? prepared.beforeClaim : undefined;
@@ -322,6 +333,8 @@ export abstract class FixtureIssuanceAdapter<
       prior = await this.attempts.read(request);
     }
     if (!prior) return unverified;
+    if (operation === 'lookup' && prior.refusedBeforeDispatch)
+      return { status: 'PRE_DISPATCH_REFUSED' };
     if (prior.outcome && prior.outcome.status !== unresolvedDispatch.status) return prior.outcome;
     if (operation !== 'lookup') return unverified;
 
@@ -482,6 +495,10 @@ export function offerProtection(
 export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
   Pick<InsuranceService, 'compareQuotes' | 'newSaleStatusAccess'>
 > {
+  async reviewStatus(input: unknown): Promise<NewSaleStatus> {
+    return this.inspectAttempt(await this.prepare(input, 'lookup'), 'lookup');
+  }
+
   async recover(
     assetId: string,
     review?: z.infer<typeof reviewedNewSale>,

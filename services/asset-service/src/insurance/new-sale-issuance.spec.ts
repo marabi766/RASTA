@@ -1221,6 +1221,16 @@ describe('isolated new-sale simulation', () => {
     const [row] = await attempts.findMany({ where: scope, take: 1 });
     if (!row) throw new Error('Missing refusal');
     expect(row.responseBody).toEqual({ status: 'UNVERIFIED' });
+    const reviewStatus = () =>
+      runWithContext(actor, () =>
+        insurance.simulateNewSale(
+          input.assetId,
+          input.idempotencyKey,
+          input.selection,
+          'NEW_SALE_STATUS',
+        ),
+      );
+    await expect(reviewStatus()).resolves.toEqual({ status: 'PRE_DISPATCH_REFUSED' });
 
     await expect(issue({ ...input, idempotencyKey: 'another-key' })).resolves.toMatchObject({
       status: 'SIMULATED',
@@ -1237,6 +1247,7 @@ describe('isolated new-sale simulation', () => {
         data: damage,
       }),
     ).resolves.toEqual({ count: 1 });
+    await expect(reviewStatus()).rejects.toMatchObject({ status: 500 });
     await expect(recover()).resolves.toEqual({ status: 'UNVERIFIED' });
     expect(sampleA.simulate).toHaveBeenCalledTimes(1);
     expect(sampleA.lookup).not.toHaveBeenCalled();

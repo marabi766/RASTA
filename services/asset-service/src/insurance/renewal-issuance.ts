@@ -437,6 +437,7 @@ export const simulationRequestSchema = z.union([
     selection,
     operation: z.literal('NEW_SALE_STATUS'),
     receipt: z.literal('BOUND_V1'),
+    includeRefusal: z.literal(true).optional(),
   }),
   z.strictObject({
     operation: z.literal('NEW_SALE_RECOVERY'),
@@ -488,6 +489,10 @@ const receiptProofSchema = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 export const simulationResponseSchema = z.union([
   ...simulationSchema.options,
   simulationSchema.options[0].extend({ receiptProof: receiptProofSchema }),
+  z.strictObject({
+    status: z.literal('PRE_DISPATCH_REFUSED'),
+    refusalProof: receiptProofSchema,
+  }),
   z.strictObject({
     status: z.literal('CHOICES'),
     choices: z.union([
@@ -659,19 +664,31 @@ export class InsuranceSimulations {
         receiptProof,
       };
     }
-    if (!bound || !token || result.status !== 'SIMULATED' || !('selection' in body)) return result;
+    if (result.status === 'UNVERIFIED') return result;
+    if (!bound || !token || !('selection' in body))
+      return result.status === 'SIMULATED' ? result : { status: 'UNVERIFIED' };
+    if (
+      result.status === 'PRE_DISPATCH_REFUSED' &&
+      (!('operation' in body) ||
+        body.operation !== 'NEW_SALE_STATUS' ||
+        !body.includeRefusal ||
+        !body.selection.adapterBinding)
+    )
+      return { status: 'UNVERIFIED' };
 
-    // Bind only a confirmed outcome. The credential and proof stay out of the
-    // provider command, durable attempt and audit, including on replay.
+    // Domain-separate a durable refusal from a receipt. Both proofs bind
+    // the exact original selection, even after the UTC quote window expires.
     const { sample, window, offer } = body.selection;
-    const receiptProof = createHmac('sha256', token)
+    const proof = createHmac('sha256', token)
       .update(
         JSON.stringify([
-          'rasta:insurance-simulation:v1',
+          result.status === 'SIMULATED'
+            ? 'rasta:insurance-simulation:v1'
+            : 'rasta:insurance-new-sale-refusal:v1',
           getOrganizationId(),
           assetId,
           idempotencyKey,
-          result.reference,
+          ...(result.status === 'SIMULATED' ? [result.reference] : []),
           sample,
           window.coverage,
           window.validFrom,
@@ -689,7 +706,9 @@ export class InsuranceSimulations {
         ]),
       )
       .digest('base64url');
-    return { ...result, receiptProof };
+    return result.status === 'SIMULATED'
+      ? { ...result, receiptProof: proof }
+      : { ...result, refusalProof: proof };
   }
 
   private async runRenewal(

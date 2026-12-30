@@ -54,7 +54,7 @@ import {
   type OfflinePolicyIssuanceSource,
   type PolicyIssuance,
 } from './issuance-evidence';
-import { NewSaleAttemptStore, type Simulation } from './new-sale-attempt-store';
+import { NewSaleAttemptStore } from './new-sale-attempt-store';
 import {
   FixtureNewSaleProvider,
   NewSaleIssuanceAdapter,
@@ -65,6 +65,7 @@ import {
   type NewSaleProvider,
   type NewSaleReview,
   type NewSaleRecovery,
+  type NewSaleStatus,
 } from './new-sale-issuance';
 import { STORED_AMOUNT_INVALID, negativeAmountRefusal } from './negative-amount';
 import {
@@ -418,11 +419,11 @@ export class InsuranceService {
     idempotencyKey: string,
     selection: InsuranceSimulationBody['selection'],
     operation: 'NEW_SALE_STATUS' | 'NEW_SALE_SIMULATION' = 'NEW_SALE_SIMULATION',
-  ): Promise<Simulation> {
+  ): Promise<NewSaleStatus> {
     const command = { assetId, idempotencyKey, selection };
     return this.auditNewSale(assetId, operation, () =>
       operation === 'NEW_SALE_STATUS'
-        ? this.newSales.status(command)
+        ? this.newSales.reviewStatus(command)
         : this.newSales.issue(command),
     );
   }
@@ -451,7 +452,7 @@ export class InsuranceService {
     });
   }
 
-  private async auditNewSale<T extends Simulation | NewSaleRecovery>(
+  private async auditNewSale<T extends NewSaleStatus | NewSaleRecovery>(
     assetId: string,
     operation:
       'NEW_SALE_STATUS' | 'NEW_SALE_SIMULATION' | 'NEW_SALE_RECOVERY' | 'NEW_SALE_REVIEW_RECOVERY',

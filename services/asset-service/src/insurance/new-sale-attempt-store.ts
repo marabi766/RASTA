@@ -54,7 +54,12 @@ export type AttemptKey = Readonly<
       }
   )
 >;
-type Attempt = { token: string; outcome: Outcome | null; createdAt?: Date };
+type Attempt = {
+  token: string;
+  outcome: Outcome | null;
+  createdAt?: Date;
+  refusedBeforeDispatch?: true;
+};
 type Candidate = Pick<AttemptKey, 'key' | 'requestHash'>;
 type RecoveryCandidate<T> = Candidate & { review: T; createdAtMs?: number; claimToken: string };
 type RecoverySearch<T> = {
@@ -344,6 +349,16 @@ export class NewSaleAttemptStore {
     // Already sealed legacy receipts remain readable by exact request hash.
     if (boundLookup && data.status === unresolvedDispatch.status) {
       return protectedSale ? { token, outcome: data, createdAt: row.createdAt } : null;
+    }
+    // Only an exact, sealed v3 sale can prove non-dispatch. A legacy
+    // UNVERIFIED row, a nonce or an absent acknowledgement cannot do so.
+    if (
+      boundLookup &&
+      protectedSale &&
+      !request.unboundFixture &&
+      data.status === preDispatchRefusal.status
+    ) {
+      return { token, outcome: preDispatchRefusal, refusedBeforeDispatch: true };
     }
     // The adapter checks access for each caller after the shared read completes.
     return { token, outcome: Object.freeze(data) };
