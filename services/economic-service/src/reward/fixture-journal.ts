@@ -34,7 +34,11 @@ import {
   IssuancePostingFixtureStore,
   IssuancePostingSimulation,
 } from './issuance-posting-simulation';
-import { issuanceDeliveryRefusal, issuanceReversalScope } from './issuance-reversal-simulation';
+import {
+  issuanceDeliveryRefusal,
+  issuanceReversalScope,
+  type IssuanceReversalSimulation,
+} from './issuance-reversal-simulation';
 import {
   completionRecord,
   dispatchVerifiedPurchase,
@@ -59,9 +63,13 @@ type PostedIssuanceRevocation = {
   postedBeneficiaryUserId: string;
 };
 
+type IssuanceRefusal = { status: 'REFUSED'; reason: 'SOURCE_UNCONFIRMED' | 'UPSTREAM_UNAVAILABLE' };
+
 export type PostedIssuanceConfirmation =
-  | { status: 'REPLAY'; addedPoints: 0; frozenPoints: number }
-  | { status: 'REFUSED'; reason: 'SOURCE_UNCONFIRMED' | 'UPSTREAM_UNAVAILABLE' };
+  { status: 'REPLAY'; addedPoints: 0; frozenPoints: number } | IssuanceRefusal;
+
+type PostedIssuanceRevocationConfirmation =
+  { status: 'UNCOMPENSATED' } | { status: 'REPLAY'; addedPoints: 0 } | IssuanceRefusal;
 
 export type PostedPurchaseConfirmation =
   { status: 'REPLAY'; addedPoints: 0; frozenPoints: number } | PurchaseRefusal;
@@ -595,13 +603,62 @@ export class RewardFixtureJournal {
     );
   }
 
-  /** Confirm an existing award without dispatching a new grant or an offset.
-   * Bind both the beneficiary lookup and the final idle check to the same history. */
+  /** Confirm an existing award without dispatching a new grant or an offset. */
   async confirmPostedIssuance(
     input: unknown,
     asOf: Date,
     owner: IssuanceFixture['owner'],
   ): Promise<PostedIssuanceConfirmation | null> {
+    return this.#confirmPostedIssuance<PostedIssuanceConfirmation>(
+      input,
+      asOf,
+      owner,
+      async (reversal, scope, cutoff) => {
+        const result = await reversal.simulate({ ...scope, action: 'REPLAY_AWARD' }, cutoff);
+        const award = reversal.checkpoint(scope);
+        if (!award) return null;
+        if (result.status === 'REFUSED') return result;
+        if (result.status !== 'REPLAY' || award.offsets.length) return null;
+        return { status: 'REPLAY', addedPoints: 0, frozenPoints: award.original.frozenPoints };
+      },
+    );
+  }
+
+  /** Only a frozen award with no offset can require a first dispatch. Check
+   * for an existing offset before REVOKE can apply one to the local copy. */
+  async confirmPostedIssuanceRevocation(
+    input: unknown,
+    asOf: Date,
+    owner: IssuanceFixture['owner'],
+  ): Promise<PostedIssuanceRevocationConfirmation | null> {
+    return this.#confirmPostedIssuance<PostedIssuanceRevocationConfirmation>(
+      input,
+      asOf,
+      owner,
+      async (reversal, scope, cutoff) => {
+        const award = reversal.checkpoint(scope);
+        if (!award) return null;
+        if (!award.offsets.length) return { status: 'UNCOMPENSATED' };
+        const result = await reversal.simulate({ ...scope, action: 'REVOKE' }, cutoff);
+        if (result.status === 'REFUSED') return result;
+        return result.status === 'REPLAY' && result.addedPoints === 0
+          ? { status: 'REPLAY', addedPoints: 0 }
+          : null;
+      },
+    );
+  }
+
+  /** Bind the beneficiary lookup and the final idle check to the same history. */
+  async #confirmPostedIssuance<T>(
+    input: unknown,
+    asOf: Date,
+    owner: IssuanceFixture['owner'],
+    confirm: (
+      reversal: IssuanceReversalSimulation,
+      scope: z.infer<typeof issuanceReversalScope>,
+      cutoff: Date,
+    ) => Promise<T | null>,
+  ): Promise<T | null> {
     try {
       const scope = issuanceReversalScope.safeParse(input).data;
       const cutoff = z.date().safeParse(asOf).data;
@@ -625,18 +682,16 @@ export class RewardFixtureJournal {
       const reversal = store.reversal(scope);
       if (!reversal) return null;
 
-      const result = await reversal.simulate({ ...scope, action: 'REPLAY_AWARD' }, cutoff);
-      const award = reversal.checkpoint(scope);
+      const result = await confirm(reversal, scope, cutoff);
       if (
-        !award ||
+        !result ||
+        !reversal.checkpoint(scope) ||
         !store.matchesProvince(provinceId) ||
         !this.#issuanceScopeUnchanged(organizationId, provinceId, histories.parts) ||
         !this.#confirmReplay(organizationId, histories.matches)
       )
         return null;
-      if (result.status === 'REFUSED') return result;
-      if (result.status !== 'REPLAY' || award.offsets.length) return null;
-      return { status: 'REPLAY', addedPoints: 0, frozenPoints: award.original.frozenPoints };
+      return result;
     } catch {
       // Storage errors may include a private path or a posting.
       return null;
