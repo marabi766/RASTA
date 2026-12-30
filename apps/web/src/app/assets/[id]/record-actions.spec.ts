@@ -5,6 +5,7 @@ import { createHmac } from 'node:crypto';
 import { insurancePolicyReceiptProof } from '@rasta/contracts';
 import type { RecordNotice } from '@/lib/asset-record-fields';
 import { BASELINE_FIELD } from '@/lib/form-fields';
+import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import {
   policyHistoryAnchor,
   recordPolicyFormValues,
@@ -18,6 +19,7 @@ import { SUBMISSION_FIELD, mintSubmissionId } from '@/server/submission';
 import type { WebSession } from '@/server/session';
 import { withForgedMac } from '@/test/forged-token';
 
+import { submitClaimReview } from './claim-review-actions';
 import { IDLE_RECORD_FORM } from './record-form-state';
 import { actingAccessToken } from '@/test/session-token';
 
@@ -32,6 +34,7 @@ import { actingAccessToken } from '@/test/session-token';
 const currentSession = jest.fn();
 const recordInsurancePolicy = jest.fn();
 const recordInspection = jest.fn();
+const reviewInsuranceClaim = jest.fn();
 const redirect = jest.fn((url: string) => {
   throw new Error(`NEXT_REDIRECT:${url}`);
 });
@@ -47,6 +50,7 @@ jest.mock('@/server/asset-records', () => {
     ...actual,
     recordInsurancePolicy: (...args: unknown[]) => recordInsurancePolicy(...args),
     recordInspection: (...args: unknown[]) => recordInspection(...args),
+    reviewInsuranceClaim: (...args: unknown[]) => reviewInsuranceClaim(...args),
   };
 });
 
@@ -185,6 +189,84 @@ beforeEach(() => {
 });
 
 const sent = () => [recordInsurancePolicy, recordInspection].flatMap((m) => m.mock.calls);
+
+describe('claim review decisions', () => {
+  beforeEach(() => {
+    reviewInsuranceClaim.mockReset();
+  });
+
+  function decisionForm(submissionId: string): FormData {
+    const form = new FormData();
+    form.set(CSRF_FIELD, SESSION.csrfToken);
+    form.set(SUBMISSION_FIELD, submissionId);
+    form.set('decision', 'APPROVED');
+    form.set('approvedAmountMinor', '12000');
+    form.set('notes', 'یادداشت بررسی خسارت');
+    return form;
+  }
+
+  it.each([
+    { kind: 'UNCONFIRMED', correlationId: 'COR-FIRST' },
+    { kind: 'IN_PROGRESS', correlationId: 'COR-WAIT' },
+  ] as const)('keeps the original $kind decision uncertain across session loss', async (state) => {
+    const submissionId = mintSubmissionId(SESSION);
+    const form = decisionForm(submissionId);
+    const values = {
+      notes: form.get('notes'),
+      approvedAmountMinor: form.get('approvedAmountMinor'),
+    };
+    const previous =
+      state.kind === 'IN_PROGRESS'
+        ? { ...state, submissionId, values, retryAfterSeconds: 1 }
+        : { ...state, submissionId };
+    currentSession.mockResolvedValueOnce(null);
+
+    const expected = { kind: 'UNCONFIRMED', correlationId: state.correlationId };
+    await expect(submitClaimReview(previous, form)).resolves.toEqual(expected);
+    await expect(submitClaimReview(previous, form)).resolves.toEqual(expected);
+    expect(reviewInsuranceClaim).not.toHaveBeenCalled();
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
+  it('keeps a malformed retry uncertain without reflecting untrusted text', async () => {
+    const previous = { kind: 'UNCONFIRMED', correlationId: 'private notes\nCOR-OTHER' } as const;
+    await expect(submitClaimReview(previous, new FormData())).resolves.toEqual({
+      kind: 'UNCONFIRMED',
+      correlationId: '-',
+    });
+    expect(reviewInsuranceClaim).not.toHaveBeenCalled();
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
+  it('does not post the same decision again when the session returns', async () => {
+    const form = decisionForm(mintSubmissionId(SESSION));
+    const unknown = { kind: 'UNCONFIRMED', correlationId: 'COR-DECISION' } as const;
+    reviewInsuranceClaim.mockResolvedValueOnce(unknown);
+    const first = await submitClaimReview(null, form);
+    expect(first).toEqual(unknown);
+    expect(reviewInsuranceClaim).toHaveBeenCalledWith(SESSION, form);
+
+    currentSession.mockResolvedValueOnce(null);
+    const retry = await submitClaimReview(first, form);
+    expect(retry).toEqual(unknown);
+    await expect(submitClaimReview(retry, form)).resolves.toEqual(unknown);
+    expect(reviewInsuranceClaim).toHaveBeenCalledTimes(1);
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
+  it('refuses a first decision without a session before posting', async () => {
+    currentSession.mockResolvedValue(null);
+    await expect(submitClaimReview(null, decisionForm(mintSubmissionId(SESSION)))).resolves.toEqual(
+      {
+        kind: 'REFUSED',
+        reason: 'NO_SESSION',
+        message: SESSION_REFUSAL_MESSAGES.NO_SESSION,
+      },
+    );
+    expect(reviewInsuranceClaim).not.toHaveBeenCalled();
+    expect(redirect).not.toHaveBeenCalled();
+  });
+});
 
 describe.each(CASES)('$name', (testCase) => {
   const submit = (form: FormData) => testCase.submit(ASSET_ID, form);
