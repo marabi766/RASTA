@@ -10,6 +10,8 @@ import { pageContext } from '@/server/page-context';
 import { provincePageEnabled } from '@/server/province';
 import { seal } from '@/server/session';
 import { signPayload } from '@/server/signed-payload';
+import { supplierWriteScope } from '@/server/supplier-unresolved';
+import { memoryUnresolvedStore } from '@/server/unresolved-request-store';
 import {
   fetchSupplier,
   fetchSuppliers,
@@ -64,6 +66,9 @@ jest.mock('@/server/province', () => {
   return { ...actual, provincePageEnabled: jest.fn(actual.provincePageEnabled) };
 });
 jest.mock('@/server/unresolved-request', () => ({
+  ...jest.requireActual<typeof import('@/server/unresolved-request')>(
+    '@/server/unresolved-request',
+  ),
   readUnresolved: (...args: unknown[]) => mockReadUnresolved(...args),
 }));
 jest.mock('@/server/gateway', () => ({
@@ -1138,7 +1143,7 @@ describe('supplier reads from the response to the page', () => {
       return view;
     }
 
-    describe('owner outside the directory page', () => {
+    describe('scoped owner lookup', () => {
       const other = {
         ...SUPPLIER,
         id: 'SUP_OTHER',
@@ -1148,6 +1153,176 @@ describe('supplier reads from the response to the page', () => {
       function selectedHref(): string {
         return `/suppliers?${selection}&ctx=${pageContext(owner)}`;
       }
+
+      describe('a held registration', () => {
+        const unresolved = jest.requireActual<typeof import('@/server/unresolved-request')>(
+          '@/server/unresolved-request',
+        );
+        const scope = supplierWriteScope(null);
+        const review = 'بررسی پروندهٔ سازمان شما';
+        const retry = 'جست‌وجوی دوبارهٔ پروندهٔ سازمان شما';
+
+        beforeEach(async () => {
+          unresolved.useUnresolvedStore(memoryUnresolvedStore());
+          const reservation = await unresolved.reserveUnresolved(owner, scope, {
+            key: 'sub_held',
+            digest: 'd',
+            ref: 'corr-lost',
+            issuedAt: Date.now(),
+            deadline: null,
+            windowMs: null,
+          });
+          if (reservation.kind !== 'RESERVED') throw new Error(reservation.kind);
+          expect(await unresolved.settleUnresolved(reservation.attempt, 'UNRESOLVED')).toBe(true);
+          mockReadUnresolved.mockImplementation(unresolved.readUnresolved);
+        });
+
+        afterEach(() => unresolved.useUnresolvedStore(undefined));
+
+        function heldNotice(): BoundFunctions<typeof queries> {
+          const notice = screen.getByTestId('unresolved-supplier-write');
+          expect(notice).toHaveTextContent('corr-lost');
+          const confirmation = within(notice).getByRole('checkbox');
+          expect(confirmation).toBeRequired();
+          expect(confirmation).not.toBeChecked();
+          expect(notice.querySelector('[name="csrf"]')).toHaveValue(owner.csrfToken);
+          expect(notice.querySelector('[name="release"]')).toHaveValue();
+          expect(screen.getByRole('button', { name: 'بازبینی اطلاعات' })).toBeDisabled();
+          return within(notice);
+        }
+
+        it('visits the hidden record and returns to the same filtered page with the same hold', async () => {
+          const directory = `/suppliers?${thirdPosition}&ctx=${pageContext(owner)}`;
+          const read = `${directoryPath}&${thirdPage}`;
+          const before = await unresolved.readUnresolved(owner, scope);
+          if (before.kind !== 'PENDING') throw new Error(before.kind);
+          queueDirectory([other]);
+          queueDirectory([SUPPLIER]);
+          const list = render(await readDirectory(directory + junk));
+          const link = heldNotice().getByRole<HTMLAnchorElement>('link', { name: review });
+          const href = retryHref(link, thirdPosition);
+          expect(document.body).not.toHaveTextContent(SUPPLIER.displayName);
+          expectOwnerReads(read, ownerLookupPath);
+          list.unmount();
+
+          const detail = await expectRecoveredDetail(href, 'MEASURED');
+          expect(screen.queryByTestId('unresolved-supplier-write')).toBeNull();
+          const back = screen.getByRole<HTMLAnchorElement>('link', { name: returnLabel });
+          expect(back).toHaveAttribute('href', directory);
+          detail.unmount();
+
+          queueDirectory([other]);
+          queueDirectory([SUPPLIER]);
+          render(await readDirectory(back.href));
+          expect(heldNotice().getByRole('link', { name: review })).toHaveAttribute(
+            'href',
+            link.getAttribute('href'),
+          );
+          expect(await unresolved.readUnresolved(owner, scope)).toMatchObject({
+            kind: 'PENDING',
+            request: before.request,
+          });
+          expectOwnerReads(
+            read,
+            ownerLookupPath,
+            detailPath,
+            performancePath,
+            read,
+            ownerLookupPath,
+          );
+        });
+
+        it('rechecks a visible owner and rejects navigation under a different organization', async () => {
+          queueDirectory([SUPPLIER]);
+          queueDirectory([SUPPLIER]);
+          const list = render(await readDirectory('/suppliers'));
+          const href = retryHref(
+            heldNotice().getByRole<HTMLAnchorElement>('link', { name: review }),
+          );
+          list.unmount();
+          mockReadUnresolved.mockClear();
+          render(await readPage(href, switched));
+          expectNoPrivateRecord();
+          expect(mockReadUnresolved).not.toHaveBeenCalled();
+          expectOwnerReads(directoryPath, ownerLookupPath);
+        });
+
+        it.each([403, 503])(
+          'retries a %i lookup with a fresh GET and keeps the hold',
+          async (status) => {
+            queueDirectory([]);
+            mockCallGateway.mockRejectedValueOnce(new GatewayRequestError(status, 'corr-lookup'));
+            const list = render(await readDirectory(selectedHref() + junk));
+            const lookup = heldNotice().getByRole<HTMLAnchorElement>('link', { name: retry });
+            expect(lookup).toHaveAttribute('href', selectedHref());
+            expect(lookup).toHaveAttribute('referrerpolicy', 'no-referrer');
+            expect(lookup.closest('form')).toBeNull();
+            expect(document.querySelector('a[href^="/suppliers/"]')).toBeNull();
+            list.unmount();
+
+            queueDirectory([]);
+            queueDirectory([SUPPLIER]);
+            render(await readDirectory(lookup.href));
+            retryHref(
+              heldNotice().getByRole<HTMLAnchorElement>('link', { name: review }),
+              selection,
+            );
+            expectOwnerReads(
+              selectedDirectoryPath,
+              ownerLookupPath,
+              selectedDirectoryPath,
+              ownerLookupPath,
+            );
+          },
+        );
+
+        it('does not disclose a foreign result even with platform access', async () => {
+          const viewer = {
+            ...owner,
+            accessToken: actingAccessToken(owner.organizationId, ['SUPPLIER', 'UNION_ADMIN']),
+          };
+          queueDirectory([]);
+          queueDirectory([other]);
+          render(await readDirectory('/suppliers', viewer));
+          expect(heldNotice().getByRole('link', { name: retry })).toHaveAttribute(
+            'href',
+            `/suppliers?ctx=${pageContext(viewer)}`,
+          );
+          expect(document.body).not.toHaveTextContent(other.displayName);
+          expect(document.querySelector('a[href^="/suppliers/"]')).toBeNull();
+          expectOwnerReads(directoryPath, ownerLookupPath);
+        });
+
+        it.each([
+          { items: [] },
+          { items: [SUPPLIER, SUPPLIER] },
+          { items: [{ ...SUPPLIER, id: 'SUP_DIFFERENT' }] },
+        ])(
+          'does not rely on a visible row when the lookup is inconclusive %#',
+          async ({ items }) => {
+            queueDirectory([SUPPLIER]);
+            queueDirectory(items);
+            render(await readDirectory('/suppliers'));
+            const notice = heldNotice();
+            expect(notice.queryByRole('link', { name: review })).toBeNull();
+            expect(notice.getByRole('link', { name: retry })).toBeInTheDocument();
+            expectOwnerReads(directoryPath, ownerLookupPath);
+          },
+        );
+
+        it('does not attribute a hold from an older cookie to this organization', async () => {
+          const held = await unresolved.readUnresolved(owner, scope);
+          if (held.kind !== 'PENDING') throw new Error(held.kind);
+          mockReadUnresolved.mockResolvedValueOnce({
+            ...held,
+            request: { ...held.request, former: true },
+          });
+          queueDirectory([]);
+          render(await readDirectory('/suppliers'));
+          expect(heldNotice().queryByRole('link')).toBeNull();
+          expectOwnerReads(directoryPath);
+        });
+      });
 
       it('keeps the filtered empty state when only the separate owner lookup matches', async () => {
         queueDirectory([]);
