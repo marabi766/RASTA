@@ -9,9 +9,14 @@ import {
 } from '@rasta/nest-common';
 import { z } from 'zod';
 import {
+  eventEnvelopeSchema,
   isoDateTime,
   legacyParse,
   INVENTORY_RETURN_EVENT_SCHEMAS,
+  INVENTORY_RETURN_EVENTS,
+  RETURN_SHIPMENT_AGGREGATE,
+  returnShipmentReceivedPayloadSchema,
+  ULID_REGEX,
   type ReturnShipmentReceivedPayload,
   type ReturnShipmentResolvedPayload,
 } from '@rasta/contracts';
@@ -123,6 +128,25 @@ export interface MirrorFacts {
 // Only the mirror answer can carry the full shipment and all disposition rows.
 const MAX_MIRROR_BYTES = 512 * 1024;
 const mirrorAnswer = z.object({ receipt: z.unknown(), resolution: z.unknown() }).strict();
+// Recovery needs the original delivery identity. The legacy mirror's payload alone is
+// insufficient to bind a processed marker, the receiving actor and the outbox cause.
+const receiptEvidence = z.strictObject({
+  dispatchedAt: z.string().check(isoDateTime({ offset: true })),
+  event: eventEnvelopeSchema
+    .extend({
+      eventId: z.string().regex(ULID_REGEX),
+      eventName: z.literal(INVENTORY_RETURN_EVENTS.RETURN_SHIPMENT_RECEIVED),
+      eventVersion: z.literal(1),
+      producer: z.literal(INVENTORY_SERVICE),
+      producerVersion: z.string().min(1),
+      aggregateType: z.literal(RETURN_SHIPMENT_AGGREGATE),
+      actor: z.strictObject({ type: z.literal('USER'), id: z.string().min(1) }),
+      payload: returnShipmentReceivedPayloadSchema,
+    })
+    .strict(),
+});
+const receiptAnswer = z.strictObject({ receipt: receiptEvidence.nullable() });
+export type ReceiptEvidence = z.infer<typeof receiptEvidence>;
 
 export interface ReturnGoodsClientOptions {
   /** `INVENTORY_SERVICE_URL`. */
@@ -141,6 +165,42 @@ export class ReturnGoodsClient implements ReturnGoodsOwner {
 
   constructor(private readonly options: ReturnGoodsClientOptions) {
     this.fetchImpl = options.fetch;
+  }
+
+  async receiptEvidence(
+    supplierOrganizationId: string,
+    returnRequestId: string,
+  ): Promise<ReceiptEvidence | null> {
+    const body = await this.exchange(
+      'GET',
+      supplierOrganizationId,
+      `${encodeURIComponent(returnRequestId)}/receipt-evidence`,
+      undefined,
+      MAX_MIRROR_BYTES,
+    );
+    const answer = receiptAnswer.safeParse(body);
+    if (!answer.success) throw this.refused('invalid receipt evidence');
+    const { receipt } = answer.data;
+    if (!receipt) return null;
+    const { event } = receipt;
+    const { payload } = event;
+    if (
+      event.tenantId !== supplierOrganizationId ||
+      payload.organizationId !== supplierOrganizationId ||
+      payload.returnRequestId !== returnRequestId ||
+      event.aggregateId !== payload.returnShipmentId ||
+      event.streamKey !== payload.returnShipmentId ||
+      event.streamSeq !== payload.returnShipmentVersion ||
+      event.actor.id !== payload.receivedBy ||
+      event.anonymous ||
+      event.causationId !== undefined ||
+      event.aggregateVersion !== undefined ||
+      event.traceparent !== undefined ||
+      event.occurredAt !== payload.receivedAt ||
+      Date.parse(receipt.dispatchedAt) > Date.parse(payload.receivedAt)
+    )
+      throw this.refused('inconsistent receipt evidence');
+    return receipt;
   }
 
   async mirrorFacts(

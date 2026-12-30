@@ -1,9 +1,11 @@
 import { isDeepStrictEqual } from 'node:util';
+import { z } from 'zod';
 import {
   DLQ_REASONS,
   ERROR_CODES,
   EVENT_HEADERS,
   RETURN_REQUEST_AGGREGATE,
+  ULID_REGEX,
   eventEnvelopeSchema,
   legacyParse,
   returnInTransitPayloadSchema,
@@ -15,6 +17,7 @@ import {
 import {
   RastaError,
   UnprocessableEventError,
+  getOrganizationId,
   type EventConsumer,
   type EventHandler,
   type HandlerOutcome,
@@ -24,10 +27,11 @@ import type { Logger } from '@rasta/logging';
 import { brokerConnectionIsAuthenticated, SERVICE_NAME, type MarketplaceEnv } from '../config/env';
 import { returnShipmentsSelected } from '../config/return-shipments';
 import { MARKETPLACE_EVENTS } from '../events/events';
-import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
+import { ID_PREFIX, newId, type EventPublisher } from '../events/publisher';
 import { returnMirrorEventsTotal, returnTransitionsTotal } from '../observability/metrics';
-import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
+import type { PrismaService, ExtendedPrismaClient } from '../prisma/prisma.service';
 import { isUniqueViolation, violatedConstraint } from '../shared/prisma-errors';
+import { assertDispatchSourceCaller, DISPATCH_SOURCE_CALLER } from './dispatch-source';
 import {
   assertLinesOfRequest,
   assertMirrorSource,
@@ -41,8 +45,8 @@ import {
   type MirrorRules,
   type MirrorStep,
 } from './return-mirror';
-import type { ReturnGoodsClient } from './return-goods';
-import { ReturnRepository, type LockedReturnRow, type ReturnRequestRow } from './return.repository';
+import type { ReceiptEvidence, ReturnGoodsClient } from './return-goods';
+import type { ReturnRepository, LockedReturnRow, ReturnRequestRow } from './return.repository';
 import { commandKeyHash, facts, hasBoundLines } from './return.service';
 import { canMoveReturn, PHYSICAL_RETURN_STATUSES, versionAfter } from './state-machine';
 
@@ -92,6 +96,41 @@ export function returnMirrorConsumerFactory(
 /** Thrown for a step that arrived before the one it follows: retried, never applied early. */
 export class ReturnStepAheadError extends Error {
   override readonly name = 'ReturnStepAheadError';
+}
+
+class MissingReceiptError extends ReturnStepAheadError {}
+
+const requestPrefix = `${ID_PREFIX.returnRequest}_`;
+const receiptRequestId = z
+  .string()
+  .refine((id) => id.startsWith(requestPrefix) && ULID_REGEX.test(id.slice(requestPrefix.length)));
+
+function unconfirmedReceipt(): UnprocessableEventError {
+  return new UnprocessableEventError(
+    DLQ_REASONS.SOURCE_UNCONFIRMED,
+    'Inventory receipt does not confirm the return shipment',
+  );
+}
+
+/** Match the authenticated response to the original lookup before using its buyer to lock a row. */
+function receiptStep(
+  evidence: ReceiptEvidence,
+  expected: Pick<
+    MirrorStep['payload'],
+    'organizationId' | 'buyerOrganizationId' | 'returnRequestId' | 'orderId' | 'returnShipmentId'
+  >,
+): Extract<MirrorStep, { to: 'RECEIVED' }> {
+  const step = mirrorStepOf(evidence.event);
+  if (
+    step?.to !== 'RECEIVED' ||
+    step.payload.organizationId !== expected.organizationId ||
+    step.payload.buyerOrganizationId !== expected.buyerOrganizationId ||
+    step.payload.returnRequestId !== expected.returnRequestId ||
+    step.payload.orderId !== expected.orderId ||
+    step.payload.returnShipmentId !== expected.returnShipmentId
+  )
+    throw unconfirmedReceipt();
+  return step;
 }
 
 const LEGACY_PROOF = RETURN_MIRROR_CONSUMER + '.legacy';
@@ -173,7 +212,7 @@ const SHIPMENT_INDEX = 'ux_return_request_shipment';
  *
  * No step here has a financial effect: no Hold, Refund or Reversal is asked for, and `RESOLVED`
  * is not a refund (ADR-048 § 3). A settled order requires a separately approved reversal
- * (Q-76). Only legacy line commitments require a read from inventory.
+ * (Q-76). Legacy line commitments and a lost receipt require a read from inventory.
  *
  * ## Idempotency and order (ADR-032; the contract's ordering rule)
  *
@@ -185,7 +224,8 @@ const SHIPMENT_INDEX = 'ux_return_request_shipment';
  *     `processed_event` marker commit together;
  *   - a step at or below it is a duplicate or a stale redelivery and has no effect (`SKIPPED`,
  *     an original legacy event can restore proof of its lines for the next step);
- *   - a step beyond the next is **not applied out of order**: it fails as retriable, the consumer
+ *   - an inspection missing only its receipt can replay that original event from inventory;
+ *   - any remaining gap is **not applied out of order**: it fails as retriable, the consumer
  *     retries it, and if its predecessor still has not been applied it is dead-lettered
  *     (`MAX_RETRIES_EXCEEDED`) to be replayed once that predecessor is. Nothing is parked here.
  *
@@ -203,7 +243,8 @@ export class ReturnMirrorConsumer {
     private readonly events: EventPublisher,
     private readonly rules: MirrorRules,
     private readonly logger: Pick<Logger, 'info' | 'warn' | 'debug'>,
-    private readonly goods?: Pick<ReturnGoodsClient, 'mirrorFacts'>,
+    private readonly goods?: Pick<ReturnGoodsClient, 'mirrorFacts'> &
+      Partial<Pick<ReturnGoodsClient, 'receiptEvidence'>>,
   ) {}
 
   async start(): Promise<void> {
@@ -224,6 +265,48 @@ export class ReturnMirrorConsumer {
     return this.consumer?.stop(options) ?? Promise.resolve();
   }
 
+  /** Explicit supplier-scoped repair, including before inspection. Never called by a read. */
+  async reconcileReceipt(id: string): Promise<void> {
+    assertDispatchSourceCaller();
+    const supplier = getOrganizationId();
+    if (!this.consumerFactory || !this.goods?.receiptEvidence)
+      throw RastaError.forbidden('Return receipt reconciliation is disabled');
+    if (!receiptRequestId.safeParse(id).success)
+      throw RastaError.validation([
+        { path: 'id', code: 'invalid_string', message: 'A return request id is RET_<ULID>' },
+      ]);
+    const row = await this.repository.findWithLines(id);
+    if (!row || row.id !== id || row.supplierOrganizationId !== supplier || !hasBoundLines(row))
+      throw RastaError.notFound('ReturnRequest', id);
+    if (
+      row.returnShipmentId &&
+      row.receivedAt &&
+      ['RECEIVED', 'INSPECTED', 'RESOLVED'].includes(row.status)
+    )
+      return;
+    if (row.status !== 'IN_TRANSIT' || !row.returnShipmentId || row.receivedAt)
+      throw RastaError.businessRule('Only an in-transit return can recover its receipt');
+    const evidence = await this.goods.receiptEvidence(supplier, id);
+    if (!evidence)
+      throw RastaError.businessRule('Inventory has no verifiable receipt for this return');
+    try {
+      const step = receiptStep(evidence, {
+        organizationId: supplier,
+        buyerOrganizationId: row.organizationId,
+        returnRequestId: id,
+        orderId: row.orderId,
+        returnShipmentId: row.returnShipmentId,
+      });
+      await this.prisma.transaction((tx) =>
+        this.apply(tx, evidence.event, step, evidence.dispatchedAt),
+      );
+    } catch (error) {
+      if (error instanceof UnprocessableEventError || error instanceof ReturnStepAheadError)
+        throw RastaError.businessRule('Inventory receipt does not confirm this return');
+      throw error;
+    }
+  }
+
   /** One event. Public so a test can drive it without a broker. */
   async handle(envelope: EventEnvelope): Promise<HandlerOutcome> {
     // Even a direct delivery must not enter a transaction while this deployment is disabled.
@@ -239,7 +322,7 @@ export class ReturnMirrorConsumer {
 
     let outcome: 'applied' | 'duplicate' | 'stale';
     try {
-      outcome = await this.prisma.transaction((tx) => this.apply(tx, envelope, step));
+      outcome = await this.deliver(envelope, step);
     } catch (error) {
       if (error instanceof ReturnStepAheadError) {
         this.count(envelope, 'ahead');
@@ -257,10 +340,46 @@ export class ReturnMirrorConsumer {
     return 'SKIPPED';
   }
 
+  private async deliver(
+    envelope: EventEnvelope,
+    step: MirrorStep,
+  ): Promise<'applied' | 'duplicate' | 'stale'> {
+    try {
+      return await this.prisma.transaction((tx) => this.apply(tx, envelope, step));
+    } catch (error) {
+      if (
+        !(error instanceof MissingReceiptError) ||
+        step.to !== 'INSPECTED' ||
+        !this.goods?.receiptEvidence
+      )
+        throw error;
+      // The first transaction has released its lock. Neither a slow nor a missing owner
+      // response can hold it. Recheck both transitions together under the same lock.
+      const evidence = await this.goods.receiptEvidence(
+        step.payload.organizationId,
+        step.payload.returnRequestId,
+      );
+      if (!evidence) throw error;
+      const receipt = receiptStep(evidence, step.payload);
+      if (
+        receipt.payload.destinationWarehouseId !== step.payload.destinationWarehouseId ||
+        receipt.payload.trackingEventId === step.payload.trackingEventId ||
+        evidence.event.eventId === envelope.eventId ||
+        Date.parse(receipt.payload.receivedAt) > Date.parse(step.payload.inspectedAt)
+      )
+        throw unconfirmedReceipt();
+      return this.prisma.transaction(async (tx) => {
+        await this.apply(tx, evidence.event, receipt, evidence.dispatchedAt);
+        return this.apply(tx, envelope, step);
+      });
+    }
+  }
+
   private async apply(
     tx: ExtendedPrismaClient,
     envelope: EventEnvelope,
     step: MirrorStep,
+    recoveredDispatch?: string,
   ): Promise<'applied' | 'duplicate' | 'stale'> {
     const payload = step.payload;
     // The row lock serialises every delivery about this request, the same event twice included.
@@ -285,6 +404,13 @@ export class ReturnMirrorConsumer {
       throw unverifiedMirror();
     }
     const request = { ...before, ...locked };
+    if (
+      recoveredDispatch !== undefined &&
+      (step.to !== 'RECEIVED' ||
+        before.inTransitAt?.getTime() !== Date.parse(recoveredDispatch) ||
+        (locked.status === 'IN_TRANSIT' && before.receivedAt !== null))
+    )
+      throw unconfirmedReceipt();
     const prior =
       locked.status === 'IN_TRANSIT' && step.to === 'RECEIVED'
         ? 'IN_TRANSIT'
@@ -296,7 +422,14 @@ export class ReturnMirrorConsumer {
     try {
       decision = decideMirror(envelope, step, request, this.rules, hash);
     } catch (error) {
-      if (!(error instanceof LineEvidenceMismatch) || !prior || !hash || !this.goods) throw error;
+      if (
+        recoveredDispatch !== undefined ||
+        !(error instanceof LineEvidenceMismatch) ||
+        !prior ||
+        !hash ||
+        !this.goods
+      )
+        throw error;
       const proof = await this.legacyProof(tx, before, prior, hash);
       if (!proof || (!proof.retained && !proof.replay)) throw error;
       const source = await this.goods.mirrorFacts(locked.supplierOrganizationId, locked.id);
@@ -311,11 +444,37 @@ export class ReturnMirrorConsumer {
     const marked = await this.isMarked(tx, envelope.eventId);
 
     if (decision === 'STALE') {
-      await this.rememberReplay(tx, envelope, step, request);
+      if (recoveredDispatch !== undefined) {
+        // A live delivery won the race. Only an identical committed receipt can close the gap.
+        if (
+          !marked ||
+          step.to !== 'RECEIVED' ||
+          before.receivedAt?.getTime() !== Date.parse(step.payload.receivedAt) ||
+          (await this.repository.mirrorLineHash(tx, locked, 'RECEIVED')) !==
+            mirrorLineEvidence(step)
+        )
+          throw unconfirmedReceipt();
+        // The receipt commitment omits zero counts. Its dispatch commitment binds
+        // every expected line and product, even where nothing arrived.
+        assertLinesOfRequest(
+          envelope,
+          step,
+          request,
+          this.rules,
+          await this.repository.mirrorLineHash(tx, locked, 'IN_TRANSIT'),
+        );
+      } else await this.rememberReplay(tx, envelope, step, request);
       return marked ? 'duplicate' : 'stale';
     }
     if (decision === 'AHEAD') {
-      throw new ReturnStepAheadError(
+      const Ahead =
+        locked.status === 'IN_TRANSIT' &&
+        step.to === 'INSPECTED' &&
+        !marked &&
+        envelope.producer === DISPATCH_SOURCE_CALLER
+          ? MissingReceiptError
+          : ReturnStepAheadError;
+      throw new Ahead(
         `${envelope.eventName} ${envelope.eventId} is step ${step.seq} of return shipment ` +
           `${payload.returnShipmentId}, but return request ${locked.id} is at version ` +
           `${locked.version}: its earlier step has not been applied; replay it after that one`,

@@ -5,7 +5,14 @@ import {
   eventEnvelopeSchema,
   type EventEnvelope,
 } from '@rasta/contracts';
-import { buildOutboxRow, UnprocessableEventError, type EventHandler } from '@rasta/nest-common';
+import {
+  buildOutboxRow,
+  runWithContext,
+  RastaError,
+  UnprocessableEventError,
+  type EventHandler,
+  type RequestContext,
+} from '@rasta/nest-common';
 import { MARKETPLACE_TOPIC, SERVICE_NAME } from '../config/env';
 import type { EventPublisher } from '../events/publisher';
 import type { ReturnStatusHistory } from '../generated/prisma';
@@ -563,6 +570,7 @@ describe('ReturnMirrorConsumer without a database', () => {
       create: jest.fn(({ data }: { data: Marker }) => marked.set(data.eventId, data.consumerName)),
     };
     const goods = {
+      receiptEvidence: jest.fn().mockResolvedValue(null),
       mirrorFacts: jest.fn().mockResolvedValue({
         receipt: PAYLOADS.RETURN_SHIPMENT_RECEIVED,
         resolution: PAYLOADS.RETURN_SHIPMENT_RESOLVED,
@@ -586,16 +594,24 @@ describe('ReturnMirrorConsumer without a database', () => {
       transaction: jest.fn(async (work: (client: typeof tx) => Promise<unknown>) => {
         const before = row;
         const previousHistory = new Map(history);
+        const previousMarkers = new Map(marked);
         try {
           return await work(tx);
         } catch (error) {
           row = before;
           history = previousHistory;
+          marked.clear();
+          previousMarkers.forEach((value, key) => marked.set(key, value));
           throw error;
         }
       }),
     };
-    let row = { ...request(), lines: [{ ...ownLine, quantity }], updatedAt: new Date(0) };
+    let row = {
+      ...request(),
+      lines: [{ ...ownLine, quantity }],
+      receivedAt: null as Date | null,
+      updatedAt: new Date(0),
+    };
     const persisted = new ReturnRepository(prisma as never);
     const repository = {
       lockRequest: jest.fn(() => {
@@ -680,6 +696,265 @@ describe('ReturnMirrorConsumer without a database', () => {
     organizationId: BUYER,
     returnRequestId: REQUEST,
   };
+
+  describe('missing receipt recovery', () => {
+    const inspection = envelope('RETURN_SHIPMENT_INSPECTED', {
+      trackingEventId: 'RTK_01JBQ0000000000000000000AC',
+    });
+    const received = PAYLOADS.RETURN_SHIPMENT_RECEIVED;
+    function original(changes: Record<string, unknown> = {}) {
+      return {
+        dispatchedAt: PAYLOADS.RETURN_SHIPMENT_DISPATCHED.dispatchedAt,
+        event: envelope(
+          'RETURN_SHIPMENT_RECEIVED',
+          {
+            trackingEventId: 'RTK_01JBQ0000000000000000000AD',
+            ...changes,
+          },
+          {
+            eventId: ULID,
+            occurredAt: received.receivedAt,
+            correlationId: 'original-receipt',
+            actor: { type: 'USER', id: received.receivedBy },
+            streamKey: SHIPMENT,
+            streamSeq: 2,
+          },
+        ),
+      };
+    }
+
+    async function inTransit() {
+      const f = fixture();
+      const consumer = f.mirror(profile(...required));
+      await consumer.handle(backlog[0]!);
+      f.goods.receiptEvidence.mockResolvedValue(original());
+      return { f, consumer };
+    }
+
+    function repair(
+      consumer: ReturnMirrorConsumer,
+      overrides: Partial<RequestContext> = {},
+      id = REQUEST,
+    ) {
+      return runWithContext(
+        {
+          requestId: 'repair',
+          correlationId: 'repair',
+          startedAt: 0,
+          authType: 'SERVICE',
+          callerService: 'inventory-service',
+          organizationId: SUPPLIER,
+          organizationIds: [overrides.organizationId ?? SUPPLIER],
+          roles: [],
+          ...overrides,
+        },
+        () => consumer.reconcileReceipt(id),
+      );
+    }
+
+    function onlyDispatch(f: ReturnType<typeof fixture>): void {
+      expect(f.row).toMatchObject({ status: 'IN_TRANSIT', version: 3, receivedAt: null });
+      expect(f.marked.size).toBe(1);
+      for (const write of [
+        f.repository.advance,
+        f.repository.insertHistory,
+        f.processedEvent.create,
+        f.events.enqueue,
+      ])
+        expect(write).toHaveBeenCalledTimes(1);
+    }
+
+    it('replays the original cause and short count once, even before inspection or a late delivery', async () => {
+      const { f, consumer } = await inTransit();
+      await repair(consumer);
+      await repair(consumer);
+      await expect(consumer.handle(original().event)).resolves.toBe('SKIPPED');
+      expect(f.goods.receiptEvidence).toHaveBeenCalledTimes(1);
+      expect(f.goods.receiptEvidence).toHaveBeenCalledWith(SUPPLIER, REQUEST);
+      expect(f.row).toMatchObject({
+        status: 'RECEIVED',
+        version: 4,
+        receivedAt: new Date(received.receivedAt),
+      });
+      expect(f.marked.get(ULID)).toBe(RETURN_MIRROR_CONSUMER);
+      expect(f.repository.insertHistory).toHaveBeenCalledTimes(2);
+      expect(f.historyResult).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          organizationId: BUYER,
+          returnRequestId: REQUEST,
+          fromStatus: 'IN_TRANSIT',
+          toStatus: 'RECEIVED',
+          actorId: received.receivedBy,
+          correlationId: 'original-receipt',
+          version: 4,
+        }),
+      );
+      expect(f.events.enqueue).toHaveBeenCalledTimes(2);
+      expect(f.events.enqueue.mock.calls[1]![1]).toMatchObject({
+        eventName: 'RETURN_RECEIVED',
+        organizationId: BUYER,
+        aggregateId: REQUEST,
+        causationId: ULID,
+        payload: {
+          returnVersion: 4,
+          receivedAt: received.receivedAt,
+          receivedLines: [{ orderLineId: line.orderLineId, receivedQuantity: 1 }],
+        },
+      });
+    });
+
+    it('rechecks the gap, then mirrors receipt and inspection in order, never a reimbursement', async () => {
+      const { f, consumer } = await inTransit();
+      await consumer.handle(inspection);
+      await expect(consumer.handle(inspection)).resolves.toBe('SKIPPED');
+      await expect(consumer.handle(original().event)).resolves.toBe('SKIPPED');
+      await repair(consumer);
+      expect(f.goods.receiptEvidence).toHaveBeenCalledTimes(1);
+      expect(f.row).toMatchObject({ status: 'INSPECTED', version: 5 });
+      const over = envelope('RETURN_SHIPMENT_RESOLVED', {
+        dispositions: [{ orderLineId: line.orderLineId, quantity: 2, disposition: 'SCRAP' }],
+      });
+      await expect(consumer.handle(over)).rejects.toBeInstanceOf(UnprocessableEventError);
+      expect(f.row.status).toBe('INSPECTED');
+      await consumer.handle(backlog[3]!);
+      await repair(consumer);
+      expect(
+        f.events.enqueue.mock.calls.map(([, event]) => [event.eventName, event.causationId]),
+      ).toEqual([
+        ['RETURN_IN_TRANSIT', backlog[0]!.eventId],
+        ['RETURN_RECEIVED', ULID],
+        ['RETURN_INSPECTED', inspection.eventId],
+        ['RETURN_RESOLVED', backlog[3]!.eventId],
+      ]);
+    });
+
+    it('leaves a concurrent matching live receipt in place without a second write', async () => {
+      const { f, consumer } = await inTransit();
+      f.goods.receiptEvidence.mockImplementationOnce(async () => {
+        await consumer.handle(original().event);
+        return original();
+      });
+      await consumer.handle(inspection);
+      expect(f.row.status).toBe('INSPECTED');
+      expect(f.events.enqueue).toHaveBeenCalledTimes(3);
+      expect(f.marked.size).toBe(3);
+    });
+
+    it('refuses a concurrent receipt with the same positive count but different dispatch', async () => {
+      const { f, consumer } = await inTransit();
+      f.goods.receiptEvidence.mockImplementationOnce(async () => {
+        await consumer.handle(original().event);
+        return original({ lines: [{ ...line, expectedQuantity: 1, receivedQuantity: 1 }] });
+      });
+      await expect(consumer.handle(inspection)).rejects.toBeInstanceOf(UnprocessableEventError);
+      expect(f.row.status).toBe('RECEIVED');
+      expect(f.events.enqueue).toHaveBeenCalledTimes(2);
+      expect(f.marked.has(inspection.eventId)).toBe(false);
+    });
+
+    it('rolls back both moves and the receipt marker if inspection fails, then allows a retry', async () => {
+      const { f, consumer } = await inTransit();
+      const advance = f.repository.advance.getMockImplementation()!;
+      f.repository.advance.mockImplementationOnce(advance).mockReturnValueOnce(false);
+      await expect(consumer.handle(inspection)).rejects.toThrow('changed under its own lock');
+      expect(f.row).toMatchObject({ status: 'IN_TRANSIT', version: 3, receivedAt: null });
+      expect(f.history.has('RECEIVED')).toBe(false);
+      expect(f.marked.has(ULID)).toBe(false);
+      expect(f.marked.has(inspection.eventId)).toBe(false);
+      await consumer.handle(inspection);
+      expect(f.row).toMatchObject({ status: 'INSPECTED', version: 5 });
+      expect(f.marked.size).toBe(3);
+    });
+
+    it.each([
+      { buyerOrganizationId: SUPPLIER },
+      { organizationId: BUYER },
+      { orderId: 'ORD_01JBQ0000000000000000000AC' },
+      { returnRequestId: 'RET_01JBQ0000000000000000000AC' },
+      { returnShipmentId: 'RSP_01JBQ0000000000000000000AC' },
+      { destinationWarehouseId: 'WHS_01JBQ0000000000000000000AC' },
+      { trackingEventId: 'RTK_01JBQ0000000000000000000AC' },
+      { receivedAt: '2026-10-16T13:00:00.000Z' },
+      { lines: [{ ...line, productId: 'PRD_2', receivedQuantity: 1 }] },
+      { lines: [{ ...line, expectedQuantity: 1, receivedQuantity: 1 }] },
+      { lines: [{ ...line, receivedQuantity: 3 }] },
+    ])('refuses conflicting owner facts %# without a write', async (changes) => {
+      const { f, consumer } = await inTransit();
+      f.goods.receiptEvidence.mockResolvedValue(original(changes));
+      await expect(consumer.handle(inspection)).rejects.toBeInstanceOf(UnprocessableEventError);
+      onlyDispatch(f);
+    });
+
+    it('cannot substitute a different dispatch instant or bypass a missing dispatch commitment', async () => {
+      const { f, consumer } = await inTransit();
+      f.goods.receiptEvidence.mockResolvedValueOnce({
+        ...original(),
+        dispatchedAt: '2026-10-16T09:00:00.000Z',
+      });
+      await expect(repair(consumer)).rejects.toMatchObject({
+        code: ERROR_CODES.BUSINESS_RULE_VIOLATION,
+      });
+      f.history.delete('IN_TRANSIT');
+      await expect(repair(consumer)).rejects.toMatchObject({
+        code: ERROR_CODES.BUSINESS_RULE_VIOLATION,
+      });
+      expect(f.goods.mirrorFacts).not.toHaveBeenCalled();
+      onlyDispatch(f);
+    });
+
+    it('leaves missing history retryable and never constructs a receipt from an inspection', async () => {
+      const { f, consumer } = await inTransit();
+      f.goods.receiptEvidence.mockResolvedValue(null);
+      await expect(consumer.handle(inspection)).rejects.toBeInstanceOf(ReturnStepAheadError);
+      await expect(repair(consumer)).rejects.toMatchObject({
+        code: ERROR_CODES.BUSINESS_RULE_VIOLATION,
+      });
+      f.goods.receiptEvidence.mockRejectedValue(
+        RastaError.upstreamUnavailable('inventory-service'),
+      );
+      await expect(consumer.handle(inspection)).rejects.toMatchObject({
+        code: ERROR_CODES.UPSTREAM_UNAVAILABLE,
+      });
+      await expect(repair(consumer)).rejects.toMatchObject({
+        code: ERROR_CODES.UPSTREAM_UNAVAILABLE,
+      });
+      onlyDispatch(f);
+    });
+
+    it('does not use a resolution, unrelated source or processed inspection to prompt a recovery', async () => {
+      const { f, consumer } = await inTransit();
+      await expect(consumer.handle(backlog[3]!)).rejects.toBeInstanceOf(ReturnStepAheadError);
+      await expect(consumer.handle({ ...inspection, producer: 'other' })).rejects.toBeInstanceOf(
+        ReturnStepAheadError,
+      );
+      f.marked.set(inspection.eventId, RETURN_MIRROR_CONSUMER);
+      await expect(consumer.handle(inspection)).rejects.toBeInstanceOf(ReturnStepAheadError);
+      expect(f.goods.receiptEvidence).not.toHaveBeenCalled();
+      expect(f.events.enqueue).toHaveBeenCalledTimes(1);
+    });
+
+    it('requires an enabled mirror, authenticated supplier and a valid request before calling inventory', async () => {
+      const { f, consumer } = await inTransit();
+      f.repository.findWithLines.mockClear();
+      await expect(repair(f.mirror(profile('parts')))).rejects.toMatchObject({
+        code: ERROR_CODES.FORBIDDEN,
+      });
+      await expect(repair(consumer, { authType: 'USER' })).rejects.toMatchObject({
+        code: ERROR_CODES.FORBIDDEN,
+      });
+      await expect(repair(consumer, { callerService: 'other' })).rejects.toMatchObject({
+        code: ERROR_CODES.FORBIDDEN,
+      });
+      await expect(repair(consumer, {}, 'bad-id')).rejects.toBeInstanceOf(RastaError);
+      expect(f.repository.findWithLines).not.toHaveBeenCalled();
+      for (const organizationId of [BUYER, 'ORG-OTHER'])
+        await expect(repair(consumer, { organizationId })).rejects.toMatchObject({
+          code: ERROR_CODES.NOT_FOUND,
+        });
+      expect(f.goods.receiptEvidence).not.toHaveBeenCalled();
+      onlyDispatch(f);
+    });
+  });
   async function upgraded(index: number, extra?: typeof line) {
     const f = fixture();
     const consumer = f.mirror(profile(...required));
