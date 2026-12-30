@@ -58,7 +58,7 @@ type Labels = Record<keyof InsuranceReviewForm['tokens'], string>;
 type Preview = NonNullable<InsuranceReviewForm['preview']>;
 type RenewalSource = Pick<Preview['current'], 'validTo' | 'premiumMinor'>;
 type CoverageWindow = Pick<Preview['current'], 'coverage' | 'validFrom' | 'validTo'>;
-type Quote = Pick<Preview, 'window' | 'offers'>;
+type Quote = Pick<Preview, 'window' | 'offers' | 'saleCapabilities'>;
 const SAMPLES = ['sampleA', 'sampleB'] as const;
 const MINUTE_MS = 60_000;
 const PREMIUM_NOTE =
@@ -624,11 +624,13 @@ function OfferCeilings({
   comparison: Comparison;
   samples: Labels;
   adjustment?:
-    | { tokens: InsuranceReviewForm['tokens']; apply: (change: CeilingAdjustment) => void }
-    | undefined;
+    { eligible: readonly (keyof Labels)[]; apply: (change: CeilingAdjustment) => void } | undefined;
 }): ReactElement {
   const { active, matches, premium, deductible, excesses } = comparison;
-  const adjustable = matches.length ? [] : excesses.filter(({ id }) => adjustment?.tokens[id]);
+  const adjustable =
+    adjustment && !matches.some((id) => adjustment.eligible.includes(id))
+      ? excesses.filter(({ id }) => adjustment.eligible.includes(id))
+      : [];
   return (
     <CeilingFields
       {...controls}
@@ -893,6 +895,7 @@ function OfferSession({
       (!matchesRenewalTerms(expected, result) ||
         (receiptSample &&
           result.quote.offers[receiptSample].status === 'AVAILABLE' &&
+          result.quote.saleCapabilities?.[receiptSample] !== 'COMPARISON_ONLY' &&
           !result.tokens[receiptSample]))
     )
       result = { kind: 'UNAVAILABLE' };
@@ -1469,12 +1472,20 @@ function FreshOfferDetails({
           دورهٔ تازه با بیمه‌نامهٔ فعال هم‌پوشانی دارد. پیش از انتخاب، دوره‌ها را بررسی کنید.
         </Alert>
       )}
-      {SAMPLES.map(
-        (id) =>
-          quote.offers[id].status !== 'AVAILABLE' && (
+      {SAMPLES.map((id) => {
+        const offer = quote.offers[id];
+        if (offer.status !== 'AVAILABLE')
+          return (
             <p key={id}>پیشنهاد تازهٔ {samples[id]} در دسترس نیست. می‌توانید دوباره تلاش کنید.</p>
-          ),
-      )}
+          );
+        if (quote.saleCapabilities?.[id] !== 'COMPARISON_ONLY') return null;
+        return (
+          <p key={id}>
+            پیشنهاد تازهٔ {samples[id]} فقط برای مقایسه است. حق بیمه{' '}
+            {formatMoney(offer.premiumMinor)}، فرانشیز {formatMoney(offer.deductibleMinor)}
+          </p>
+        );
+      })}
       <p>
         ملاک بررسی، پیشنهادهای تازهٔ همین بخش است. با دریافت پیشنهادها، مبلغی پرداخت نمی‌شود و پوششی
         ایجاد نمی‌شود. شبیه‌سازی پس از بررسی به تأیید جداگانهٔ شما نیاز دارد.
@@ -1755,6 +1766,8 @@ function CurrentOfferComparison({
                     انتخاب پیشنهاد {samples[id]} برای بررسی
                   </Button>
                 );
+              if (quote.saleCapabilities?.[id] === 'COMPARISON_ONLY')
+                return <p key={id}>پیشنهاد {samples[id]} فقط برای مقایسه است.</p>;
               const excess = excesses.find((item) => item.id === id);
               if (!excess) return null;
               return (
@@ -2761,6 +2774,7 @@ function RecoveredRenewalComparison({
       ({ receipt }) =>
         matchesRenewalTerms({ current: context.current, window: receipt.window }, fresh) &&
         (fresh.quote.offers[receipt.sample].status !== 'AVAILABLE' ||
+          fresh.quote.saleCapabilities?.[receipt.sample] === 'COMPARISON_ONLY' ||
           !!fresh.tokens[receipt.sample]),
     );
     // History is read-only. Never retain credentials for selecting or confirming an offer here.
@@ -4753,7 +4767,10 @@ function OfferReview({
     );
   }
   const comparison = compareOffers(quote?.offers, limits ?? EMPTY_LIMITS);
-  const choices = comparison.matches.filter((id) => review.tokens[id]);
+  const eligible = SAMPLES.filter(
+    (id) => review.tokens[id] && quote?.saleCapabilities?.[id] !== 'COMPARISON_ONLY',
+  );
+  const choices = comparison.matches.filter((id) => eligible.includes(id));
   const explicit = requireSelection || (renewal && (limits !== undefined || returnedFromReceipt));
   const reopened = state.kind === 'SIMULATED' && state.reopened;
   const chosenLabel = chosen
@@ -5037,12 +5054,16 @@ function OfferReview({
         </Button>
       </div>
     ) : null;
-  // A complete comparison needs both signed offers to start. After a read, keep its
-  // refresh available even if a provider drops out or the read fails.
+  // Comparison-only terms have no signing token. At least one offer must be reviewable.
+  const canComparePair =
+    eligible.length > 0 &&
+    SAMPLES.every((id) => review.tokens[id] || quote?.saleCapabilities?.[id] === 'COMPARISON_ONLY');
+  // After a read, keep refresh available even if a provider drops out or the read fails.
   const beforeReview = !pending && !recovering && (state.kind === 'IDLE' || canReopen);
   const completeComparison =
     (!refreshed || refreshed.origin === 'PARTIAL') &&
-    SAMPLES.every((id) => quote?.offers[id].status === 'AVAILABLE' && review.tokens[id]);
+    canComparePair &&
+    SAMPLES.every((id) => quote?.offers[id].status === 'AVAILABLE');
   const saleWindow =
     beforeReview && ((canRefreshSale && completeComparison) || refreshed?.origin === 'SALE')
       ? saleQuote?.window
@@ -5158,7 +5179,7 @@ function OfferReview({
           <OfferCeilings
             limits={limits ?? EMPTY_LIMITS}
             recordedPremium={renewal ? recordedPremium : null}
-            adjustment={{ tokens: review.tokens, apply: select }}
+            adjustment={{ eligible, apply: select }}
             comparison={comparison}
             samples={samples}
             onChange={select}
@@ -5172,7 +5193,7 @@ function OfferReview({
         !restarted &&
         quote &&
         choices.length > 0 &&
-        SAMPLES.every((id) => review.tokens[id]) && (
+        canComparePair && (
           <CurrentOfferComparison
             quote={quote}
             samples={samples}

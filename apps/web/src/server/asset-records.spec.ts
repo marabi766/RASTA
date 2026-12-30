@@ -4246,6 +4246,64 @@ describe('reading', () => {
           },
         );
 
+        it('compares both prices but signs only the capable provider and refuses stale selections', async () => {
+          const saleCapabilities = { sampleA: 'COMPARISON_ONLY', sampleB: 'SIMULATION' } as const;
+          const mixed = {
+            ...paired,
+            saleCapabilities,
+            saleBindings: { ...saleBindings, sampleA: saleCapabilities.sampleA },
+          };
+          const page = await withFetch(answering(mixed).impl, () =>
+            fetchInsuranceQuotes(manager, ASSET),
+          );
+          expect(page?.kind === 'OK' && page.data).toEqual({ ...both, saleCapabilities });
+          expect(page?.review?.tokens).toEqual({ sampleB: expect.any(String) });
+          expect(JSON.stringify(page)).not.toContain(saleBindings.sampleB);
+          const renewalPage = await withFetch(
+            answering({ ...boundRenewal, saleCapabilities }).impl,
+            () => fetchInsuranceQuotes(manager, ASSET, renewal),
+          );
+          expect(renewalPage?.review?.tokens).toEqual({ sampleB: expect.any(String) });
+          expect(renewalPage?.review?.preview?.saleCapabilities).toEqual(saleCapabilities);
+          await confirmationForm('sampleB', mixed);
+          for (const form of [
+            await selection(false, 'sampleA'),
+            await confirmationForm('sampleA'),
+          ]) {
+            form.set('adapterBinding', saleBindings.sampleB);
+            const gateway = answering(mixed);
+            expectRecovery(await withFetch(gateway.impl, () => submit(form)), 'CHANGED');
+            expect(gateway.urls).toEqual([endpoint + '/insurance-quotes?includeOverlap=true']);
+          }
+        });
+
+        it('rejects missing, unknown or contradictory sale capabilities and bindings', async () => {
+          const saleCapabilities = { sampleA: 'COMPARISON_ONLY', sampleB: 'SIMULATION' };
+          const bindings = { ...saleBindings, sampleA: 'COMPARISON_ONLY' };
+          for (const invalid of [
+            { ...both, saleCapabilities },
+            { ...paired, saleCapabilities },
+            { ...both, saleBindings: bindings },
+            { ...both, saleBindings: bindings, saleCapabilities: { sampleA: 'COMPARISON_ONLY' } },
+            {
+              ...both,
+              saleBindings: bindings,
+              saleCapabilities: { ...saleCapabilities, sampleB: 'LIVE' },
+            },
+            {
+              ...both,
+              saleCapabilities,
+              saleBindings: { ...bindings, sampleB: 'COMPARISON_ONLY' },
+            },
+            { ...both, saleCapabilities, saleBindings: { ...bindings, sampleC: binding } },
+          ]) {
+            const result = await withFetch(answering(invalid).impl, () =>
+              fetchInsuranceQuotes(manager, ASSET),
+            );
+            expect(result).toMatchObject({ kind: 'MALFORMED', review: { tokens: {} } });
+          }
+        });
+
         it('keeps sale routing private and rejects adapter substitution even for identical terms', async () => {
           const page = await withFetch(answering(paired).impl, () =>
             fetchInsuranceQuotes(manager, ASSET),
