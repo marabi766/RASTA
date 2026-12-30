@@ -165,22 +165,29 @@ interface FileCandidate {
   readonly missing: readonly ModuleOption[];
   readonly confirmation?: FileConfirmation;
 }
+interface UnreadableFile {
+  readonly stage: 'unreadable';
+  readonly file: File;
+  readonly attempt: number;
+}
 type ProfileCheck =
   | 'invalid'
   | 'unavailable'
-  | { readonly verifiedFor: string; readonly services: readonly ProvinceService[] };
+  | {
+      readonly stage: 'verified';
+      readonly verifiedFor: string;
+      readonly services: readonly ProvinceService[];
+    };
 interface ComparisonFile {
   readonly stage: 'stale' | 'evidence';
   // A plan fingerprints its source. Evidence fingerprints the exact target module set.
   readonly fingerprint: string;
   readonly fileModules: ReadonlySet<ProvinceModule>;
   readonly visiting?: ProvinceModule | undefined;
-  readonly profile?: 'checking' | ProfileCheck;
+  readonly profile?: 'checking' | UnreadableFile | ProfileCheck;
 }
 type Inspection = keyof typeof reviewMessages | FileCandidate | ComparisonFile;
-type Review =
-  | Exclude<Inspection, 'unreadable'>
-  | { readonly stage: 'unreadable'; readonly file: File; readonly attempt: number };
+type Review = Exclude<Inspection, 'unreadable'> | UnreadableFile;
 
 async function readLocalJson(
   file: File,
@@ -367,14 +374,15 @@ async function checkChangePreview(
 }
 
 // A different fingerprint alone cannot distinguish another province from a module change.
-// Check both fingerprints locally. Never keep the profile or its province ID in planner state.
+// Check both fingerprints locally. Never keep parsed contents or the province ID in planner state.
 async function checkProfile(
   file: File,
   comparison: ComparisonFile,
   source: string,
   options: readonly ModuleOption[],
-): Promise<ProfileCheck> {
+): Promise<ProfileCheck | 'unreadable'> {
   const input = await readLocalJson(file);
+  if (input === 'unreadable') return input;
   if (typeof input === 'string') return 'invalid';
   const profile = z
     .strictObject({
@@ -402,6 +410,7 @@ async function checkProfile(
     ]);
     return claimed === comparison.fingerprint && current === source
       ? {
+          stage: 'verified',
           verifiedFor: comparisonConfiguration(source, options),
           services: [...provinceServices(profile.data)],
         }
@@ -707,11 +716,13 @@ function compareFileModules(
   const digestMatches = file.fingerprint === source;
   // Evidence matching just the fingerprint or just the active modules is contradictory.
   const canNavigate = !evidence || digestMatches === !plan.changed;
-  const verified =
-    canNavigate &&
-    ((evidence && digestMatches) ||
-      (typeof profile === 'object' &&
-        profile.verifiedFor === comparisonConfiguration(source, options)));
+  const verifiedProfile =
+    typeof profile === 'object' &&
+    profile.stage === 'verified' &&
+    profile.verifiedFor === comparisonConfiguration(source, options)
+      ? profile
+      : null;
+  const verified = canNavigate && ((evidence && digestMatches) || verifiedProfile !== null);
   const ids = new Set(options.map((item) => item.id));
   const completeCatalog = plan.valid || compare(options, plan.closure).valid;
   const remaining = modulesOnlyIn(options, fileModules, draft);
@@ -732,6 +743,7 @@ function compareFileModules(
     digestMatches,
     canNavigate,
     verified,
+    verifiedProfile,
     completeCatalog,
     consistentCatalog,
     canAddAll,
@@ -779,13 +791,14 @@ function StalePlanWarning({
 function ProfilePicker({
   purpose,
   status,
-  onChange,
+  onSelect,
 }: {
   purpose: 'source' | 'target' | 'reverse';
   status: ComparisonFile['profile'];
-  onChange: (event: ChangeEvent<HTMLInputElement>) => void;
+  onSelect: (file: File | undefined, retryAttempt?: number) => void;
 }): ReactElement {
   const id = useId();
+  const picker = useRef<HTMLInputElement>(null);
   const target = purpose !== 'source';
   return (
     <div className="mt-3 space-y-2 border-t border-border pt-3">
@@ -804,19 +817,41 @@ function ProfilePicker({
           {target ? 'انتخاب نمایهٔ مقصد طرح' : 'انتخاب نمایهٔ مبدأ طرح'}
         </span>
         <input
+          ref={picker}
           id={id}
           className="sr-only"
           type="file"
           accept=".json,application/json"
           aria-labelledby={id + '-label'}
           aria-describedby={id + '-help'}
-          onChange={onChange}
+          onChange={(event) => {
+            const { files } = event.currentTarget;
+            const file = files?.length === 1 ? files[0] : undefined;
+            event.currentTarget.value = '';
+            onSelect(file);
+          }}
         />
       </label>
       {status === 'checking' && (
         <p role="status">{target ? 'در حال تطبیق نمایهٔ مقصد…' : 'در حال تطبیق نمایهٔ مبدأ…'}</p>
       )}
-      {typeof status === 'object' && (
+      {typeof status === 'object' && status.stage === 'unreadable' && (
+        <>
+          <p role="alert">خواندن فایل نمایه ممکن نشد. پیش‌نویس شما تغییر نکرد.</p>
+          <Button
+            type="button"
+            tone="secondary"
+            onClick={() => {
+              picker.current?.focus();
+              onSelect(status.file, status.attempt);
+            }}
+          >
+            <RotateCcw size={16} aria-hidden />
+            تلاش دوباره برای خواندن فایل نمایه
+          </Button>
+        </>
+      )}
+      {typeof status === 'object' && status.stage === 'verified' && (
         <p role="alert">پیکربندی استان تغییر کرده است. نمایه را دوباره انتخاب کنید.</p>
       )}
       {status === 'invalid' && (
@@ -2286,15 +2321,19 @@ function PlannerEditor({
     void readFile(file);
   }
 
-  async function selectProfile(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+  async function readProfile(file: File | undefined, retryAttempt?: number): Promise<void> {
     if (!navigable || !hasComparisonActions || verified) return;
-    const { files } = event.currentTarget;
-    const file = files?.length === 1 ? files[0] : undefined;
-    event.currentTarget.value = '';
+    if (retryAttempt !== undefined && retryAttempt !== readId.current) return;
     const id = ++readId.current;
+    if (!file) {
+      setReview({ ...navigable, profile: 'invalid' });
+      return;
+    }
     setReview({ ...navigable, profile: 'checking' });
-    const profile = file ? await checkProfile(file, navigable, source, options) : 'invalid';
+    const result = await checkProfile(file, navigable, source, options);
     if (readId.current !== id) return;
+    const profile: ComparisonFile['profile'] =
+      result === 'unreadable' ? { stage: result, file, attempt: id } : result;
     setReview((current) =>
       typeof current === 'object' &&
       current?.stage === navigable.stage &&
@@ -2330,11 +2369,11 @@ function PlannerEditor({
           <NavigationImpact plan={comparison} navigation={navigation} fileComparison />
         )}
         <div className="flex flex-wrap gap-2">
-          {reverseTarget && typeof evidence?.profile === 'object' && (
+          {reverseTarget && comparison.verifiedProfile && (
             <DestinationBackup
               key={reverseTarget}
               source={reverseTarget}
-              services={evidence.profile.services}
+              services={comparison.verifiedProfile.services}
               statusId={backupStatusId}
               plan={encodePlan(reverseTarget, active)}
             />
@@ -2387,7 +2426,7 @@ function PlannerEditor({
       <ProfilePicker
         purpose={reverseTarget ? 'reverse' : evidence ? 'target' : 'source'}
         status={navigable.profile}
-        onChange={(event) => void selectProfile(event)}
+        onSelect={(file, attempt) => void readProfile(file, attempt)}
       />
     ));
 

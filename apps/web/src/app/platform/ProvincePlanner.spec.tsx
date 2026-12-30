@@ -1795,6 +1795,104 @@ describe('staging changes from a verified comparison', () => {
     return within(draftEvidence()).findByRole('link', { name: reverseLabel });
   }
 
+  describe('companion profile retry', () => {
+    const retryName = 'تلاش دوباره برای خواندن فایل نمایه';
+    const target = JSON.stringify({ provinceId, modules: targetModules });
+
+    async function failRead(label: string, selected: File): Promise<HTMLElement> {
+      const input = await screen.findByLabelText(label);
+      const slice = jest.spyOn(selected, 'slice').mockImplementationOnce(() => {
+        throw new Error('private-error');
+      });
+      fireEvent.change(input, { target: { files: [selected] } });
+      const review = within(label === originLabel ? staleDraft() : draftEvidence());
+      expect(await review.findByText(/خواندن فایل نمایه ممکن نشد/)).toHaveAttribute(
+        'role',
+        'alert',
+      );
+      expect(slice).toHaveBeenCalledTimes(1);
+      expect(document.body.innerHTML).not.toContain(selected.name);
+      expect(document.body.innerHTML).not.toContain('private-error');
+      expect(reverseLink()).toBeNull();
+      return review.getByRole('button', { name: retryName });
+    }
+
+    function startReverse(): void {
+      boot(originalModules);
+      draftTarget();
+      pick(file(exportedEvidence));
+    }
+
+    it('re-reads the same destination only on request and verifies it locally before export', async () => {
+      startReverse();
+      await expectLocalOnly(async () => {
+        const selected = file(target);
+        const retry = await failRead(targetLabel, selected);
+        const input = screen.getByLabelText(targetLabel);
+        const finish = holdFileRead(() => fireEvent.click(retry));
+        expect(selected.slice).toHaveBeenCalledTimes(2);
+        expect(input).toHaveFocus();
+        expect(retry).not.toBeInTheDocument();
+        expect(reverseLink()).toBeNull();
+        await act(finish);
+        expect(
+          await within(draftEvidence()).findByRole('link', { name: reverseLabel }),
+        ).toBeVisible();
+        expect(document.body.innerHTML).not.toContain(provinceId);
+      });
+    });
+
+    it('rechecks the source before offering previews and leaves the draft unchanged', async () => {
+      boot(['inventory']);
+      pick(file(JSON.stringify({ ...plan, modules: ['parts'] })));
+      const retry = await failRead(originLabel, file(original));
+      expect(screen.queryByRole('button', { name: previewAll })).toBeNull();
+      fireEvent.click(retry);
+      expect(await screen.findByRole('button', { name: previewAll })).toHaveFocus();
+      expect(checkedModules()).toEqual(['مدیریت موجودی انبار']);
+      expect(getPlan()).toBeNull();
+    });
+
+    it.each([
+      ['malformed JSON', '{'],
+      ['another province', JSON.stringify({ provinceId: 'private-other', modules: targetModules })],
+    ])('blocks %s after the destination becomes readable', async (_, contents) => {
+      startReverse();
+      fireEvent.click(await failRead(targetLabel, file(contents)));
+      expect(await within(draftEvidence()).findByRole('alert')).toHaveTextContent(
+        'نمایهٔ مقصد معتبر نیست',
+      );
+      expect(screen.queryByRole('button', { name: retryName })).toBeNull();
+      expect(reverseLink()).toBeNull();
+      expect(document.body.innerHTML).not.toContain('private-other');
+    });
+
+    it.each(['profile', 'evidence'])(
+      'ignores a valid late retry after replacing the %s',
+      async (replacement) => {
+        startReverse();
+        const retry = await failRead(targetLabel, file(target));
+        const finish = holdFileRead(() => fireEvent.click(retry));
+        if (replacement === 'evidence') {
+          pick(file(exportedEvidence));
+          await screen.findByLabelText(targetLabel);
+        }
+        chooseTarget('private-other');
+        const alert = await within(draftEvidence()).findByRole('alert');
+        expect(alert).toHaveTextContent('نمایهٔ مقصد معتبر نیست');
+        const digest = jest.spyOn(webcrypto.subtle, 'digest');
+        await act(finish);
+        // Wait for both fingerprints from the delayed read before asserting its result was ignored.
+        expect(digest).toHaveBeenCalledTimes(2);
+        await act(async () => {
+          await Promise.all(digest.mock.results.map(({ value }) => value));
+        });
+        expect(alert).toBeInTheDocument();
+        expect(reverseLink()).toBeNull();
+      },
+    );
+  });
+
   it('withdraws both downloads when a verified destination loses a required operation', async () => {
     boot(originalModules);
     await reviewReverse();
