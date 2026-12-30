@@ -151,7 +151,10 @@ export interface OrderDetailScreenProps {
     | { readonly kind: 'MATCHED'; readonly name: string; readonly href: string }
     | { readonly kind: 'UNMATCHED' }
     | { readonly kind: 'UNAVAILABLE'; readonly retryHref?: string };
-  readonly purchaseRewardsHref?: string;
+  readonly purchaseRewards?: {
+    readonly lookup: React.JSX.Element;
+    readonly historyHref: string;
+  };
   readonly finance?: OrderFinance | null;
   readonly shipments?: OrderShipments | null;
   readonly canPrepareShipment?: boolean;
@@ -509,7 +512,7 @@ export function OrderDetailScreen({
   retry,
   isBuyer = false,
   supplierPerformance,
-  purchaseRewardsHref,
+  purchaseRewards,
   finance,
   shipments,
   canPrepareShipment = false,
@@ -854,18 +857,27 @@ export function OrderDetailScreen({
 
       {isBuyer &&
         order.status === 'COMPLETED' &&
-        purchaseRewardsHref &&
+        purchaseRewards &&
         RETURN_ORDER_ID_PATTERN.test(order.id) && (
           <Section headingId="order-purchase-rewards" title="پیگیری امتیاز خرید">
             <div className="space-y-3">
-              <p className="text-sm text-content-muted">
-                شناسهٔ زیر را کپی کنید و در صفحهٔ پاداش‌ها در کادر «شناسهٔ سفارش» وارد کنید. تکمیل
-                سفارش، ثبت امتیاز را تضمین نمی‌کند.
-              </p>
-              <OrderReference key={order.id} orderId={order.id} />
-              <ButtonLink href={purchaseRewardsHref} tone="secondary" referrerPolicy="no-referrer">
-                جست‌وجوی امتیاز خرید
-              </ButtonLink>
+              {purchaseRewards.lookup}
+              <details className="space-y-3">
+                <summary className="cursor-pointer py-3 font-medium text-accent-on-surface">
+                  جست‌وجوی دستی در صفحهٔ پاداش‌ها
+                </summary>
+                <p className="text-sm text-content-muted">
+                  شناسهٔ زیر را کپی کنید و در صفحهٔ پاداش‌ها در کادر «شناسهٔ سفارش» وارد کنید.
+                </p>
+                <OrderReference key={order.id} orderId={order.id} />
+                <ButtonLink
+                  href={purchaseRewards.historyHref}
+                  tone="secondary"
+                  referrerPolicy="no-referrer"
+                >
+                  جست‌وجوی امتیاز خرید
+                </ButtonLink>
+              </details>
             </div>
           </Section>
         )}

@@ -24,6 +24,7 @@ import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-cont
 import { portalNavForSession } from '@/server/portal-nav';
 import { provincePageEnabled } from '@/server/province';
 import { mintReturnSubmission } from '@/server/return-replay';
+import { orderPurchaseLookupEnabled } from '@/server/rewards';
 import { sellerOfferLinks } from '@/server/seller-offers';
 import {
   RETURNABLE_ORDER_STATUS,
@@ -44,6 +45,7 @@ import { verifiedShipmentHref } from '@/app/inventory/shipment-order-link';
 import { PURCHASE_REWARDS } from '@/app/nav';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
+import { OrderPurchaseLookup } from '@/app/rewards/OrderPurchaseLookup';
 import { canRetrySupplierRead } from '@/app/suppliers/[id]/supplier-read-retry';
 import { supplierOrderOrigin } from '@/app/suppliers/supplier-order-link';
 import { supplierRecordHref, supplierRecordScope } from '@/app/suppliers/supplier-record-link';
@@ -104,7 +106,7 @@ export default async function OrderPage({
   // checks, from the token's roles — says the service would take one.
   let returns: OrderDetailScreenProps['returns'] = null;
   let side: OrderListRole | null = null;
-  let purchaseRewardsHref: string | undefined;
+  let purchaseRewards: OrderDetailScreenProps['purchaseRewards'];
   let readHref: string | undefined;
   let queueHref = '/orders';
   let queueToken: string | undefined;
@@ -114,13 +116,21 @@ export default async function OrderPage({
     side = sideOf(caller, order);
     if (
       side === 'BUYER' &&
+      order.status === 'COMPLETED' &&
+      order.supplierOrganizationId &&
       order.buyerOrganizationId !== order.supplierOrganizationId &&
-      order.status === 'COMPLETED'
+      orderPurchaseLookupEnabled(session, order.id)
     ) {
-      // Reuse the session's gated purchase history link. Keep the order ID on this page.
-      purchaseRewardsHref = portalNavForSession(session).find(
+      // The reference belongs in the protected form, never in the history URL.
+      const historyHref = portalNavForSession(session).find(
         (item) => item.destination === PURCHASE_REWARDS,
       )?.href;
+      if (historyHref) {
+        purchaseRewards = {
+          lookup: <OrderPurchaseLookup session={session} order={order} />,
+          historyHref,
+        };
+      }
     }
     if (side !== null) {
       const queue = orderQueueParams(query, side);
@@ -212,7 +222,7 @@ export default async function OrderPage({
       retry={retry}
       isBuyer={isBuyer}
       supplierPerformance={supplierPerformance}
-      purchaseRewardsHref={purchaseRewardsHref}
+      purchaseRewards={purchaseRewards}
       finance={finance}
       shipments={shipments}
       canPrepareShipment={

@@ -36,6 +36,7 @@ import ProductOffersPage from '../marketplace/[productId]/page';
 import { submitPlaceOrder } from '../marketplace/[productId]/place-order-actions';
 import { submitSellerOffer } from '../marketplace/offers/actions';
 import SellerOffersPage from '../marketplace/offers/page';
+import { findPurchasePoints } from '../rewards/actions';
 import SupplierPage from '../suppliers/[id]/page';
 import OrdersPage from './page';
 import { submitOrderCommand } from './[id]/actions';
@@ -76,6 +77,7 @@ jest.mock('@/app/PortalTenantName', () => ({
 jest.mock('../marketplace/[productId]/place-order-actions', () => ({
   submitPlaceOrder: jest.fn(),
 }));
+jest.mock('../rewards/actions', () => ({ findPurchasePoints: jest.fn() }));
 jest.mock('@/server/gateway', () => ({
   ...jest.requireActual<typeof import('@/server/gateway')>('@/server/gateway'),
   callGateway: jest.fn(),
@@ -1604,6 +1606,7 @@ describe('personal purchase reward lookup from order details', () => {
   };
   const completed = { ...row('BUYER', 'COMPLETED'), id: ORDER_ID, availableActions: [] };
   const lookup = { name: 'جست‌وجوی امتیاز خرید' };
+  const manualLookup = 'جست‌وجوی دستی در صفحهٔ پاداش‌ها';
   const copy = { name: 'کپی شناسهٔ سفارش' };
   const reference = { name: 'شناسهٔ سفارش' };
   const clipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard');
@@ -1612,6 +1615,7 @@ describe('personal purchase reward lookup from order details', () => {
   beforeEach(() => {
     jest.mocked(currentSession).mockResolvedValue(buyer);
     jest.mocked(callGatewayWrite).mockClear();
+    jest.mocked(findPurchasePoints).mockClear();
     writeText.mockReset().mockResolvedValue(undefined);
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } });
   });
@@ -1621,19 +1625,75 @@ describe('personal purchase reward lookup from order details', () => {
     else Reflect.deleteProperty(navigator, 'clipboard');
   });
 
+  async function openWithBuyerHints(): Promise<void> {
+    const page = await OrderPage({
+      params: Promise.resolve({ id: ORDER_ID }),
+      searchParams: Promise.resolve({
+        [CONTEXT_PARAM]: pageContext(buyer),
+        role: 'BUYER',
+        status: 'COMPLETED',
+        orderId: ORDER_ID,
+      }),
+    });
+    const { children } = page.props as { children: ReactNode };
+    render(<>{children}</>);
+  }
+
   function expectLookupHidden(): void {
+    expect(document.getElementById('order-purchase-rewards')).toBeNull();
+    expect(screen.queryByRole('button', lookup)).not.toBeInTheDocument();
     expect(screen.queryByRole('link', lookup)).not.toBeInTheDocument();
     expect(screen.queryByRole('button', copy)).not.toBeInTheDocument();
     expect(screen.queryByRole('textbox', reference)).not.toBeInTheDocument();
+    expect(findPurchasePoints).not.toHaveBeenCalled();
     expect(writeText).not.toHaveBeenCalled();
     expect(callGatewayWrite).not.toHaveBeenCalled();
   }
+
+  it('submits only the fetched purchase through the protected action without assuming an award', async () => {
+    const otherId = `ORD_${'9'.repeat(26)}`;
+    await followShortcut(
+      pageHref(buyer, `/orders/${ORDER_ID}`, { orderId: otherId, role: 'SUPPLIER', points: '500' }),
+      completed,
+    );
+    const section = screen.getByRole('region', { name: 'پیگیری امتیاز خرید' });
+    const button = within(section).getByRole('button', lookup);
+    const form = button.closest('form');
+    if (!form) throw new Error('Missing purchase lookup form');
+    expect(form).toHaveAttribute('dir', 'rtl');
+    expect(section.innerHTML).not.toContain(buyer.accessToken);
+    expect(section.innerHTML).not.toContain(buyer.refreshToken);
+    expect(section.innerHTML).not.toContain(otherId);
+    expect(form).toHaveTextContent(
+      /^تکمیل سفارش، ثبت امتیاز را تضمین نمی‌کند\.\s*جست‌وجوی امتیاز خرید$/,
+    );
+    expect(button).toBeVisible();
+    expect(button).toHaveAttribute('type', 'submit');
+    expect(within(section).getByText(manualLookup).closest('details')).not.toHaveAttribute('open');
+    expect(
+      section.querySelectorAll('[href*="ORD_"], [action*="ORD_"], [formaction*="ORD_"]'),
+    ).toHaveLength(0);
+    expect(findPurchasePoints).not.toHaveBeenCalled();
+    fireEvent.click(button);
+    expect(findPurchasePoints).toHaveBeenCalledTimes(1);
+    const [[fields]] = jest.mocked(findPurchasePoints).mock.calls;
+    expect([...fields.keys()].sort()).toEqual([CSRF_FIELD, SUBMISSION_FIELD, 'orderId'].sort());
+    expect(fields.get('orderId')).toBe(ORDER_ID);
+    expect(fields.get(CSRF_FIELD)).toBe(buyer.csrfToken);
+    expect(isBoundSubmissionId(fields.get(SUBMISSION_FIELD), buyer)).toBe(true);
+    expect(
+      isBoundSubmissionId(fields.get(SUBMISSION_FIELD), { ...buyer, organizationId: 'ORG_B' }),
+    ).toBe(false);
+    expect(writeText).not.toHaveBeenCalled();
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+  });
 
   it('links to scoped purchase history without forwarding the reference and copies only on request', async () => {
     await followShortcut(
       pageHref(buyer, `/orders/${ORDER_ID}`, { role: 'SUPPLIER', orderId: ORDER_ID }),
       completed,
     );
+    fireEvent.click(screen.getByText(manualLookup));
     const link = screen.getByRole('link', lookup);
     expect(href(link)).toBe(pageHref(buyer, '/rewards#recent-grants', { history: 'purchases' }));
     expect(href(link)).not.toContain(ORDER_ID);
@@ -1654,6 +1714,7 @@ describe('personal purchase reward lookup from order details', () => {
   it('selects the complete reference for manual copying when clipboard access fails', async () => {
     writeText.mockRejectedValueOnce(new Error('clipboard denied'));
     await followShortcut(pageHref(buyer, `/orders/${ORDER_ID}`), completed);
+    fireEvent.click(screen.getByText(manualLookup));
     fireEvent.click(screen.getByRole('button', copy));
     expect(await screen.findByText(/شناسهٔ انتخاب‌شده را دستی کپی کنید/)).toBeVisible();
     const input = screen.getByRole<HTMLInputElement>('textbox', reference);
@@ -1666,6 +1727,77 @@ describe('personal purchase reward lookup from order details', () => {
   it('hides the reference and lookup when rewards are disabled', async () => {
     jest.mocked(rewardsEnabled).mockReturnValueOnce(false);
     await followShortcut(pageHref(buyer, `/orders/${ORDER_ID}`), completed);
+    expectLookupHidden();
+  });
+
+  it.each([
+    ['a foreign buyer', { ...completed, buyerOrganizationId: 'ORG_B' }],
+    ['a mismatched order', { ...completed, id: `ORD_${'9'.repeat(26)}` }],
+    ['a denied read', new GatewayRequestError(403, 'denied')],
+  ] as const)('does not expose a lookup or amount for %s', async (_, result) => {
+    const gateway = jest.mocked(callGateway).mockReset();
+    if (result instanceof GatewayRequestError) gateway.mockRejectedValueOnce(result);
+    else gateway.mockResolvedValueOnce({ data: result, correlationId: 'detail-test' });
+    gateway.mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure-test' });
+    await openWithBuyerHints();
+    expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([
+      `/v1/orders/${ORDER_ID}`,
+      '/v1/wallets/provider/disclosure',
+    ]);
+    expect(document.body).not.toHaveTextContent(ORDER_ID);
+    expect(document.body).not.toHaveTextContent(formatMoney(completed.totalAmountMinor));
+    expectLookupHidden();
+  });
+
+  it('does not turn a non-party platform read into a personal purchase', async () => {
+    jest.mocked(currentSession).mockResolvedValue({
+      ...buyer,
+      accessToken: actingAccessToken('ORG_A', ['UNION_ADMIN'], { sub: buyer.subject }),
+    });
+    jest
+      .mocked(callGateway)
+      .mockReset()
+      .mockResolvedValueOnce({
+        data: { ...completed, buyerOrganizationId: 'ORG_B' },
+        correlationId: 'detail-test',
+      })
+      .mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure-test' });
+    await openWithBuyerHints();
+    expect(screen.getByText(ORDER_ID)).toBeVisible();
+    expectLookupHidden();
+  });
+
+  it('rejects a stale buyer link before loading the order', async () => {
+    jest.mocked(currentSession).mockResolvedValue({ ...buyer, organizationId: 'ORG_B' });
+    jest.mocked(callGateway).mockReset();
+    await openWithBuyerHints();
+    expect(screen.getByText(/این پیوند برای سازمان فعلی معتبر نیست/)).toBeVisible();
+    expect(callGateway).not.toHaveBeenCalled();
+    expectLookupHidden();
+  });
+
+  it('requires a session before reading the order or offering a lookup', async () => {
+    jest.mocked(currentSession).mockResolvedValue(null);
+    jest.mocked(callGateway).mockReset();
+    await expect(openWithBuyerHints()).rejects.toThrow('NEXT_REDIRECT');
+    expect(redirect).toHaveBeenCalledWith(expect.stringMatching(/^\/login\?/));
+    expect(callGateway).not.toHaveBeenCalled();
+    expectLookupHidden();
+  });
+
+  it('keeps the personal lookup hidden for an auditor with a reader role', async () => {
+    const auditor = {
+      ...buyer,
+      accessToken: actingAccessToken('ORG_A', ['AUDITOR', 'DRIVER'], { sub: buyer.subject }),
+    };
+    jest.mocked(currentSession).mockResolvedValue(auditor);
+    const gateway = jest.mocked(callGateway).mockReset();
+    gateway.mockResolvedValueOnce({ data: { simulated: true }, correlationId: 'disclosure-test' });
+    await openWithBuyerHints();
+    expect(screen.getByText('دسترسی به سفارش‌ها در اختیار شما نیست.')).toBeVisible();
+    expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([
+      '/v1/wallets/provider/disclosure',
+    ]);
     expectLookupHidden();
   });
 
