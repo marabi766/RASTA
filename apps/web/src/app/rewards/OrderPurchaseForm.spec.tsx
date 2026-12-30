@@ -8,7 +8,6 @@ jest.mock('./order-purchase-action', () => ({ submitOrderPurchaseLookup: jest.fn
 
 const lookup = jest.mocked(submitOrderPurchaseLookup);
 const fields = {
-  orderId: 'ORD_' + '1'.repeat(26),
   orderProof: 'test-proof',
   csrfToken: 'test-csrf',
   submissionId: 'test-submission',
@@ -25,6 +24,7 @@ it.each([
     SESSION_REFUSAL_MESSAGES.SESSION_UNAVAILABLE,
   ],
   [{ kind: 'ORDER_UNAVAILABLE' }, 'بررسی سفارش موقتاً ممکن نیست. دوباره تلاش کنید.'],
+  [{ kind: 'REWARD_UNAVAILABLE' }, 'جست‌وجوی امتیاز خرید موقتاً ممکن نیست. دوباره تلاش کنید.'],
 ] as const)('reuses the protected form after %j', async (refused, message) => {
   let finish!: (state: OrderPurchaseState) => void;
   const retry = new Promise<OrderPurchaseState>((resolve) => {
@@ -49,7 +49,6 @@ it.each([
     expect([...form.entries()]).toEqual([
       [CSRF_FIELD, fields.csrfToken],
       [SUBMISSION_FIELD, fields.submissionId],
-      ['orderId', fields.orderId],
       ['orderProof', fields.orderProof],
     ]);
   }

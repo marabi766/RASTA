@@ -1680,15 +1680,20 @@ export type PurchaseOrder = Pick<
 >;
 const orderPurchasePurpose = 'reward-completed-order';
 const orderSupplierId = z.string().regex(/^\S+$/);
+const temporaryPurchaseStatuses = new Set([408, 429, 500, 502, 503, 504]);
 
-function orderPurchaseActor(session: WebSession, orderId: string): string | null {
-  if (!moduleEnabled('parts') || !purchaseOrderId.safeParse(orderId).success) return null;
+export function isTemporaryPurchaseFailure(status: number): boolean {
+  return temporaryPurchaseStatuses.has(status);
+}
+
+function orderPurchaseActor(session: WebSession): string | null {
+  if (!moduleEnabled('parts')) return null;
   return rewardOwner(session)?.userId.value ?? null;
 }
 
 /** The parts shortcut uses the same personal read as a manual search in rewards. */
 export function orderPurchaseLookupEnabled(session: WebSession, orderId: string): boolean {
-  return orderPurchaseActor(session, orderId) !== null;
+  return purchaseOrderId.safeParse(orderId).success && orderPurchaseActor(session) !== null;
 }
 
 export function isCompletedBuyerOrder(session: WebSession, order: PurchaseOrder): boolean {
@@ -1703,12 +1708,17 @@ export function isCompletedBuyerOrder(session: WebSession, order: PurchaseOrder)
 export function orderPurchaseFields(
   session: WebSession,
   order: PurchaseOrder,
-): { orderId: string; submissionId: string; orderProof: string } | null {
-  const actor = orderPurchaseActor(session, order.id);
-  if (!actor || !isCompletedBuyerOrder(session, order)) return null;
+): { submissionId: string; orderProof: string } | null {
+  const actor = orderPurchaseActor(session);
+  if (
+    !actor ||
+    !purchaseOrderId.safeParse(order.id).success ||
+    !isCompletedBuyerOrder(session, order)
+  )
+    return null;
 
   const submissionId = mintSubmissionId(session);
-  // The signature binds the buyer session. Seal the actor and seller to keep them out of HTML.
+  // The signature binds the buyer session. Keep all identifiers inside the sealed proof.
   const sealed = seal(
     {
       actor,
@@ -1719,7 +1729,6 @@ export function orderPurchaseFields(
     webServerEnv().WEB_SESSION_SECRET,
   );
   return {
-    orderId: order.id,
     submissionId,
     orderProof: signPayload(session, orderPurchasePurpose, { sealed }, purchaseLinkSeconds),
   };
@@ -1728,11 +1737,9 @@ export function orderPurchaseFields(
 export function readOrderPurchaseFields(
   session: WebSession,
   submissionId: string,
-  orderId: unknown,
   proof: unknown,
 ): { lookup: 'unavailable' | 'stale' } | { orderId: string; supplierOrganizationId: string } {
-  if (typeof orderId !== 'string') return { lookup: 'unavailable' };
-  const actor = orderPurchaseActor(session, orderId);
+  const actor = orderPurchaseActor(session);
   if (!actor) return { lookup: 'unavailable' };
   const link = verifyPayload(session, orderPurchasePurpose, proof, comparisonReference);
   const bound =
@@ -1743,7 +1750,7 @@ export function readOrderPurchaseFields(
       z.strictObject({
         actor: z.literal(actor),
         submissionId: z.literal(submissionId),
-        orderId: z.literal(orderId),
+        orderId: purchaseOrderId,
         supplierOrganizationId: orderSupplierId,
       }),
     );
@@ -1752,9 +1759,19 @@ export function readOrderPurchaseFields(
 }
 
 export async function lookupPurchase(session: WebSession, orderId: unknown): Promise<LookupResult> {
+  const result = await lookupOrderPurchase(session, orderId);
+  return 'kind' in result ? { lookup: 'unavailable' } : result;
+}
+
+export async function lookupOrderPurchase(
+  session: WebSession,
+  orderId: unknown,
+): Promise<LookupResult | { kind: 'REWARD_UNAVAILABLE' }> {
   const parsed = purchaseOrderId.safeParse(orderId);
   if (!parsed.success) return { lookup: 'invalid' };
-  return readPurchaseLookup(session, { orderId: parsed.data });
+  const evidence = await requestPurchaseEvidence(session, { orderId: parsed.data });
+  if (evidence.kind === 'temporary') return { kind: 'REWARD_UNAVAILABLE' };
+  return purchaseLookupResult(session, evidence);
 }
 
 const statementTotals = z
@@ -3712,7 +3729,8 @@ export async function lookupHistoryPurchase(
 ): Promise<(PurchaseMatch & { purchaseReturn?: string }) | HistoryReadFailure> {
   const target = historyOrder(session, form);
   if (target.kind !== 'order') return target;
-  const match = await resolvePurchaseLookup(session, { orderId: target.orderId });
+  const evidence = await readPurchaseEvidence(session, { orderId: target.orderId });
+  const match = resolvePurchaseLookup(session, evidence);
   if (!('detail' in match) || !target.position) return match;
   const href = pageHref(session, '/rewards#recent-grants', {
     history: PURCHASE_HISTORY,
@@ -3828,24 +3846,23 @@ export async function recheckPurchase(
     return { ...page, detail: link.detail };
   }
   const { evaluationRef, evaluatedAt } = link;
-  return {
-    ...page,
-    ...(await readPurchaseLookup(session, { evaluationRef, evaluatedAt }, purpose)),
-  };
+  const evidence = await readPurchaseEvidence(session, { evaluationRef, evaluatedAt });
+  return { ...page, ...purchaseLookupResult(session, evidence, purpose) };
 }
 
-async function readPurchaseLookup(
+function purchaseLookupResult(
   session: WebSession,
-  body: { orderId: string } | z.infer<typeof evaluationLookup>,
+  evidence: PurchaseEvidence,
   purpose = purchasePurpose,
-): Promise<LookupResult> {
-  const result = await resolvePurchaseLookup(session, body, purpose);
+): LookupResult {
+  const result = resolvePurchaseLookup(session, evidence, purpose);
   // Manual lookups keep their generic error. A history read must also clear rows on denial.
   if ('kind' in result)
     return { lookup: result.kind === 'forbidden' ? 'unavailable' : result.kind };
   return result;
 }
 
+type PurchaseQuery = { orderId: string } | z.infer<typeof evaluationLookup>;
 type PurchaseEvidence =
   | { kind: 'posted'; grantId: string }
   | { kind: 'evaluated'; notice: z.infer<typeof evaluationNotice>; userId: string }
@@ -3853,8 +3870,16 @@ type PurchaseEvidence =
 
 async function readPurchaseEvidence(
   session: WebSession,
-  body: { orderId: string } | z.infer<typeof evaluationLookup>,
+  body: PurchaseQuery,
 ): Promise<PurchaseEvidence> {
+  const evidence = await requestPurchaseEvidence(session, body);
+  return evidence.kind === 'temporary' ? { kind: 'unavailable' } : evidence;
+}
+
+async function requestPurchaseEvidence(
+  session: WebSession,
+  body: PurchaseQuery,
+): Promise<PurchaseEvidence | { kind: 'temporary' }> {
   const owner = rewardOwner(session);
   if (!owner) return { kind: 'forbidden' };
   // This read uses POST solely to keep purchase references out of request URLs.
@@ -3863,16 +3888,29 @@ async function readPurchaseEvidence(
     path: '/v1/rewards/me/purchase/lookup?includeReservedPoints=true',
     idempotency: 'NONE',
     body,
-    schema: z.union([
-      // Posted grants re-read the reversal in detail. A reservation has no grant to open.
-      z.strictObject({ ...owner, grantId: grantCursor, reversal: purchaseReversal.optional() }),
-      z.object({ ...owner, grantId: z.null() }).strict(),
-      evaluationNotice.safeExtend({ ...owner, grantId: z.null() }),
-    ]),
+    // The writer normally folds invalid 2xx replies into UNKNOWN_OUTCOME alongside 5xx.
+    // For this read, discard foreign or invalid evidence without offering a retry.
+    schema: z
+      .union([
+        // Posted grants re-read the reversal in detail. A reservation has no grant to open.
+        z.strictObject({ ...owner, grantId: grantCursor, reversal: purchaseReversal.optional() }),
+        z.object({ ...owner, grantId: z.null() }).strict(),
+        evaluationNotice.safeExtend({ ...owner, grantId: z.null() }),
+      ])
+      .nullable()
+      .catch(null),
     mapping: { paths: {}, fallback: 'جست‌وجوی امتیاز خرید انجام نشد.' },
   });
   if (personalReadDenied(reply)) return { kind: 'forbidden' };
-  if (reply.kind !== 'CREATED') return { kind: 'unavailable' };
+  // The writer hides the status for 5xx and unproven refusals. This POST is read-only.
+  // An inconclusive reply can only offer a fresh check, never authorize a detail.
+  if (
+    reply.kind === 'UNKNOWN_OUTCOME' ||
+    (reply.kind === 'UNAVAILABLE' && isTemporaryPurchaseFailure(reply.status))
+  ) {
+    return { kind: 'temporary' };
+  }
+  if (reply.kind !== 'CREATED' || reply.data === null) return { kind: 'unavailable' };
   if (reply.data.grantId !== null) return { kind: 'posted', grantId: reply.data.grantId };
   if (!('evaluation' in reply.data)) return { kind: 'missing' };
   const { evaluation, outstandingRuleCount, outstandingPoints, reversal, userId } = reply.data;
@@ -3883,12 +3921,11 @@ async function readPurchaseEvidence(
   };
 }
 
-async function resolvePurchaseLookup(
+function resolvePurchaseLookup(
   session: WebSession,
-  body: { orderId: string } | z.infer<typeof evaluationLookup>,
+  match: PurchaseEvidence,
   purpose = purchasePurpose,
-): Promise<PurchaseMatch | { kind: 'missing' | 'forbidden' | 'unavailable' }> {
-  const match = await readPurchaseEvidence(session, body);
+): PurchaseMatch | { kind: 'missing' | 'forbidden' | 'unavailable' } {
   if (match.kind === 'posted') return { detail: purchaseToken(session, match.grantId, purpose) };
   if (match.kind !== 'evaluated') return match;
   const { notice, userId } = match;
