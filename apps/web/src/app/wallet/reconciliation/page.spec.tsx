@@ -156,6 +156,7 @@ let disclosure: unknown;
 let detailResponse: unknown;
 let detailStatus: number;
 const REQUEUE = detailPath(0) + '/requeue';
+const REQUEUE_RECEIPT = REQUEUE + '/receipt';
 const PROPOSE = detailPath(0) + '/resolutions';
 const observation = {
   providerOutcome: pending.providerOutcome,
@@ -195,6 +196,8 @@ beforeEach(() => {
     if (url.pathname === REJECT && onReject) return onReject(init);
     if ([PROPOSE + '/receipt', REJECT + '/receipt'].includes(url.pathname) && onReceipt)
       return onReceipt();
+    if (url.pathname === REQUEUE_RECEIPT)
+      return onReceipt?.() ?? new Response(null, { status: 404 });
     if (url.pathname === REQUEUE && onRequeue) return onRequeue(init);
     if (url.pathname === DISCLOSURE)
       return disclosure instanceof Response ? disclosure.clone() : Response.json(disclosure);
@@ -219,17 +222,20 @@ afterEach(() => {
     const lookup = url.pathname.endsWith('/receipt');
     const command = lookup ? url.pathname.slice(0, -'/receipt'.length) : url.pathname;
     if (lookup) {
-      expect(onReceipt).toBeDefined();
-      expect([PROPOSE, REJECT]).toContain(command);
+      if (command !== REQUEUE) expect(onReceipt).toBeDefined();
+      expect([PROPOSE, REJECT, REQUEUE]).toContain(command);
       const original = requests.find((r) => r.url.pathname === command);
-      expect(init.body).toBe(original?.init.body);
-      expect(new Headers(init.headers).get('idempotency-key')).toBe(
-        new Headers(original?.init.headers).get('idempotency-key'),
-      );
+      // An in-progress state can be resumed without a write in this tab.
+      if (original || command !== REQUEUE) {
+        expect(init.body).toBe(original?.init.body);
+        expect(new Headers(init.headers).get('idempotency-key')).toBe(
+          new Headers(original?.init.headers).get('idempotency-key'),
+        );
+      }
     }
     const write =
       (command === PROPOSE && onPropose !== undefined) ||
-      (url.pathname === REQUEUE && onRequeue !== undefined) ||
+      (command === REQUEUE && (lookup || onRequeue !== undefined)) ||
       (command === REJECT && onReject !== undefined);
     if (!write)
       expect([QUEUE, DISCLOSURE, detailPath(0), detailPath(1), ...evidenceReads.keys()]).toContain(
@@ -929,7 +935,7 @@ describe('payment from a reconciliation case', () => {
     const queueFetch = globalThis.fetch;
     globalThis.fetch = async (input, init = {}) => {
       const url = new URL(String(input));
-      if ([QUEUE, DISCLOSURE, detailPath(0), REQUEUE].includes(url.pathname))
+      if ([QUEUE, DISCLOSURE, detailPath(0), REQUEUE, REQUEUE_RECEIPT].includes(url.pathname))
         return queueFetch(input, init);
       walletReads.push({ url, init, session: actor });
       switch (url.pathname) {
@@ -1117,6 +1123,7 @@ describe('payment from a reconciliation case', () => {
           Response.json({ ...refund, failureReason: null, refundJournal: null });
         const recovered = await submitRequeue(lost, form);
         if (recovered.kind !== 'REQUEUE_RECORDED') throw new Error('missing status ticket');
+        expect(requests.filter(({ url }) => url.pathname === REQUEUE_RECEIPT)).toHaveLength(1);
         const check = statusForm(recovered.statusTicket);
         expect(await refreshRequeueStatus(check)).toEqual({
           kind: 'CLOSED',
@@ -3866,6 +3873,113 @@ describe('admin requeue', () => {
     return { lost, form };
   }
 
+  function originalReceipt(form: FormData) {
+    return {
+      operation: 'requeue',
+      submissionId: form.get('submission'),
+      paymentIntentId: recorded.paymentIntentId,
+      requeueId: record.id,
+      taskId: receipt.id,
+      kind: receipt.kind,
+      taskCreatedAt: receipt.createdAt,
+      escalatedAt,
+    };
+  }
+
+  it('recovers the original command repeatedly after another escalation without relying on current detail', async () => {
+    const { lost, form } = await timedOutRequeue();
+    detailResponse = {
+      ...recorded,
+      task: { ...detail().task, escalatedAt: retried.nextAttemptAt },
+    };
+    onReceipt = () => new Response(null, { status: 504 });
+    const held = await submitRequeue(lost, form);
+    expect(held).toEqual({ ...lost, checked: true });
+
+    onReceipt = () => Response.json(originalReceipt(form));
+    const before = requests.length;
+    for (const previous of [held, lost]) {
+      const recovered = await submitRequeue(previous, form);
+      expect(recovered).toEqual({
+        kind: 'REQUEUE_CONFIRMED',
+        submissionId: form.get('submission'),
+        statusTicket: expect.any(String),
+      });
+      if (recovered.kind !== 'REQUEUE_CONFIRMED') throw new Error('missing receipt');
+      const payload = Buffer.from(recovered.statusTicket.split('.')[0]!, 'base64url').toString();
+      for (const value of [
+        recorded.paymentIntentId,
+        receipt.id,
+        record.id,
+        record.requestedBy,
+        'ORG-A',
+        reason,
+      ]) {
+        expect(payload).not.toContain(JSON.stringify(value));
+      }
+      expect(payload).not.toMatch(/"(paymentIntentId|taskId|requeueId|requestedBy|reason)":/);
+      expect(await submitRequeue(recovered, form)).toEqual({ kind: 'STALE' });
+    }
+    expect(requests.slice(before).map(({ url }) => url.pathname)).toEqual([
+      DISCLOSURE,
+      REQUEUE_RECEIPT,
+      DISCLOSURE,
+      REQUEUE_RECEIPT,
+    ]);
+    expect(onRequeue).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the original request after a disconnected or incomplete receipt read', async () => {
+    const { lost, form } = await timedOutRequeue();
+    detailStatus = 503;
+    onReceipt = () => {
+      throw new TypeError('private transport error');
+    };
+    const held = await submitRequeue(lost, form);
+    expect(held).toEqual({ ...lost, checked: true });
+    onReceipt = () => new Response('{"operation":"requeue",');
+    expect(await submitRequeue(held, form)).toEqual(held);
+    onReceipt = () => Response.json(originalReceipt(form));
+    expect(await submitRequeue(held, form)).toMatchObject({
+      kind: 'REQUEUE_CONFIRMED',
+      submissionId: form.get('submission'),
+    });
+    expect(onRequeue).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { operation: 'propose' },
+    { submissionId: 'other-key' },
+    { paymentIntentId: items[1]!.paymentIntentId },
+    { requeueId: receipt.id },
+    { taskId: items[1]!.id },
+    { kind: 'UNCREDITED_REFUND' },
+    { taskCreatedAt: proposedAt },
+    { escalatedAt: proposedAt },
+    { reason: 'private' },
+  ])('does not confirm a mismatched receipt %j even if history matches', async (change) => {
+    const { lost, form } = await timedOutRequeue();
+    onReceipt = () => Response.json({ ...originalReceipt(form), ...change });
+    expect(await submitRequeue(lost, form)).toMatchObject({
+      kind: 'REQUEUE_RECORDED',
+      recordedAt: record.createdAt,
+    });
+    detailStatus = 403;
+    expect(await submitRequeue(lost, form)).toEqual({ ...lost, checked: true });
+    expect(onRequeue).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([401, 403, 404, 409, 503])(
+    'retains the held key after receipt HTTP %i with no history',
+    async (code) => {
+      const { lost, form } = await timedOutRequeue();
+      onReceipt = () => Response.json(originalReceipt(form), { status: code });
+      detailResponse = { ...recorded, requeues: [] };
+      expect(await submitRequeue(lost, form)).toEqual({ ...lost, checked: true });
+      expect(onRequeue).toHaveBeenCalledTimes(1);
+    },
+  );
+
   describe('follow-up from the receipt after leaving the queue', () => {
     const unavailable = { kind: 'UNAVAILABLE' };
     const active = { ...recorded, task: retried, failureReason: 'REFUND_UNKNOWN' };
@@ -3925,6 +4039,35 @@ describe('admin requeue', () => {
       evidenceReads.set(paymentPath, posted ? payment : captured);
       evidenceReads.set(creditPath, credit);
     }
+
+    it('requires the receipted requeue and independently verified postings for a recovered command', async () => {
+      const { lost, form } = await timedOutRequeue();
+      onReceipt = () => Response.json(originalReceipt(form));
+      const result = await submitRequeue(lost, form);
+      if (result.kind !== 'REQUEUE_CONFIRMED') throw new Error('missing receipt');
+      const check = statusForm(result.statusTicket);
+      const before = requests.length;
+      loadEvidence('POSTED');
+      detailResponse = { ...completed, requeues: [{ ...record, id: 'PRQ_' + '2'.repeat(26) }] };
+      expect(await refreshRequeueStatus(check)).toEqual(unavailable);
+      expect(requests.at(-1)?.url.pathname).toBe(detailPath(0));
+      detailResponse = completed;
+      evidenceReads.set(paymentPath, {
+        ...payment,
+        refundJournal: null,
+        refundJournalPostedAt: null,
+      });
+      expect(await refreshRequeueStatus(check)).toEqual(unavailable);
+      loadEvidence('POSTED');
+      expect(await refreshRequeueStatus(check)).toEqual({
+        kind: 'POSTED',
+        doneAt,
+        postedAt: payment.refundJournalPostedAt,
+        progress: 'REFUNDED',
+      });
+      expect(requests.slice(before).every(({ init }) => init.method === 'GET')).toBe(true);
+      expect(onRequeue).toHaveBeenCalledTimes(1);
+    });
 
     it.each(['POSTED', 'CLOSED'] as const)(
       'retains the wallet origin and queue position after %s',
@@ -4200,7 +4343,7 @@ describe('admin requeue', () => {
     { ...retried, lastOutcome: 'PROVIDER_NOT_FOUND_UNCERTAIN' },
     { ...retried, lastOutcome: 'APPLY_FAILED' },
   ])(
-    'reads only matching history after a lost reply ($lastOutcome), without replay or a POST receipt',
+    'reports only matching history when the original receipt is absent ($lastOutcome)',
     async (task) => {
       const { lost, form } = await timedOutRequeue();
       const before = requests.length;
@@ -4218,6 +4361,7 @@ describe('admin requeue', () => {
       });
       expect(requests.slice(before).map(({ url }) => url.pathname)).toEqual([
         DISCLOSURE,
+        REQUEUE_RECEIPT,
         detailPath(0),
       ]);
       expect(onRequeue).toHaveBeenCalledTimes(1);
@@ -4316,8 +4460,10 @@ describe('admin requeue', () => {
     });
     expect(requests.slice(before).map(({ url }) => url.pathname)).toEqual([
       DISCLOSURE,
+      REQUEUE_RECEIPT,
       detailPath(0),
       DISCLOSURE,
+      REQUEUE_RECEIPT,
       detailPath(0),
     ]);
     expect(onRequeue).toHaveBeenCalledTimes(1);
@@ -4409,6 +4555,7 @@ describe('admin requeue', () => {
     expect(await submitRequeue(recovered, form)).toEqual({ kind: 'STALE' });
     expect(requests.slice(before).map(({ url }) => url.pathname)).toEqual([
       DISCLOSURE,
+      REQUEUE_RECEIPT,
       detailPath(0),
     ]);
     expect(onRequeue).toHaveBeenCalledTimes(1);
@@ -4451,6 +4598,7 @@ describe('admin requeue', () => {
     });
     expect(requests.slice(before).map(({ url }) => url.pathname)).toEqual([
       DISCLOSURE,
+      REQUEUE_RECEIPT,
       detailPath(0),
     ]);
   });
@@ -4479,6 +4627,7 @@ describe('admin requeue', () => {
       held = await submitRequeue(held, form);
       expect(requests.slice(before).map(({ url }) => url.pathname)).toEqual([
         DISCLOSURE,
+        REQUEUE_RECEIPT,
         detailPath(0),
       ]);
       expect(held).toEqual({ ...lost, checked: true });

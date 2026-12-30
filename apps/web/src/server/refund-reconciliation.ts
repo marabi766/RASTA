@@ -224,9 +224,11 @@ const requeueTicket = decisionTicket.extend({
   target: z.string(),
   requeueReview: z.string().optional(),
 });
-const requeueLookup = requeueTicket
-  .pick({ target: true, mode: true, submissionId: true })
-  .extend({ reasonDigest: z.string(), recordedAt: utcInstant.optional() });
+const requeueLookup = requeueTicket.pick({ target: true, mode: true, submissionId: true }).extend({
+  reasonDigest: z.string(),
+  requeueDigest: z.string().optional(),
+  recordedAt: utcInstant.optional(),
+});
 type RequeueLookup = z.infer<typeof requeueLookup>;
 
 function statusKey(session: WebSession, submissionId: string): string {
@@ -1118,6 +1120,7 @@ function requeueOffer(
 export type ReconciliationState =
   | { kind: 'IDLE' | 'CONFLICT' | 'STALE' | 'INVALID' | 'UNAVAILABLE' }
   | { kind: 'CONFIRMED'; statusTicket?: string }
+  | { kind: 'REQUEUE_CONFIRMED'; statusTicket: string }
   | { kind: 'REQUEUE_RECORDED'; recordedAt: string; statusTicket: string }
   | { kind: 'RESOLUTION_RECORDED'; recordedAt: string }
   | { kind: 'REFUSED'; reason: SessionRefusal | 'ACCESS' | 'CSRF' }
@@ -1301,6 +1304,22 @@ export async function proposeRefund(
 
 type RequeueTarget = Omit<z.infer<typeof requeueTarget>, 'paymentIntentId'>;
 
+function requeueBody(
+  target: Pick<RequeueTarget, 'id' | 'escalatedAt'>,
+  reason: string,
+): Record<string, string> {
+  return {
+    reason,
+    expectedTaskId: target.id,
+    expectedStatus: 'ESCALATED',
+    expectedEscalatedAt: target.escalatedAt,
+  };
+}
+
+function isRequeueId(id: string): boolean {
+  return id.startsWith(REQUEUE_PREFIX) && ULID_REGEX.test(id.slice(REQUEUE_PREFIX.length));
+}
+
 function sameEscalation(task: ReconciliationTask, target: RequeueTarget): boolean {
   return (
     task.id === target.id &&
@@ -1368,15 +1387,27 @@ interface RequeueHistory {
   credit?: string;
 }
 
-async function readRequeueHistory(
+interface AuthorizedRequeue {
+  actorId: string;
+  target: z.infer<typeof requeueTarget>;
+}
+
+async function authorizeRequeueLookup(
   session: WebSession,
   lookup: RequeueLookup,
-): Promise<RequeueHistory | null> {
+): Promise<AuthorizedRequeue | null> {
   const actorId = resolverId(session);
   if (!mayReadRefundQueue(session) || !actorId) return null;
   const target = open(lookup.target, statusKey(session, lookup.submissionId), requeueTarget);
   if (!target || (await fetchDemoMode(session)) !== lookup.mode) return null;
+  return { actorId, target };
+}
 
+async function readRequeueHistory(
+  session: WebSession,
+  lookup: RequeueLookup,
+  { actorId, target }: AuthorizedRequeue,
+): Promise<RequeueHistory | null> {
   try {
     const response = await readReconciliation(session, target.paymentIntentId);
     const parsed = reconciliation.safeParse(response.data);
@@ -1399,8 +1430,12 @@ async function readRequeueHistory(
     if (
       current.length !== 1 ||
       !entry ||
-      !entry.id.startsWith(REQUEUE_PREFIX) ||
-      !ULID_REGEX.test(entry.id.slice(REQUEUE_PREFIX.length)) ||
+      !isRequeueId(entry.id) ||
+      (lookup.requeueDigest !== undefined &&
+        requestDigest(session, REQUEUE_STATUS_PURPOSE, {
+          target: lookup.target,
+          requeueId: entry.id,
+        }) !== lookup.requeueDigest) ||
       !precedes(target.escalatedAt, entry.createdAt) ||
       (lookup.recordedAt !== undefined && entry.createdAt !== lookup.recordedAt) ||
       entry.requestedBy !== actorId ||
@@ -1437,18 +1472,55 @@ async function readRequeueHistory(
   }
 }
 
-// The worker can finish before the first read after a lost reply. Report only
-// the matched history entry. Settlement still needs an independent status read.
+// The original command can be verified even after the case moves on. A
+// matching history entry alone can never confirm which command produced it.
 export async function readRequeueRecord(
   session: WebSession,
   ticket: FormDataEntryValue | null,
   submissionId: FormDataEntryValue | null,
   reason: string,
-): Promise<Extract<ReconciliationState, { kind: 'REQUEUE_RECORDED' }> | null> {
+): Promise<Extract<
+  ReconciliationState,
+  { kind: 'REQUEUE_CONFIRMED' | 'REQUEUE_RECORDED' }
+> | null> {
   const signed = verifyPayload(session, REQUEUE_PURPOSE, ticket, requeueTicket);
   if (!signed || signed.submissionId !== submissionId) return null;
   const lookup = receiptLookup(session, signed, reason);
-  const history = await readRequeueHistory(session, lookup);
+  const authorized = await authorizeRequeueLookup(session, lookup);
+  if (!authorized) return null;
+  const { target } = authorized;
+  const answer = await writeThroughGateway(session, {
+    path: `/v1/payment-intents/${encodeURIComponent(target.paymentIntentId)}/reconciliation/requeue/receipt`,
+    submissionId: lookup.submissionId,
+    body: requeueBody(target, reason),
+    schema: z.strictObject({
+      operation: z.literal('requeue'),
+      submissionId: z.literal(lookup.submissionId),
+      paymentIntentId: z.literal(target.paymentIntentId),
+      requeueId: z.string().refine(isRequeueId),
+      taskId: z.literal(target.id),
+      kind: z.literal(target.kind),
+      taskCreatedAt: z.literal(target.createdAt),
+      escalatedAt: z.literal(target.escalatedAt),
+    }),
+    mapping: { paths: {} },
+  });
+  if (answer.kind === 'CREATED') {
+    const requeueDigest = requestDigest(session, REQUEUE_STATUS_PURPOSE, {
+      target: lookup.target,
+      requeueId: answer.data.requeueId,
+    });
+    return {
+      kind: 'REQUEUE_CONFIRMED',
+      statusTicket: signPayload(
+        session,
+        REQUEUE_STATUS_PURPOSE,
+        { ...lookup, requeueDigest },
+        LINK_TTL_SECONDS,
+      ),
+    };
+  }
+  const history = await readRequeueHistory(session, lookup, authorized);
   if (
     !history ||
     (history.task.status !== 'PENDING' && !(history.credit && completedRefund(history)))
@@ -1513,7 +1585,9 @@ export async function fetchRequeueStatus(
   const unavailable = { kind: 'UNAVAILABLE' } as const;
   const lookup = verifyPayload(session, REQUEUE_STATUS_PURPOSE, ticket, requeueLookup);
   if (!lookup) return unavailable;
-  const history = await readRequeueHistory(session, lookup);
+  const authorized = await authorizeRequeueLookup(session, lookup);
+  if (!authorized) return unavailable;
+  const history = await readRequeueHistory(session, lookup, authorized);
   if (!history) return unavailable;
   const { task, recordedAt, failureReason, paymentIntentId } = history;
   if (task.status === 'PENDING') {
@@ -1617,12 +1691,7 @@ export async function requeueRefund(
     paymentIntentId,
     'requeue',
     submissionId,
-    {
-      reason,
-      expectedTaskId: requeue.id,
-      expectedStatus: 'ESCALATED',
-      expectedEscalatedAt: requeue.escalatedAt,
-    },
+    requeueBody(requeue, reason),
     requeueReceipt(requeue),
   );
   if (resultState.kind !== 'CONFIRMED') return resultState;

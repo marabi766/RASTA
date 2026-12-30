@@ -220,8 +220,8 @@ it('automatically checks a lost requeue response and offers only reads after an 
   }
 });
 
-it.each(['recorded', 'disconnected'])(
-  'keeps the original unconfirmed requeue through an automatic case read (%s)',
+it.each(['confirmed', 'recorded', 'disconnected'])(
+  'keeps the original unconfirmed requeue through automatic recovery (%s)',
   async (firstRead) => {
     const submissionId = 'original-submission';
     const lost = { kind: 'UNCONFIRMED', correlationId: 'original', submissionId } as const;
@@ -229,11 +229,15 @@ it.each(['recorded', 'disconnected'])(
     const submit = jest.mocked(submitRequeue);
     submit.mockResolvedValueOnce(lost);
     if (firstRead === 'disconnected') submit.mockRejectedValueOnce(new Error('private-error'));
-    submit.mockResolvedValueOnce({
-      kind: 'REQUEUE_RECORDED',
-      recordedAt: '2026-02-01T10:01:00.000Z',
-      statusTicket: 'recovered',
-    });
+    if (firstRead === 'confirmed') {
+      submit.mockResolvedValueOnce({ kind: 'REQUEUE_CONFIRMED', statusTicket: 'verified' });
+    } else {
+      submit.mockResolvedValueOnce({
+        kind: 'REQUEUE_RECORDED',
+        recordedAt: '2026-02-01T10:01:00.000Z',
+        statusTicket: 'recovered',
+      });
+    }
     render(
       <ReconciliationForm
         operation="requeue"
@@ -256,7 +260,14 @@ it.each(['recorded', 'disconnected'])(
       fireEvent.click(screen.getByRole('button', { name: 'بررسی وضعیت بدون ارسال دوباره' }));
     }
     const receipt = await screen.findByRole('status');
-    expect(receipt.textContent).toContain('با همین دلیل ثبت شده است');
+    if (firstRead === 'confirmed') {
+      expect(receipt.textContent).toContain('رسید درخواست اصلی شما برای بازگرداندن به صف تأیید شد');
+      expect(receipt.querySelector('time')).toBeNull();
+    } else {
+      expect(receipt.textContent).toContain('با همین دلیل ثبت شده است');
+      expect(receipt.textContent).toContain('رسید درخواست اصلی هنوز تأیید نشده است');
+    }
+    expect(receipt.textContent).not.toContain(reason);
     expect(receipt.textContent).toContain('این به معنی تکمیل بازپرداخت نیست');
     expect(screen.queryByRole('checkbox')).toBeNull();
     expect(submit).toHaveBeenCalledTimes(firstRead === 'disconnected' ? 3 : 2);
