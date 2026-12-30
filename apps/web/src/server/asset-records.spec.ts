@@ -3184,6 +3184,123 @@ describe('reading', () => {
               expect(calls).toEqual([...pair, ...pair]);
             });
 
+            it('binds ordered renewal choices and the selected receipt to one reviewed policy', async () => {
+              const { recoveryReference } = await renewalConfirmation();
+              const otherReview = (await renewalConfirmation()).recoveryReference;
+              const form = new FormData();
+              const list = () =>
+                submitReviewedRenewalRecovery(
+                  ASSET,
+                  renewal.id,
+                  recoveryReference,
+                  form,
+                  'REVIEW_WITH_CHOICES',
+                );
+              const choose = (choice: string, reference = recoveryReference) =>
+                submitReviewedRenewalRecovery(ASSET, renewal.id, reference, form, { choice });
+              const operation = 'RENEWAL_REVIEW_RECOVERY';
+              const request = {
+                operation,
+                renewalPolicyId: renewal.id,
+                receipt: 'BOUND_V1',
+                review: { ownershipBinding: binding, selection },
+              };
+              const choices = ['rc1_' + '1'.repeat(64), 'rc1_' + '2'.repeat(64)];
+              const denied = answering([]);
+              await withFetch(denied.impl, async () => {
+                expect(await list()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+                form.set(CSRF_FIELD, manager.csrfToken);
+                expect(await choose(choices[1]!)).toEqual({ kind: 'UNVERIFIED' });
+              });
+              const load = (variant: 'policy' | 'reordered' | 'duplicate' | 'sale' | 'valid') =>
+                withFetch(async (url, init) => {
+                  if (String(url) === endpoint + '/insurance-policies')
+                    return answering([renewal]).impl(url, init);
+                  expect(String(url)).toBe(endpoint + '/insurance-simulations');
+                  expect(JSON.parse(String(init?.body))).toEqual({
+                    ...request,
+                    includeChoices: true,
+                  });
+                  const offered = [...choices];
+                  if (variant === 'duplicate') offered[1] = offered[0]!;
+                  if (variant === 'sale') offered[1] = 'sc1_' + '2'.repeat(64);
+                  const { sample, window, offer } = selection;
+                  const choicesProof = createHmac('sha256', manager.accessToken)
+                    .update(
+                      JSON.stringify([
+                        'rasta:insurance-renewal-choices:v1',
+                        operation,
+                        manager.organizationId,
+                        manager.subject,
+                        ASSET,
+                        variant === 'policy' ? 'INS-SEED-0009' : renewal.id,
+                        binding,
+                        new Headers(init?.headers).get('Idempotency-Key'),
+                        sample,
+                        window.coverage,
+                        window.validFrom,
+                        window.validTo,
+                        offer.currency,
+                        offer.premiumMinor,
+                        offer.deductibleMinor,
+                        offered,
+                      ]),
+                    )
+                    .digest('base64url');
+                  return answering({
+                    status: 'CHOICES',
+                    choices: variant === 'reordered' ? offered.reverse() : offered,
+                    choicesProof,
+                  }).impl(url, init);
+                }, list);
+              for (const variant of ['policy', 'reordered', 'duplicate', 'sale'] as const)
+                expect(await load(variant)).toEqual({ kind: 'UNAVAILABLE' });
+              const result = await load('valid');
+              if (result.kind !== 'CHOICES') throw new Error('Missing sealed choices');
+              expect(result.choices).toHaveLength(2);
+              for (const value of [...choices, binding, receipt.reference, recoveryReference])
+                expect(JSON.stringify(result)).not.toContain(value);
+              const token = result.choices[1]!;
+              await withFetch(denied.impl, async () => {
+                form.delete(CSRF_FIELD);
+                expect(await choose(token)).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+                form.set(CSRF_FIELD, manager.csrfToken);
+                expect(await choose(token, otherReview)).toEqual({ kind: 'UNVERIFIED' });
+                expect(await choose('x' + token)).toEqual({ kind: 'UNVERIFIED' });
+              });
+              expect(denied.urls).toEqual([]);
+              const retrieve = (signedChoice?: string) =>
+                withFetch(
+                  async (url, init) => {
+                    if (String(url) === endpoint + '/insurance-policies')
+                      return answering([renewal]).impl(url, init);
+                    expect(JSON.parse(String(init?.body))).toEqual({
+                      ...request,
+                      choice: choices[1],
+                    });
+                    return answering({
+                      ...recovered,
+                      receiptProof: proof(
+                        new Headers(init?.headers),
+                        manager.subject,
+                        signedChoice,
+                        recovered,
+                      ),
+                    }).impl(url, init);
+                  },
+                  () => choose(token),
+                );
+              expect(await retrieve()).toEqual({ kind: 'UNAVAILABLE' });
+              expect(await retrieve(choices[0])).toEqual({ kind: 'UNAVAILABLE' });
+              expect(await retrieve(choices[1])).toEqual({
+                kind: 'SIMULATED',
+                policyLookup: expect.any(String),
+                sample: selection.sample,
+                window: selection.window,
+                offer: selected,
+              });
+            });
+
             it('requires CSRF and a proof for the exact saved attempt even with identical terms', async () => {
               const { recoveryReference } = await renewalConfirmation();
               const form = new FormData();

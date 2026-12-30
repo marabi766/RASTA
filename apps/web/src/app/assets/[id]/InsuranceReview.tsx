@@ -3611,7 +3611,13 @@ function LostReceipt(props: LostReceiptProps): ReactElement {
               dossier?.assetId,
               pageContext,
             ]
-          : [renewalHref, !!comparisonHref],
+          : [
+              props.review.assetId,
+              props.review.renewalPolicyId,
+              props.reviewedOffer?.reference,
+              renewalHref,
+              !!comparisonHref,
+            ],
       )}
       {...props}
       renewalHref={renewalHref}
@@ -3654,10 +3660,20 @@ function LostReceiptLookup({
     form.set(CSRF_FIELD, review.csrfToken);
     try {
       if (typeof reference === 'object') {
+        if (!isReference(reference.choice)) return { kind: 'UNVERIFIED' };
+        if (review.renewalPolicyId !== null) {
+          if (!review.renewalPolicyId || !reviewedOffer || !isReference(reviewedOffer.reference))
+            return { kind: 'UNVERIFIED' };
+          return await submitReviewedRenewalRecovery(
+            review.assetId,
+            review.renewalPolicyId,
+            reviewedOffer.reference,
+            form,
+            { choice: reference.choice },
+          );
+        }
         if (
-          renewal ||
           !isReference(review.recoveryKey) ||
-          !isReference(reference.choice) ||
           (reviewedOffer && !isReference(reviewedOffer.reference))
         )
           return { kind: 'UNVERIFIED' };
@@ -3697,6 +3713,7 @@ function LostReceiptLookup({
           review.renewalPolicyId,
           reviewedOffer.reference,
           form,
+          'REVIEW_WITH_CHOICES',
         );
       }
       if (review.renewalPolicyId === null) {
@@ -3765,7 +3782,11 @@ function LostReceiptLookup({
       </Button>
       {result?.kind === 'SIMULATED' ? (
         <>
-          {chosenNumber && <strong>رسید خرید آزمایشی شمارهٔ {chosenNumber}</strong>}
+          {chosenNumber && (
+            <strong>
+              رسید {renewal ? 'تمدید' : 'خرید'} آزمایشی شمارهٔ {chosenNumber}
+            </strong>
+          )}
           <OfferTerms
             state={result}
             eligibleSamples={SAMPLES}
@@ -3794,15 +3815,16 @@ function LostReceiptLookup({
           )}
         </>
       ) : result?.kind === 'CHOICES' ? (
-        !renewal && (
+        (!renewal || reviewedOffer) && (
           <div
             role="group"
-            aria-label="انتخاب رسید خرید بیمه"
+            aria-label={renewal ? 'انتخاب رسید تمدید بیمه' : 'انتخاب رسید خرید بیمه'}
             className="flex flex-col items-start gap-2"
           >
             <p className="text-sm text-content-muted">
-              چند خرید آزمایشی با شرایط و مبالغ یکسان پیدا شد. خریدها از قدیمی‌ترین به جدیدترین مرتب
-              شده‌اند. برای دیدن رسید، یکی را انتخاب کنید.
+              {renewal
+                ? 'چند درخواست تمدید آزمایشی برای همین بیمه‌نامه با شرایط و مبالغ یکسان پیدا شد. درخواست‌ها از قدیمی‌ترین به جدیدترین مرتب شده‌اند. برای دیدن رسید، یکی را انتخاب کنید.'
+                : 'چند خرید آزمایشی با شرایط و مبالغ یکسان پیدا شد. خریدها از قدیمی‌ترین به جدیدترین مرتب شده‌اند. برای دیدن رسید، یکی را انتخاب کنید.'}
             </p>
             {result.choices.map((choice, index) => {
               const number = toPersianDigits(String(index + 1));
@@ -3817,7 +3839,7 @@ function LostReceiptLookup({
                     startTransition(() => check({ choice }));
                   }}
                 >
-                  نمایش رسید خرید شمارهٔ {number}
+                  نمایش رسید {renewal ? 'تمدید' : 'خرید'} شمارهٔ {number}
                 </Button>
               );
             })}
@@ -3828,7 +3850,10 @@ function LostReceiptLookup({
           {result.kind === 'REFUSED'
             ? reviewMessage(result)
             : {
-                UNVERIFIED: unverified,
+                UNVERIFIED:
+                  renewal && chosenNumber
+                    ? 'رسید تمدید انتخاب‌شده تأیید نشد. برای دیدن فهرست به‌روز، دوباره با همین شرایط پیگیری کنید.'
+                    : unverified,
                 EXPIRED: 'مهلت پیگیری با این بررسی تمام شده است. پیشنهاد را دوباره بررسی کنید.',
                 TERMS_CHANGED:
                   'شرایط یا مبالغ بیمه‌نامه تغییر کرده است. پیش از پیگیری، شرایط تازه را بررسی کنید.',
