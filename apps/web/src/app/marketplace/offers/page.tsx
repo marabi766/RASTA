@@ -16,6 +16,7 @@ import { pageContext, pageHref, pageParams, type PageParams } from '@/server/pag
 import { FLASH_PARAM } from '@/lib/form-fields';
 import { readFlash } from '@/server/flash';
 import type { WebSession } from '@/server/session';
+import { fetchSuppliers } from '@/server/suppliers';
 import {
   catalogueLimit,
   catalogueOrigin,
@@ -25,7 +26,10 @@ import {
 } from './offer-navigation';
 import {
   STATUS_LABELS,
+  SUPPLIER_REVIEW,
+  ownSupplierPath,
   sellerForm,
+  sellerSupplier,
   ProductLabel,
   OffersTable,
   sellerPerformance,
@@ -233,6 +237,52 @@ function savedOfferAction(
   };
 }
 
+// Resolve on demand. A denied offer says nothing about registration or qualifications.
+async function reviewSupplier(session: WebSession, params: PageParams): Promise<ReactElement> {
+  const owner = sellerSupplier(session);
+  if (
+    !owner ||
+    params.supplierReview !== SUPPLIER_REVIEW.supplierReview ||
+    Object.keys(params).length !== 1
+  )
+    return sellerShell(session, null, <NoAccessState />);
+
+  const result = await fetchSuppliers(session, { organizationIds: [owner.organizationId] });
+  if (
+    result.kind === 'FORBIDDEN' ||
+    (result.kind === 'UNAVAILABLE' && result.status === HTTP_UNAUTHORIZED)
+  )
+    return sellerShell(session, null, <NoAccessState />);
+
+  if (result.kind === 'OK' && !result.data.hasMore && result.data.nextCursor === null) {
+    const { items } = result.data;
+    const path = items.length === 1 ? ownSupplierPath(owner, items[0]) : null;
+    const target =
+      items.length === 0
+        ? '/suppliers#supplier-register'
+        : path && `${path}#supplier-qualifications`;
+    if (target) redirect(contextHref(pageContext(session), target, {}, { bindPath: true }));
+  }
+
+  const title = 'بررسی پروندهٔ تأمین‌کننده ممکن نشد';
+  const retry = (
+    <ButtonLink href={pageHref(session, '/marketplace/offers', SUPPLIER_REVIEW)} tone="secondary">
+      تلاش دوباره
+    </ButtonLink>
+  );
+  return sellerShell(
+    session,
+    null,
+    result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE' ? (
+      <ErrorState title={title} description={retry} correlationId={result.correlationId} />
+    ) : (
+      <Alert tone="warning" title={title} actions={retry}>
+        اطلاعات پرونده برای ادامه کافی نیست.
+      </Alert>
+    ),
+  );
+}
+
 export default async function SellerOffersPage({
   searchParams,
 }: {
@@ -242,6 +292,7 @@ export default async function SellerOffersPage({
   if (!session) redirect('/login?returnTo=/marketplace/offers');
 
   const params = await pageParams(session, searchParams);
+  if (params.supplierReview !== undefined) return reviewSupplier(session, params);
   if (params.focus !== undefined || params.stockFocus !== undefined || params.resume !== undefined)
     return focusedOffer(session, params);
   const offerQ = parseSellerOfferQuery(params.offerQ).data;

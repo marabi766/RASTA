@@ -3,13 +3,18 @@ import type { ReactElement } from 'react';
 import { DemoModeNotice } from '@/app/DemoModeNotice';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
-import { supplierRecordHref, supplierRecordScope } from '@/app/suppliers/supplier-record-link';
+import {
+  supplierRecordHref,
+  supplierRecordScope,
+  type SupplierRecordScope,
+} from '@/app/suppliers/supplier-record-link';
 import { formatMoney, groupDigits, toPersianDigits } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
 import { fetchDemoMode, type DemoMode } from '@/server/demo-mode';
 import type { CatalogueChoice } from '@/server/marketplace';
 import { fetchOfferSuppliers } from '@/server/offer-suppliers';
 import { pageContext, pageHref, type PageParams } from '@/server/page-context';
+import { hasSellerRole } from '@/server/portal-nav';
 import { provincePageEnabled } from '@/server/province';
 import {
   findSavedOffer,
@@ -22,7 +27,8 @@ import {
 } from '@/server/seller-offers';
 import type { WebSession } from '@/server/session';
 import { actingScope, sessionAuthority } from '@/server/session-organization';
-import { canActAsSupplier, supplierActor } from '@/server/supplier-commands';
+import { canActAsSupplier, canRegisterSupplier, supplierActor } from '@/server/supplier-commands';
+import type { SupplierSummary } from '@/server/suppliers';
 import {
   Alert,
   AppShell,
@@ -55,6 +61,31 @@ import {
 const CONTINUATION_PATH = '/marketplace/offers/continue';
 const HTTP_UNAUTHORIZED = 401;
 const SUPPLIER_SEGMENT = /^SUP[_-][A-Za-z0-9_-]{1,60}$/;
+export const SUPPLIER_REVIEW = { supplierReview: 'own' } as const;
+
+type SellerSupplier = { organizationId: string; scope: SupplierRecordScope };
+
+export function sellerSupplier(session: WebSession): SellerSupplier | undefined {
+  const actor = supplierActor(session);
+  const scope = supplierRecordScope(session);
+  if (
+    !actor?.organizationId ||
+    !scope ||
+    !hasSellerRole(actor.roles) ||
+    !canRegisterSupplier(actor) ||
+    !canActAsSupplier(actor, actor.organizationId) ||
+    !provincePageEnabled('/marketplace/offers') ||
+    !provincePageEnabled('/suppliers')
+  )
+    return undefined;
+  return { organizationId: actor.organizationId, scope };
+}
+
+export function ownSupplierPath(owner: SellerSupplier, supplier?: SupplierSummary): string | null {
+  return supplier?.organizationId === owner.organizationId && SUPPLIER_SEGMENT.test(supplier.id)
+    ? supplierRecordHref(owner.scope, supplier)
+    : null;
+}
 
 export const STATUS_LABELS: Record<NonNullable<SellerOfferFilters['status']>, string> = {
   LOW_STOCK: 'کمبود موجودی',
@@ -71,6 +102,11 @@ export function sellerForm(
   filters?: SellerOfferFilters,
 ): ReactElement {
   const form = mintSellerForm(session, offer, filters);
+  const owner = sellerSupplier(session);
+  const supplierReviewHref =
+    owner && (!offer || offer.supplierOrganizationId === owner.organizationId)
+      ? pageHref(session, '/marketplace/offers', SUPPLIER_REVIEW)
+      : undefined;
   // A conflicting edit may have left the worklist. Locate the exact offer afresh.
   const reloadHref = offer
     ? pageHref(session, '/marketplace/offers', {
@@ -83,6 +119,7 @@ export function sellerForm(
       csrfToken={session.csrfToken}
       offer={offer}
       reloadHref={reloadHref}
+      supplierReviewHref={supplierReviewHref}
       products={products}
       {...form}
     />
@@ -171,24 +208,18 @@ export async function sellerPerformance(
   offers: readonly SellerOffer[],
   selection: OfferSelection,
 ): Promise<ReactElement | null> {
-  const organizationId = offers[0]?.supplierOrganizationId;
-  if (!organizationId || !provincePageEnabled('/suppliers')) return null;
-  const actor = supplierActor(session);
-  const scope = supplierRecordScope(session);
+  const owner = sellerSupplier(session);
   if (
-    !actor ||
-    !scope ||
-    !canActAsSupplier(actor, organizationId) ||
-    offers.some((offer) => offer.supplierOrganizationId !== organizationId)
+    !owner ||
+    !offers.length ||
+    offers.some((offer) => offer.supplierOrganizationId !== owner.organizationId)
   )
     return null;
 
+  const { organizationId } = owner;
   const suppliers = await fetchOfferSuppliers(session, [organizationId]);
   const supplier = suppliers.get(organizationId);
-  const path =
-    supplier?.organizationId === organizationId && SUPPLIER_SEGMENT.test(supplier.id)
-      ? supplierRecordHref(scope, supplier)
-      : null;
+  const path = ownSupplierPath(owner, supplier);
   return (
     <p dir="rtl" className="my-3 text-sm text-content-muted">
       {path && supplier ? (
