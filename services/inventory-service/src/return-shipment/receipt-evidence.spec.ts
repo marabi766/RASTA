@@ -1,4 +1,8 @@
-import { RETURN_SHIPMENT_AGGREGATE, type ReturnShipmentReceivedPayload } from '@rasta/contracts';
+import {
+  RETURN_SHIPMENT_AGGREGATE,
+  type ReturnShipmentDispatchedPayload,
+  type ReturnShipmentReceivedPayload,
+} from '@rasta/contracts';
 import { buildOutboxRow, runWithContext } from '@rasta/nest-common';
 import { INVENTORY_TOPIC, SERVICE_NAME } from '../config/env';
 import { DISPATCH_FENCE_CALLER, ReturnDispatchFenceService } from './dispatch-fence';
@@ -97,10 +101,11 @@ function fixture(change: Partial<ReturnShipmentReceivedPayload> = {}) {
     callerService = DISPATCH_FENCE_CALLER,
     authType: 'USER' | 'SERVICE' = 'SERVICE',
     request = returnRequestId,
+    includeDispatch = false,
   ) =>
     runWithContext(
       { ...context, authType, callerService, ...(scope ? { organizationId: scope } : {}) },
-      () => service.receiptEvidence(request),
+      () => service.receiptEvidence(request, includeDispatch),
     );
   return { read, stored, tx, publisher, inSnapshot };
 }
@@ -203,5 +208,158 @@ describe('immutable return receipt evidence', () => {
     await expect(read(organizationId)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
     tx.returnShipmentLine.findMany.mockResolvedValueOnce(lines.slice(0, 1));
     await expect(read(organizationId)).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  });
+});
+
+function reservedFixture(change: Partial<ReturnShipmentDispatchedPayload> = {}) {
+  const f = fixture();
+  const reserved = {
+    ...shipment,
+    dispatchReservationId: 'RDR_' + ulid,
+    createdBy: 'USR-SENDER',
+    createdCorrelationId: 'corr-dispatch',
+    commandKeyHash: 'dispatch-hash',
+  };
+  const dispatchTracking = {
+    id: 'RTK_' + ulid.slice(0, -1) + 'C',
+    occurredAt: reserved.createdAt,
+    recordedAt: reserved.createdAt,
+    recordedBy: reserved.createdBy,
+    correlationId: reserved.createdCorrelationId,
+    commandKeyHash: reserved.commandKeyHash,
+  };
+  const row = runWithContext(
+    {
+      ...context,
+      authType: 'USER',
+      userId: reserved.createdBy,
+      organizationId,
+      correlationId: reserved.createdCorrelationId,
+    },
+    () =>
+      buildOutboxRow(
+        {
+          eventId: ulid.slice(0, -1) + 'D',
+          eventName: 'RETURN_SHIPMENT_DISPATCHED',
+          aggregateType: RETURN_SHIPMENT_AGGREGATE,
+          aggregateId: id,
+          topic: INVENTORY_TOPIC,
+          organizationId,
+          partitionKey: id,
+          streamKey: id,
+          streamSeq: 1,
+          occurredAt: reserved.createdAt,
+          payload: {
+            returnRequestId,
+            returnShipmentId: id,
+            organizationId,
+            orderId: shipment.orderId,
+            buyerOrganizationId: shipment.buyerOrganizationId,
+            destinationWarehouseId: shipment.destinationWarehouseId,
+            trackingEventId: dispatchTracking.id,
+            returnShipmentVersion: 1,
+            dispatchedBy: reserved.createdBy,
+            dispatchedAt: reserved.createdAt.toISOString(),
+            lines: lines.map(({ orderLineId, productId, expectedQuantity }) => ({
+              orderLineId,
+              productId,
+              expectedQuantity,
+            })),
+            ...change,
+          } satisfies ReturnShipmentDispatchedPayload,
+        },
+        { producer: SERVICE_NAME },
+      ),
+  );
+  const dispatch = { ...row, streamSeq: 1n };
+  const deliveries = [dispatch];
+  f.tx.returnShipment.findFirst.mockImplementation(({ where }) =>
+    where.organizationId === organizationId ? reserved : null,
+  );
+  f.tx.returnTrackingEvent.findFirst.mockImplementation(({ where }: { where: { type: string } }) =>
+    where.type === 'IN_TRANSIT' ? dispatchTracking : tracking,
+  );
+  f.tx.outboxMessage.findMany.mockImplementation(({ where }: { where: { eventName: string } }) =>
+    where.eventName === 'RETURN_SHIPMENT_DISPATCHED' ? deliveries : [f.stored],
+  );
+  const readBoth = (scope = organizationId) =>
+    f.read(scope, DISPATCH_FENCE_CALLER, 'SERVICE', returnRequestId, true);
+  return { ...f, readBoth, reserved, dispatch, deliveries, dispatchTracking };
+}
+
+describe('reserved return dispatch and receipt evidence', () => {
+  it('binds distinct original deliveries to one tenant, reservation and shipment snapshot', async () => {
+    const f = reservedFixture();
+    await expect(f.readBoth()).resolves.toStrictEqual({
+      receipt: {
+        dispatchedAt: shipment.createdAt.toISOString(),
+        event: f.stored.payload,
+        dispatch: { reservationId: f.reserved.dispatchReservationId, event: f.dispatch.payload },
+      },
+    });
+    expect(f.inSnapshot).toHaveBeenCalledTimes(1);
+    expect(f.tx.returnTrackingEvent.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: { organizationId, returnShipmentId: id, type: 'IN_TRANSIT', shipmentVersion: 1 },
+      }),
+    );
+    expect(f.tx.outboxMessage.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: expect.objectContaining({
+          organizationId,
+          aggregateId: id,
+          eventName: 'RETURN_SHIPMENT_DISPATCHED',
+        }),
+      }),
+    );
+    await expect(f.readBoth('ORG-other')).resolves.toStrictEqual({ receipt: null });
+    expect(f.tx.outboxMessage.findMany).toHaveBeenCalledTimes(2);
+    expect(f.publisher.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('fails closed without a single original dispatch and preserves receipt-only reads', async () => {
+    const f = reservedFixture();
+    f.deliveries.push(f.dispatch);
+    await expect(f.readBoth()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+    f.deliveries.length = 0;
+    await expect(f.readBoth()).resolves.toStrictEqual({ receipt: null });
+    await expect(f.read(organizationId)).resolves.toStrictEqual({
+      receipt: { dispatchedAt: shipment.createdAt.toISOString(), event: f.stored.payload },
+    });
+    expect(f.publisher.enqueue).not.toHaveBeenCalled();
+  });
+
+  it('rejects dispatch tracking from a different command', async () => {
+    const f = reservedFixture();
+    f.dispatchTracking.commandKeyHash = 'different';
+    await expect(f.readBoth()).rejects.toMatchObject({ code: 'INTERNAL_ERROR' });
+  });
+
+  it.each([
+    { organizationId: 'ORG-other' },
+    { buyerOrganizationId: 'ORG-other' },
+    { destinationWarehouseId: 'WHS_' + ulid.slice(0, -1) + 'C' },
+    { trackingEventId: tracking.id },
+    { dispatchedBy: shipment.receivedBy },
+    { dispatchedAt: receivedAt.toISOString() },
+    { lines: [{ orderLineId: 'OLN_1', productId: 'PRD_1', expectedQuantity: 3 }] },
+    {
+      lines: lines.map(({ orderLineId, productId, expectedQuantity }) => ({
+        orderLineId,
+        productId,
+        expectedQuantity: expectedQuantity + 1,
+      })),
+    },
+    {
+      lines: lines.map(({ orderLineId, expectedQuantity }) => ({
+        orderLineId,
+        productId: 'PRD_2',
+        expectedQuantity,
+      })),
+    },
+  ])('rejects a conflicting original dispatch (%#)', async (change) => {
+    await expect(reservedFixture(change).readBoth()).rejects.toMatchObject({
+      code: 'INTERNAL_ERROR',
+    });
   });
 });

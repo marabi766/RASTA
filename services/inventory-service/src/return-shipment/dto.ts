@@ -315,6 +315,12 @@ export type ReturnTrackingView = z.infer<typeof returnTrackingViewSchema>;
 /** A marketplace return request id in a path, `RET_<ULID>`: anything else is a 400. */
 export const internalReturnRequestIdSchema = z.string().regex(new RegExp(`^RET_${ULID}$`));
 
+/** Request both retained causes only when the dispatch itself also needs repair. */
+export const receiptEvidenceQuerySchema = z.strictObject({
+  includeDispatch: z.literal('true').optional(),
+});
+export type ReceiptEvidenceQuery = z.infer<typeof receiptEvidenceQuerySchema>;
+
 /** A marketplace dispatch reservation id, `RDR_<ULID>`. */
 export const dispatchReservationIdSchema = z
   .string()

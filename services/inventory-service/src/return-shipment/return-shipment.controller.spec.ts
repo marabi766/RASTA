@@ -128,6 +128,8 @@ describe('return shipment deployment selection', () => {
     expect(shipments.dispatch).toHaveBeenCalledTimes(1);
     await internal.receiptEvidence(dispatch.returnRequestId);
     expect(fence.receiptEvidence).toHaveBeenCalledWith(dispatch.returnRequestId);
+    await internal.receiptEvidence(dispatch.returnRequestId, { includeDispatch: 'true' });
+    expect(fence.receiptEvidence).toHaveBeenLastCalledWith(dispatch.returnRequestId, true);
     await internal.mirrorFacts(dispatch.returnRequestId);
     expect(fence.mirrorFacts).toHaveBeenCalledWith(dispatch.returnRequestId);
     await internal.shipmentOf(dispatch.returnRequestId);
