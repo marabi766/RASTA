@@ -237,7 +237,14 @@ export async function runAttachDocument(
     const returns = form.getAll(CLAIM_RETURN_FIELD);
     const target =
       returns.length === 1
-        ? claimDocumentReturn(session, baseline.assetId, returns[0], documentId)
+        ? claimDocumentReturn(session, baseline.assetId, returns[0], {
+            id: result.data.id,
+            documentId,
+            kind: parsed.body.kind,
+            title: parsed.body.title,
+            issuedAt: parsed.body.issuedAt ?? null,
+            expiresAt: parsed.body.expiresAt ?? null,
+          })
         : undefined;
     const path = `/assets/${encodeURIComponent(baseline.assetId)}`;
     redirect(

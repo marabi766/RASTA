@@ -36,11 +36,13 @@ import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields'
 import {
   IRR,
   MoneyInputError,
+  formatJalaliDate,
   moneyInputMessage,
   normalizePersianText,
   parseMoneyInput,
   toPersianDigits,
 } from '@/lib/format';
+import { documentKindLabel } from '@/lib/labels';
 import { contextHref } from '@/lib/page-context';
 import { MAX_AMOUNT_MINOR } from '@/lib/repair-order-fields';
 import type { SessionRefusal } from '@/lib/session-refusal';
@@ -544,10 +546,11 @@ function claimDocumentChoice(
   session: WebSession,
   assetId: string,
   anchor: string,
-  documentId: string,
+  file: AssetDocumentSummary,
 ): string {
-  const pair = JSON.stringify([anchor, documentId]);
-  return insuranceDigest('claim-document', session, assetId, pair).toString('base64url');
+  const { id, documentId, kind, title, issuedAt, expiresAt } = file;
+  const evidence = JSON.stringify([anchor, id, documentId, kind, title, issuedAt, expiresAt]);
+  return insuranceDigest('claim-document', session, assetId, evidence).toString('base64url');
 }
 
 export interface ClaimOption {
@@ -638,7 +641,7 @@ export function claimDocumentReturn(
   session: WebSession,
   assetId: string,
   token: unknown,
-  documentId: string,
+  file: AssetDocumentSummary,
 ): { claimFocus: string; claimDocument: string } | undefined {
   const target = verifyPayload(
     session,
@@ -655,9 +658,11 @@ export function claimDocumentReturn(
   ) {
     return undefined;
   }
+  const parsed = reviewDocument.safeParse(file);
+  if (!parsed.success || parsed.data.title !== file.title) return undefined;
   return {
     claimFocus: target.claimAnchor,
-    claimDocument: claimDocumentChoice(session, assetId, target.claimAnchor, documentId),
+    claimDocument: claimDocumentChoice(session, assetId, target.claimAnchor, parsed.data),
   };
 }
 
@@ -872,7 +877,7 @@ function uniqueDossierIndex(
   return index;
 }
 
-function documentTitleKey({ title }: AssetDocumentSummary): string {
+function documentTitleKey({ title }: Pick<AssetDocumentSummary, 'title'>): string {
   return normalizePersianText(title.normalize('NFC').replaceAll('\u200c', ''));
 }
 
@@ -907,6 +912,49 @@ function filingDocumentChoices(
     ).toString('base64url');
     return [{ value, label: title, documentId }];
   });
+}
+
+// Compare the labels people can actually distinguish, including the displayed
+// Tehran day. The opaque choice still covers both exact instants and both IDs.
+function attachmentDocumentChoices(
+  session: WebSession,
+  assetId: string,
+  anchor: string,
+  dossier: readonly AssetDocumentSummary[],
+): (ClaimOption & { documentId: string })[] {
+  const byFile = uniqueDossierIndex(dossier, (file) => file.documentId.trim());
+  const byLink = uniqueDossierIndex(dossier, (file) => file.id.trim());
+  const byTitle = uniqueDossierIndex(dossier, documentTitleKey);
+  const byLabel = new Map<string, (ClaimOption & { documentId: string }) | null>();
+  for (const file of dossier) {
+    const parsed = reviewDocument.safeParse(file);
+    if (!parsed.success || parsed.data.title !== file.title) continue;
+    const { id, documentId, title, kind, issuedAt, expiresAt } = parsed.data;
+    const label = byTitle.get(documentTitleKey(file))
+      ? title
+      : [
+          title,
+          documentKindLabel(kind),
+          issuedAt && `صدور ${formatJalaliDate(issuedAt)}`,
+          expiresAt && `انقضا ${formatJalaliDate(expiresAt)}`,
+        ]
+          .filter(Boolean)
+          .join(' — ');
+    const key = documentTitleKey({ title: label });
+    if (
+      byLabel.has(key) ||
+      !byFile.get(documentId) ||
+      !byLink.get(id) ||
+      byLink.has(documentId) ||
+      byFile.has(id)
+    ) {
+      byLabel.set(key, null);
+      continue;
+    }
+    const value = claimDocumentChoice(session, assetId, anchor, parsed.data);
+    byLabel.set(key, { value, label, documentId });
+  }
+  return [...byLabel.values()].filter((choice) => choice !== null);
 }
 
 // A dossier link and a claim attachment have different IDs. Only the exact file ID
@@ -1115,24 +1163,28 @@ async function readInsuranceClaims(
           kind: 'OK',
           data: { coveragePeriod: period.data, attached, removed: documents.length - attached },
         };
-        if (
+        const attaching =
+          review !== 'submit' &&
+          canReview &&
+          dossierDocuments !== undefined &&
+          canAttachClaimDocument(status);
+        const reviewing =
           review &&
           facts &&
           ((status === 'SUBMITTED' && canReview) ||
             (status === 'UNDER_REVIEW' &&
               facts.canDecide === true &&
-              sessionWriteRoles(session) !== null))
-        ) {
-          // The page projection drops row scope and is absent for some delegated
-          // decision roles. Verify the raw dossier before showing any file name.
-          if (review === 'display') {
-            const dossier =
-              rawDossier ?? (await readClaimDossier(session, organizationId, assetId));
-            availableDocuments =
-              dossier.kind === 'OK' && dossier.data.asset.status !== 'DECOMMISSIONED'
-                ? dossier.data.documents
-                : undefined;
-          }
+              sessionWriteRoles(session) !== null));
+        // The page projection drops row scope and is absent for some delegated
+        // decision roles. Verify the raw dossier even when no filing option exists.
+        if (attaching || (reviewing && review === 'display')) {
+          const dossier = rawDossier ?? (await readClaimDossier(session, organizationId, assetId));
+          availableDocuments =
+            dossier.kind === 'OK' && dossier.data.asset.status !== 'DECOMMISSIONED'
+              ? dossier.data.documents
+              : undefined;
+        }
+        if (reviewing) {
           const matches =
             availableDocuments && matchReviewDocuments(facts.documents, availableDocuments);
           if (
@@ -1169,14 +1221,24 @@ async function readInsuranceClaims(
           ).toString('base64url');
           target = { id, policyId: recordedId, incidentAt, status, version, facts };
         }
-        if (canReview && dossierDocuments && availableDocuments && canAttachClaimDocument(status)) {
+        if (attaching && availableDocuments) {
           const held = new Set(documents.map(({ documentId }) => documentId));
-          row.attachmentOptions = uniqueAssetDocuments(availableDocuments)
-            .filter(({ documentId }) => !held.has(documentId))
-            .map(({ documentId, title }) => ({
-              value: claimDocumentChoice(session, assetId, anchor, documentId),
-              label: title,
-            }));
+          const displayed = new Map(
+            attachmentDocumentChoices(session, assetId, anchor, dossierDocuments).map(
+              ({ value, label }) => [value, label],
+            ),
+          );
+          row.attachmentOptions = attachmentDocumentChoices(
+            session,
+            assetId,
+            anchor,
+            availableDocuments,
+          )
+            .filter(
+              ({ documentId, value, label }) =>
+                !held.has(documentId) && displayed.get(value) === label,
+            )
+            .map(({ value, label }) => ({ value, label }));
         }
       } else {
         row.evidence = detail;
@@ -3227,10 +3289,8 @@ export async function recordInsuranceClaim(
     ? filingDocumentChoices(session, assetId, dossier.data.documents).find(
         ({ value }) => value === command.selection,
       )
-    : uniqueAssetDocuments(dossier.data.documents).find(
-        ({ documentId }) =>
-          claimDocumentChoice(session, assetId, command.claimAnchor, documentId) ===
-          command.selection,
+    : attachmentDocumentChoices(session, assetId, command.claimAnchor, dossier.data.documents).find(
+        ({ value }) => value === command.selection,
       );
   if (!doc) return missing;
   const claimPath = `${path}/${encodeURIComponent(claim.id)}`;

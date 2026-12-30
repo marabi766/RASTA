@@ -915,6 +915,19 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       expect(sent).toHaveBeenCalledTimes(1);
     });
 
+    it('drops the registration preselection if the returned file metadata changed', async () => {
+      const view = render(await dossier(focused));
+      const target = await register(registrationForm());
+      const renamed = { ...registered, title: 'تصویر اصلاح‌شده' };
+      answer(200, [selected], [policy], 200, { dossier: [doc, renamed], evidence: [] });
+      view.rerender(await dossier(Object.fromEntries(target.searchParams)));
+      fireEvent.click(screen.getByText(attachTitle + '…'));
+      const form = screen.getByRole('form', { name: attachTitle });
+      expect(within(form).getByRole('combobox')).toHaveValue('');
+      expect(within(form).getByRole('option', { name: renamed.title })).toBeVisible();
+      expect(sent).toHaveBeenCalledTimes(1);
+    });
+
     it('only offers a return from registration for a readable claim that accepts evidence', async () => {
       const view = render(await dossier({ ...focused, claimFocus: [focus, focus] }));
       function expectOrdinaryRegistration(): void {
@@ -945,13 +958,9 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
         accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
       };
       for (const identity of [foreign, session, { ...manager, csrfToken: 'rotated' }]) {
-        expect(
-          claimDocumentReturn(identity, assetId, token, registered.documentId),
-        ).toBeUndefined();
+        expect(claimDocumentReturn(identity, assetId, token, registered)).toBeUndefined();
       }
-      expect(
-        claimDocumentReturn(manager, 'AST-FOREIGN', token, registered.documentId),
-      ).toBeUndefined();
+      expect(claimDocumentReturn(manager, 'AST-FOREIGN', token, registered)).toBeUndefined();
     });
 
     it('does not open the form for a raw or ambiguous document choice', async () => {
@@ -2311,6 +2320,124 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       );
       expect(sent).toHaveBeenCalledTimes(2);
       expect(redirect).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('dossier evidence for a submitted claim', () => {
+    const focused = { ctx: pageContext(manager), claimFocus: focus };
+    const earlier = {
+      ...doc,
+      kind: 'PHOTO',
+      issuedAt: '2026-06-01T00:00:00.000Z',
+      expiresAt: '2026-09-18T06:00:00.000Z',
+    };
+    const intended = {
+      ...earlier,
+      id: 'ADR-TWO',
+      documentId: 'DOC-TWO',
+      issuedAt: '2026-06-02T00:00:00.000Z',
+    };
+    const earlierLabel = 'گزارش حادثه — عکس — صدور ۱۴۰۵/۰۳/۱۱ — انقضا ۱۴۰۵/۰۶/۲۷';
+    const intendedLabel = 'گزارش حادثه — عکس — صدور ۱۴۰۵/۰۳/۱۲ — انقضا ۱۴۰۵/۰۶/۲۷';
+    const pair = { dossier: [earlier, intended], evidence: [] };
+
+    it('attaches the selected same-title file across a reorder and refreshes the focused claim', async () => {
+      answer(200, [selected], [policy], 200, pair);
+      const view = render(await records(focused));
+      const form = selectFirstOption(attachTitle);
+      const list = within(form).getByRole<HTMLSelectElement>('combobox');
+      expect(list).toHaveDisplayValue(earlierLabel);
+      const option = within(list).getByRole<HTMLOptionElement>('option', { name: intendedLabel });
+      fireEvent.change(list, { target: { value: option.value } });
+      const data = new FormData(form);
+      expect(data.get('selection')).toBe(option.value);
+      expect(form.innerHTML).not.toMatch(/ADR-ONE|ADR-TWO|DOC-ONE|DOC-TWO|CLM-TWO/);
+
+      const linked = { ...attachment, documentId: intended.documentId };
+      answer(200, [selected], [policy], 200, { dossier: [intended, earlier], evidence: [] });
+      sent.mockResolvedValueOnce({ data: linked, correlationId: 'attached' });
+      await expect(submitClaimRecord(assetId, focus, IDLE_RECORD_FORM, data)).rejects.toThrow(
+        'test redirect',
+      );
+      expect(sent).toHaveBeenCalledTimes(1);
+      expect(sent.mock.calls[0]?.[0]).toMatchObject({
+        method: 'POST',
+        path: claimsPath + '/' + selected.id + '/documents',
+        credential: { accessToken: manager.accessToken, organizationId },
+        idempotencyKey: data.get('submission'),
+      });
+      expect(sent.mock.calls[0]?.[0].body).toEqual({ documentId: intended.documentId });
+      const query = refresh();
+      expect(query.claimRetry).toBe(
+        claimFormKey(manager, assetId, focus, String(data.get('submission'))),
+      );
+      answer(200, [selected], [policy], 200, { ...pair, evidence: [linked] });
+      view.rerender(await records(query));
+      expect(claimReads()).toEqual([claimsPath, claimsPath + '/' + selected.id]);
+      expect(screen.getByText(/پیوست‌های ثبت‌شده: ۱/)).toBeVisible();
+      const remaining = selectFirstOption(attachTitle);
+      expect(within(remaining).getByRole('combobox')).toHaveDisplayValue(earlierLabel);
+      expect(within(remaining).queryByRole('option', { name: intendedLabel })).toBeNull();
+    });
+
+    it('hides indistinguishable labels while keeping a distinct kind with the same title', async () => {
+      const similar = {
+        ...intended,
+        title: 'گزارش حاد\u200cثه',
+        issuedAt: '2026-06-01T01:00:00.000Z',
+      };
+      const other = { ...doc, id: 'ADR-THREE', documentId: 'DOC-THREE' };
+      answer(200, [selected], [policy], 200, { dossier: [earlier, similar, other], evidence: [] });
+      render(await records(focused));
+      const form = selectFirstOption(attachTitle);
+      expect(within(form).getByRole('combobox')).toHaveDisplayValue('گزارش حادثه — سایر');
+      expect(within(form).getAllByRole('option')).toHaveLength(2);
+    });
+
+    it.each([
+      ['foreign organization', { organizationId: 'ORG_2' }],
+      ['foreign asset', { assetId: 'AST-OTHER' }],
+      ['unverified file', { verified: false }],
+      ['removed link', { removedAt: earlier.issuedAt }],
+    ] as const)('rejects a %s at display and submission', async (_, metadata) => {
+      answer(200, [selected], [policy], 200, pair);
+      const view = render(await records(focused));
+      const data = new FormData(selectFirstOption(attachTitle));
+      answer(200, [selected], [policy], 200, {
+        dossier: [{ ...earlier, ...metadata }, intended],
+        evidence: [],
+      });
+      expect(await submitClaimRecord(assetId, focus, IDLE_RECORD_FORM, data)).toMatchObject({
+        kind: 'INVALID',
+      });
+      expect(sent).not.toHaveBeenCalled();
+      expect(redirect).not.toHaveBeenCalled();
+      view.rerender(await records(focused));
+      expect(screen.queryByText(attachTitle + '…')).toBeNull();
+    });
+
+    it.each([
+      ['relinked', [{ ...earlier, id: 'ADR-REPLACED' }, intended]],
+      ['replaced file', [{ ...earlier, documentId: 'DOC-REPLACED' }, intended]],
+      ['renamed', [{ ...earlier, title: 'تصویر حادثه' }, intended]],
+      ['different kind', [{ ...earlier, kind: 'OTHER' }, intended]],
+      ['changed issue instant', [{ ...earlier, issuedAt: '2026-06-01T00:00:00.001Z' }, intended]],
+      ['changed expiry', [{ ...earlier, expiresAt: null }, intended]],
+      ['duplicate file', [earlier, { ...intended, documentId: earlier.documentId }]],
+      ['duplicate link', [earlier, { ...intended, id: earlier.id }]],
+      ['aliased link', [earlier, { ...intended, id: earlier.documentId }]],
+      ['padded alias', [earlier, { ...intended, documentId: ' ' + earlier.documentId }]],
+      ['indistinguishable day', [earlier, { ...intended, issuedAt: '2026-06-01T01:00:00.000Z' }]],
+    ] as const)('rejects %s on a fresh dossier read before any write', async (_, dossier) => {
+      answer(200, [selected], [policy], 200, pair);
+      render(await records(focused));
+      const data = new FormData(selectFirstOption(attachTitle));
+      answer(200, [selected], [policy], 200, { dossier, evidence: [] });
+      sent.mockResolvedValueOnce({ data: attachment, correlationId: 'wrong-write' });
+      const result = await submitClaimRecord(assetId, focus, IDLE_RECORD_FORM, data);
+      expect(sent).not.toHaveBeenCalled();
+      expect(redirect).not.toHaveBeenCalled();
+      expect(result).toMatchObject({ kind: 'NOT_FOUND' });
     });
   });
 
