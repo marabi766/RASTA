@@ -45,6 +45,7 @@ import {
   refreshInsuranceComparison,
   submitInsuranceReview,
   submitNewSaleRecovery,
+  submitNewSaleChoice,
   submitReceiptPolicies,
   submitRenewalRecovery,
   submitReviewedNewSaleRecovery,
@@ -3601,7 +3602,17 @@ function LostReceipt(props: LostReceiptProps): ReactElement {
   // A completed or in-flight lookup belongs to its original policy and context.
   return (
     <LostReceiptLookup
-      key={JSON.stringify(sale ? [dossier?.assetId, pageContext] : [renewalHref, !!comparisonHref])}
+      key={JSON.stringify(
+        sale
+          ? [
+              props.review.assetId,
+              props.review.recoveryKey,
+              props.reviewedOffer?.reference,
+              dossier?.assetId,
+              pageContext,
+            ]
+          : [renewalHref, !!comparisonHref],
+      )}
       {...props}
       renewalHref={renewalHref}
       renewalComparisonHref={comparisonHref}
@@ -3634,13 +3645,30 @@ function LostReceiptLookup({
   const attemptInput = useRef<HTMLInputElement>(null);
   const [validAttempt, setValidAttempt] = useState(false);
   const [exact, setExact] = useState(false);
+  const [chosenNumber, setChosenNumber] = useState<string>();
   const [response, check, pending] = useActionState<
     InsuranceRecoveryState | null,
-    string | undefined
+    string | { choice: string } | undefined
   >(async (_, reference): Promise<InsuranceRecoveryState> => {
     const form = new FormData();
     form.set(CSRF_FIELD, review.csrfToken);
     try {
+      if (typeof reference === 'object') {
+        if (
+          renewal ||
+          !isReference(review.recoveryKey) ||
+          !isReference(reference.choice) ||
+          (reviewedOffer && !isReference(reviewedOffer.reference))
+        )
+          return { kind: 'UNVERIFIED' };
+        return await submitNewSaleChoice(
+          review.assetId,
+          review.recoveryKey,
+          reference.choice,
+          reviewedOffer?.reference ?? null,
+          form,
+        );
+      }
       if (reference !== undefined) {
         if (renewal || !isReference(review.recoveryKey) || !isReference(reference))
           return { kind: 'UNVERIFIED' };
@@ -3728,6 +3756,7 @@ function LostReceiptLookup({
         onClick={() => {
           onStart?.();
           setExact(false);
+          setChosenNumber(undefined);
           setValidAttempt(false);
           startTransition(() => check(undefined));
         }}
@@ -3736,6 +3765,7 @@ function LostReceiptLookup({
       </Button>
       {result?.kind === 'SIMULATED' ? (
         <>
+          {chosenNumber && <strong>رسید خرید آزمایشی شمارهٔ {chosenNumber}</strong>}
           <OfferTerms
             state={result}
             eligibleSamples={SAMPLES}
@@ -3763,6 +3793,36 @@ function LostReceiptLookup({
             freshSaleComparison
           )}
         </>
+      ) : result?.kind === 'CHOICES' ? (
+        !renewal && (
+          <div
+            role="group"
+            aria-label="انتخاب رسید خرید بیمه"
+            className="flex flex-col items-start gap-2"
+          >
+            <p className="text-sm text-content-muted">
+              چند خرید آزمایشی با شرایط و مبالغ یکسان پیدا شد. خریدها از قدیمی‌ترین به جدیدترین مرتب
+              شده‌اند. برای دیدن رسید، یکی را انتخاب کنید.
+            </p>
+            {result.choices.map((choice, index) => {
+              const number = toPersianDigits(String(index + 1));
+              return (
+                <Button
+                  key={choice}
+                  type="button"
+                  tone="secondary"
+                  disabled={pending}
+                  onClick={() => {
+                    setChosenNumber(number);
+                    startTransition(() => check({ choice }));
+                  }}
+                >
+                  نمایش رسید خرید شمارهٔ {number}
+                </Button>
+              );
+            })}
+          </div>
+        )
       ) : result ? (
         <Alert tone="info">
           {result.kind === 'REFUSED'
@@ -3802,6 +3862,7 @@ function LostReceiptLookup({
                 const reference = attemptInput.current?.value;
                 if (!isReference(reference)) return;
                 setExact(true);
+                setChosenNumber(undefined);
                 startTransition(() => check(reference));
               }}
             >
@@ -3926,6 +3987,7 @@ function KnownReceipt({
           if (saved.kind === 'SIMULATED') return { reference, receipt: saved };
           if (saved.kind === 'REFUSED') return reviewMessage(saved);
           if (saved.kind === 'TERMS_CHANGED') return { kind: 'TERMS_CHANGED' };
+          if (saved.kind === 'CHOICES') return RECEIPT_RETRY_MESSAGE;
           return {
             UNVERIFIED: renewal
               ? 'رسید ذخیره‌شده برای این شناسه تأیید نشد. نتیجهٔ تمدید مشخص نیست.'

@@ -99,6 +99,7 @@ export const portal = jest.requireActual<{
     [string | null, string, ('CONFIRM' | 'NEW_SALE_STATUS' | 'RENEWAL_STATUS')?]
   >;
   recoverInsuranceNewSale: PortalAction<[string]>;
+  recoverInsuranceSaleChoice: PortalAction<[string, unknown, unknown]>;
   recoverReviewedInsuranceNewSale: PortalAction<
     [string, unknown, ('REVIEW' | 'SAVED' | 'ATTEMPT')?]
   >;

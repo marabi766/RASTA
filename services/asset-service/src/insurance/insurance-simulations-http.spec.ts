@@ -2739,6 +2739,113 @@ describe('POST insurance-simulations', () => {
       } as const;
     }
 
+    it('offers only opaque choices for completed identical sales and returns the selected receipt', async () => {
+      const { body, selected, sibling } = await reviewSale('sampleB', false);
+      const secondKey = randomUUID();
+      const issue = async (id: string) => {
+        const response = await caller().set('Idempotency-Key', id).send(body).expect(200);
+        const receipt = simulationResponseSchema.parse(response.body);
+        if (receipt.status !== 'SIMULATED') throw new Error('Missing receipt');
+        return receipt.reference;
+      };
+      const original = [await issue(key), await issue(secondKey)];
+      expect(new Set(original).size).toBe(2);
+      selected.quote.mockClear();
+      sibling.quote.mockClear();
+      await restart(
+        service(enabled, undefined, { quotes: { sampleA: sibling, sampleB: selected } }),
+      );
+      const recover = () => caller().set('Idempotency-Key', randomUUID());
+      const automatic = { operation: 'NEW_SALE_RECOVERY', receipt: 'BOUND_V1' };
+      const reviewed = {
+        ...automatic,
+        operation: 'NEW_SALE_REVIEW_RECOVERY',
+        review: { selection: body.selection },
+      };
+      const list = async (query: typeof automatic) => {
+        const response = await recover()
+          .send(query)
+          .expect(200)
+          .expect('Cache-Control', 'private, no-store');
+        const result = simulationResponseSchema.parse(response.body);
+        if (result.status !== 'CHOICES') throw new Error('Missing choices');
+        expect(result.choices).toHaveLength(2);
+        expect(new Set(result.choices).size).toBe(2);
+        expectNotDisclosed(response.body, [
+          ...original,
+          token,
+          key,
+          secondKey,
+          savedSale(body.selection).review.attemptReference,
+          body.selection.adapterBinding,
+          first.premiumMinor,
+          selected.adapterId,
+        ]);
+        return result;
+      };
+      const available = await list(automatic);
+      const repeated = await list(automatic);
+      expect(repeated.choices).toEqual(available.choices);
+      expect(repeated.choicesProof).not.toEqual(available.choicesProof);
+      const matching = await list(reviewed);
+      expect(matching.choices).not.toEqual(available.choices);
+      const [choice] = available.choices;
+      const selectedQuery = { ...automatic, choice };
+      const uncertain = { status: 'UNVERIFIED' };
+      await post().send(selectedQuery).expect(401);
+      await recover().set('test-role', 'DRIVER').send(selectedQuery).expect(403);
+      await recover().set('test-org', 'org-b').send(selectedQuery).expect(404);
+      await recover().set('test-user', 'another').send(selectedQuery).expect(200, uncertain);
+      await recover()
+        .send({ ...reviewed, choice })
+        .expect(200, uncertain);
+      await recover()
+        .send({ ...automatic, choice: 'sc1_' + 'f'.repeat(64) })
+        .expect(200, uncertain);
+      await recover()
+        .send({ ...automatic, choice: key })
+        .expect(400);
+      await recover()
+        .send({ ...savedSale(body.selection), choice })
+        .expect(400);
+      await recover()
+        .send({ ...body, choice })
+        .expect(400);
+      const received: string[] = [];
+      for (const handle of available.choices) {
+        const response = await recover()
+          .send({ ...automatic, choice: handle })
+          .expect(200);
+        const result = simulationResponseSchema.parse(response.body);
+        if (result.status !== 'RECOVERED') throw new Error('Missing chosen receipt');
+        expect(result).toMatchObject({
+          receiptProof: expect.any(String),
+          saleAdapterProof: expect.any(String),
+        });
+        received.push(result.reference);
+      }
+      expect(received.sort()).toEqual(original.sort());
+      expect(audit).toHaveBeenCalledWith(
+        expect.objectContaining({ operation: automatic.operation, status: 'CHOICES' }),
+      );
+      expectNotDisclosed(audit.mock.calls, [
+        ...available.choices,
+        available.choicesProof,
+        ...original,
+        token,
+        key,
+        secondKey,
+        first.premiumMinor,
+      ]);
+      expect(attempts.createMany).toHaveBeenCalledTimes(2);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(2);
+      for (const adapter of [selected, sibling]) {
+        expect(adapter.quote).not.toHaveBeenCalled();
+        expect(adapter.lookup).not.toHaveBeenCalled();
+        expect(adapter.simulate).toHaveBeenCalledTimes(adapter === selected ? 2 : 0);
+      }
+    });
+
     it('reads only the authenticated saved sale after UTC rollover and adapter retirement', async () => {
       const { body, selected, sibling } = await reviewSale('sampleB', false);
       const issued = simulationResponseSchema.parse((await caller().send(body).expect(200)).body);

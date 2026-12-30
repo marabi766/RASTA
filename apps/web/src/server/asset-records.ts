@@ -524,6 +524,7 @@ function insuranceDigest(
   purpose:
     | 'slot'
     | 'status'
+    | 'sale-choice'
     | 'history'
     | 'verification'
     | 'claim'
@@ -1561,7 +1562,19 @@ const simulationReceipt = z.union([
   }),
   z.strictObject({ status: z.literal('UNVERIFIED') }),
 ]);
+const saleChoice = z.string().regex(/^sc1_[a-f0-9]{64}$/);
+const sealedSaleChoice = z.strictObject({ choice: saleChoice, exp: z.int().positive() });
+const saleChoiceList = z.strictObject({
+  status: z.literal('CHOICES'),
+  choices: z
+    .array(saleChoice)
+    .min(2)
+    .max(20)
+    .refine((items) => new Set(items).size === items.length),
+  choicesProof: opaqueBinding,
+});
 const recoveredReceipt = z.union([
+  saleChoiceList,
   simulationReceipt.options[0].extend({
     status: z.literal('RECOVERED'),
     ownershipBinding: opaqueBinding,
@@ -2177,6 +2190,7 @@ export async function reviewInsuranceQuote(
 
 export type InsuranceRecoveryResult =
   | VerifiedReceipt
+  | { kind: 'CHOICES'; choices: string[] }
   | { kind: 'UNVERIFIED' }
   | { kind: 'EXPIRED' }
   | { kind: 'TERMS_CHANGED' }
@@ -2238,6 +2252,22 @@ export async function recoverInsuranceNewSale(
   return recoverInsuranceReceipt(session, assetId, { operation: 'NEW_SALE_RECOVERY', recoveryKey });
 }
 
+export async function recoverInsuranceSaleChoice(
+  session: WebSession,
+  assetId: string,
+  recoveryKey: string,
+  choice: unknown,
+  reference: unknown,
+): Promise<InsuranceRecoveryResult | undefined> {
+  return recoverInsuranceReceipt(
+    session,
+    assetId,
+    reference === null
+      ? { operation: 'NEW_SALE_RECOVERY', recoveryKey, choice }
+      : { operation: 'NEW_SALE_REVIEW_RECOVERY', recoveryKey, reference, mode: 'REVIEW', choice },
+  );
+}
+
 export async function recoverReviewedInsuranceNewSale(
   session: WebSession,
   assetId: string,
@@ -2276,12 +2306,13 @@ async function recoverInsuranceReceipt(
         reference: unknown;
         mode: 'REVIEW' | 'SAVED';
       }
-    | { operation: 'NEW_SALE_RECOVERY'; recoveryKey: string }
+    | { operation: 'NEW_SALE_RECOVERY'; recoveryKey: string; choice?: unknown }
     | {
         operation: 'NEW_SALE_REVIEW_RECOVERY';
         recoveryKey: string;
         reference: unknown;
         mode: 'REVIEW' | 'SAVED' | 'ATTEMPT';
+        choice?: unknown;
       },
 ): Promise<InsuranceRecoveryResult | undefined> {
   const organizationId = actingOrganizationId(session);
@@ -2315,10 +2346,37 @@ async function recoverInsuranceReceipt(
     )
       return { kind: 'UNVERIFIED' };
   }
-  // Decryption checks expiry at entry. Neither the policy read nor the owner
-  // lookup may extend the lifetime of the authenticated review.
+  // A choice cannot be replayed as a different tab's signed review, or
+  // silently downgraded to an automatic lookup when it fails validation.
+  let selected: z.infer<typeof sealedSaleChoice> | undefined;
+  if ('choice' in target) {
+    const { choice } = target;
+    if (
+      typeof choice !== 'string' ||
+      !choice ||
+      choice.length > RECOVERY_MAX_LENGTH ||
+      ('mode' in target && target.mode !== 'REVIEW')
+    )
+      return { kind: 'UNVERIFIED' };
+    try {
+      const { payload } = await jwtDecrypt(
+        choice,
+        insuranceDigest('sale-choice', session, assetId, review?.submissionId ?? null),
+        {
+          keyManagementAlgorithms: [RECOVERY_HEADER.alg],
+          contentEncryptionAlgorithms: [RECOVERY_HEADER.enc],
+          requiredClaims: ['exp'],
+        },
+      );
+      selected = sealedSaleChoice.parse(payload);
+    } catch (error) {
+      return { kind: error instanceof joseErrors.JWTExpired ? 'EXPIRED' : 'UNVERIFIED' };
+    }
+  }
+  // Neither the policy read nor the owner lookup may extend either lifetime.
   const expired = (): boolean =>
-    review !== undefined && Date.now() >= review.exp * MILLISECONDS_PER_SECOND;
+    (review !== undefined && Date.now() >= review.exp * MILLISECONDS_PER_SECOND) ||
+    (selected !== undefined && Date.now() >= selected.exp * MILLISECONDS_PER_SECOND);
   const fresh = await freshReviewContext(session, assetId, renewalPolicyId, 'RECEIPT');
   if (expired()) return { kind: 'EXPIRED' };
   if (review && !fresh) return { kind: 'DENIED' };
@@ -2380,6 +2438,7 @@ async function recoverInsuranceReceipt(
     path: `/v1/assets/${encodeURIComponent(assetId)}/insurance-simulations`,
     body: {
       operation: target.operation,
+      ...(selected && { choice: selected.choice }),
       ...(renewal && { renewalPolicyId }),
       receipt: 'BOUND_V1',
       ...(review &&
@@ -2408,9 +2467,55 @@ async function recoverInsuranceReceipt(
     return { kind: 'DENIED' };
   if (result.kind !== 'CREATED') return { kind: 'UNAVAILABLE' };
   if (result.data.status === 'UNVERIFIED') return { kind: 'UNVERIFIED' };
+  if (result.data.status === 'CHOICES') {
+    if (renewal || selected || attemptReference) return { kind: 'UNAVAILABLE' };
+    const terms = review?.newSaleTerms;
+    const { choices, choicesProof } = result.data;
+    const proof = createHmac('sha256', session.accessToken)
+      .update(
+        JSON.stringify([
+          'rasta:insurance-new-sale-choices:v1',
+          target.operation,
+          organizationId,
+          session.subject,
+          assetId,
+          submissionId,
+          ...(review && terms
+            ? [
+                review.sample,
+                terms.window.coverage,
+                terms.window.validFrom,
+                terms.window.validTo,
+                terms.offer.currency,
+                terms.offer.premiumMinor,
+                terms.offer.deductibleMinor,
+                terms.adapterBinding,
+                terms.coverageOverlap === true,
+              ]
+            : []),
+          choices,
+        ]),
+      )
+      .digest('base64url');
+    if (!timingSafeEqual(Buffer.from(proof), Buffer.from(choicesProof)))
+      return { kind: 'UNAVAILABLE' };
+    const key = insuranceDigest('sale-choice', session, assetId, review?.submissionId ?? null);
+    const expiry =
+      Math.floor(Date.now() / MILLISECONDS_PER_SECOND) + webServerEnv().WEB_SESSION_MAX_AGE_SECONDS;
+    const sealed = await Promise.all(
+      choices.map((choice) =>
+        new EncryptJWT({ choice })
+          .setProtectedHeader(RECOVERY_HEADER)
+          .setExpirationTime(Math.min(review?.exp ?? expiry, expiry))
+          .encrypt(key),
+      ),
+    );
+    return expired() ? { kind: 'EXPIRED' } : { kind: 'CHOICES', choices: sealed };
+  }
   // Only bound sales carry adapter evidence. Verify it in the receipt tuple
   // without retrying the legacy tuple if verification fails.
   const { saleAdapterProof } = result.data;
+  if (selected && !saleAdapterProof) return { kind: 'UNAVAILABLE' };
   if (renewal && saleAdapterProof !== undefined) return { kind: 'UNAVAILABLE' };
   if (review?.newSaleTerms) {
     const expectedAdapter = createHmac('sha256', session.accessToken)
@@ -2466,6 +2571,7 @@ async function recoverInsuranceReceipt(
         ...(saleAdapterProof ? [saleAdapterProof] : []),
         ...(review?.newSaleTerms ? [review.newSaleTerms.coverageOverlap === true] : []),
         ...(attemptReference ? [attemptReference] : []),
+        ...(selected ? [selected.choice] : []),
       ]),
     )
     .digest('base64url');
