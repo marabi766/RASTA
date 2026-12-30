@@ -55,6 +55,25 @@ const REWARDS = '/v1/rewards/me';
 const WAREHOUSES = '/v1/warehouses';
 
 const recoveryEvidence = build.extend({ databases, dumpManifestSha256: sha256 });
+const inputs = recoveryEvidence.extend({
+  action: z.enum(['planned-rollback', 'misrouted', 'exposed', '503']),
+  candidate: build,
+});
+// Only database-scoped checkpoints from provinceRestoreFailure can select a local dump.
+const databaseChecks = new Set([
+  'preflight',
+  'destination setup',
+  'destination check',
+  'archive restore',
+  'tenant marker check',
+  'transaction check',
+  'stock reservation check',
+  'shipment check',
+  'purchase receipt check',
+  'purchase fulfilment check',
+  'payment reconciliation check',
+  'insurance evidence check',
+]);
 
 // Both planned rollbacks and rejected candidates require the same previous-build readback.
 const restored = z.strictObject({
@@ -86,6 +105,19 @@ const planned = restored.extend({
   candidateStatus: z.literal(HEALTH_OK),
   recovery: recoveryEvidence.extend({ replaced: build }),
 });
+const rollback = z.union([unavailable, failedRoute, planned]);
+function rollbackInputs(province: z.infer<typeof rollback>): z.infer<typeof inputs> {
+  const { recovery } = province;
+  const candidate = 'replaced' in recovery ? recovery.replaced : recovery.rejected;
+  if (province.candidateStatus === HEALTH_UNAVAILABLE)
+    return { ...recovery, candidate, action: '503' };
+  if (!('failedRoute' in province)) return { ...recovery, candidate, action: 'planned-rollback' };
+  return {
+    ...recovery,
+    candidate,
+    action: province.failedRoute === WAREHOUSES ? 'exposed' : 'misrouted',
+  };
+}
 // Only successful cleanup releases this field. The strict rollback shapes above forbid it.
 const recommendation = {
   restartRecommendation: z.strictObject({
@@ -134,6 +166,8 @@ const envelope = z.object({
   version: z.literal(5),
   fixture: z.literal('synthetic provincial tenant markers'),
   startedAt: z.iso.datetime(),
+  project: z.string().min(1).optional(),
+  recoveryId: z.string().min(1).optional(),
   databases: z.tuple([]),
   // Never strip a second, standalone rollback outcome alongside the versioned one.
   mode: z.never().optional(),
@@ -146,6 +180,7 @@ const envelope = z.object({
   failedCheck: z.never().optional(),
   restored: z.never().optional(),
   recovery: z.never().optional(),
+  provinceInputs: z.never().optional(),
   restartRecommendation: z.never().optional(),
 });
 const successful = envelope.extend({
@@ -175,10 +210,16 @@ const successful = envelope.extend({
   ]),
 });
 
+const cleanExit = successful.pick({
+  cleanup: true,
+  processGroups: true,
+  orphanProcessGroups: true,
+  reportWriteFailures: true,
+});
 // backup-restore-drill-main checkpoints the current check, then replaces it with
 // a failure on an unsuccessful final write. Never forward private diagnostics.
 const restoreCheck = z.strictObject({
-  phase: z.string().trim().min(1),
+  phase: z.string().refine((value) => value.trim().length > 0),
   database: z.string().min(1).optional(),
 });
 const unsuccessful = envelope.extend({
@@ -187,7 +228,7 @@ const unsuccessful = envelope.extend({
     z.strictObject({ signal: z.enum(['SIGINT', 'SIGTERM', 'SIGHUP']), duringCleanup: z.boolean() }),
   ),
   // An interruption during cleanup may already have the rollback readback.
-  province: z.union([unavailable, failedRoute, planned]).optional(),
+  province: rollback.optional(),
 });
 const checkpoint = unsuccessful.extend({
   finishedAt: z.never().optional(),
@@ -201,6 +242,7 @@ const failure = unsuccessful.extend({
   interrupted: z.boolean(),
   cleanup: z.object({ passed: z.boolean() }),
   provinceCheck: z.never().optional(),
+  provinceInputs: inputs.optional(),
   provinceFailure: restoreCheck.extend({ steps: z.array(z.string()).min(1) }),
 });
 const report = z.union([successful, checkpoint, failure]);
@@ -217,9 +259,17 @@ export type MatchedDrill = PinChecks & {
   kind: 'planned' | 'misrouted' | 'exposed' | '503';
   compareCandidateProfileDigest: DigestCheck;
 };
+export type DatabaseRecheck = {
+  target: BackupTarget;
+  accepts: (
+    next: z.infer<typeof inputs>,
+    attempt: Pick<z.infer<typeof envelope>, 'startedAt' | 'project' | 'recoveryId'>,
+  ) => boolean;
+};
 export type DrillInspection =
   | MatchedDrill
-  | { kind: 'unverified' | 'mismatch' | 'unfinished' }
+  | { kind: 'unverified' | 'mismatch' }
+  | { kind: 'unfinished'; recheck?: DatabaseRecheck }
   | {
       kind: 'incomplete';
       missingOwners: TransactionOwner[];
@@ -300,11 +350,13 @@ export function inspectDrillDetails(
   manifestHash: string,
   source: string,
   services: readonly BackupTarget[],
+  recheck?: DatabaseRecheck,
 ): DrillInspection {
   const unverified = { kind: 'unverified' } as const;
   const mismatch = { kind: 'mismatch' } as const;
   try {
-    const parsed = report.safeParse(readReport(raw));
+    const value = readReport(raw);
+    const parsed = report.safeParse(value);
     if (!parsed.success) return unverified;
     const { passed, province, startedAt, finishedAt, interrupted, signals } = parsed.data;
     if (finishedAt && Date.parse(finishedAt) < Date.parse(startedAt)) return unverified;
@@ -314,15 +366,17 @@ export function inspectDrillDetails(
     const stoppedAt = parsed.data.provinceCheck ?? parsed.data.provinceFailure;
     if (stoppedAt?.database && !expected.has(stoppedAt.database)) return mismatch;
     // Early checkpoints have no dump binding. Never infer one from the current selection.
-    if (!province) return { kind: 'unfinished' };
-    const { recovery } = province;
-    const candidate = 'replaced' in recovery ? recovery.replaced : recovery.rejected;
+    if (province && parsed.data.provinceInputs) return unverified;
+    const recovery = province ? rollbackInputs(province) : parsed.data.provinceInputs;
+    if (!recovery) return { kind: 'unfinished' };
+    const { candidate } = recovery;
     if (
       recovery.dumpManifestSha256 !== manifestHash ||
       recovery.profileDigest !== source ||
       candidate.profileDigest === source ||
       candidate.pin === recovery.pin ||
-      candidate.revision !== recovery.revision
+      candidate.revision !== recovery.revision ||
+      (recheck && !recheck.accepts(recovery, parsed.data))
     )
       return mismatch;
 
@@ -333,7 +387,7 @@ export function inspectDrillDetails(
       return mismatch;
     const coverage: { section: EvidenceSection; seen: Set<string> }[] = [];
     for (const [section, list] of [
-      ['drill', province.databases],
+      ['drill', province?.databases ?? recovery.databases],
       ['recovery', recovery.databases],
       ['restart', requiredRestores.map((row) => row.database)],
     ] as const) {
@@ -341,7 +395,38 @@ export function inspectDrillDetails(
       if (seen.size !== list.length || list.some((db) => !expected.has(db))) return mismatch;
       coverage.push({ section, seen });
     }
-    if (!passed) return { kind: 'unfinished' };
+    const missingOwners = missingTransactionOwners(services);
+    if (!passed) {
+      const { project, recoveryId, provinceFailure: failure } = parsed.data;
+      const target = failure?.database && expected.get(failure.database);
+      if (
+        !finishedAt ||
+        !target ||
+        !databaseChecks.has(failure.phase) ||
+        !cleanExit.safeParse(value).success ||
+        missingOwners.length ||
+        coverage.some(({ section, seen }) => section !== 'restart' && seen.size !== expected.size)
+      )
+        return { kind: 'unfinished' };
+      return {
+        kind: 'unfinished',
+        recheck: {
+          target,
+          // A fresh run allocates both identifiers. Keep them out of the review and UI.
+          accepts: (next, attempt) =>
+            Date.parse(attempt.startedAt) >= Date.parse(finishedAt) &&
+            (!project || (!!attempt.project && attempt.project !== project)) &&
+            (!recoveryId || (!!attempt.recoveryId && attempt.recoveryId !== recoveryId)) &&
+            next.action === recovery.action &&
+            next.dumpManifestSha256 === recovery.dumpManifestSha256 &&
+            next.profileDigest === recovery.profileDigest &&
+            next.revision === recovery.revision &&
+            next.pin === recovery.pin &&
+            next.candidate.pin === candidate.pin &&
+            next.candidate.profileDigest === candidate.profileDigest,
+        },
+      };
+    }
 
     // Only the active manifest supplies display names, after all lists have matched.
     const missing = [];
@@ -351,7 +436,6 @@ export function inspectDrillDetails(
         .map(({ section }) => section);
       if (sections.length) missing.push({ label, sections });
     }
-    const missingOwners = missingTransactionOwners(services);
     if (missing.length || missingOwners.length)
       return { kind: 'incomplete', missing, missingOwners };
     const checks = {
@@ -359,10 +443,8 @@ export function inspectDrillDetails(
       compareCandidatePin: digestCheck(candidate.pin),
       compareCandidateProfileDigest: digestCheck(candidate.profileDigest),
     };
-    if (province.candidateStatus === HEALTH_UNAVAILABLE) return { kind: '503', ...checks };
-    if (!('failedRoute' in province)) return { kind: 'planned', ...checks };
     return {
-      kind: province.failedRoute === WAREHOUSES ? 'exposed' : 'misrouted',
+      kind: recovery.action === 'planned-rollback' ? 'planned' : recovery.action,
       ...checks,
     };
   } catch {

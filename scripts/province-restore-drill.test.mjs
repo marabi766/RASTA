@@ -4827,7 +4827,7 @@ for (const damage of [
   });
 }
 
-test('interrupting the second restore blocks target reuse and requires a fully verified fresh retry', (t) => {
+test('interrupting the second restore blocks target reuse and requires a fully verified fresh retry', async (t) => {
   const interrupted = guardedFixture(t, 'clean', true);
   const { root, trusted, bundle } = interrupted;
   const retry = (target = '') =>
@@ -4911,10 +4911,24 @@ test('interrupting the second restore blocks target reuse and requires a fully v
   }
   const secondReport = readFileSync(join(mismatch.root, 'report.json'));
   const clean = verifySnapshotRollback(t, undefined, retry());
+  const inspectDrillDetails = await platformValidator();
+  const manifestHash = createHash('sha256').update(bundle.dumpManifest).digest('hex');
+  const source = digestProfile({ provinceId: 'آزمایش', modules });
+  const services = requiredRestores.map(({ service }) => ({ service, label: service }));
+  const failure = inspectDrillDetails(firstReport.toString('utf8'), manifestHash, source, services);
+  assert.equal(failure.kind, 'unfinished');
+  assert.ok(failure.recheck);
+  assert.equal(failure.recheck.target.service, second.slice('rasta_'.length));
+  assert.equal(
+    inspectDrillDetails(JSON.stringify(clean), manifestHash, source, services, failure.recheck)
+      .kind,
+    'misrouted',
+  );
   const { pin, profileDigest, dumpManifestSha256 } = clean.province.recovery;
   for (const { inputs } of [partial, swapped]) {
     assert.deepEqual(inputs, {
       action: 'misrouted',
+      candidate: clean.province.recovery.rejected,
       pin,
       profileDigest,
       revision,

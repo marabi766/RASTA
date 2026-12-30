@@ -106,6 +106,99 @@ const interrupted = {
   provinceFailure: { phase: 'cleanup', steps: ['private instruction <b>restart now</b>'] },
 };
 
+const boundFailure = {
+  ...interrupted,
+  province: undefined,
+  provinceInputs: { ...previous, action: 'misrouted', candidate },
+  provinceFailure: {
+    ...interrupted.provinceFailure,
+    phase: 'archive restore',
+    database: databases[1],
+  },
+};
+const later = {
+  ...report,
+  project: 'restore-drill-1234567890abcdef',
+  recoveryId: 'c'.repeat(32),
+  startedAt: report.finishedAt,
+  finishedAt: '2026-01-01T10:06:00.000Z',
+};
+
+it('offers only the trusted service for a bound database failure after complete cleanup', () => {
+  const inspect = (value: unknown) =>
+    inspectDrillDetails(JSON.stringify(value), hash(manifest), source, services);
+  const action = {
+    kind: 'unfinished',
+    recheck: { target: services[1], accepts: expect.any(Function) },
+  };
+  expect(inspect(boundFailure)).toEqual(action);
+  expect(
+    inspect({ ...boundFailure, province: interrupted.province, provinceInputs: undefined }),
+  ).toEqual(action);
+  const inputs = boundFailure.provinceInputs;
+  for (const changes of [
+    { provinceInputs: undefined },
+    { province: interrupted.province },
+    { provinceInputs: { ...inputs, candidate: undefined } },
+    { provinceInputs: { ...inputs, dumpManifestSha256: hash(manifest + ' ') } },
+    { provinceInputs: { ...inputs, profileDigest: hash('other') } },
+    { provinceInputs: { ...inputs, databases: databases.slice(1) } },
+    { provinceInputs: { ...inputs, databases: [...databases, databases[0]] } },
+    { provinceInputs: { ...inputs, action: 'unknown' } },
+    { provinceInputs: { ...inputs, candidate: { ...candidate, revision: '1'.repeat(40) } } },
+    { provinceFailure: { ...boundFailure.provinceFailure, database: 'private' } },
+    { provinceFailure: { ...boundFailure.provinceFailure, database: undefined } },
+    { provinceFailure: { ...boundFailure.provinceFailure, phase: 'cleanup' } },
+    { provinceFailure: { ...boundFailure.provinceFailure, phase: 'archive restore ' } },
+    { cleanup: { passed: false } },
+    { cleanup: { passed: true, orphanRetry: { retried: [123], remaining: [123] } } },
+    { processGroups: [123] },
+    { orphanProcessGroups: [123] },
+    { reportWriteFailures: ['private'] },
+    { ...checkpoint, provinceFailure: undefined },
+  ]) {
+    expect(inspect({ ...boundFailure, ...changes })).not.toHaveProperty('recheck');
+  }
+});
+
+it('binds a later complete replacement to the same inputs and rollback scenario', () => {
+  const result = inspectDrillDetails(
+    JSON.stringify(boundFailure),
+    hash(manifest),
+    source,
+    services,
+  );
+  if (result.kind !== 'unfinished' || !result.recheck) throw new Error('Missing database recheck');
+  const replacement = (changes: unknown) =>
+    inspectDrillDetails(JSON.stringify(changes), hash(manifest), source, services, result.recheck);
+  expect(replacement(later).kind).toBe('misrouted');
+  for (const other of [
+    report,
+    { ...later, startedAt: report.startedAt },
+    { ...later, project: report.project },
+    { ...later, recoveryId: report.recoveryId },
+    { ...later, recoveryId: undefined, project: undefined },
+    { ...later, province: planned },
+    { ...later, province: unhealthy },
+    { ...later, province: exposed },
+    { ...later, cleanup: { passed: false } },
+    { ...later, processGroups: [123] },
+    { ...later, provinceInputs: boundFailure.provinceInputs },
+    ...[
+      { pin: hash('other') },
+      { dumpManifestSha256: hash('other') },
+      { rejected: { ...candidate, pin: hash('other') } },
+      { rejected: { ...candidate, profileDigest: hash('other') } },
+      { revision: '1'.repeat(40), rejected: { ...candidate, revision: '1'.repeat(40) } },
+    ].map((changes) => ({
+      ...later,
+      province: { ...province, recovery: { ...recovery, ...changes } },
+    })),
+  ]) {
+    expect(replacement(other)).not.toHaveProperty('compareCandidateProfileDigest');
+  }
+});
+
 it('recognizes checkpoints and unsuccessful finals without releasing recovery or build checks', () => {
   for (const evidence of [
     checkpoint,
