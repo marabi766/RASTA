@@ -1204,6 +1204,14 @@ function BackupView({ services, source }: Props): ReactElement {
               {recheck && (
                 <p role="status" aria-atomic="true">
                   {evidence?.kind === 'unfinished' &&
+                    evidence.unreportedDatabases !== undefined && (
+                      <>
+                        برای {fa.format(evidence.unreportedDatabases)} پایگاه دادهٔ بعدی نتیجه‌ای
+                        ثبت نشده است. تمرین کامل را با شناسه‌های تازهٔ پروژه و بازیابی تکرار
+                        کنید.{' '}
+                      </>
+                    )}
+                  {evidence?.kind === 'unfinished' &&
                     (evidence.interruptedDuringCleanup || evidence.stoppedAtRecovery) && (
                       <>
                         {evidence.interruptedDuringCleanup

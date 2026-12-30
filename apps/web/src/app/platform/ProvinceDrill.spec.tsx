@@ -120,6 +120,12 @@ const boundFailure = {
     database: databases[1],
   },
 };
+const earlyFailure = {
+  ...boundFailure,
+  interrupted: false,
+  signals: [],
+  provinceInputs: { ...boundFailure.provinceInputs, databases: databases.slice(0, 2) },
+};
 const rollbackFailure = {
   ...boundFailure,
   interrupted: false,
@@ -182,6 +188,60 @@ it('offers only the trusted service for a bound database failure after complete 
     { ...checkpoint, provinceFailure: undefined },
   ]) {
     expect(inspect({ ...boundFailure, ...changes })).not.toHaveProperty('recheck');
+  }
+});
+
+it('allows a named early stop only through the failed database in the active service order', () => {
+  const inspect = (changes: object) =>
+    inspectDrillDetails(
+      JSON.stringify({ ...earlyFailure, ...changes }),
+      hash(manifest),
+      source,
+      services,
+    );
+  const { provinceInputs, provinceFailure } = earlyFailure;
+  for (const index of [0, 1]) {
+    const prefix = databases.slice(0, index + 1);
+    const failure = { ...provinceFailure, database: databases[index] };
+    const action = {
+      kind: 'unfinished',
+      unreportedDatabases: databases.length - prefix.length,
+      recheck: { target: services[index], accepts: expect.any(Function) },
+    };
+    expect(
+      inspect({
+        provinceFailure: failure,
+        provinceInputs: { ...provinceInputs, databases: prefix },
+      }),
+    ).toEqual(action);
+    expect(
+      inspect({
+        provinceFailure: failure,
+        provinceInputs: undefined,
+        province: { ...interrupted.province, databases: prefix },
+      }),
+    ).toEqual(action);
+  }
+  for (const changes of [
+    { project: undefined },
+    { recoveryId: 'invalid' },
+    { cleanup: { passed: false } },
+    { provinceFailure: { ...provinceFailure, phase: 'rollback verification' } },
+    { provinceFailure: { ...provinceFailure, database: 'foreign' } },
+    { provinceInputs: { ...provinceInputs, dumpManifestSha256: hash('other') } },
+    { provinceInputs: { ...provinceInputs, profileDigest: hash('other') } },
+    { provinceInputs: { ...provinceInputs, candidate: { ...candidate, pin: previous.pin } } },
+    ...[
+      [],
+      [databases[0]],
+      [databases[1]],
+      [databases[1], databases[0]],
+      [databases[0], databases[1], databases[2]],
+      [databases[1], databases[1]],
+      ['foreign', databases[1]],
+    ].map((list) => ({ provinceInputs: { ...provinceInputs, databases: list } })),
+  ]) {
+    expect(inspect(changes)).not.toHaveProperty('recheck');
   }
 });
 
@@ -272,6 +332,7 @@ it('binds only a final, clean recovery verification stop with complete reviewed 
 
 it.each([
   { reason: boundFailure.provinceFailure.phase, attempt: boundFailure, kind: 'unfinished' },
+  { reason: 'an early database failure', attempt: earlyFailure, kind: 'unfinished' },
   { reason: rollbackFailure.provinceFailure.phase, attempt: rollbackFailure, kind: 'unfinished' },
   { reason: recoveryFailure.provinceFailure.phase, attempt: recoveryFailure, kind: 'unfinished' },
   { reason: interrupted.provinceFailure.phase, attempt: interrupted, kind: 'unfinished' },
@@ -299,6 +360,8 @@ it.each([
       { ...later, recoveryId: undefined },
       { ...later, project: undefined },
       { ...later, recoveryId: undefined, project: undefined },
+      { ...later, project: 'invalid' },
+      { ...later, recoveryId: 'invalid' },
       { ...later, province: planned },
       { ...later, province: unhealthy },
       { ...later, province: exposed },
@@ -2361,6 +2424,63 @@ describe('local recovery review checklist', () => {
     compare();
     expect(contents()).toContain(reference(complete));
     expect(contents()).toContain('مجوز بازیابی، راه‌اندازی یا استقرار نیست');
+  });
+
+  it('rechecks the corrected dump after an early stop and requires one complete local rehearsal', async () => {
+    const { input, container } = open();
+    select(input, file(inventory), file(backup));
+    const attempt = {
+      ...failedAttempt,
+      provinceInputs: {
+        ...failedAttempt.provinceInputs,
+        databases: earlyFailure.provinceInputs.databases,
+      },
+    };
+    select(await screen.findByLabelText(reportLabel), file(JSON.stringify(attempt)));
+    expect(await screen.findByText(unfinished)).toBeVisible();
+    const replacement = screen.getByLabelText(replacementLabel);
+    expect(replacement).toBeDisabled();
+    const remaining = (databases.length - attempt.provinceInputs.databases.length).toLocaleString(
+      'fa-IR',
+    );
+    expect(replacement).toHaveAccessibleDescription(
+      new RegExp(`برای ${remaining} پایگاه دادهٔ بعدی نتیجه‌ای ثبت نشده است`),
+    );
+    expect(screen.getByLabelText('سرویس فایل پشتیبان')).toBeDisabled();
+    expect(screen.getByLabelText('سرویس فایل پشتیبان')).toHaveDisplayValue(services[1].label);
+    expect(container.textContent).not.toMatch(/private|rasta_|archive restore|restart now/);
+    expect(container.innerHTML).not.toContain(candidate.pin);
+    expect(container.innerHTML).not.toContain(report.recoveryId);
+    const single = screen.getByLabelText('انتخاب فایل پشتیبان');
+    select(single, files[0]);
+    expect(await screen.findByText(/نام فایل با سرویس/)).toBeVisible();
+    expect(replacement).toBeDisabled();
+    select(single, files[1]);
+    await waitFor(() => expect(replacement).toBeEnabled());
+    expect(replacement).toHaveAccessibleDescription(
+      /برای همهٔ پایگاه‌های داده در محیطی جداگانه و خالی از ابتدا/,
+    );
+    expect(screen.queryByLabelText(expectedPin)).toBeNull();
+    expect(link()).toBeNull();
+
+    select(replacement, file(repeat.replace(candidate.pin, hash('another build'))));
+    expect(await screen.findByText(/شواهد با فهرست/)).toBeVisible();
+    expect(screen.queryByLabelText(expectedPin)).toBeNull();
+    const suffix = { ...rerunEvidence, databases: databases.slice(2) };
+    select(replacement, file(JSON.stringify({ ...later, province: suffix })));
+    expect(await screen.findByText(/شواهد چند گزارش با هم ترکیب نمی‌شوند/)).toBeVisible();
+    expect(replacement).toBeDisabled();
+    expect(screen.queryByLabelText('انتخاب فایل پشتیبان')).toBeNull();
+    expect(screen.queryByLabelText(expectedPin)).toBeNull();
+    expect(link()).toBeNull();
+
+    await verifySet();
+    const complete = JSON.stringify({ ...thirdRun, province: rerunEvidence });
+    select(replacement, file(complete));
+    expect(await screen.findByLabelText(expectedPin)).toHaveValue('');
+    expect(link()).toBeNull();
+    compare();
+    expect(contents()).toContain(reference(complete));
   });
 
   it('requires a new local database check and fresh report before rebuilding the review', async () => {
