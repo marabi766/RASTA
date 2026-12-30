@@ -1141,8 +1141,14 @@ function BackupView({ services, source }: Props): ReactElement {
               {recheck && (
                 <p role="status" aria-atomic="true">
                   {evidence?.kind === 'unfinished' &&
-                    evidence.stoppedAtRecovery &&
-                    'تمرین در مرحلهٔ بررسی بازیابی متوقف شد. برای تکرار تمرین، هم شناسهٔ پروژه و هم شناسهٔ بازیابی باید تازه باشند. '}
+                    (evidence.interruptedDuringCleanup || evidence.stoppedAtRecovery) && (
+                      <>
+                        {evidence.interruptedDuringCleanup
+                          ? 'تمرین هنگام پاک‌سازی قطع شد. ثبت پاک‌سازی کامل در این گزارش برای تأیید بازیابی کافی نیست.'
+                          : 'تمرین در مرحلهٔ بررسی بازیابی متوقف شد.'}{' '}
+                        برای تکرار تمرین، هم شناسهٔ پروژه و هم شناسهٔ بازیابی باید تازه باشند.{' '}
+                      </>
+                    )}
                   {blocked
                     ? recheck.target
                       ? `برای انتخاب گزارش جایگزین، ابتدا فایل پشتیبان سرویس ${recheck.target.label} یا مجموعهٔ کامل فایل‌ها را در همین صفحه دوباره بررسی کنید.`

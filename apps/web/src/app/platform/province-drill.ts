@@ -61,6 +61,7 @@ const inputs = recoveryEvidence.extend({
 });
 const ROLLBACK_VERIFICATION = 'rollback verification';
 const RECOVERY_VERIFICATION = 'recovery verification';
+const CLEANUP = 'cleanup';
 // Match the two independent run identifiers allocated by backup-restore-drill-main.
 const runIdentity = z.object({
   project: z.string().regex(/^restore-drill-[0-9a-f]{16}$/),
@@ -224,6 +225,12 @@ const cleanExit = successful.pick({
   orphanProcessGroups: true,
   reportWriteFailures: true,
 });
+// A signal after rollback can invalidate a run without an earlier execution error.
+// Check the raw report because the failure envelope strips private diagnostics.
+const interruptedExit = cleanExit.extend({
+  ...runIdentity.shape,
+  error: successful.shape.error,
+});
 // backup-restore-drill-main checkpoints the current check, then replaces it with
 // a failure on an unsuccessful final write. Never forward private diagnostics.
 const restoreCheck = z.strictObject({
@@ -279,7 +286,12 @@ export type DrillRecheck = {
 export type DrillInspection =
   | MatchedDrill
   | { kind: 'unverified' | 'mismatch' }
-  | { kind: 'unfinished'; recheck?: DrillRecheck; stoppedAtRecovery?: true }
+  | {
+      kind: 'unfinished';
+      recheck?: DrillRecheck;
+      stoppedAtRecovery?: true;
+      interruptedDuringCleanup?: true;
+    }
   | {
       kind: 'incomplete';
       recheck?: DrillRecheck;
@@ -460,10 +472,17 @@ export function inspectDrillDetails(
             provinceInputs !== undefined)) &&
         interrupted === false &&
         runIdentity.safeParse(parsed.data).success;
+      const interruptedDuringCleanup =
+        failure?.phase === CLEANUP &&
+        failure.database === undefined &&
+        province !== undefined &&
+        interrupted === true &&
+        signals.every(({ duringCleanup }) => duringCleanup);
+      const exit = interruptedDuringCleanup ? interruptedExit : cleanExit;
       if (
         !finishedAt ||
-        (!target && !stoppedVerification) ||
-        !cleanExit.safeParse(value).success ||
+        (!target && !stoppedVerification && !interruptedDuringCleanup) ||
+        !exit.safeParse(value).success ||
         missingOwners.length ||
         coverage.some(({ section, seen }) => section !== 'restart' && seen.size !== expected.size)
       )
@@ -471,6 +490,7 @@ export function inspectDrillDetails(
       return {
         kind: 'unfinished',
         ...(provinceRecoveryInputs && { stoppedAtRecovery: true }),
+        ...(interruptedDuringCleanup && { interruptedDuringCleanup: true }),
         recheck: bindRecheck(
           target ?? null,
           recovery,
