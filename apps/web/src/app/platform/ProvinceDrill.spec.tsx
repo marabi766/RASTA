@@ -1610,6 +1610,10 @@ describe('local recovery review checklist', () => {
     hash(JSON.stringify(['rasta-recovery-review-v1', backup, targets, text]));
   const setPicker = 'انتخاب مجموعهٔ پشتیبان';
   const download = { name: 'دریافت چک‌لیست بازبینی بازیابی' };
+  const reviewPicker = 'انتخاب چک‌لیست قبلی';
+  const reviewMatch = /تمام محتوای چک‌لیست قبلی با چک‌لیست این بررسی یکسان است/;
+  const reviewMismatch = /چک‌لیست قبلی با چک‌لیست این بررسی یکسان نیست/;
+  const reviewFile = (text: string): File => new File([text], 'private-review.txt');
   const link = (): HTMLElement | null => screen.queryByRole('link', download);
   const contents = (): string => {
     const control = screen.getByRole('link', download);
@@ -1683,6 +1687,85 @@ describe('local recovery review checklist', () => {
     expect(link()).toBeNull();
   });
 
+  it('matches the exact export in a new session only after fresh local checks', async () => {
+    const first = open();
+    await load(first.input);
+    compare();
+    await verifySet();
+    const saved = reviewFile(contents());
+    first.unmount();
+
+    const { input, container } = open();
+    expect(screen.queryByLabelText(reviewPicker)).toBeNull();
+    await load(input);
+    await verifySet();
+    expect(screen.queryByLabelText(reviewPicker)).toBeNull();
+    compare();
+    const picker = screen.getByLabelText(reviewPicker);
+    expect(screen.queryByText(reviewMatch)).toBeNull();
+    select(picker, saved);
+    expect(await screen.findByText(reviewMatch)).toHaveTextContent(
+      'آمادگی برای بازیابی را ثابت نمی‌کند',
+    );
+    expect(screen.getByText(/مجوز بازیابی، راه‌اندازی یا استقرار نیست/)).toBeVisible();
+    expect(container).not.toHaveTextContent(saved.name);
+    expect(picker).toHaveAttribute('aria-invalid', 'false');
+    change(expectedProfile, source);
+    expect(screen.queryByLabelText(reviewPicker)).toBeNull();
+    expect(screen.queryByText(reviewMatch)).toBeNull();
+    change(expectedProfile, targetDigest);
+    expect(screen.getByLabelText(reviewPicker)).toBeVisible();
+    expect(screen.queryByText(reviewMatch)).toBeNull();
+  });
+
+  it('compares every byte, including unchecked tasks, and ignores a late match', async () => {
+    const { input } = open();
+    await load(input);
+    compare();
+    await verifySet();
+    const picker = screen.getByLabelText(reviewPicker);
+    const text = contents();
+    const saved = reviewFile(text);
+    const edited = reviewFile(text.replace('□', '☑'));
+    expect(edited.size).toBe(saved.size);
+    const finish = selectPendingFile(picker, saved);
+    expect(screen.getByText(/در حال تطبیق چک‌لیست قبلی/)).toBeVisible();
+    select(picker, edited);
+    expect(await screen.findByText(reviewMismatch)).toHaveTextContent('ادامه ندهید');
+    await act(finish);
+    expect(screen.queryByText(reviewMatch)).toBeNull();
+    expect(picker).toHaveAttribute('aria-invalid', 'true');
+    expect(contents()).toBe(text);
+    select(picker, saved);
+    expect(await screen.findByText(reviewMatch)).toBeVisible();
+    const extra = reviewFile(text + '\n');
+    const slice = jest.spyOn(extra, 'slice');
+    select(picker, extra);
+    expect(screen.queryByText(reviewMatch)).toBeNull();
+    expect(await screen.findByText(reviewMismatch)).toBeVisible();
+    expect(slice).not.toHaveBeenCalled();
+  });
+
+  it('fails closed on ambiguous or unreadable reviews without displaying local details', async () => {
+    const { input, container } = open();
+    await load(input);
+    compare();
+    await verifySet();
+    const picker = screen.getByLabelText(reviewPicker);
+    const saved = reviewFile(contents());
+    select(picker, saved, saved);
+    expect(screen.getByText('فقط یک فایل چک‌لیست انتخاب کنید.')).toBeVisible();
+    jest.spyOn(saved, 'slice').mockImplementationOnce(() => {
+      throw new Error('private-error');
+    });
+    select(picker, saved);
+    expect(await screen.findByText(/خواندن چک‌لیست ممکن نشد/)).toBeVisible();
+    expect(container).not.toHaveTextContent(/private-review|private-error/);
+    expect(screen.queryByText(reviewMatch)).toBeNull();
+    select(picker, saved);
+    expect(await screen.findByText(reviewMatch)).toBeVisible();
+  });
+
   it('revokes the checklist on mismatches and ignores a late build read after manual correction', async () => {
     const { input } = open();
     await load(input);
@@ -1727,16 +1810,28 @@ describe('local recovery review checklist', () => {
     expect(link()).toBeNull();
     await verifySet();
     expect(contents()).toContain(reference(bound(province)));
+    const saved = reviewFile(contents());
+    select(screen.getByLabelText(reviewPicker), saved);
+    expect(await screen.findByText(reviewMatch)).toBeVisible();
     const replacement = inventory + '\n';
     const reloading = load(input, replacement);
     expect(link()).toBeNull();
+    expect(screen.queryByText(reviewMatch)).toBeNull();
+    expect(screen.queryByLabelText(reviewPicker)).toBeNull();
     await reloading;
     compare();
     expect(link()).toBeNull();
+    expect(screen.queryByLabelText(reviewPicker)).toBeNull();
     await verifySet();
     expect(contents()).toContain(reference(bound(province), replacement));
+    expect(screen.queryByText(reviewMatch)).toBeNull();
+    select(screen.getByLabelText(reviewPicker), saved);
+    expect(await screen.findByText(reviewMismatch)).toBeVisible();
+    select(screen.getByLabelText(reviewPicker), reviewFile(contents()));
+    expect(await screen.findByText(reviewMatch)).toBeVisible();
     rerender(<ProvinceBackup source={targetDigest} services={services} />);
     expect(link()).toBeNull();
+    expect(screen.queryByText(reviewMatch)).toBeNull();
     expect(screen.queryByLabelText(expectedPin)).toBeNull();
   });
 

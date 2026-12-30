@@ -262,6 +262,73 @@ const dumpMessages: Record<DumpCheck | 'reading' | 'choose-one', string> = {
 const reviewOnly =
   'این چک‌لیست فقط برای بازبینی شواهد تمرین آفلاین است و مجوز بازیابی، راه‌اندازی یا استقرار نیست.';
 
+const reviewMessages = {
+  reading: 'در حال تطبیق چک‌لیست قبلی…',
+  'choose-one': 'فقط یک فایل چک‌لیست انتخاب کنید.',
+  unreadable: 'خواندن چک‌لیست ممکن نشد. فایل اصلی را دوباره انتخاب کنید.',
+  mismatch:
+    'چک‌لیست قبلی با چک‌لیست این بررسی یکسان نیست. ادامه ندهید و فایل اصلی و شواهد همان تمرین را بررسی کنید.',
+  match:
+    'تمام محتوای چک‌لیست قبلی با چک‌لیست این بررسی یکسان است. این تطبیق اصالت یا تازگی شواهد و آمادگی برای بازیابی را ثابت نمی‌کند.',
+};
+
+async function compareReview(
+  file: File,
+  contents: string,
+): Promise<'match' | 'mismatch' | 'unreadable'> {
+  try {
+    const expected = new TextEncoder().encode(contents);
+    if (file.size !== expected.byteLength) return 'mismatch';
+    const bytes = await readExactBytes(file, expected.byteLength);
+    if (!bytes) return 'unreadable';
+    const actual = new Uint8Array(bytes);
+    return expected.every((byte, index) => byte === actual[index]) ? 'match' : 'mismatch';
+  } catch {
+    return 'unreadable';
+  }
+}
+
+function RecoveryReviewImport({ contents }: { contents: string }): ReactElement {
+  const picker = useId();
+  const ticket = useRef(0);
+  const [status, setStatus] = useState<keyof typeof reviewMessages | null>(null);
+
+  async function selectReview(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+    const current = ++ticket.current;
+    const [file] = takeFiles(event.currentTarget, 1);
+    if (!file) return setStatus('choose-one');
+    setStatus('reading');
+    const result = await compareReview(file, contents);
+    if (current === ticket.current) setStatus(result);
+  }
+
+  return (
+    <div className="space-y-2">
+      <p id={picker + '-hint'}>
+        پس از بررسی دوبارهٔ شواهد، فایل متنی چک‌لیست قبلی را بدون ویرایش انتخاب کنید. تمام محتوای
+        فایل در همین مرورگر مقایسه می‌شود و به سرور فرستاده نمی‌شود.
+      </p>
+      <label htmlFor={picker} className={pickerStyle}>
+        <Files size={17} aria-hidden />
+        <span id={picker + '-label'}>انتخاب چک‌لیست قبلی</span>
+        <input
+          id={picker}
+          type="file"
+          accept=".txt,text/plain"
+          aria-labelledby={picker + '-label'}
+          aria-describedby={`${picker}-hint ${picker}-status`}
+          aria-invalid={status === 'mismatch' || status === 'unreadable' || status === 'choose-one'}
+          className="sr-only"
+          onChange={selectReview}
+        />
+      </label>
+      <p role="status" id={picker + '-status'} aria-atomic="true">
+        {status && reviewMessages[status]}
+      </p>
+    </div>
+  );
+}
+
 function RecoveryChecklist({
   drill: { kind, reference, comparisons },
   count,
@@ -287,7 +354,7 @@ function RecoveryChecklist({
   if (pending.length || count === null || !reference)
     return (
       <div role="status" className="space-y-1">
-        <p className="font-semibold">موارد باقی‌مانده برای دریافت چک‌لیست بازبینی</p>
+        <p className="font-semibold">موارد باقی‌مانده برای دریافت یا تطبیق چک‌لیست بازبینی</p>
         <ul className="list-inside list-disc">
           {pending.map((item) => (
             <li key={item}>{item}</li>
@@ -324,10 +391,7 @@ function RecoveryChecklist({
   ].join('\n');
   return (
     <div className="space-y-2 border-t border-border pt-3">
-      <p id={hint}>
-        {reviewOnly} برای ادامه، همین فایل‌ها را دوباره بررسی و شناسهٔ بسته را با چک‌لیست قبلی
-        مقایسه کنید.
-      </p>
+      <p id={hint}>{reviewOnly}</p>
       <p className="break-all text-content-muted">
         شناسهٔ بسته <bdi dir="ltr">{reference}</bdi>
       </p>
@@ -340,6 +404,7 @@ function RecoveryChecklist({
         <Download size={17} aria-hidden />
         دریافت چک‌لیست بازبینی بازیابی
       </a>
+      <RecoveryReviewImport key={reference} contents={contents} />
     </div>
   );
 }
