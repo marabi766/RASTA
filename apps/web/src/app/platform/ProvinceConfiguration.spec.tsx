@@ -24,6 +24,7 @@ jest.mock('./ReviewedPlanDownload', () =>
 jest.mock('@/app/PortalSidebar', () => ({
   PortalSidebar: () => null,
   prospectivePortalNavigation: jest.fn(),
+  visiblePortalNavigation: jest.fn(() => []),
 }));
 jest.mock('@/app/PortalTenantName', () => ({ PortalTenantName: () => null }));
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));

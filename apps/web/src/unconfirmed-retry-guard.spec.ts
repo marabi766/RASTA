@@ -89,6 +89,7 @@ import {
   expectedSessionRefusal,
   directFormArgs,
   INSURANCE_ACTIONS,
+  PROVINCE_DESTINATION,
   PROVINCE_PLAN,
   REQUEUE_STATUS,
 } from './test/direct-form-actions';
@@ -448,6 +449,7 @@ const DIRECT = new Map<string, unknown>([
     (key) => [key, expectedSessionRefusal(key, 'NO_SESSION')] as const,
   ),
   [PROVINCE_PLAN, false],
+  [PROVINCE_DESTINATION, null],
   [REQUEUE_STATUS, { kind: 'UNAVAILABLE' }],
   [
     actionKey('apps/web/src/app/assets/[id]/insurance-actions.ts', 'submitPolicyVerification'),
@@ -568,26 +570,30 @@ it.each(DIRECT_CASES)(
   },
 );
 
-// The plan check accepts only a review key and CSRF token. A held mutation
-// must never be treated as a review or trigger a directory lookup.
-it.each([UNCONFIRMED, IN_PROGRESS])(
-  'checkProvincePlan refuses a $kind retry before session lookup or dispatch',
-  async (previous) => {
-    const entry = DIRECT_CASES.find(({ key }) => key === PROVINCE_PLAN);
-    if (!entry) throw new Error('Missing checkProvincePlan read');
-    lookupSession.mockClear();
-    const network = jest
-      .spyOn(globalThis, 'fetch')
-      .mockRejectedValue(new Error('unexpected dispatch'));
-    try {
-      expect(await retry(entry.action, previous)).toBe(false);
-      expect(lookupSession).not.toHaveBeenCalled();
-      expect(network).not.toHaveBeenCalled();
-    } finally {
-      network.mockRestore();
-    }
-  },
-);
+// A held mutation must never be treated as a review or trigger a directory lookup.
+describe.each([
+  { key: PROVINCE_PLAN, name: 'checkProvincePlan', refusal: false },
+  { key: PROVINCE_DESTINATION, name: 'openProvinceDestination', refusal: null },
+])('$name', ({ key, name, refusal }) => {
+  it.each([UNCONFIRMED, IN_PROGRESS])(
+    'refuses a $kind retry before session lookup or dispatch',
+    async (previous) => {
+      const entry = DIRECT_CASES.find((candidate) => candidate.key === key);
+      if (!entry) throw new Error('Missing platform read ' + name);
+      lookupSession.mockClear();
+      const network = jest
+        .spyOn(globalThis, 'fetch')
+        .mockRejectedValue(new Error('unexpected dispatch'));
+      try {
+        expect(await retry(entry.action, previous)).toBe(refusal);
+        expect(lookupSession).not.toHaveBeenCalled();
+        expect(network).not.toHaveBeenCalled();
+      } finally {
+        network.mockRestore();
+      }
+    },
+  );
+});
 
 it.each([
   ['submitReceiptPolicies', 'fetchReceiptPolicies'],

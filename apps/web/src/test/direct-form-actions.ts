@@ -36,6 +36,10 @@ type ReconciliationActions = typeof ReconciliationActionsModule;
 
 export const INSURANCE_ACTIONS = 'apps/web/src/app/assets/[id]/insurance-actions.ts';
 export const PROVINCE_PLAN = actionKey('apps/web/src/app/platform/actions.ts', 'checkProvincePlan');
+export const PROVINCE_DESTINATION = actionKey(
+  'apps/web/src/app/platform/actions.ts',
+  'openProvinceDestination',
+);
 export const REQUEUE_STATUS = actionKey(
   'apps/web/src/app/wallet/reconciliation/actions.ts',
   'refreshRequeueStatus',
@@ -178,6 +182,12 @@ const READ_ARGS = new Map<string, (form: FormData) => unknown[]>([
     PROVINCE_PLAN,
     (): Parameters<typeof PlatformActions.checkProvincePlan> => [
       { reviewKey: 'a'.repeat(64), csrfToken: 'test-csrf' },
+    ],
+  ],
+  [
+    PROVINCE_DESTINATION,
+    (): Parameters<typeof PlatformActions.openProvinceDestination> => [
+      { reviewKey: 'a'.repeat(64), csrfToken: 'test-csrf', entryKey: 'b'.repeat(64) },
     ],
   ],
   [REQUEUE_STATUS, (form): Parameters<ReconciliationActions['refreshRequeueStatus']> => [form]],

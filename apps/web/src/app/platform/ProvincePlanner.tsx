@@ -1,6 +1,14 @@
 'use client';
 
-import { Check, FileSearch, Layers3, RotateCcw, Settings2, Undo2 } from 'lucide-react';
+import {
+  Check,
+  ExternalLink,
+  FileSearch,
+  Layers3,
+  RotateCcw,
+  Settings2,
+  Undo2,
+} from 'lucide-react';
 import {
   Fragment,
   useEffect,
@@ -44,6 +52,7 @@ export interface NavigationFunction {
   readonly label: string;
   readonly providers: readonly ProvinceModule[];
   readonly service?: string;
+  readonly openAction?: () => Promise<string | null>;
 }
 
 const undoMessages = {
@@ -1243,6 +1252,68 @@ function navigationChange(plan: PlanImpactProps['plan'], item: NavigationFunctio
     lost: plan.removed.filter(provides),
     remaining,
   };
+}
+
+function RetainedDestinations({
+  plan,
+  navigation,
+  onRefusal,
+}: Pick<PlanImpactProps, 'plan' | 'navigation'> & { onRefusal: () => void }): ReactElement | null {
+  const [pending, setPending] = useState(false);
+  const retained = navigation.filter((item) => {
+    const { added, remaining } = navigationChange(plan, item);
+    return item.openAction && !added && remaining.length > 0;
+  });
+  if (!retained.length) return null;
+
+  async function open(item: NavigationFunction, button: HTMLButtonElement): Promise<void> {
+    if (pending || !item.openAction) return;
+    setPending(true);
+    let href: string | null = null;
+    try {
+      href = await item.openAction();
+    } catch {
+      // An expired action or an unavailable server also requires a fresh review.
+    }
+    // Editing the proposal, closing the planner or changing operator invalidates this click.
+    if (!button.isConnected) return;
+    setPending(false);
+    if (!href?.startsWith('/')) return onRefusal();
+    const link = document.createElement('a');
+    link.href = href;
+    if (link.origin !== window.location.origin) return onRefusal();
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.click();
+  }
+
+  const title = 'گزینه‌های فعلی که در طرح می‌مانند';
+  return (
+    <div role="group" aria-label={title} aria-busy={pending} dir="rtl">
+      <p className="font-semibold">{title}</p>
+      <p className="text-sm leading-7 text-content-muted">
+        هر صفحه با دسترسی فعلی شما در زبانهٔ جدید باز می‌شود. پیش‌نویس اینجا می‌ماند و تنظیمات استان
+        تغییر نمی‌کند.
+      </p>
+      <div className="flex flex-wrap gap-2">
+        {retained.map((item) => (
+          <Button
+            key={item.label}
+            type="button"
+            tone="secondary"
+            className="min-h-11"
+            disabled={pending}
+            onClick={(event) => void open(item, event.currentTarget)}
+          >
+            <ExternalLink size={17} aria-hidden />
+            باز کردن {item.label}
+            <span className="sr-only"> در زبانهٔ جدید</span>
+          </Button>
+        ))}
+      </div>
+      {pending && <p role="status">در حال بررسی دسترسی و تنظیمات…</p>}
+    </div>
+  );
 }
 
 function NavigationImpact({
@@ -2762,12 +2833,18 @@ export function ProvincePlanner({
                           </Button>
                         </Alert>
                       ) : (
-                        <ReviewedPlanDownload
-                          key={proposal}
-                          contents={proposal}
-                          checkDownloadAction={checkDownloadAction}
-                          onRefusal={() => setReviewRequired(true)}
-                        />
+                        <Fragment key={proposal}>
+                          <ReviewedPlanDownload
+                            contents={proposal}
+                            checkDownloadAction={checkDownloadAction}
+                            onRefusal={() => setReviewRequired(true)}
+                          />
+                          <RetainedDestinations
+                            plan={plan}
+                            navigation={navigation}
+                            onRefusal={() => setReviewRequired(true)}
+                          />
+                        </Fragment>
                       )}
                       <ChangePreview
                         key={JSON.stringify([comparisonConfiguration(source, options), proposal])}
