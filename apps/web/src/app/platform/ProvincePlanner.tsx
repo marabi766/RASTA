@@ -22,7 +22,11 @@ import {
 } from '@rasta/config';
 
 import { toPersianDigits } from '@/lib/format';
-import { provinceApiAvailable } from '@/lib/province-api';
+import {
+  provinceApiAvailable,
+  provinceTransactionRules,
+  provinceTransactionScope,
+} from '@/lib/province-api';
 import { Alert, Button, Section } from '@/ui';
 import { ReviewedPlanDownload } from './ReviewedPlanDownload';
 import { DestinationBackup } from './ProvinceBackup';
@@ -497,7 +501,7 @@ function serviceNames(services: ServiceMap): string[] {
 }
 
 // Representative API paths only. No user identifiers, requests or role decisions.
-const operations = [
+const apiOperations = [
   ['/v1/orders', 'marketplace', 'ثبت سفارش مستقیم قطعات'],
   ['/v1/aggregations', 'procurement', 'تجمیع نیازهای خرید گروهی'],
   ['/v1/rfqs', 'procurement', 'بررسی استعلام محرمانهٔ قیمت'],
@@ -512,14 +516,45 @@ const operations = [
   ['/v1/assets/sample', 'asset', 'مشاهدهٔ مشخصات دارایی'],
 ] as const satisfies readonly [string, ProvinceService, string][];
 
-type ApiOperation = (typeof operations)[number];
-type OperationPath = ApiOperation[0];
+const historyLabels = {
+  WALLET_TOP_UP: 'سوابق شارژ کیف پول',
+  MARKETPLACE_ORDER: 'سوابق سفارش مستقیم قطعات',
+  PROCUREMENT_ORDER: 'سوابق سفارش‌های استعلام محرمانهٔ قیمت',
+  PARTS: 'سوابق حوزهٔ قطعات',
+  PROCUREMENT: 'سوابق حوزهٔ تدارکات',
+  INSURANCE: 'سوابق حوزهٔ بیمه',
+};
 
-interface ApiImpact {
-  readonly blocked: string[];
+const operations = [
+  ...apiOperations.map(([id, owner, label]) => ({
+    id,
+    owner,
+    label,
+    required: provinceApiModule(id),
+    history: false,
+  })),
+  ...provinceTransactionRules.map(({ id, required }) => ({
+    id,
+    owner: 'economic' as const,
+    label: historyLabels[id],
+    required,
+    history: true,
+  })),
+];
+
+type Operation = (typeof operations)[number];
+type OperationId = Operation['id'];
+
+interface AccessChanges {
+  readonly blocked: Operation[];
   readonly retained: string[];
   readonly added: string[];
-  readonly missing: ApiOperation[];
+}
+
+interface ApiImpact {
+  readonly operations: AccessChanges;
+  readonly history: AccessChanges;
+  readonly missing: Operation[];
 }
 
 function missingCompanionModules(
@@ -534,7 +569,7 @@ function effectiveApiAccess(
   options: readonly ModuleOption[],
   companions: readonly ProvinceService[],
   modules: ReadonlySet<ProvinceModule>,
-): ReadonlySet<OperationPath> | null {
+): ReadonlySet<OperationId> | null {
   if (missingCompanionModules(modules, companions).length) return null;
   // Check each module separately. A shared service supplied by another module
   // could otherwise hide a stale dependency, even with identical totals.
@@ -554,31 +589,36 @@ function effectiveApiAccess(
   const hasModule = (id: ProvinceModule | undefined): boolean =>
     id === undefined || modules.has(id);
   const hasService = (id: ProvinceService): boolean => services.has(id) || companions.includes(id);
-  const enabled = new Set<OperationPath>();
-  for (const [path, owner] of operations) {
+  const enabled = new Set<OperationId>();
+  for (const [path, owner] of apiOperations) {
     if (!provinceApiAvailable(path, hasModule, hasService)) continue;
     if (!hasService(owner)) return null;
     enabled.add(path);
+  }
+  if (provinceApiAvailable('/v1/transactions', hasModule, hasService)) {
+    const { types, lines } = provinceTransactionScope(hasModule);
+    for (const id of [...types, ...lines]) enabled.add(id);
   }
   return enabled;
 }
 
 function reviewApiAccess(
-  before: ReadonlySet<OperationPath> | null,
-  after: ReadonlySet<OperationPath> | null,
-  required: ReadonlySet<OperationPath>,
+  before: ReadonlySet<OperationId> | null,
+  after: ReadonlySet<OperationId> | null,
+  required: ReadonlySet<OperationId>,
 ): ApiImpact | null {
   if (!before || !after) return null;
   const impact: ApiImpact = {
-    blocked: [],
-    retained: [],
-    added: [],
-    missing: operations.filter(([path]) => required.has(path) && !after.has(path)),
+    operations: { blocked: [], retained: [], added: [] },
+    history: { blocked: [], retained: [], added: [] },
+    missing: operations.filter(({ id }) => required.has(id) && !after.has(id)),
   };
-  for (const [path, , label] of operations) {
-    if (before.has(path) && after.has(path)) impact.retained.push(label);
-    else if (before.has(path)) impact.blocked.push(label);
-    else if (after.has(path)) impact.added.push(label);
+  for (const operation of operations) {
+    const { id, label, history } = operation;
+    const group = history ? impact.history : impact.operations;
+    if (before.has(id) && after.has(id)) group.retained.push(label);
+    else if (before.has(id)) group.blocked.push(operation);
+    else if (after.has(id)) group.added.push(label);
   }
   return impact;
 }
@@ -602,6 +642,35 @@ function changes(
           </Fragment>
         ))}
       </dd>
+    </div>
+  );
+}
+
+function WalletHistoryImpact({
+  history,
+  children,
+}: {
+  history: AccessChanges;
+  children: ReactNode;
+}): ReactElement | null {
+  const { blocked, retained, added } = history;
+  if (!blocked.length && !retained.length && !added.length) return null;
+  return (
+    <div dir="rtl" role="group" aria-label="اثر طرح بر سوابق کیف پول">
+      <h3 className="font-semibold text-content">اثر طرح بر سوابق کیف پول</h3>
+      <p className="text-sm leading-6 text-content-muted">
+        برای نمایش هر تراکنش، نوع آن و در صورت ثبت، حوزهٔ فعالیت آن هم باید در دسترس باشند. پیش‌نویس
+        دسترسی فعلی را تغییر نمی‌دهد.
+      </p>
+      <dl>
+        {changes(
+          'سوابقی که از دسترس خارج می‌شوند',
+          blocked.map(({ label }) => label),
+        )}
+        {changes('سوابقی که در دسترس می‌مانند', retained)}
+        {changes('سوابقی که در دسترس قرار می‌گیرند', added)}
+      </dl>
+      {blocked.length > 0 && <div className="flex flex-wrap gap-2">{children}</div>}
     </div>
   );
 }
@@ -1495,7 +1564,7 @@ export function ProvincePlanner({
   const [reviewRequired, setReviewRequired] = useState(false);
   const active = new Set(options.filter((item) => item.selected).map((item) => item.id));
   // ProvinceConfiguration keys this draft by province and active modules.
-  const [requiredOperations, setRequiredOperations] = useState<ReadonlySet<OperationPath>>(
+  const [requiredOperations, setRequiredOperations] = useState<ReadonlySet<OperationId>>(
     () => new Set(),
   );
   const [draft, setDraft] = useState<Draft>(() => ({ selected: active, automatic: new Set() }));
@@ -1644,6 +1713,14 @@ export function ProvincePlanner({
     );
   }
   const access = validatedDraft && changed ? reviewTarget(validatedDraft) : null;
+  const canRestoreModule = access && !confirmation && (!review || verified);
+  function restoresOperation(item: ModuleOption, { required, owner }: Operation): boolean {
+    if (!item.selected || selected.has(item.id)) return false;
+    // A retained line (e.g. insurance) may still lose its last economic provider.
+    return required && !selected.has(required)
+      ? item.id === required
+      : item.services.some(({ service }) => service === owner);
+  }
   // Review the actual replacement or additions, including any modules retained by the operator.
   const fileTarget = reviewed
     ? reviewed.plan.canReview && reviewed.next
@@ -1747,10 +1824,18 @@ export function ProvincePlanner({
     preview.current?.focus();
   }
 
-  function renderDraftAddition(item: ModuleOption, intent: 'retain' | 'add'): ReactElement | null {
-    // The file identifies a difference. Only the current row supplies prerequisites.
+  function renderDraftAddition(
+    item: ModuleOption,
+    intent: 'retain' | 'add' | 'history',
+  ): ReactElement | null {
+    // Only the current row supplies prerequisites, even when comparing a file.
     const needed = rows.find((row) => row.item.id === item.id)?.missingForRow;
     if (!needed) return null;
+    const actions = {
+      retain: 'حفظ «' + item.label + '» در پیش‌نویس',
+      add: 'افزودن «' + item.label + '» به پیش‌نویس',
+      history: 'بازگرداندن «' + item.label + '» برای حفظ سوابق کیف پول',
+    };
     return (
       <Button
         key={item.id}
@@ -1766,11 +1851,7 @@ export function ProvincePlanner({
           preview.current?.focus();
         }}
       >
-        {intent === 'retain'
-          ? (needed.length ? 'پیش‌نمایش حفظ «' : 'حفظ «') + item.label + '» در پیش‌نویس'
-          : needed.length
-            ? 'پیش‌نمایش افزودن «' + item.label + '» به پیش‌نویس'
-            : 'افزودن «' + item.label + '» به پیش‌نویس'}
+        {(needed.length ? 'پیش‌نمایش ' : '') + actions[intent]}
       </Button>
     );
   }
@@ -2030,14 +2111,15 @@ export function ProvincePlanner({
                   className="text-sm leading-6 text-content-muted"
                 >
                   عملیات فعالی را که باید پس از تغییر ماژول‌ها یا ورود فایل در دسترس بمانند، انتخاب
+                  کنید. برای حفظ سوابق کیف پول، نوع تراکنش و حوزهٔ فعالیت مورد نیاز را هم انتخاب
                   کنید. تا بازگشت این عملیات نمی‌توانید طرح را دریافت کنید. این انتخاب‌ها فقط در
                   همین صفحه می‌مانند و مجوز کاربر را تغییر نمی‌دهند.
                 </p>
                 <div className="mt-2 grid gap-x-4 sm:grid-cols-2 lg:grid-cols-3">
-                  {operations.map(([path, , label], index) =>
-                    activeAccess.has(path) ? (
+                  {operations.map(({ id, label }, index) =>
+                    activeAccess.has(id) ? (
                       <label
-                        key={path}
+                        key={id}
                         htmlFor={panelId + '-operation-' + index}
                         className="flex min-h-11 cursor-pointer items-center gap-2 text-sm text-content"
                       >
@@ -2046,11 +2128,11 @@ export function ProvincePlanner({
                           aria-label={label}
                           type="checkbox"
                           className="size-5 shrink-0 accent-accent"
-                          checked={requiredOperations.has(path)}
+                          checked={requiredOperations.has(id)}
                           onChange={(event) => {
                             const next = new Set(requiredOperations);
-                            if (event.currentTarget.checked) next.add(path);
-                            else next.delete(path);
+                            if (event.currentTarget.checked) next.add(id);
+                            else next.delete(id);
                             setRequiredOperations(next);
                           }}
                         />
@@ -2232,7 +2314,7 @@ export function ProvincePlanner({
                   title="با اعمال این فایل، عملیات ضروری مسدود می‌شوند."
                   className="mt-3"
                 >
-                  <p>{fileAccess.missing.map(([, , label]) => label).join('، ')}</p>
+                  <p>{fileAccess.missing.map(({ label }) => label).join('، ')}</p>
                   ماژول‌های لازم را حفظ کنید یا پیش از دریافت طرح به پیش‌نویس بازگردانید.
                 </Alert>
               )}
@@ -2650,9 +2732,7 @@ export function ProvincePlanner({
                     plan={plan}
                     navigation={navigation}
                     renderRetention={
-                      access && !confirmation && (!review || verified)
-                        ? (item) => renderDraftAddition(item, 'retain')
-                        : undefined
+                      canRestoreModule ? (item) => renderDraftAddition(item, 'retain') : undefined
                     }
                   />
                 </>
@@ -2671,11 +2751,22 @@ export function ProvincePlanner({
                       نقش و سازمان او بستگی دارد.
                     </p>
                     <dl>
-                      {changes('عملیاتی که مسدود می‌شوند', access.blocked)}
-                      {changes('عملیاتی که فعال می‌مانند', access.retained)}
-                      {changes('عملیاتی که فعال می‌شوند', access.added)}
+                      {changes(
+                        'عملیاتی که مسدود می‌شوند',
+                        access.operations.blocked.map(({ label }) => label),
+                      )}
+                      {changes('عملیاتی که فعال می‌مانند', access.operations.retained)}
+                      {changes('عملیاتی که فعال می‌شوند', access.operations.added)}
                     </dl>
                   </div>
+                  <WalletHistoryImpact history={access.history}>
+                    {canRestoreModule &&
+                      options
+                        .filter((item) =>
+                          access.history.blocked.some((op) => restoresOperation(item, op)),
+                        )
+                        .map((item) => renderDraftAddition(item, 'history'))}
+                  </WalletHistoryImpact>
                   {proposal ? (
                     <>
                       <p className="flex items-center gap-2 text-sm text-accent-on-surface">
@@ -2715,18 +2806,13 @@ export function ProvincePlanner({
                     <Alert tone="warning" title="عملیات ضروری در پیش‌نویس مسدود می‌شوند.">
                       برای دریافت طرح، ماژول‌های لازم را به پیش‌نویس بازگردانید.
                       <ul>
-                        {access.missing.map(([path, owner, label]) => {
-                          const required = provinceApiModule(path);
-                          const providers = options.filter(
-                            (item) =>
-                              item.selected &&
-                              (required
-                                ? item.id === required
-                                : item.services.some(({ service }) => service === owner)),
+                        {access.missing.map((operation) => {
+                          const providers = options.filter((item) =>
+                            restoresOperation(item, operation),
                           );
                           return (
-                            <li key={path}>
-                              {label} —{' '}
+                            <li key={operation.id}>
+                              {operation.label} —{' '}
                               {providers.map((item, index) => (
                                 <Fragment key={item.id}>
                                   {index > 0 && ' یا '}
