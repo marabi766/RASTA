@@ -6,8 +6,8 @@ import { join } from 'node:path';
 import request from 'supertest';
 import { ulid } from 'ulid';
 import { PrismaClient } from '../src/generated/prisma';
-import { admin, apiTenant, startApi, type ApiHarness } from './api-helpers';
-import { cleanup, id, ownerDatabaseUrl } from './helpers';
+import { admin, apiTenant, internalToken, startApi, type ApiHarness } from './api-helpers';
+import { cleanup, id, ORDER_HOLD_DEADLINE, ownerDatabaseUrl } from './helpers';
 
 /**
  * `20261016120000_settlement_acting_organization` once the feature it serves has
@@ -113,13 +113,27 @@ describe(`${MIGRATION} after a cross-tenant settlement`, () => {
         .get('/v1/wallets/me')
         .set('authorization', `Bearer ${admin(payee)}`)
         .expect(200);
-      const created = await post('/v1/transactions', asPayer, {
-        transactionType: 'MARKETPLACE_ORDER',
-        counterpartyOrganizationId: payee,
-        grossAmountMinor: '9000',
-        currency: 'IRR',
-        holdFunds: true,
-      }).expect(201);
+      // The order owner creates the obligation. Administrative settlement is
+      // a separate decision and must retain the acting organization.
+      const orderId = 'ORD_' + ulid();
+      const created = await request(http)
+        .post('/v1/transactions')
+        .set(
+          'x-internal-token',
+          await internalToken('marketplace-service', { organizationId: payer }),
+        )
+        .set('idempotency-key', 'order:' + orderId + ':hold')
+        .send({
+          transactionType: 'MARKETPLACE_ORDER',
+          sourceType: 'ORDER',
+          sourceReference: orderId,
+          holdNotAfter: ORDER_HOLD_DEADLINE,
+          counterpartyOrganizationId: payee,
+          grossAmountMinor: '9000',
+          currency: 'IRR',
+          holdFunds: true,
+        })
+        .expect(201);
       const transactionId = created.body.id as string;
       await post(`/v1/transactions/${transactionId}/authorise-settlement`, asPayer).expect(200);
       const settled = await post(
