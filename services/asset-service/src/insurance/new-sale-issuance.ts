@@ -40,6 +40,9 @@ export const fixtureCommandSchema = z.strictObject({
 
 const newSaleCommand = fixtureCommandSchema.extend({ selection: newSaleSelectionSchema });
 export const insuranceSimulationBodySchema = newSaleCommand.pick({ selection: true });
+const reviewedNewSale = insuranceSimulationBodySchema.extend({
+  ownershipBinding: ownershipBindingSchema,
+});
 export type InsuranceSimulationBody = z.infer<typeof insuranceSimulationBodySchema>;
 export const insuranceSimulationQuerySchema = z.strictObject({});
 export type Recovered = {
@@ -415,13 +418,17 @@ export function offerProtection(
 export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
   Pick<InsuranceService, 'compareQuotes' | 'newSaleStatusAccess'>
 > {
-  async recover(assetId: string): Promise<Recovery> {
+  async recover(assetId: string, review?: z.infer<typeof reviewedNewSale>): Promise<Recovery> {
     const { organizationId, userId, authType } = getContext();
     if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
+    const target = reviewedNewSale.optional().safeParse(review);
+    if (!target.success) throw RastaError.validation([], 'Invalid new-sale review');
     const { ownershipBinding, saleBindings } = await this.insurance.newSaleStatusAccess(assetId);
     if (!ownershipBinding || !ownershipBindingSchema.safeParse(ownershipBinding).success) {
       throw RastaError.notFound('Asset', assetId);
     }
+    if (target.data && target.data.ownershipBinding !== ownershipBinding) return unverified;
+    const selected = target.data && hashRequest(target.data.selection);
 
     // The claim predates dispatch. Only older or fixed fixture claims can
     // omit the price. Match the original UTC day, adapter and overlap by hash.
@@ -429,6 +436,7 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
       this.attempts.uniqueRecovery<NewSaleSelection>({
         kind: 'newSale',
         tag: (key) => recoveryTag(key, userId, assetId, ownershipBinding),
+        acceptsReview: (candidate) => selected === undefined || hashRequest(candidate) === selected,
         matches: ({ key, requestHash, createdAt }, protectedOffer) => {
           const offer = protectedOffer
             ? restoreOffer('newSale', protectedOffer, ownershipBinding, requestHash)

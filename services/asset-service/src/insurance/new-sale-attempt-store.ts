@@ -50,11 +50,13 @@ export type AttemptKey = Readonly<
 >;
 type Attempt = { token: string; outcome: Outcome | null };
 type Candidate = Pick<AttemptKey, 'key' | 'requestHash'>;
-type RecoverySearch<T> = { tag: (key: string) => string } & (
+type RecoverySearch<T> = {
+  tag: (key: string) => string;
+  acceptsReview?: (review: T) => boolean;
+} & (
   | {
       kind: 'renewal';
       matches: (row: Candidate, offer?: string) => T[];
-      acceptsReview?: (review: T) => boolean;
     }
   | {
       kind: 'newSale';
@@ -207,8 +209,7 @@ export class NewSaleAttemptStore {
           for (const review of reviews) {
             // Only exclude a different review after verifying the stored claim.
             // A damaged scoped claim must still prevent a unique match.
-            if (search.kind === 'renewal' && search.acceptsReview && !search.acceptsReview(review))
-              continue;
+            if (search.acceptsReview && !search.acceptsReview(review)) continue;
             if (found) return undefined;
             found = { key, requestHash, review };
           }
