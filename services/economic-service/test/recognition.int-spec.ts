@@ -58,7 +58,8 @@ describe('levels and badges (COM-012 criterion 2)', () => {
       organizationIds: [orgA, orgB],
       roles,
     })}`;
-  const asRuleAdmin = () => as(RULE_ADMIN, orgA, ['SYSTEM_ADMIN']);
+  // ADR-060: the administrator also has an active tenant membership. DRIVER adds no rule authority.
+  const asRuleAdmin = () => as(RULE_ADMIN, orgA, ['SYSTEM_ADMIN', 'DRIVER']);
 
   const noBroker = (): EventConsumer =>
     ({ start: async () => undefined, stop: async () => undefined }) as unknown as EventConsumer;
@@ -89,7 +90,7 @@ describe('levels and badges (COM-012 criterion 2)', () => {
 
   /** A second platform administrator, for the retry that must not overwrite them. */
   const OTHER_RULE_ADMIN = `${ITEST_ACTOR}-RECOGNITION-ADMIN-B`;
-  const asOtherRuleAdmin = () => as(OTHER_RULE_ADMIN, orgA, ['SYSTEM_ADMIN']);
+  const asOtherRuleAdmin = () => as(OTHER_RULE_ADMIN, orgA, ['SYSTEM_ADMIN', 'DRIVER']);
 
   /** A version request, under a fresh Idempotency-Key unless one is given. */
   const createVersion = (
@@ -218,6 +219,8 @@ describe('levels and badges (COM-012 criterion 2)', () => {
   describe('a version', () => {
     it('is created by a platform administrator only', async () => {
       for (const token of [
+        as(RULE_ADMIN, orgA, ['SYSTEM_ADMIN']),
+        as(ALICE, orgA, ['DRIVER']),
         as(ALICE, orgA, ['ORGANIZATION_ADMIN']),
         as(ALICE, orgA, ['UNION_ADMIN']),
         as(ALICE, orgA, ['OPERATOR']),
@@ -616,7 +619,7 @@ describe('levels and badges (COM-012 criterion 2)', () => {
       ] as const) {
         const preview = await request(http)
           .post('/v1/rewards/recognition-rules/preview')
-          .set('authorization', as(ALICE, organizationId, ['SYSTEM_ADMIN']))
+          .set('authorization', as(ALICE, organizationId, ['SYSTEM_ADMIN', 'DRIVER']))
           .send({ ...POINTS_VERSION, expectedCurrentVersion: created.body.version })
           .expect(200);
         expect(preview.body).toMatchObject({
