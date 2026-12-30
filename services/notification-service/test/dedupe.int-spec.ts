@@ -5,6 +5,7 @@ import { PoisonEventError } from '../src/intake/intake';
 import { NotificationRepository } from '../src/notification/notification.repository';
 import { RULES_BY_EVENT, rulesForProfile, SOURCE_TOPICS } from '../src/rules/rules';
 import { refundEvents } from './refund-events';
+import { rfqCancelled } from './rfq-cancelled';
 import { procurementDelivery, rfqIssued } from './rfq-issued';
 import { inventoryDelivery, stockReleased } from './stock-released';
 import { purchaseOrderIssued } from './purchase-order-issued';
@@ -307,7 +308,11 @@ describe('semantic deduplication against PostgreSQL', () => {
     }
   });
 
-  it('keeps one issued purchase order in the consenting buyer’s inbox across both replay layers', async () => {
+  const buyerReceipts = [
+    { build: purchaseOrderIssued, ruleKey: 'purchase-order.issued', title: 'سفارش خرید صادر شد' },
+    { build: rfqCancelled, ruleKey: 'rfq.cancelled', title: 'استعلام قیمت لغو شد' },
+  ];
+  it.each(buyerReceipts)('one buyer notice per $ruleKey', async ({ build, ruleKey, title }) => {
     const buyer = 'ORG_' + ulid();
     const supplier = 'ORG_' + ulid();
     const outsider = 'ORG_' + ulid();
@@ -316,7 +321,7 @@ describe('semantic deduplication against PostgreSQL', () => {
       parseProvinceProfile({ provinceId: 'example', modules: ['procurement', 'rfq'] }),
     );
     const current = wire(undefined, {}, rules, w.prisma);
-    const event = purchaseOrderIssued(buyer, supplier);
+    const event = build(buyer, supplier);
     const { topic } = procurementDelivery;
     const userId = newUserId();
     const inbox = new InAppRepository(
@@ -335,7 +340,7 @@ describe('semantic deduplication against PostgreSQL', () => {
           organizationId: buyer,
           userId,
           scope: 'RULE',
-          scopeKey: 'purchase-order.issued',
+          scopeKey: ruleKey,
           channel: 'IN_APP',
           enabled: true,
           updatedBy: userId,
@@ -357,14 +362,14 @@ describe('semantic deduplication against PostgreSQL', () => {
         {
           organizationId: buyer,
           userId,
-          ruleKey: 'purchase-order.issued',
-          title: 'سفارش خرید صادر شد',
+          ruleKey,
+          title,
           actionPath: '/procurement/discovery?view=buyer',
         },
       ]);
       expect(rows.emailDeliveries).toMatchObject([{ status: 'SUPPRESSED', attemptCount: 0 }]);
       const [notice] = rows.inApp;
-      if (!notice) throw new Error('Missing purchase order notice');
+      if (!notice) throw new Error('Missing buyer notice');
       const now = new Date();
       await asUser(buyer, userId, async () => {
         expect(

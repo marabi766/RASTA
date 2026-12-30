@@ -8,6 +8,7 @@ import {
 } from '../../test/order-fulfilled';
 import { purchaseOrderIssued } from '../../test/purchase-order-issued';
 import { reviewSubmitted } from '../../test/review-submitted';
+import { rfqCancelled } from '../../test/rfq-cancelled';
 import { procurementDelivery, rfqIssued } from '../../test/rfq-issued';
 import { inventoryDelivery, stockReleased } from '../../test/stock-released';
 import { randomBytes } from 'node:crypto';
@@ -342,10 +343,22 @@ describe('inventory reservation expiry recipients', () => {
   });
 });
 
-describe('purchase order recipients', () => {
-  it('only resolves current buyer roles and renders a private in-app receipt', async () => {
+describe('procurement buyer recipients', () => {
+  const receipts = [
+    {
+      build: purchaseOrderIssued,
+      title: 'سفارش خرید صادر شد',
+      body: 'سفارش خرید سازمان شما صادر شد. برای پیگیری، فهرست استعلام‌های خرید را ببینید.',
+    },
+    {
+      build: rfqCancelled,
+      title: 'استعلام قیمت لغو شد',
+      body: 'استعلام قیمت گروهی سازمان شما لغو شد. برای پیگیری، فهرست استعلام‌های خرید را ببینید.',
+    },
+  ];
+  it.each(receipts)('only current buyer roles see $title', async ({ build, title, body }) => {
     const buyer = 'ORG-BUYER';
-    const event = purchaseOrderIssued(buyer, 'ORG-SUPPLIER');
+    const event = build(buyer, 'ORG-SUPPLIER');
     const decision = decideIntake(event, procurementDelivery, RULES_BY_EVENT);
     if (decision.kind !== 'INTENT') throw new Error('Expected a buyer receipt');
     const repo = fakeRepository([intent(decision.intent)]);
@@ -374,8 +387,8 @@ describe('purchase order recipients', () => {
         emailTemplate: null,
         rule: { requiresScopedOptIn: true, category: 'ORDERS' },
         rendered: {
-          title: 'سفارش خرید صادر شد',
-          body: 'سفارش خرید سازمان شما صادر شد. برای پیگیری، فهرست استعلام‌های خرید را ببینید.',
+          title,
+          body,
           actionPath: '/procurement/discovery?view=buyer',
         },
       },

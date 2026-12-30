@@ -20,6 +20,7 @@ import { reviewSubmitted } from '../../test/review-submitted';
 import { paymentAuthorized } from '../../test/payment-authorized';
 import { purchaseOrderIssued } from '../../test/purchase-order-issued';
 import { quotationEvidence, quotationSubmitted } from '../../test/quotation-submitted';
+import { rfqCancelled } from '../../test/rfq-cancelled';
 import { procurementDelivery, rfqIssued } from '../../test/rfq-issued';
 import { inventoryDelivery, stockReleased } from '../../test/stock-released';
 import { policyWorker } from '../../test/policy-worker';
@@ -944,6 +945,74 @@ describe('notification dedupe window', () => {
       db.close();
     }
   }
+
+  it('keeps one internal grouped RFQ cancellation for the opted-in buyer on replay', async () => {
+    const buyer = 'ORG_' + ulid();
+    const supplier = 'ORG_' + ulid();
+    const event = rfqCancelled(buyer, supplier);
+    const rows = await ingestRfqReplays(event);
+    expect(rows).toMatchObject([
+      {
+        organizationId: buyer,
+        ruleKey: 'rfq.cancelled',
+        subjectId: event.aggregateId,
+        subjectType: event.aggregateType,
+        sourcePartitionKey: event.aggregateId,
+        sourceEventId: event.eventId,
+        contextData: {},
+      },
+    ]);
+
+    const h = dispatchFixtures().fixture({ module: 'rfq' });
+    Object.assign(h.intent, rows[0]);
+    for (const recipient of h.recipients) recipient.role = 'PROCUREMENT_USER';
+    const optIn = { scope: 'RULE', scopeKey: 'rfq.cancelled', channel: 'IN_APP', enabled: true };
+    h.preferences.length = 0;
+    h.preferences.push(
+      { ...optIn, userId: 'one' },
+      { ...optIn, userId: 'one', channel: 'EMAIL' },
+      { ...optIn, userId: 'two', enabled: false },
+      { ...optIn, userId: 'three', scope: 'GLOBAL', scopeKey: null },
+    );
+    await h.run();
+    expect(h.inbox).toHaveBeenCalledTimes(1);
+    expect(h.inbox).toHaveBeenCalledWith({
+      data: [
+        expect.objectContaining({
+          organizationId: buyer,
+          userId: 'one',
+          ruleKey: 'rfq.cancelled',
+          subjectId: event.aggregateId,
+          title: 'استعلام قیمت لغو شد',
+          actionPath: '/procurement/discovery?view=buyer',
+        }),
+      ],
+    });
+    expect(h.deliveries).toHaveBeenCalledWith({
+      data: expect.arrayContaining([
+        expect.objectContaining({
+          userId: 'one',
+          channel: 'EMAIL',
+          status: 'SUPPRESSED',
+          attemptCount: 0,
+          suppressionReason: 'NO_EMAIL_TEMPLATE',
+        }),
+      ]),
+    });
+    expect(h.writes.deliveryAttempt).toBe(1);
+    expect(h.commit).toHaveBeenCalledWith(
+      expect.objectContaining({ inApp: 1, emailQueued: 0, emailDeferred: 0 }),
+    );
+    expectNotDisclosed(
+      [
+        rows,
+        h.inbox.mock.calls,
+        h.deliveries.mock.calls,
+        Object.values(h.logger).map((fn) => fn.mock.calls),
+      ],
+      [supplier, event.payload.reasonCode, event.payload.cancelledBy, event.payload.aggregationId],
+    );
+  });
 
   it('deduplicates RFQ receipts and checks each supplier’s consent in its own organization', async () => {
     const first = 'ORG_' + ulid();
