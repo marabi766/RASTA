@@ -37,6 +37,7 @@ const full = {
   grants,
   evaluation: { userId, rules },
 };
+const partial = { ...full, status: 'PARTIALLY_REVERSED', fullyReversed: false };
 const links = grants.map(({ id, points }) => ({
   id,
   reservedPoints: points,
@@ -61,6 +62,7 @@ describe('recovery of posted purchase points', () => {
     $queryRaw: jest.fn(),
     $executeRaw: jest.fn(),
     $queryRawUnsafe: jest.fn(),
+    outboxStreamSequence: { findUnique: jest.fn() },
     outboxMessage: { create: jest.fn() },
     rewardLevel: { findMany: jest.fn(), findFirst: jest.fn() },
     rewardBalance: { update: jest.fn(), findUnique: jest.fn() },
@@ -94,6 +96,7 @@ describe('recovery of posted purchase points', () => {
     tx.rewardLevel.findMany.mockResolvedValue(levels);
     tx.$executeRaw.mockResolvedValue(grants.length);
     tx.$queryRawUnsafe.mockResolvedValue([{ allocated: 1n }]);
+    tx.outboxStreamSequence.findUnique.mockResolvedValue(null);
     tx.outboxMessage.create.mockImplementation(({ data }: { data: { id: string } }) => ({
       id: data.id,
     }));
@@ -117,16 +120,98 @@ describe('recovery of posted purchase points', () => {
       rewards.reconcilePurchaseReversalInTransaction(client, input),
     );
   }
-  function expectNoEffect(): void {
-    expect(tx.$queryRawUnsafe).not.toHaveBeenCalled();
-    expect(tx.outboxMessage.create).not.toHaveBeenCalled();
+  function expectNoFinancialEffect(): void {
     expect(tx.$executeRaw).not.toHaveBeenCalled();
     expect(tx.rewardBalance.update).not.toHaveBeenCalled();
     expect(enqueue).not.toHaveBeenCalled();
     expect(audit).not.toHaveBeenCalled();
   }
+  function expectNoEffect(): void {
+    expectNoFinancialEffect();
+    expect(tx.outboxStreamSequence.findUnique).not.toHaveBeenCalled();
+    expect(tx.$queryRawUnsafe).not.toHaveBeenCalled();
+    expect(tx.outboxMessage.create).not.toHaveBeenCalled();
+  }
 
   describe('reconcilePurchaseReversalInTransaction', () => {
+    it('receipts the verified case once, rechecks replays and offsets exactly once on full coverage', async () => {
+      const resourceType = 'PurchaseRewardPartialRefund';
+      const partitionKey = `${organizationId}:${resourceType}:${request.reversalId}`;
+      evidence(partial);
+      await expect(inTransaction()).resolves.toBe('PARTIALLY_APPLIED');
+      expect(tx.$queryRaw).toHaveBeenCalledTimes(5);
+      expect(tx.outboxStreamSequence.findUnique).toHaveBeenCalledWith({
+        where: { topic_partitionKey: { topic: AUDIT_TRAIL_TOPIC, partitionKey } },
+        select: { nextSeq: true },
+      });
+      const { data } = tx.outboxMessage.create.mock.calls[0][0] as { data: { payload: unknown } };
+      const envelope = parseEnvelope(data.payload, auditTrailPayloadSchemaV1);
+      expect(envelope).toMatchObject({
+        tenantId: organizationId,
+        correlationId: principal.correlationId,
+        eventName: AUDIT_EVENT_RECORDED,
+        aggregateId: request.reversalId,
+        streamSeq: 1,
+        streamKey: partitionKey,
+      });
+      expect(envelope.payload).toEqual({
+        organizationId,
+        actor: { type: 'SERVICE', id: principal.callerService, roles: ['SYSTEM'] },
+        action: 'reward.purchase.observe_partial_refund',
+        resourceType,
+        resourceId: request.reversalId,
+        outcome: 'SUCCESS',
+        occurrenceCount: 1,
+      });
+
+      tx.$queryRaw.mockReset();
+      tx.outboxStreamSequence.findUnique.mockResolvedValue({ nextSeq: 2n });
+      evidence(partial);
+      await expect(inTransaction()).resolves.toBe('PARTIALLY_APPLIED');
+      expect(tx.$queryRaw).toHaveBeenCalledTimes(5);
+      expect(tx.outboxStreamSequence.findUnique).toHaveBeenCalledTimes(2);
+      expect(tx.$queryRawUnsafe).toHaveBeenCalledTimes(1);
+      expect(tx.outboxMessage.create).toHaveBeenCalledTimes(1);
+      expectNoFinancialEffect();
+
+      tx.$queryRaw.mockReset();
+      evidence();
+      await expect(inTransaction()).resolves.toBe('COMPENSATED');
+      evidence(
+        full,
+        links.map((link) => ({ ...link, compensationPoints: -link.reservedPoints })),
+      );
+      await expect(inTransaction()).resolves.toBe('ALREADY_COMPENSATED');
+      expect(tx.$executeRaw).toHaveBeenCalledTimes(1);
+      expect(tx.rewardBalance.update).toHaveBeenCalledTimes(1);
+      expect(tx.outboxMessage.create).toHaveBeenCalledTimes(2);
+      expect(tx.outboxStreamSequence.findUnique).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(['lookup', 'invalid stream', 'wrong sequence', 'insert', 'foreign id'])(
+      'requires rollback on partial audit failure at %s and accepts a verified retry',
+      async (stage) => {
+        evidence(partial);
+        const failure = new Error('private upstream detail');
+        if (stage === 'lookup') tx.outboxStreamSequence.findUnique.mockRejectedValueOnce(failure);
+        if (stage === 'invalid stream')
+          tx.outboxStreamSequence.findUnique.mockResolvedValueOnce({ nextSeq: 3n });
+        if (stage === 'wrong sequence')
+          tx.$queryRawUnsafe.mockResolvedValueOnce([{ allocated: 2n }]);
+        if (stage === 'insert') tx.outboxMessage.create.mockRejectedValueOnce(failure);
+        if (stage === 'foreign id')
+          tx.outboxMessage.create.mockResolvedValueOnce({ id: 'foreign' });
+        await expect(inTransaction()).rejects.toMatchObject({ code: 'UPSTREAM_UNAVAILABLE' });
+        expectNoFinancialEffect();
+        tx.$queryRaw.mockReset();
+        tx.outboxMessage.create.mockClear();
+        evidence(partial);
+        await expect(inTransaction()).resolves.toBe('PARTIALLY_APPLIED');
+        expect(tx.outboxMessage.create).toHaveBeenCalledTimes(1);
+        expectNoFinancialEffect();
+      },
+    );
+
     it('records a points-only audit on the supplied transaction even without a level change', async () => {
       evidence(full, links, 50);
       await expect(inTransaction()).resolves.toBe('COMPENSATED');
@@ -365,9 +450,10 @@ describe('recovery of posted purchase points', () => {
       await expect(reconcile({ ...request, organizationId: foreign })).resolves.toBe(
         'SOURCE_UNCONFIRMED',
       );
-      evidence({ ...full, status: 'PARTIALLY_REVERSED', fullyReversed: false });
+      evidence(partial);
       await expect(reconcile()).resolves.toBe('PARTIALLY_APPLIED');
-      expectNoEffect();
+      expectNoFinancialEffect();
+      expect(tx.outboxMessage.create).toHaveBeenCalledTimes(1);
       await check(23, 'high');
       tx.$queryRaw.mockReset();
       evidence();
@@ -425,11 +511,12 @@ describe('recovery of posted purchase points', () => {
 
   it.each([
     [
-      'partial coverage',
-      { ...full, status: 'PARTIALLY_REVERSED', fullyReversed: false },
+      'partial coverage with an open sibling',
+      { ...partial, cases: ['APPLIED', 'OPEN'] },
       links,
       'PARTIALLY_APPLIED',
     ],
+    ['partial coverage without posted points', { ...partial, grants: [] }, [], 'PARTIALLY_APPLIED'],
     ['reservations alone', { ...full, grants: [] }, [], 'NO_GRANTS'],
     [
       'duplicate or sibling case',
@@ -444,6 +531,17 @@ describe('recovery of posted purchase points', () => {
   });
 
   it.each([
+    [
+      'partial with a foreign member',
+      { ...partial, evaluation: { userId: 'USR-OTHER', rules } },
+      links,
+    ],
+    ['partial with missing grant links', partial, []],
+    [
+      'late partial after a posted offset',
+      partial,
+      links.map((link) => ({ ...link, compensationPoints: -link.reservedPoints })),
+    ],
     ['pending case', { ...full, cases: ['APPLIED', 'OPEN'] }, links],
     ['ambiguous coverage', { ...full, fullyReversed: false }, links],
     ['unfrozen award', { ...full, evaluation: null }, links],

@@ -93,6 +93,7 @@ import {
   type PurchaseCompensationRequest,
   type PurchaseCompensationResult,
   type PurchaseCompensationTransactionResult,
+  type VerifiedPartialRefund,
 } from './purchase-compensation';
 import {
   type PersonalPurchaseBreakdown,
@@ -1141,7 +1142,7 @@ export class RewardService {
     try {
       const effect = await this.offsetPurchaseGrants(tx, claim);
       if (typeof effect === 'string') return effect;
-      await this.auditPurchaseCompensation(tx, effect);
+      await this.auditPurchaseReversal(tx, effect);
       return 'COMPENSATED';
     } catch {
       // A returned failure could commit the offsets without their evidence.
@@ -1180,6 +1181,10 @@ export class RewardService {
       this.env.ECONOMIC_PLATFORM_ORGANIZATION_ID,
     );
     if (typeof plan === 'string') return plan;
+    if ('status' in plan) {
+      await this.auditPurchaseReversal(tx, plan);
+      return plan.status;
+    }
     const { organizationId, orderId, userId, grants, points } = plan;
     const balance = await this.lockBalance(tx, organizationId, userId);
     if (balance.totalPoints < points) return 'SOURCE_UNCONFIRMED';
@@ -1219,28 +1224,53 @@ export class RewardService {
     };
   }
 
-  private async auditPurchaseCompensation(
+  private async auditPurchaseReversal(
     tx: ExtendedPrismaClient,
-    entry: PurchaseCompensationEntry,
+    entry: PurchaseCompensationEntry | VerifiedPartialRefund,
   ): Promise<void> {
-    const { organizationId, reversalId, totalPoints, points, previousLevelId, levelId } = entry;
-    const resourceType = 'PurchaseRewardCompensation';
+    const { organizationId, reversalId } = entry;
+    const partial = 'status' in entry;
+    const resourceType = partial ? 'PurchaseRewardPartialRefund' : 'PurchaseRewardCompensation';
+    const partitionKey = partial
+      ? `${organizationId}:${resourceType}:${reversalId}`
+      : `${organizationId}:${entry.orderId}`;
+    // The transaction and settlement locks serialize replays. A dedicated
+    // one-event stream retains the receipt after published messages expire.
+    // Its allocation and the audit row roll back together on any failure.
+    const receiptSequence = 1;
+    if (partial) {
+      const stream = await tx.outboxStreamSequence.findUnique({
+        where: { topic_partitionKey: { topic: AUDIT_TRAIL_TOPIC, partitionKey } },
+        select: { nextSeq: true },
+      });
+      if (stream?.nextSeq === BigInt(receiptSequence + 1)) return;
+      if (stream) throw RastaError.upstreamUnavailable(SERVICE_NAME);
+    }
     const payload = {
       organizationId,
-      actor: { type: 'SERVICE', id: entry.actor, roles: ['SYSTEM'] },
-      action: 'reward.purchase.compensate',
+      actor: { type: 'SERVICE', id: partial ? SERVICE_NAME : entry.actor, roles: ['SYSTEM'] },
+      action: partial ? 'reward.purchase.observe_partial_refund' : 'reward.purchase.compensate',
       resourceType,
       resourceId: reversalId,
       outcome: 'SUCCESS',
-      changes: [
-        { field: 'totalPoints', from: totalPoints + points, to: totalPoints },
-        ...(previousLevelId === levelId
-          ? []
-          : [{ field: 'levelId', from: previousLevelId, to: levelId }]),
-      ],
+      ...(partial
+        ? {}
+        : {
+            changes: [
+              {
+                field: 'totalPoints',
+                from: entry.totalPoints + entry.points,
+                to: entry.totalPoints,
+              },
+              ...(entry.previousLevelId === entry.levelId
+                ? []
+                : [{ field: 'levelId', from: entry.previousLevelId, to: entry.levelId }]),
+            ],
+          }),
     };
-    const partitionKey = `${organizationId}:${entry.orderId}`;
     const streamSeq = await allocateStreamSeqSql(tx, AUDIT_TRAIL_TOPIC, partitionKey);
+    if (partial && streamSeq !== receiptSequence)
+      throw RastaError.upstreamUnavailable(SERVICE_NAME);
     const row = buildOutboxRow(
       {
         aggregateType: resourceType,
@@ -1249,7 +1279,7 @@ export class RewardService {
         eventVersion: AUDIT_EVENT_RECORDED_VERSION,
         topic: AUDIT_TRAIL_TOPIC,
         organizationId,
-        occurredAt: new Date(entry.occurredAt),
+        occurredAt: partial ? new Date() : new Date(entry.occurredAt),
         payload,
         partitionKey,
         streamSeq,
