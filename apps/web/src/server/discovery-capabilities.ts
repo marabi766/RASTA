@@ -16,6 +16,27 @@ interface DiscoveryCapabilities {
  * membership, RFQ ownership and invitations on each request.
  */
 export function discoveryCapabilities(authority: TokenAuthority | null): DiscoveryCapabilities {
+  return discoveryViews(authority, provinceDiscoveryEnabled);
+}
+
+/** Navigation labels only. The planner evaluates module availability against the proposed profile. */
+export function discoveryNavigationForRoles(
+  authority: TokenAuthority | null,
+): Pick<
+  DiscoveryCapabilities,
+  'canReadDemands' | 'canReadBuyerRfqs' | 'canReadSupplierInvitations'
+> {
+  const { canReadDemands, canReadBuyerRfqs, canReadSupplierInvitations } = discoveryViews(
+    authority,
+    () => true,
+  );
+  return { canReadDemands, canReadBuyerRfqs, canReadSupplierInvitations };
+}
+
+function discoveryViews(
+  authority: TokenAuthority | null,
+  enabled: typeof provinceDiscoveryEnabled,
+): DiscoveryCapabilities {
   const roles = authority?.roles ?? [];
   if (!authority?.organizationId || roles.includes('AUDITOR') || roles.includes('SYSTEM_ADMIN')) {
     return {
@@ -27,7 +48,7 @@ export function discoveryCapabilities(authority: TokenAuthority | null): Discove
     };
   }
   const env = webServerEnv();
-  const procurementEnabled = provinceDiscoveryEnabled('aggregations');
+  const procurementEnabled = enabled('aggregations');
   const canReadDemands = procurementEnabled && canUseDemands(roles, env);
   const canWriteAggregationSettings =
     procurementEnabled &&
@@ -38,11 +59,11 @@ export function discoveryCapabilities(authority: TokenAuthority | null): Discove
     canWriteAggregationSettings,
     // ADR-070 §5: the SUPPLIER conflict overrides both buyer grants, as in rfq-discovery-policy.
     canReadBuyerRfqs:
-      provinceDiscoveryEnabled('buyer') &&
+      enabled('buyer') &&
       !roles.includes('SUPPLIER') &&
       (canReadDemands || roles.some((role) => env.WEB_PROCUREMENT_RFQ_ISSUER_ROLES.includes(role))),
     canReadSupplierInvitations:
-      provinceDiscoveryEnabled('supplier') &&
+      enabled('supplier') &&
       roles.some((role) => env.WEB_PROCUREMENT_SUPPLIER_ROLES.includes(role)),
   };
 }

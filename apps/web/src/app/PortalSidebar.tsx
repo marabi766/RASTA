@@ -1,7 +1,7 @@
 import { canPresent } from '@/server/presentation-view';
 import { Sidebar } from '@/ui';
 import { canReadFleetInsights } from '@/server/fleet-insights';
-import { hasSellerRole, portalNavForSession } from '@/server/portal-nav';
+import { hasSellerRole, portalNavForPlan, portalNavForSession } from '@/server/portal-nav';
 import { provincePageEnabled } from '@/server/province';
 import { globalRealmRoles } from '@/server/realm-roles';
 import { canRegisterProduct } from '@/server/seller-products';
@@ -28,7 +28,20 @@ export function visiblePortalNavigation(
   session: WebSession,
   scope: 'all' | 'organization' = 'all',
 ): readonly PortalItem[] {
-  const items = portalNavForSession(session);
+  return scopedPortalNavigation(session, scope);
+}
+
+/** Only ProvinceConfiguration projects these candidates into labels and module requirements. */
+export function prospectivePortalNavigation(session: WebSession): readonly PortalItem[] {
+  return scopedPortalNavigation(session, 'plan');
+}
+
+function scopedPortalNavigation(
+  session: WebSession,
+  scope: 'all' | 'organization' | 'plan',
+): readonly PortalItem[] {
+  const planning = scope === 'plan';
+  const items = planning ? portalNavForPlan(session) : portalNavForSession(session);
   const hasOrganization = actingOrganizationId(session) !== null;
   const organizationOnly = scope === 'organization';
   if (organizationOnly && !hasOrganization) return [];
@@ -40,7 +53,8 @@ export function visiblePortalNavigation(
     if (href === '/') return !organizationOnly;
     if (isAuditor) return false;
     if (!hasOrganization) return href === '/organizations' && isSystemAdmin;
-    if (href === SELLER_NEW_PRODUCT) return canRegisterProduct(session);
+    // Both seller entries already require a seller role. Registration also checks live parts.
+    if (href === SELLER_NEW_PRODUCT && !planning) return canRegisterProduct(session);
     if (href === '/orders' || href === '/marketplace') return canUseMarketplace;
     if (href === '/wallet' || href === '/settlements') {
       return process.env.WEB_ECONOMIC_NAV_AVAILABLE !== 'false';
@@ -67,7 +81,7 @@ export function visiblePortalNavigation(
     ...scopedItems,
     ...(provincePageEnabled(FLEET_INSIGHTS_NAV_ITEM.href) &&
     canPresent(session) &&
-    provincePageEnabled(provinceNavigationHref(PRESENTATION_NAV_ITEM))
+    (planning || provincePageEnabled(provinceNavigationHref(PRESENTATION_NAV_ITEM)))
       ? [PRESENTATION_NAV_ITEM]
       : []),
     ...(provincePageEnabled(FLEET_INSIGHTS_NAV_ITEM.href) &&
