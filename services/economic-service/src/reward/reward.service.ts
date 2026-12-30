@@ -1174,7 +1174,11 @@ export class RewardService {
     tx: ExtendedPrismaClient,
     claim: PurchaseCompensationRequest,
   ): Promise<PurchaseCompensationEffect> {
-    const plan = await lockPurchaseCompensation(tx, claim);
+    const plan = await lockPurchaseCompensation(
+      tx,
+      claim,
+      this.env.ECONOMIC_PLATFORM_ORGANIZATION_ID,
+    );
     if (typeof plan === 'string') return plan;
     const { organizationId, orderId, userId, grants, points } = plan;
     const balance = await this.lockBalance(tx, organizationId, userId);

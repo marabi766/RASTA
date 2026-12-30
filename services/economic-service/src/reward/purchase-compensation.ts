@@ -11,8 +11,8 @@ import { createRewardRuleSchema, PURCHASE_TRIGGER } from './dto';
 import { canAccessPurchaseReservation } from './purchase-reservation.repository';
 import {
   frozenRuleIdSchema,
+  readPurchaseCompensationGrants,
   readPurchaseReversalCase,
-  readPurchaseReversalGrants,
   reversalIdSchema,
 } from './purchase-reversal';
 
@@ -72,6 +72,7 @@ type Link = {
 export async function lockPurchaseCompensation(
   tx: ExtendedPrismaClient,
   { organizationId, reversalId }: PurchaseCompensationRequest,
+  platformOrganizationId: string | undefined,
 ): Promise<Plan | NoChange> {
   if (!canAccessPurchaseReservation(organizationId) || typeof tx.$transaction === 'function')
     return 'SOURCE_UNCONFIRMED';
@@ -97,7 +98,12 @@ export async function lockPurchaseCompensation(
   const { orderId, settlementId } = target;
   // Grants carry the order key alone. A second eligible settlement for that
   // key makes attribution ambiguous, even if the case has a unique ID.
-  const snapshot = await readPurchaseReversalGrants(tx, organizationId, orderId);
+  const snapshot = await readPurchaseCompensationGrants(
+    tx,
+    organizationId,
+    orderId,
+    platformOrganizationId,
+  );
   if (snapshot?.status === 'PARTIALLY_APPLIED') return 'PARTIALLY_APPLIED';
   if (snapshot?.status !== 'APPLIED' || snapshot.hasPendingCase) return 'SOURCE_UNCONFIRMED';
 

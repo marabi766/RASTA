@@ -28,7 +28,17 @@ import {
   readPurchaseReversalRuleReport,
   readPurchaseReversalSummary,
 } from '../src/reward/purchase-reversal-impact';
-import { asActor, id, ITEST_ACTOR, ownerDatabaseUrl, tenants, testEnv, wire } from './helpers';
+import {
+  asActor,
+  id,
+  ITEST_ACTOR,
+  ownerDatabaseUrl,
+  PLATFORM_ORGANIZATION_ID,
+  tenants,
+  testEnv,
+  wire,
+} from './helpers';
+import { insertRefundPosting } from './reward-purchase-posting.fixture';
 
 type Tx = Pick<Prisma.TransactionClient, '$queryRaw' | '$executeRaw'>;
 const { a: buyer, b: supplier, c: foreign } = tenants();
@@ -457,8 +467,8 @@ async function applied(
   } = {},
 ): Promise<void> {
   await tx.$executeRaw`
-    INSERT INTO pg_temp.journal (id, organization_id, transaction_id, journal_type)
-    VALUES (${journal}, ${journalOwner}, ${transactionId}, 'SETTLEMENT_REVERSAL')
+    INSERT INTO pg_temp.journal (id, organization_id, transaction_id, journal_type, posted_by, posted_at)
+    VALUES (${journal}, ${journalOwner}, ${transactionId}, 'SETTLEMENT_REVERSAL', ${ITEST_ACTOR}, ${new Date(settledAt)})
   `;
   await tx.$executeRaw`
     INSERT INTO pg_temp.settlement_reversal (id, organization_id, transaction_id, settlement_id, status,
@@ -832,6 +842,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
     const settlementId = id('STL');
     const journalId = id('JRN');
     const first = id('SRV');
+    const firstJournalId = id('JRN');
     const last = id('SRV');
     const rule = id('RWR');
     const globalRule = id('RWR');
@@ -854,7 +865,12 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       journalId,
     );
     if (withAppliedSibling)
-      await applied(tx, 1n, 0n, { transactionId, settlementId, reversalId: first });
+      await applied(tx, 1n, 0n, {
+        transactionId,
+        settlementId,
+        reversalId: first,
+        journalId: firstJournalId,
+      });
     await tx.$executeRaw`CREATE TEMP TABLE reward_purchase_reservation_compensation_detail
       ON COMMIT DROP AS TABLE public.reward_purchase_reservation_compensation_detail WITH NO DATA`;
     await tx.$executeRaw`CREATE UNIQUE INDEX ON pg_temp.reward_source_evaluation
@@ -893,6 +909,7 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
       transactionId,
       settlementId,
       journalId,
+      firstJournalId,
       first,
       last,
       grants,
@@ -987,12 +1004,12 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
         (${cash}, ${buyer}, 'WALLET', 'LIABILITY', 'IRR'),
         (${escrow}, ${scenario === 'foreign escrow account' ? foreign : buyer}, 'ESCROW', 'LIABILITY', 'IRR'),
         (${supplierCash}, ${supplier}, 'WALLET', 'LIABILITY', 'IRR'),
-        (${revenue}, ${foreign}, 'COMMISSION_REVENUE', 'REVENUE', 'IRR')
+        (${revenue}, ${PLATFORM_ORGANIZATION_ID}, 'COMMISSION_REVENUE', 'REVENUE', 'IRR')
     `;
     await tx.$executeRaw`
       INSERT INTO pg_temp.ledger_entry (id, journal_id, account_id, organization_id, direction, amount_minor, currency, posted_at) VALUES
         (${id('ENT')}, ${journalId}, ${supplierCash}, ${supplier}, 'CREDIT', ${gross - defaultCommission}, 'IRR', ${at}),
-        (${id('ENT')}, ${journalId}, ${revenue}, ${foreign}, 'CREDIT', ${defaultCommission}, 'IRR', ${at})
+        (${id('ENT')}, ${journalId}, ${revenue}, ${PLATFORM_ORGANIZATION_ID}, 'CREDIT', ${defaultCommission}, 'IRR', ${at})
     `;
     if (scenario !== 'missing settlement debit') {
       await tx.$executeRaw`
@@ -1049,18 +1066,40 @@ describe('purchase reversal evidence (PostgreSQL)', () => {
               // Only source evidence is temporary. Use the service's balance and audit
               // writes in the same transaction, then roll everything back.
               await seedEvidenceTables(tx);
-              const { orderId, settlementId, transactionId, journalId, first, last } =
-                await seedReversalLookup(tx, { recipient: ITEST_ACTOR });
+              const {
+                orderId,
+                settlementId,
+                transactionId,
+                journalId,
+                firstJournalId,
+                first,
+                last,
+              } = await seedReversalLookup(tx, { recipient: ITEST_ACTOR });
               await tx.$executeRaw`
                 CREATE UNIQUE INDEX ON pg_temp.reward_purchase_reservation_compensation_detail
                   (organization_id, trigger_event, source_reference, rule_id)
               `;
+              const lastJournalId = id('JRN');
               await applied(tx, gross - 1n, defaultCommission, {
                 transactionId,
                 settlementId,
                 reversalId: last,
+                journalId: lastJournalId,
               });
               await seedFunding(tx, transactionId, journalId, scenario);
+              const parties = { buyer, supplier, at: new Date(settledAt) };
+              await insertRefundPosting(tx, {
+                ...parties,
+                journalId: firstJournalId,
+                gross: 1n,
+                commission: 0n,
+              });
+              await insertRefundPosting(tx, {
+                ...parties,
+                journalId: lastJournalId,
+                gross: gross - 1n,
+                commission: defaultCommission,
+              });
               await tx.$executeRaw`
                 INSERT INTO reward_balance (organization_id, user_id, total_points, lifetime_credit_minor, updated_at)
                 VALUES (${buyer}, ${ITEST_ACTOR}, 11, 42, now()), (${foreign}, ${ITEST_ACTOR}, 87, 11, now())
