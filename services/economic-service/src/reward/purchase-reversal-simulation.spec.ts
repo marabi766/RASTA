@@ -383,6 +383,19 @@ describe('purchase reversal simulation', () => {
         await expect(simulation.reconcile(scope)).resolves.toEqual(unresolved);
         expect(simulation.balance(scope)).toEqual(opening);
       }
+      db.$queryRaw.mockResolvedValueOnce([]).mockResolvedValueOnce([settled]);
+      await expect(simulation.reconcile(scope)).resolves.toEqual({
+        status: 'NO_APPLIED_REVERSAL',
+        compensatedGrants: 0,
+      });
+
+      const partial = { ...full, status: 'PARTIALLY_REVERSED', fullyReversed: false };
+      db.$queryRaw.mockResolvedValueOnce([target]).mockResolvedValueOnce([partial]);
+      expect(await simulation.simulate(scope, first)).toBeNull();
+      expect(simulation.partialRefundReceipts(scope)).toHaveLength(1);
+      db.$queryRaw.mockResolvedValueOnce([]).mockResolvedValueOnce([settled]);
+      await expect(simulation.reconcile(scope)).resolves.toEqual(unresolved);
+      expect(simulation.balance(scope)).toEqual(opening);
     }));
 
   it('leaves grants unchanged when discovery, clearance, case or grant reads fail', () =>

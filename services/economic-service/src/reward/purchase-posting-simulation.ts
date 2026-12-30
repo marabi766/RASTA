@@ -1209,9 +1209,14 @@ export class PurchasePostingFixtureStore {
       if (!prior.posted) return 'VERIFY';
       const state = postingState(purchase, readReversal, direct);
       if (!state) return null;
-      // Local clearance can lag a committed offset, and a partial case can
-      // outlive the final refund. Recheck both against the frozen posting.
-      if (state === 'SETTLED' && prior.posting?.points()?.status !== 'COMPENSATED') return 'VERIFY';
+      // Local clearance can lag a verified partial refund or a committed
+      // offset. Recheck coverage against the frozen posting in either case.
+      if (
+        state === 'SETTLED' &&
+        prior.posting?.points()?.status !== 'COMPENSATED' &&
+        !prior.posting?.reversal.partialRefundReceipts(purchase)
+      )
+        return 'VERIFY';
       return original && prior.posting ? prior.posting.reversal : null;
     };
 

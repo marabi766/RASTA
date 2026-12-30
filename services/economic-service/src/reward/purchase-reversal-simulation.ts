@@ -406,7 +406,7 @@ export class PurchaseReversalSimulation {
       if (!candidate) {
         const clear = await this.confirmedClear();
         if (!this.permits(this.purchase)) return null;
-        return clear && !this.compensation
+        return clear && !this.compensation && !this.partialRefunds.size
           ? { status: 'NO_APPLIED_REVERSAL', compensatedGrants: 0 }
           : unresolved;
       }
