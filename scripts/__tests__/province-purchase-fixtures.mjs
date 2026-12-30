@@ -32,8 +32,8 @@ const { ENV } = market('./dist/tokens.js');
 const { SERVICE_NAME } = market('./dist/config/env.js');
 const { TransactionService } = economic('./dist/transaction/transaction.service.js');
 const { SettlementService } = economic('./dist/settlement/settlement.service.js');
-const { readReturnReversal } = economic('./dist/settlement/return-reversal.js');
 const { LedgerService } = economic('./dist/ledger/ledger.service.js');
+const { WalletService } = economic('./dist/wallet/wallet.service.js');
 const { withCommitReporting } = economic('./dist/prisma/commit-reporting.js');
 const { loadProvinceProfile } = economic('@rasta/config');
 const { InternalTokenService } = economic('@rasta/nest-common');
@@ -62,6 +62,7 @@ export const env = {
   RASTA_PROVINCE_PROFILE: profile('parts', 'rewards'),
   SERVICE_VERSION: 'test',
   ECONOMIC_SOURCE_REQUEST_TIMEOUT_MS: 5000,
+  ECONOMIC_PLATFORM_ORGANIZATION_ID: 'ORG-PLATFORM',
 };
 
 export function outbox(records) {
@@ -317,6 +318,76 @@ export async function settleConfirmedOrder(shop, funding) {
   return { result, record, settlement, readRefund };
 }
 
+// Read back the rows the real services wrote. Never infer a successful
+// settlement from the request or the current wallet balance.
+function postingReader({
+  transaction,
+  settlements,
+  charges,
+  payer,
+  current,
+  accounts,
+  journals,
+  entries,
+}) {
+  const match = (row, where) =>
+    row && Object.entries(where).every(([key, value]) => row[key] === value);
+  const legs = (id) =>
+    entries
+      .filter((entry) => entry.journalId === id)
+      .map((entry) => ({
+        ...entry,
+        account: [...accounts.values()].find((a) => a.id === entry.accountId),
+      }));
+  return {
+    transaction: {
+      async findFirst({ where: { settlement, ...scope } }) {
+        if (
+          !match(transaction, scope) ||
+          !settlements.some((s) => s.transactionId === transaction.id && match(s, settlement.is))
+        )
+          return null;
+        const charge = charges.find((c) => c.transactionId === transaction.id);
+        return { ...transaction, commission: charge ? { ...charge, ...charge.decision } : null };
+      },
+    },
+    journal: {
+      async findFirst({ where }) {
+        const row = journals.find((j) => match(j, where));
+        return row ? { ...row, entries: legs(row.id) } : null;
+      },
+    },
+    walletHold: {
+      async findMany({ where: { OR, wallet, ...scope } }) {
+        const hold = current();
+        if (
+          !match(hold, scope) ||
+          hold.walletId !== payer.id ||
+          !match(payer, wallet) ||
+          !OR.some((term) => match(hold, term))
+        )
+          return [];
+        return [{ ...hold, wallet: payer }];
+      },
+    },
+    ledgerEntry: {
+      async findMany({ where: { OR }, take }) {
+        return OR.flatMap(({ journal: scope, ...predicate }) => {
+          const row = journals.find((j) => j.id === predicate.journalId && match(j, scope));
+          if (!row) return [];
+          const postings = legs(row.id);
+          const journal = {
+            ...row,
+            reversedBy: journals.find((j) => j.reversesId === row.id) ?? null,
+            _count: { entries: postings.length },
+          };
+          return postings.filter((e) => match(e, predicate)).map((e) => ({ ...e, journal }));
+        }).slice(0, take);
+      },
+    },
+  };
+}
+
 // The obligation is explicitly classified as PARTS in this fixture. Creation
 // through the marketplace client is a separate boundary. When funding is
 // supplied, settlement must release the escrow created by WalletService.
@@ -324,7 +395,6 @@ export async function settleHeldOrder(started, funding, province = env.RASTA_PRO
   const options = {
     ...env,
     RASTA_PROVINCE_PROFILE: province,
-    ECONOMIC_PLATFORM_ORGANIZATION_ID: 'ORG-PLATFORM',
     ECONOMIC_SETTLEMENT_REQUIRE_COMMISSION_RULE: true,
   };
   const transaction = funding
@@ -358,16 +428,16 @@ export async function settleHeldOrder(started, funding, province = env.RASTA_PRO
     totalAmountMinor: transaction.grossAmountMinor.toString(),
     currency: transaction.currency,
   });
-  const payer = funding?.payer ?? { id: 'WAL-PAYER', organizationId, currency, status: 'ACTIVE' };
-  const payee = { id: 'WAL-PAYEE', organizationId: supplier, currency, status: 'ACTIVE' };
-  const hold = funding?.hold ?? {
-    id: 'HOLD-PAYER',
-    walletId: payer.id,
+  const payer = funding?.payer ?? {
+    id: 'WAL-PAYER',
     organizationId,
-    amountMinor: amount,
     currency,
-    reference: transactionId,
+    status: 'ACTIVE',
+    availableBalanceMinor: amount,
+    pendingBalanceMinor: 0n,
   };
+  const payee = { id: 'WAL-PAYEE', organizationId: supplier, currency, status: 'ACTIVE' };
+  let hold = funding?.hold;
   if (funding) {
     assert.equal(funding.hold, hold);
     assert.equal(hold.walletId, payer.id);
@@ -379,8 +449,7 @@ export async function settleHeldOrder(started, funding, province = env.RASTA_PRO
   const records = [];
   const allJournals = funding?.journals ?? [];
   const allEntries = funding?.entries ?? [];
-  const startJournals = allJournals.length;
-  const startEntries = allEntries.length;
+  const accounts = funding?.accounts ?? new Map();
   const settlements = [];
   const releases = [];
   const charges = [];
@@ -394,6 +463,16 @@ export async function settleHeldOrder(started, funding, province = env.RASTA_PRO
       assert.match(sql, /SAVEPOINT settlement_priced/);
       return 0;
     },
+    ...postingReader({
+      transaction,
+      settlements,
+      charges,
+      payer,
+      current: () => hold,
+      accounts,
+      journals: allJournals,
+      entries: allEntries,
+    }),
     settlement: {
       create: async ({ data }) => {
         settlements.push(data);
@@ -422,7 +501,11 @@ export async function settleHeldOrder(started, funding, province = env.RASTA_PRO
     funding?.ledger ??
     new LedgerService(
       {
-        ensureAccount: async (_, data) => data,
+        ensureAccount: async (_, data) => {
+          const key = JSON.stringify([data.organizationId, data.accountCode]);
+          if (!accounts.has(key)) accounts.set(key, data);
+          return accounts.get(key);
+        },
         createJournal: async (_, data) => allJournals.push(data),
         createEntries: async (_, data) => allEntries.push(...data),
       },
@@ -435,9 +518,53 @@ export async function settleHeldOrder(started, funding, province = env.RASTA_PRO
       assert.deepEqual([tenant, unit], [payee.organizationId, currency]);
       return payee;
     },
-    markHoldReleased: async (_, data) => releases.push(data),
+    async markHoldReleased(_, data) {
+      assert.equal(hold.status, 'ACTIVE');
+      assert.equal(hold.id, data.hold.id);
+      assert.equal(hold.reference, data.transactionId);
+      assert.equal(hold.walletId, data.hold.walletId);
+      releases.push(data);
+      hold = { ...hold, status: 'RELEASED', resolvedJournalId: data.settlementJournalId };
+    },
   };
+  const account = (purpose) =>
+    [...accounts.values()].find(
+      (row) => row.organizationId === payer.organizationId && row.purpose === purpose,
+    )?.id;
   const walletRepository = {
+    async createHold(_, data) {
+      assert.equal(hold, undefined);
+      hold = { ...data, status: 'ACTIVE' };
+    },
+    // The test double must prove this hold's own journal. A positive aggregate
+    // escrow balance alone could belong to a different purchase.
+    async isHoldFunded(_, id) {
+      if (!hold || id !== hold.id || !hold.placedJournalId) return false;
+      const placed = allJournals.filter((row) => row.id === hold.placedJournalId);
+      const [journal] = placed;
+      if (
+        placed.length !== 1 ||
+        journal.journalType !== 'FUNDS_HELD' ||
+        journal.organizationId !== hold.organizationId ||
+        journal.transactionId !== hold.reference ||
+        allJournals.some((row) => row.reversesId === journal.id)
+      )
+        return false;
+      const legs = allEntries.filter((row) => row.journalId === journal.id);
+      const matches = (direction, accountId) =>
+        Boolean(accountId) &&
+        legs.some(
+          (row) =>
+            row.direction === direction &&
+            row.accountId === accountId &&
+            row.amountMinor === hold.amountMinor &&
+            row.currency === hold.currency &&
+            row.organizationId === hold.organizationId,
+        );
+      const from = funding ? payer.ledgerAccountId : account('WALLET');
+      const to = funding ? funding.escrowAccountId : account('ESCROW');
+      return legs.length === 2 && from !== to && matches('DEBIT', from) && matches('CREDIT', to);
+    },
     findByOrganizationUnscoped: async (_, tenant, unit) => {
       assert.deepEqual([tenant, unit], [payer.organizationId, currency]);
       return payer;
@@ -457,7 +584,12 @@ export async function settleHeldOrder(started, funding, province = env.RASTA_PRO
       (async (_, wallet) => assert.ok([payer, payee].includes(wallet))),
   };
   const commissions = {
-    chargeFor: async () => ({ matched: true, amountMinor: 1n, outcome: 'MATCHED' }),
+    chargeFor: async () => ({
+      matched: true,
+      amountMinor: 1n,
+      outcome: 'RULE_APPLIED',
+      ruleId: 'RULE-PURCHASE',
+    }),
     record: async (_, data) => charges.push(data),
   };
   const simulated = { simulated: true };
@@ -491,6 +623,23 @@ export async function settleHeldOrder(started, funding, province = env.RASTA_PRO
     correlationId,
   };
   return runWithContext(context, async () => {
+    if (!funding) {
+      // Recovery tests start with a funded payer. Post a real placement through
+      // the wallet and ledger services before authorising the purchase.
+      const wallet = new WalletService(walletRepository, ledger, prisma, options);
+      await prisma.transaction((managed) =>
+        wallet.placeHold(managed, {
+          wallet: payer,
+          amountMinor: amount,
+          reference: transactionId,
+          referenceType: 'TRANSACTION',
+          transactionId,
+          placedBy: userId,
+        }),
+      );
+    }
+    const startJournals = allJournals.length;
+    const startEntries = allEntries.length;
     const authorized = await commands.authoriseSettlement(
       transactionId,
       undefined,
@@ -531,19 +680,67 @@ export async function settleHeldOrder(started, funding, province = env.RASTA_PRO
         [result.journalId, options.ECONOMIC_PLATFORM_ORGANIZATION_ID, 'CREDIT', 1n, currency],
       ],
     );
+    // Derive the projection from the persisted ledger used above. Counts
+    // are bigint, like PostgreSQL COUNT, and include unmatched legs.
+    function legCount(owner, direction, total, purpose, accountType) {
+      return BigInt(
+        entries.filter((entry) => {
+          const a = [...accounts.values()].find((row) => row.id === entry.accountId);
+          return (
+            entry.organizationId === owner &&
+            entry.direction === direction &&
+            entry.currency === currency &&
+            entry.amountMinor === total &&
+            a?.purpose === purpose &&
+            a.accountType === accountType &&
+            a.organizationId === owner &&
+            a.currency === currency
+          );
+        }).length,
+      );
+    }
     const { sourceReference, sourceType, businessLine, transactionType, status } = transaction;
     return {
       result,
       records,
       settlement: {
         ...settlements[0],
+        legCount: BigInt(entries.length),
+        payerLegs: legCount(
+          organizationId,
+          'DEBIT',
+          settlements[0].grossAmountMinor,
+          'ESCROW',
+          'LIABILITY',
+        ),
+        payeeLegs: legCount(
+          supplier,
+          'CREDIT',
+          settlements[0].netAmountMinor,
+          'WALLET',
+          'LIABILITY',
+        ),
+        commissionLegs: legCount(
+          options.ECONOMIC_PLATFORM_ORGANIZATION_ID,
+          'CREDIT',
+          settlements[0].commissionAmountMinor,
+          'COMMISSION_REVENUE',
+          'REVENUE',
+        ),
         sourceReference,
         sourceType,
         businessLine,
         transactionType,
         status,
       },
-      readRefund: (journal) => readRefund(settlements[0], transaction, journal, province),
+      readRefund: (journal) =>
+        readRefund(settlements[0], transaction, journal, province, {
+          tx,
+          ledger,
+          accounts,
+          original: journals[0],
+          entries,
+        }),
     };
   });
 }
@@ -552,7 +749,7 @@ export const reversalId = 'SRV_00000000000000000000000001';
 
 // ADR-048. The approved case and reversing journal are synthetic persisted
 // inputs. Exercise the economic owner's snapshot reader, never a refund command.
-async function readRefund(settlement, transaction, withJournal, province) {
+async function readRefund(settlement, transaction, withJournal, province, snapshot) {
   const transactionId = transaction.id;
   const returnRequestId = 'RET_00000000000000000000000001';
   const journalId = 'JRN_00000000000000000000000002';
@@ -577,6 +774,26 @@ async function readRefund(settlement, transaction, withJournal, province) {
     organizationId,
     transactionId,
     journalType: 'SETTLEMENT_REVERSAL',
+    reversesId: null,
+    reversedBy: null,
+    // A refund is credited to the payer's wallet, never back to escrow.
+    entries: snapshot.entries.map((leg) => {
+      const account = [...snapshot.accounts.values()].find(
+        (a) =>
+          a.organizationId === leg.organizationId &&
+          (leg.organizationId === organizationId ? a.purpose === 'WALLET' : a.id === leg.accountId),
+      );
+      assert.ok(account);
+      return {
+        journalId,
+        account,
+        accountId: account.id,
+        organizationId: leg.organizationId,
+        currency: leg.currency,
+        amountMinor: leg.amountMinor,
+        direction: leg.direction === 'DEBIT' ? 'CREDIT' : 'DEBIT',
+      };
+    }),
   };
   function from(row) {
     return {
@@ -593,8 +810,21 @@ async function readRefund(settlement, transaction, withJournal, province) {
   }
   const tx = {
     settlement: from(settlement),
-    transaction: from({ ...transaction, status: 'REVERSED' }),
-    journal: from(withJournal ? journal : null),
+    transaction: from({ sourceQuarantine: null, ...transaction, status: 'REVERSED' }),
+    async $queryRaw(sql, ...parameters) {
+      assert.match(sql.join(''), /settlement_creation_quarantine/);
+      assert.deepEqual(parameters, [snapshot.original.id, organizationId, transactionId]);
+      return [{ ...snapshot.original, quarantined: false }];
+    },
+    walletHold: snapshot.tx.walletHold,
+    ledgerEntry: snapshot.tx.ledgerEntry,
+    journal: {
+      findFirst(query) {
+        return query.where.journalType === 'SETTLEMENT'
+          ? snapshot.tx.journal.findFirst(query)
+          : from(withJournal ? journal : null).findFirst(query);
+      },
+    },
     settlementReversal: {
       ...from(reversal),
       aggregate: async ({ where }) => {
@@ -604,18 +834,29 @@ async function readRefund(settlement, transaction, withJournal, province) {
           settlementId: settlement.id,
           status: 'APPLIED',
         });
-        return { _sum: amounts };
+        return { _count: 1, _sum: amounts };
       },
     },
   };
-  const refund = await readReturnReversal(
-    { $transaction: (work) => work(tx) },
+  const owner = new SettlementService(
+    {
+      client: {
+        $transaction: (work, { isolationLevel }) => {
+          assert.equal(isolationLevel, 'RepeatableRead');
+          return work(tx);
+        },
+      },
+    },
+    snapshot.ledger,
+    {},
+    {},
+    {},
+    {},
+    {},
+    { RASTA_PROVINCE_PROFILE: province },
     { simulated: true },
-    province,
-    organizationId,
-    settlement.id,
-    returnRequestId,
   );
+  const refund = await owner.returnReversal(organizationId, settlement.id, returnRequestId);
   assert.deepEqual(
     [
       refund.orderId,
@@ -779,6 +1020,7 @@ export function reservations(settlement) {
   };
   const lookups = [];
   const reversalDb = {
+    platformOrganizationId: env.ECONOMIC_PLATFORM_ORGANIZATION_ID,
     async $queryRaw(sql, { values }) {
       assert.ok(values.includes(organizationId));
       if (values.includes(reversalId)) {

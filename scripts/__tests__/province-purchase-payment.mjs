@@ -269,7 +269,8 @@ export function purchaseFunding() {
     async createHold(_, data) {
       assert.equal(hold, undefined);
       assert.equal(data.organizationId, organizationId);
-      hold = data;
+      // Prisma supplies this default on insert.
+      hold = { ...data, status: 'ACTIVE' };
     },
   };
   const wallets = new WalletService(repository, ledger, prisma, options);
@@ -340,6 +341,7 @@ export function purchaseFunding() {
     resolutions,
     ledger,
     wallets,
+    accounts,
     recomputeFromLedger: repository.recomputeFromLedger,
     get hold() {
       return hold;
