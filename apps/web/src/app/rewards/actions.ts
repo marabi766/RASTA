@@ -379,6 +379,22 @@ export type IssuanceOutcomesActionResult =
   IssuanceOutcomesResult | { kind: 'REFUSED'; reason: SessionRefusal };
 
 const issuanceRecheckFields = new Set([CSRF_FIELD, SUBMISSION_FIELD, 'recheckRef']);
+const issuanceHandoffFields = new Set([CSRF_FIELD, SUBMISSION_FIELD, 'handoffRef']);
+
+function policyRecheck(
+  session: WebSession,
+  form: FormData,
+): { recheckRef: unknown; handoffSubmission: string } | null {
+  const handoffSubmission = form.get(SUBMISSION_FIELD);
+  if (
+    !boundLookupForm(session, form) ||
+    typeof handoffSubmission !== 'string' ||
+    form.getAll('handoffRef').length !== 1 ||
+    Array.from(form.keys()).some((field) => !issuanceHandoffFields.has(field))
+  )
+    return null;
+  return { recheckRef: form.get('handoffRef'), handoffSubmission };
+}
 
 function boundIssuanceRecheck(session: WebSession, form: FormData): boolean {
   return (
@@ -415,6 +431,12 @@ export async function submitIssuanceStatements(
 ): Promise<IssuanceStatementsActionResult | IssuanceStatementActionResult> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  if (form instanceof FormData && form.has('handoffRef')) {
+    const target = policyRecheck(session, form);
+    return target && mode === 'single'
+      ? readIssuanceStatement(session, target.recheckRef, target.handoffSubmission)
+      : { kind: 'forbidden' };
+  }
   if (!boundIssuanceRecheck(session, form)) return { kind: 'forbidden' };
   const references = form.getAll('recheckRef');
   if (mode === undefined) return refreshIssuanceStatements(session, references);
@@ -439,6 +461,12 @@ export async function submitIssuanceReceipt(
 ): Promise<IssuanceReceiptActionResult | IssuanceReceiptsActionResult> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  if (form instanceof FormData && form.has('handoffRef')) {
+    const target = policyRecheck(session, form);
+    return target && mode === undefined
+      ? readIssuanceReceipt(session, target.recheckRef, target.handoffSubmission)
+      : { kind: 'forbidden' };
+  }
   if (!boundIssuanceRecheck(session, form)) return { kind: 'forbidden' };
   const references = form.getAll('recheckRef');
   if (mode === 'reviewed') return readIssuanceReceipts(session, references);
@@ -452,6 +480,10 @@ export type IssuanceLookupActionResult =
 export async function submitIssuanceLookup(form: FormData): Promise<IssuanceLookupActionResult> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
+  if (form instanceof FormData && form.has('handoffRef')) {
+    const target = policyRecheck(session, form);
+    return target ? lookupIssuance(session, target) : { kind: 'forbidden' };
+  }
   if (!boundLookupForm(session, form)) return { kind: 'forbidden' };
   const references = form.getAll('issuanceReference');
   const rechecks = form.getAll('recheckRef');

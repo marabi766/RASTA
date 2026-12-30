@@ -802,9 +802,13 @@ export type OfflineIssuanceEvidence = z.infer<typeof offlineIssuance>;
 
 // Only the authenticated insurance resolver can establish the policy link. Its
 // evidence selects a read target, never a posting, compensation or receipt.
-export function issuanceHandoffRef(session: WebSession, evidence: unknown): string | null {
+export function issuanceHandoffRef(
+  session: WebSession,
+  evidence: unknown,
+  submission: string,
+): string | null {
   const owner = issuanceOwner(session);
-  if (!owner) return null;
+  if (!owner || !isBoundSubmissionId(submission, session)) return null;
   const { data } = offlineIssuance.safeParse(evidence);
   if (!data) return null;
   const { organizationId, beneficiaryUserId, issuanceId, issuedAt, revokedAt } = data.issuance;
@@ -812,7 +816,9 @@ export function issuanceHandoffRef(session: WebSession, evidence: unknown): stri
     return null;
   const effective = Date.parse(revokedAt ?? issuedAt);
   if (!(Date.parse(issuedAt) <= effective && effective <= Date.now())) return null;
-  return issuanceRecheckRef(session, owner.userId.value, issuanceId);
+  return issuanceRecheckRef(session, owner.userId.value, issuanceId, undefined, {
+    handoff: { submission: issuanceHash(submission), startedAt: Date.now() },
+  });
 }
 
 function issuanceRoles(session: WebSession): string[] {
@@ -871,6 +877,13 @@ const issuanceSelection = z.strictObject({
 });
 type IssuanceSelection = z.infer<typeof issuanceSelection>;
 
+// Each rendered policy has its own form. A new proof for a posting or receipt
+// must stay on that form and must not extend the original handoff's lifetime.
+const issuanceHandoff = z.strictObject({
+  submission: issuanceDigest,
+  startedAt: z.number().int().positive(),
+});
+
 function issuancePosting(issuanceId: string, originalPoints: string): string {
   return issuanceHash(JSON.stringify([issuanceId, originalPoints]));
 }
@@ -885,7 +898,7 @@ function issuanceRecheckRef(
   actor: string,
   issuanceId: string,
   evidence?: IssuanceSelection | ListedIssuanceOutcome | z.infer<typeof compensationReceipt>,
-  previous?: Pick<IssuanceTarget, 'reviewPage' | 'compensation' | 'receipt'>,
+  previous?: Pick<IssuanceTarget, 'reviewPage' | 'compensation' | 'receipt' | 'handoff'>,
 ): string {
   // Keep the target and comparison digests sealed. Never cache points in the reference.
   const selection = evidence && 'pageId' in evidence ? evidence : undefined;
@@ -913,6 +926,7 @@ function issuanceRecheckRef(
       actor,
       issuedAt: session.issuedAt,
       issuanceId,
+      handoff: previous?.handoff,
       selection,
       compensation,
       receipt,
@@ -921,11 +935,18 @@ function issuanceRecheckRef(
     },
     webServerEnv().WEB_SESSION_SECRET,
   );
-  return signPayload(session, issuancePurpose(session), { sealed }, issuanceRecheckSeconds);
+  return signPayload(
+    session,
+    issuancePurpose(session),
+    { sealed },
+    issuanceRecheckSeconds,
+    previous?.handoff?.startedAt,
+  );
 }
 
 type IssuanceTarget = {
   issuanceId: string;
+  handoff?: z.infer<typeof issuanceHandoff> | undefined;
   selection?: IssuanceSelection | undefined;
   compensation?: string | undefined;
   receipt?: string | undefined;
@@ -937,9 +958,10 @@ function openIssuanceTarget(
   session: WebSession,
   actor: string,
   reference: unknown,
+  handoffSubmission?: string,
 ): IssuanceTarget | null {
   const link = verifyPayload(session, issuancePurpose(session), reference, comparisonReference);
-  return (
+  const target =
     link &&
     open(
       link.sealed,
@@ -948,14 +970,16 @@ function openIssuanceTarget(
         actor: z.literal(actor),
         issuedAt: z.literal(session.issuedAt),
         issuanceId: issuanceReference,
+        handoff: issuanceHandoff.optional(),
         selection: issuanceSelection.optional(),
         compensation: issuanceDigest.optional(),
         receipt: issuanceDigest.optional(),
         reviewPage: z.uuid().optional(),
         reviewPosting: issuanceDigest.nullish(),
       }),
-    )
-  );
+    );
+  const binding = handoffSubmission === undefined ? undefined : issuanceHash(handoffSubmission);
+  return target && target.handoff?.submission === binding ? target : null;
 }
 
 type BatchSelection = Omit<IssuanceSelection, 'posting'> & { posting: string | null };
@@ -1008,10 +1032,11 @@ export type IssuanceStatementResult =
 export async function readIssuanceStatement(
   session: WebSession,
   reference: unknown,
+  handoffSubmission?: string,
 ): Promise<IssuanceStatementResult> {
   const actor = issuanceOwner(session)?.userId.value;
   if (!actor) return { kind: 'forbidden' };
-  const target = openIssuanceTarget(session, actor, reference);
+  const target = openIssuanceTarget(session, actor, reference, handoffSubmission);
   if (!target?.reviewPosting || target.reviewPage || target.selection) return { kind: 'forbidden' };
   const { issuanceId, reviewPosting, compensation } = target;
   // Keep the identifier in the private POST body. An offset may have occurred
@@ -1300,14 +1325,19 @@ export type IssuanceLookupResult =
 
 export async function lookupIssuance(
   session: WebSession,
-  request: { reference: unknown } | { recheckRef: unknown },
+  request: { reference: unknown } | { recheckRef: unknown; handoffSubmission?: string },
 ): Promise<IssuanceLookupResult> {
   const actor = issuanceOwner(session)?.userId.value;
   if (!actor) return { kind: 'forbidden' };
   let issuanceId: string;
   let previous: IssuanceTarget | undefined;
   if ('recheckRef' in request) {
-    const target = openIssuanceTarget(session, actor, request.recheckRef);
+    const target = openIssuanceTarget(
+      session,
+      actor,
+      request.recheckRef,
+      request.handoffSubmission,
+    );
     if (!target) return { kind: 'forbidden' };
     issuanceId = target.issuanceId;
     previous = target;
@@ -1327,6 +1357,8 @@ export async function lookupIssuance(
   });
   if (personalReadDenied(result)) return { kind: 'forbidden' };
   if (result.kind !== 'CREATED') {
+    // The policy form retries in place. Never issue an unbound navigation token.
+    if (previous?.handoff) return { kind: 'unavailable', retryHref: '' };
     // Reseal on each outage so another click navigates even from a failed retry.
     return {
       kind: 'unavailable',
@@ -1381,10 +1413,11 @@ function confirmIssuanceReceipt(
 export async function readIssuanceReceipt(
   session: WebSession,
   reference: unknown,
+  handoffSubmission?: string,
 ): Promise<IssuanceReceiptResult> {
   const actor = issuanceOwner(session)?.userId.value;
   if (!actor) return { kind: 'forbidden' };
-  const target = openIssuanceTarget(session, actor, reference);
+  const target = openIssuanceTarget(session, actor, reference, handoffSubmission);
   if (!target || (!target.selection?.compensated && !target.compensation))
     return { kind: 'forbidden' };
   const result = await writeThroughGateway(session, {

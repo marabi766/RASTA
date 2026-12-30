@@ -166,7 +166,7 @@ function IssuanceLookupForm({
     const data = new FormData(form);
     const previous = form ? null : target;
     if (form) setTarget(null);
-    else if (previous) data.set('recheckRef', previous.recheckRef);
+    else if (previous) data.set(handoffRef ? 'handoffRef' : 'recheckRef', previous.recheckRef);
     else return;
     data.set(CSRF_FIELD, csrf);
     data.set(SUBMISSION_FIELD, submission);
@@ -299,6 +299,25 @@ function IssuanceLookupForm({
         )}
       </>
     ) : null;
+  const statement = target?.compensationPoints !== undefined && (
+    <Button type="button" tone="secondary" disabled={busy} onClick={() => void lookup('statement')}>
+      {pending === 'statement'
+        ? 'در حال دریافت صورت‌حساب…'
+        : result?.kind === 'statementUnavailable' || result?.kind === 'statementMissing'
+          ? 'تلاش دوباره برای دریافت صورت‌حساب صدور'
+          : 'مشاهدهٔ صورت‌حساب صدور'}
+    </Button>
+  );
+  const receipt = target?.compensationPoints?.startsWith('-') && (
+    <Button type="button" tone="secondary" disabled={busy} onClick={() => void lookup('receipt')}>
+      {pending === 'receipt'
+        ? 'در حال دریافت رسید…'
+        : result?.kind === 'receiptUnavailable' || result?.kind === 'receiptMissing'
+          ? 'تلاش دوباره برای دریافت رسید کسر امتیاز'
+          : 'مشاهدهٔ رسید کسر امتیاز'}
+      {row && ` ${row.number}`}
+    </Button>
+  );
   if (handoffRef) {
     return (
       <form
@@ -316,7 +335,7 @@ function IssuanceLookupForm({
         </p>
         {target && (
           <Button type="submit" tone="secondary" disabled={busy}>
-            {busy
+            {pending === 'lookup'
               ? 'در حال بررسی…'
               : result
                 ? 'بررسی دوبارهٔ امتیاز این صدور'
@@ -324,6 +343,10 @@ function IssuanceLookupForm({
           </Button>
         )}
         {feedback}
+        <div className="flex flex-wrap gap-2 empty:hidden">
+          {statement}
+          {receipt}
+        </div>
       </form>
     );
   }
@@ -341,16 +364,6 @@ function IssuanceLookupForm({
         : row
           ? `${rowAction} ${row.number}`
           : 'بررسی دوبارهٔ امتیاز همین صدور'}
-    </Button>
-  );
-  const receipt = target?.compensationPoints?.startsWith('-') && (
-    <Button type="button" tone="secondary" disabled={busy} onClick={() => void lookup('receipt')}>
-      {pending === 'receipt'
-        ? 'در حال دریافت رسید…'
-        : result?.kind === 'receiptUnavailable' || result?.kind === 'receiptMissing'
-          ? 'تلاش دوباره برای دریافت رسید کسر امتیاز'
-          : 'مشاهدهٔ رسید کسر امتیاز'}
-      {row && ` ${row.number}`}
     </Button>
   );
   const refreshHistory = result?.offsetChanged && <IssuanceRefreshButton />;
@@ -436,20 +449,7 @@ function IssuanceLookupForm({
       {feedback}
       <div className="flex flex-wrap gap-2 empty:hidden">
         {recheck}
-        {target?.compensationPoints !== undefined && (
-          <Button
-            type="button"
-            tone="secondary"
-            disabled={busy}
-            onClick={() => void lookup('statement')}
-          >
-            {pending === 'statement'
-              ? 'در حال دریافت صورت‌حساب…'
-              : result?.kind === 'statementUnavailable' || result?.kind === 'statementMissing'
-                ? 'تلاش دوباره برای دریافت صورت‌حساب صدور'
-                : 'مشاهدهٔ صورت‌حساب صدور'}
-          </Button>
-        )}
+        {statement}
         {receipt}
         {refreshHistory}
         {!busy && links.history && (
