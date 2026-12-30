@@ -12,6 +12,7 @@ import type { StockReservation } from '../src/server/inventory-reservations';
 import { actingAccessToken } from '../src/test/session-token';
 import { expect, test, type Locator, type Page } from './expect';
 import { listenOnLoopback } from './fixtures/loopback-http';
+import { localActionReply } from './fixtures/province-action';
 import { signInMember } from './fixtures/settlement-session';
 
 type GatewayListener = Parameters<typeof listenOnLoopback>[0];
@@ -349,16 +350,19 @@ async function prepareReservation(page: Page, available: string): Promise<void> 
 
 async function submit(page: Page, action: string): Promise<void> {
   const url = page.url();
-  const [submission] = await Promise.all([
+  // Use the original response of one local POST. Chromium can abandon a
+  // streamed action after headers, even when the gateway already committed.
+  const [submission, body] = await Promise.all([
     page.waitForRequest((request) => request.method() === 'POST' && request.url() === url),
-    panel(page).getByRole('button', { name: action, exact: true }).click(),
+    localActionReply(panel(page).getByRole('button', { name: action, exact: true })),
   ]);
-  const response = await submission.response();
-  expect(response?.status()).toBe(200);
+  expect(submission.url()).toBe(url);
+  expect(body).not.toContain(privateMessage);
 }
 
 async function checkActive(page: Page): Promise<void> {
   const form = panel(page);
+  await expect(form).toHaveAttribute('aria-busy', 'false');
   await expect(form).toContainText('رزرو فعال است.');
   await expect(form).toContainText(hold.id);
   await expect(form).toContainText(hold.stockItemId);
@@ -425,6 +429,7 @@ test('a provincial member can access an active stock hold only in the owning org
     expect(fixture.holdReads).toEqual([hold.id]);
     await checkActive(page);
     await checkBalance(page, '۳', '۶');
+    expect(fixture.stockReads.at(-1)).toBe(hold.quantity);
 
     // Keep independently signed lookup, reserve and release forms in the same browser session.
     const pendingLookup = await context.newPage();

@@ -22,6 +22,7 @@ import { inventoryView } from './InventoryScreen';
 import { submitStockReservation } from './inventory-actions';
 import { RESERVATION_ACTION_FIELD, RESERVATION_ID_FIELD } from './reservation-form-state';
 
+jest.mock('next/cache', () => ({ revalidatePath: (path: string) => mockRefresh(path) }));
 jest.mock('next/navigation', () => ({
   ...jest.requireActual('next/navigation'),
   useRouter: () => ({ refresh: mockRefresh }),
@@ -168,15 +169,17 @@ function lookup(): void {
 
 type Rerender = ReturnType<typeof render>['rerender'];
 
-// Deliver a fresh server snapshot only after the client requests it.
+// Distinguish an inline action revalidation from a later client reconciliation.
 async function applyStockRefresh(
   rerender: Rerender,
   count: number,
   onHand: number,
   reserved: number,
+  origin: 'write' | 'reconciliation' = 'write',
 ): Promise<void> {
   expect(mockRefresh).toHaveBeenCalledTimes(count);
-  expect(mockRefresh).toHaveBeenNthCalledWith(count);
+  if (origin === 'write') expect(mockRefresh).toHaveBeenNthCalledWith(count, '/inventory');
+  else expect(mockRefresh).toHaveBeenNthCalledWith(count);
   rerender(await view(onHand, reserved));
   expect(mockRefresh).toHaveBeenCalledTimes(count);
 }
@@ -234,6 +237,10 @@ it.each([
     expectBalance(['۹', '۰', '۹']);
     fireEvent.submit(reservationForm());
     await screen.findByText(held.id);
+    expect(screen.getByRole('group', { name: 'رزرو موجودی انبار' })).toHaveAttribute(
+      'aria-busy',
+      'false',
+    );
     expect(write).toHaveBeenCalledTimes(1);
     expect(missingSessionReason).not.toHaveBeenCalled();
     expect(write.mock.calls[0]?.[0]).toMatchObject({
@@ -665,7 +672,7 @@ it.each([
       screen.queryByText(/private|هنوز مشخص نیست|پیگیری همان درخواست|بررسی وضعیت رزرو/),
     ).toBeNull();
     expect(screen.queryByRole('button', { name: label })).toBeNull();
-    await applyStockRefresh(rerender, 1, remaining, 0);
+    await applyStockRefresh(rerender, 1, remaining, 0, 'reconciliation');
     expectBalance([digits, '۰', digits]);
     expect(screen.getByText(message)).toBeInTheDocument();
     expect(write).toHaveBeenCalledTimes(1);
@@ -759,7 +766,7 @@ it('rechecks a pending release without bypassing the retry delay or changed auth
   expect(read.mock.calls[2]).toEqual(read.mock.calls[0]);
   expect(write).toHaveBeenCalledTimes(1);
   expect(screen.queryByText(/هنوز مشخص نیست|پیگیری همان درخواست|بررسی وضعیت رزرو/)).toBeNull();
-  await applyStockRefresh(rerender, 1, 9, 0);
+  await applyStockRefresh(rerender, 1, 9, 0, 'reconciliation');
   expectBalance(['۹', '۰', '۹']);
   expect(screen.getByText('رزرو آزاد شده است.')).toBeInTheDocument();
   expect(write).toHaveBeenCalledTimes(1);
