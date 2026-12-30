@@ -674,12 +674,14 @@ describe('durable fixture renewal', () => {
     await Promise.all([first?.stop(), second?.stop(), restarted?.stop()]);
   });
 
-  const completedAttempt = (binding: string) => ({
+  const completedAttempt = (binding: string, seal: 'v1' | 'v2') => ({
     endpoint: 'insurance:renewal:fixture:v1',
     key: expect.stringMatching(/^[a-f0-9]{64}$/),
     requestHash: binding,
     state: 'COMPLETED',
-    claimToken: expect.stringMatching(/^[a-f0-9]{64}$/),
+    claimToken: expect.stringMatching(
+      seal === 'v2' ? /^v2\.[a-f0-9]{64}\.[a-f0-9]{64}$/ : /^[a-f0-9]{64}$/,
+    ),
     responseStatus: 200,
   });
 
@@ -687,13 +689,15 @@ describe('durable fixture renewal', () => {
     const org = tenants();
     const actor = { organizationId: org.a, userId: 'USR-ITEST-MANAGER' };
     const audit = { organizationId: org.a, createdBy: actor.userId, updatedBy: actor.userId };
-    const provider = new FixtureNewSaleProvider();
+    const acknowledgements = new InMemoryFixtureAcknowledgements();
+    const accepted = jest.spyOn(acknowledgements, 'recordIfAbsent');
+    const provider = new FixtureNewSaleProvider(acknowledgements);
     const receive = provider.simulate.bind(provider);
     const simulate = jest.spyOn(provider, 'simulate');
     if (reply !== 'valid') {
       simulate.mockImplementationOnce(async (binding) => {
-        const accepted = await receive(binding);
-        if (reply === 'malformed') return { ...accepted, reference: 'invalid' };
+        const receipt = await receive(binding);
+        if (reply === 'malformed') return { ...receipt, reference: 'invalid' };
         return new Promise<never>(() => {});
       });
     }
@@ -804,6 +808,7 @@ describe('durable fixture renewal', () => {
       replicas,
       replica,
       provider,
+      accepted,
       simulate,
       lookup,
       attempts,
@@ -1187,7 +1192,8 @@ describe('durable fixture renewal', () => {
   });
 
   it('reconciles one persisted lost reply beside a sealed renewal across replicas without redispatch', async () => {
-    const { actor, command, replicas, attempts, simulate, lookup, policy } = await setup('lost');
+    const { actor, command, replicas, attempts, simulate, lookup, accepted, policy } =
+      await setup('lost');
     const { assetId, renewalPolicyId } = command;
     const { ownershipBinding, window } = await asActor(actor, () =>
       replicas[0].insurance.renewalReceiptContext(assetId, renewalPolicyId),
@@ -1196,23 +1202,34 @@ describe('durable fixture renewal', () => {
       ownershipBinding,
       selection: { kind: 'REVIEWED', sample: 'sampleA', window, offer: fixtureOffers.sampleA },
     } as const;
-    const issue = (index: number) =>
+    const issue = (index: number, idempotencyKey: string) =>
       asActor(actor, () =>
-        replicas[index].adapter.issue({
-          assetId,
-          renewalPolicyId,
-          ...review,
-          idempotencyKey: randomUUID(),
-        }),
+        replicas[index].adapter.issue({ assetId, renewalPolicyId, ...review, idempotencyKey }),
       );
-    await expect(issue(0)).resolves.toEqual(unverified);
-    const sealed = await issue(1);
-    expect(sealed.status).toBe('SIMULATED');
+    const lostKey = randomUUID();
+    const sealedKey = randomUUID();
+    await expect(issue(0, lostKey)).resolves.toEqual(unverified);
+    const sealed = await issue(1, sealedKey);
+    expect(accepted).toHaveBeenCalledTimes(2);
+    const [[firstReply], [secondReply]] = accepted.mock.calls;
+    const receipt = { status: 'SIMULATED', reference: `SIM-${firstReply.reference}` };
+    expect(sealed).toEqual({ status: 'SIMULATED', reference: `SIM-${secondReply.reference}` });
+    await expect(issue(2, lostKey)).resolves.toEqual(unverified);
+    expect(lookup).not.toHaveBeenCalled();
     const before = await attempts();
     expect(before).toHaveLength(2);
-    const binding = simulate.mock.calls[0][0];
+    const { binding } = firstReply;
+    const original = {
+      ...completedAttempt(binding, 'v2'),
+      key: hashRequest({ organizationId: actor.organizationId, key: lostKey }),
+    };
     const lost = before.find((row) => row.requestHash === binding);
-    expect(lost).toEqual({ ...completedAttempt(binding), responseBody: { status: 'TIMED_OUT' } });
+    expect(lost).toEqual({ ...original, responseBody: { status: 'TIMED_OUT' } });
+    expect(before).toContainEqual({
+      ...completedAttempt(secondReply.binding, 'v2'),
+      key: hashRequest({ organizationId: actor.organizationId, key: sealedKey }),
+      responseBody: sealed,
+    });
     const group = () =>
       asActor(actor, () =>
         replicas[2].adapter.recover(assetId, renewalPolicyId, {
@@ -1223,7 +1240,9 @@ describe('durable fixture renewal', () => {
       );
     lookup.mockRejectedValueOnce(new Error('Fixture unavailable'));
     await expect(group()).resolves.toEqual(unverified);
-    await expect(attempts()).resolves.toEqual(expect.arrayContaining(before));
+    const unavailable = await attempts();
+    expect(unavailable).toHaveLength(2);
+    expect(unavailable).toEqual(expect.arrayContaining(before));
     const listing = await group();
     if (listing.status !== 'CHOICES') throw new Error('Missing persisted renewal choices');
     expect(listing.choices).toHaveLength(2);
@@ -1232,11 +1251,12 @@ describe('durable fixture renewal', () => {
     const after = await attempts();
     expect(after).toHaveLength(2);
     expect(after).toContainEqual(before.find((row) => row.requestHash !== binding));
-    expect(after.find((row) => row.requestHash === binding)).toEqual({
-      ...completedAttempt(binding),
-      key: lost?.key,
-      responseBody: { status: 'SIMULATED', reference: expect.stringMatching(/^SIM-/) },
-    });
+    const recovered = after.find((row) => row.requestHash === binding);
+    expect(recovered).toEqual({ ...original, responseBody: receipt });
+    expect(recovered?.claimToken.split('.')[1]).toBe(lost?.claimToken.split('.')[1]);
+    expect(recovered?.claimToken).not.toBe(lost?.claimToken);
+    await expect(issue(1, lostKey)).resolves.toEqual(receipt);
+    await expect(issue(0, sealedKey)).resolves.toEqual(sealed);
     const receipts = after.map(({ responseBody }) =>
       z.strictObject({ status: z.literal('SIMULATED'), reference: z.string() }).parse(responseBody),
     );
@@ -1258,7 +1278,8 @@ describe('durable fixture renewal', () => {
       await expect(restarted.client.outboxMessage.count({ where })).resolves.toBe(0);
     });
     expect(lookup.mock.calls).toEqual([[binding], [binding]]);
-    expect(simulate).toHaveBeenCalledTimes(2);
+    expect(simulate.mock.calls).toEqual([[binding], [secondReply.binding]]);
+    expect(accepted).toHaveBeenCalledTimes(2);
   });
 
   it('recovers the chosen persisted same-terms renewal across replicas until the set or owner changes', async () => {
@@ -1416,8 +1437,7 @@ describe('durable fixture renewal', () => {
       const original = await attempts();
       expect(original).toEqual([
         {
-          ...completedAttempt(binding),
-          claimToken: expect.stringMatching(/^v2\.[a-f0-9]{64}\.[a-f0-9]{64}$/),
+          ...completedAttempt(binding, 'v2'),
           responseBody: { status: 'TIMED_OUT' },
         },
       ]);
@@ -1458,7 +1478,7 @@ describe('durable fixture renewal', () => {
     await expect(asActor(actor, () => adapter.issue(command))).resolves.toEqual(unverified);
     const binding = simulate.mock.calls[0][0];
     expect(binding).toMatch(/^[a-f0-9]{64}$/);
-    const row = completedAttempt(binding);
+    const row = completedAttempt(binding, 'v1');
     await expect(attempts()).resolves.toEqual([{ ...row, responseBody: { status: 'TIMED_OUT' } }]);
     await expectRestrictedLookup(adapter);
 
