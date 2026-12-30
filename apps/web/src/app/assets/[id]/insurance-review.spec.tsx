@@ -1383,6 +1383,59 @@ describe('renewal after losing the tab receipt', () => {
       return page;
     }
 
+    it('explicitly checks an unanswered simulation before offering the complete receipt list', async () => {
+      const choices = ['sealed-earlier-renewal', 'sealed-later-renewal'];
+      recoverReview
+        .mockResolvedValueOnce({ kind: 'UNVERIFIED' })
+        .mockResolvedValueOnce({ kind: 'CHOICES', choices })
+        .mockResolvedValueOnce({ ...receipt, offer: freshSecond.offer });
+      const page = openReviewed();
+      const unresolved = { name: /پیگیری تمدید بی‌پاسخ/ };
+      fireEvent.click(await screen.findByRole('button', specific));
+      const reconcile = await screen.findByRole('button', unresolved);
+      expect(reconcile.closest('[dir]')).toHaveAttribute('dir', 'rtl');
+      expect(recoverReview).toHaveBeenCalledTimes(1);
+      expect(recoverReview.mock.calls[0]?.[4]).toBe('REVIEW_WITH_CHOICES');
+      expectNoReceipt(policyId);
+      fireEvent.click(reconcile);
+      await screen.findByRole('group', { name: 'انتخاب رسید تمدید بیمه' });
+      expect(screen.queryByRole('button', unresolved)).toBeNull();
+      expectNoReceipt(policyId);
+      const [asset, policy, reference, form, mode] = recoverReview.mock.calls[1]!;
+      expect([asset, policy, reference, mode, ...form.entries()]).toEqual([
+        review.assetId,
+        policyId,
+        freshSecond.recoveryReference,
+        'RECONCILE_WITH_CHOICES',
+        [CSRF_FIELD, review.csrfToken],
+      ]);
+      for (const token of [...choices, freshSecond.recoveryReference])
+        expect(page.container.innerHTML).not.toContain(token);
+      fireEvent.click(screen.getByRole('button', { name: 'نمایش رسید تمدید شمارهٔ ۱' }));
+      expect(await screen.findByRole('heading', heading)).toBeVisible();
+      expect(screen.getByText('رسید تمدید آزمایشی شمارهٔ ۱')).toBeVisible();
+      expectReceiptRecord(policyId);
+      expect(recoverReview.mock.calls[2]?.[4]).toEqual({ choice: choices[0] });
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(recovery).not.toHaveBeenCalled();
+      expect(sessionStorage).toHaveLength(0);
+    });
+
+    it('withholds choices and receipts when evidence for an unanswered renewal is unavailable', async () => {
+      recoverReview
+        .mockResolvedValueOnce({ kind: 'UNVERIFIED' })
+        .mockResolvedValueOnce({ kind: 'UNVERIFIED' });
+      openReviewed();
+      fireEvent.click(await screen.findByRole('button', specific));
+      fireEvent.click(await screen.findByRole('button', { name: /پیگیری تمدید بی‌پاسخ/ }));
+      expect(await screen.findByText(/نتیجهٔ درخواست بی‌پاسخ همچنان مشخص نیست/)).toBeVisible();
+      expect(screen.queryByRole('group', { name: 'انتخاب رسید تمدید بیمه' })).toBeNull();
+      expectNoReceipt(policyId);
+      expect(action).toHaveBeenCalledTimes(1);
+      expect(recovery).not.toHaveBeenCalled();
+      expect(recoverReview).toHaveBeenCalledTimes(2);
+    });
+
     it('lets the owner choose one sealed renewal for this policy without exposing either choice', async () => {
       const choices = ['sealed-earlier-renewal', 'sealed-later-renewal'];
       recoverReview

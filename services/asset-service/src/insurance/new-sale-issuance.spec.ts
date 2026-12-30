@@ -275,7 +275,9 @@ async function pairedSale() {
   const review = await runWithContext(actor, () =>
     fixture.insurance.compareQuotes(command.assetId),
   );
-  if (!review.saleBindings) throw new Error('Missing fixture adapter bindings');
+  if (!review.saleBindings || review.offers.sampleA.status !== 'AVAILABLE') {
+    throw new Error('Missing bound local offer');
+  }
   const input = {
     ...command,
     selection: {

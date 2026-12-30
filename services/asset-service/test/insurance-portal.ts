@@ -96,7 +96,11 @@ export const portal = jest.requireActual<{
   fetchInsuranceQuotes: PortalAction<[renewal?: { id: string; renewalEligible: true }]>;
   reviewInsuranceQuote: PortalAction<[string | null, string, 'COMPARE'?]>;
   confirmInsuranceSimulation: PortalAction<
-    [string | null, string, ('CONFIRM' | 'NEW_SALE_STATUS' | 'RENEWAL_STATUS')?]
+    [
+      string | null,
+      string,
+      ('CONFIRM' | 'NEW_SALE_STATUS' | 'PENDING_SALE_STATUS' | 'RENEWAL_STATUS')?,
+    ]
   >;
   recoverInsuranceNewSale: PortalAction<[string]>;
   recoverInsuranceSaleChoice: PortalAction<[string, unknown, unknown]>;
@@ -105,7 +109,11 @@ export const portal = jest.requireActual<{
   >;
   recoverInsuranceRenewal: PortalAction<[string]>;
   recoverReviewedInsuranceRenewal: PortalAction<
-    [string, string, ('REVIEW' | 'SAVED' | 'REVIEW_WITH_CHOICES' | { choice: string })?]
+    [
+      string,
+      string,
+      ('REVIEW' | 'SAVED' | 'REVIEW_WITH_CHOICES' | 'RECONCILE_WITH_CHOICES' | { choice: string })?,
+    ]
   >;
 }>(join(web, 'server/asset-records'));
 

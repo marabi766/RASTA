@@ -1059,6 +1059,136 @@ describe('POST insurance-simulations', () => {
       ]);
     });
 
+    it('reconciles one timed-out renewal only for the explicit, scoped group lookup', async () => {
+      const body = await loseReceipt();
+      const target = recoverReview(body);
+      const group = { ...target, includeChoices: true, reconcileUnresolved: true };
+      const unknown = { status: 'UNVERIFIED' };
+      await recover().send(group).expect(200, unknown);
+      jest.setSystemTime(new Date(now.getTime() + 1000));
+      const saved = simulationResponseSchema.parse((await recover().send(body).expect(200)).body);
+      if (saved.status !== 'SIMULATED') throw new Error('Missing sealed sibling');
+      const [binding] = simulate.mock.calls[0]!;
+      await post().send(group).expect(401);
+      await recover().set('test-role', 'DRIVER').send(group).expect(403);
+      await recover().set('test-org', 'org-b').send(group).expect(404);
+      await recover().set('test-user', 'another').send(group).expect(200, unknown);
+      for (const invalid of [
+        { ...target, reconcileUnresolved: true },
+        { ...group, reconcileUnresolved: false },
+        { ...group, choice: 'rc1_' + '0'.repeat(64) },
+        {
+          ...group,
+          review: {
+            ...target.review,
+            attemptReference: hashRequest({ organizationId: 'org-a', key }),
+          },
+        },
+        { ...recovery, reconcileUnresolved: true },
+        { ...body, reconcileUnresolved: true },
+      ])
+        await recover().send(invalid).expect(400);
+      expect(lookup).not.toHaveBeenCalled();
+      lookup.mockRejectedValueOnce(new Error('private lookup outage'));
+      await recover().send(group).expect(200, unknown);
+      lookup.mockResolvedValueOnce({
+        binding: simulate.mock.calls[1]![0],
+        reference: randomUUID(),
+      });
+      await recover().send(group).expect(200, unknown);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(2);
+      const reply = await recover()
+        .send(group)
+        .expect(200)
+        .expect('Cache-Control', 'private, no-store');
+      const list = simulationResponseSchema.parse(reply.body);
+      if (list.status !== 'CHOICES') throw new Error('Missing complete renewal choices');
+      expect(new Set(list.choices).size).toBe(2);
+      const replay = await recover().send(group).expect(200);
+      expect(replay.body).toMatchObject({ status: 'CHOICES', choices: list.choices });
+      const resolved = await submit()
+        .send({ ...body, operation: 'RENEWAL_STATUS' })
+        .expect(200);
+      const receipt = simulationResponseSchema.parse(resolved.body);
+      if (receipt.status !== 'SIMULATED') throw new Error('Missing reconciled receipt');
+      expect(receipt.reference).not.toBe(saved.reference);
+      for (const [index, choice] of list.choices.entries()) {
+        const selected = await recover()
+          .send({ ...target, choice })
+          .expect(200);
+        expect(selected.body).toEqual({
+          status: 'RECOVERED',
+          reference: [receipt.reference, saved.reference][index],
+          ...target.review,
+          receiptProof: expect.any(String),
+        });
+      }
+      expect(lookup.mock.calls).toEqual([[binding], [binding], [binding]]);
+      expect(simulate).toHaveBeenCalledTimes(2);
+      expect(attempts.createMany).toHaveBeenCalledTimes(2);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(3);
+      const hidden = [key, binding, saved.reference, receipt.reference, body.ownershipBinding];
+      expectNotDisclosed(reply.body, hidden);
+      expectNotDisclosed(audit.mock.calls, [...hidden, ...list.choices, 'private lookup outage']);
+    });
+
+    it('withholds the whole group on transfer during lookup without sealing the lost reply', async () => {
+      const body = await loseReceipt();
+      await recover().send(body).expect(200);
+      const group = { ...recoverReview(body), includeChoices: true, reconcileUnresolved: true };
+      lookup.mockImplementationOnce(async function (this: FixtureNewSaleProvider, binding: string) {
+        const reply = await readReply.call(this, binding);
+        findFirst.mockResolvedValue(returned);
+        return reply;
+      });
+      await recover().send(group).expect(404);
+      await recover().send(group).expect(200, { status: 'UNVERIFIED' });
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(simulate).toHaveBeenCalledTimes(2);
+      expect(attempts.createMany).toHaveBeenCalledTimes(2);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(2);
+    });
+
+    it('refuses to guess between multiple unanswered renewals even with a sealed sibling', async () => {
+      const body = await loseReceipt();
+      const renewal = new FixtureNewSaleProvider(
+        new InMemoryFixtureAcknowledgements(),
+        'LOSE_REPLY_AFTER_ACCEPTANCE',
+      );
+      await restart(service(enabled, undefined, { renewal }));
+      await recover().send(body).expect(200, { status: 'UNVERIFIED' });
+      await restart(service(enabled));
+      const saved = await recover().send(body).expect(200);
+      expect(saved.body).toMatchObject({ status: 'SIMULATED' });
+      const group = { ...recoverReview(body), includeChoices: true, reconcileUnresolved: true };
+      await recover().send(group).expect(200, { status: 'UNVERIFIED' });
+      expect(lookup).not.toHaveBeenCalled();
+      expect(simulate).toHaveBeenCalledTimes(3);
+      expect(attempts.createMany).toHaveBeenCalledTimes(3);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(3);
+    });
+
+    it('withholds stale choices if another matching renewal arrives during lookup', async () => {
+      const body = await loseReceipt();
+      await recover().send(body).expect(200);
+      const group = { ...recoverReview(body), includeChoices: true, reconcileUnresolved: true };
+      lookup.mockImplementationOnce(async function (this: FixtureNewSaleProvider, binding: string) {
+        const reply = await readReply.call(this, binding);
+        const added = await recover().send(body).expect(200);
+        expect(added.body).toMatchObject({ status: 'SIMULATED' });
+        return reply;
+      });
+      await recover().send(group).expect(200, { status: 'UNVERIFIED' });
+      const refreshed = simulationResponseSchema.parse(
+        (await recover().send(group).expect(200)).body,
+      );
+      if (refreshed.status !== 'CHOICES') throw new Error('Missing refreshed choices');
+      expect(refreshed.choices).toHaveLength(3);
+      expect(lookup).toHaveBeenCalledTimes(1);
+      expect(simulate).toHaveBeenCalledTimes(3);
+      expect(attempts.createMany).toHaveBeenCalledTimes(3);
+    });
+
     it('reads only the selected sealed renewal when an uncertain attempt has identical terms', async () => {
       const body = await loseReceipt();
       const savedKey = randomUUID();

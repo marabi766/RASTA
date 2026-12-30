@@ -3651,15 +3651,16 @@ function LostReceiptLookup({
   const attemptInput = useRef<HTMLInputElement>(null);
   const [validAttempt, setValidAttempt] = useState(false);
   const [exact, setExact] = useState(false);
+  const [checkedGroup, setCheckedGroup] = useState(false);
   const [chosenNumber, setChosenNumber] = useState<string>();
   const [response, check, pending] = useActionState<
     InsuranceRecoveryState | null,
-    string | { choice: string } | undefined
+    string | { choice: string } | { reconcile: true } | undefined
   >(async (_, reference): Promise<InsuranceRecoveryState> => {
     const form = new FormData();
     form.set(CSRF_FIELD, review.csrfToken);
     try {
-      if (typeof reference === 'object') {
+      if (typeof reference === 'object' && 'choice' in reference) {
         if (!isReference(reference.choice)) return { kind: 'UNVERIFIED' };
         if (review.renewalPolicyId !== null) {
           if (!review.renewalPolicyId || !reviewedOffer || !isReference(reviewedOffer.reference))
@@ -3685,7 +3686,7 @@ function LostReceiptLookup({
           form,
         );
       }
-      if (reference !== undefined) {
+      if (typeof reference === 'string') {
         if (renewal || !isReference(review.recoveryKey) || !isReference(reference))
           return { kind: 'UNVERIFIED' };
         return await submitReviewedNewSaleRecovery(
@@ -3696,6 +3697,7 @@ function LostReceiptLookup({
           'ATTEMPT',
         );
       }
+      if (reference?.reconcile && (!renewal || !reviewedOffer)) return { kind: 'UNVERIFIED' };
       if (reviewedOffer) {
         if (!isReference(reviewedOffer.reference)) return { kind: 'UNVERIFIED' };
         if (review.renewalPolicyId === null) {
@@ -3713,7 +3715,7 @@ function LostReceiptLookup({
           review.renewalPolicyId,
           reviewedOffer.reference,
           form,
-          'REVIEW_WITH_CHOICES',
+          reference?.reconcile ? 'RECONCILE_WITH_CHOICES' : 'REVIEW_WITH_CHOICES',
         );
       }
       if (review.renewalPolicyId === null) {
@@ -3773,6 +3775,7 @@ function LostReceiptLookup({
         onClick={() => {
           onStart?.();
           setExact(false);
+          setCheckedGroup(false);
           setChosenNumber(undefined);
           setValidAttempt(false);
           startTransition(() => check(undefined));
@@ -3853,7 +3856,9 @@ function LostReceiptLookup({
                 UNVERIFIED:
                   renewal && chosenNumber
                     ? 'رسید تمدید انتخاب‌شده تأیید نشد. برای دیدن فهرست به‌روز، دوباره با همین شرایط پیگیری کنید.'
-                    : unverified,
+                    : checkedGroup
+                      ? 'همهٔ رسیدهای تمدید آزمایشی تأیید نشدند. نتیجهٔ درخواست بی‌پاسخ همچنان مشخص نیست.'
+                      : unverified,
                 EXPIRED: 'مهلت پیگیری با این بررسی تمام شده است. پیشنهاد را دوباره بررسی کنید.',
                 TERMS_CHANGED:
                   'شرایط یا مبالغ بیمه‌نامه تغییر کرده است. پیش از پیگیری، شرایط تازه را بررسی کنید.',
@@ -3864,6 +3869,32 @@ function LostReceiptLookup({
               }[result.kind]}
         </Alert>
       ) : null}
+      {renewal &&
+        reviewedOffer &&
+        isReference(reviewedOffer.reference) &&
+        !chosenNumber &&
+        response?.kind === 'UNVERIFIED' && (
+          <>
+            <p className="text-sm text-content-muted">
+              اگر چند تمدید آزمایشی با همین شرایط دارید و پاسخ یکی را نگرفته‌اید، وضعیت آن را بدون
+              ارسال درخواست تازه بررسی کنید. فهرست رسیدها فقط پس از تأیید همهٔ آن‌ها نمایش داده
+              می‌شود.
+            </p>
+            <Button
+              type="button"
+              tone="secondary"
+              disabled={pending}
+              aria-busy={pending}
+              aria-label={'پیگیری تمدید بی‌پاسخ' + policyLabel}
+              onClick={() => {
+                setCheckedGroup(true);
+                startTransition(() => check({ reconcile: true }));
+              }}
+            >
+              {checkedGroup && pending ? 'در حال پیگیری تمدید…' : 'پیگیری تمدید بی‌پاسخ'}
+            </Button>
+          </>
+        )}
       {!renewal &&
         isReference(review.recoveryKey) &&
         (result?.kind === 'UNVERIFIED' ||

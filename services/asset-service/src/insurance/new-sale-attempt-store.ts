@@ -54,7 +54,7 @@ export type AttemptKey = Readonly<
       }
   )
 >;
-type Attempt = {
+export type Attempt = {
   token: string;
   outcome: Outcome | null;
   createdAt?: Date;
@@ -270,10 +270,16 @@ export class NewSaleAttemptStore {
   // A saved-only read can only disclose a previously sealed receipt. It must
   // never turn an open claim or an uncertain dispatch into a provider lookup.
   async savedReceipt(request: AttemptKey): Promise<Receipt | null> {
+    const saved = await this.readReceiptAttempt(request);
+    return saved?.outcome?.status === 'SIMULATED' ? saved.outcome : null;
+  }
+
+  // Keep the exact hash and recovery-tag checks when inspecting a group
+  // for an open claim or a sealed timeout before a status-only lookup.
+  async readReceiptAttempt(request: AttemptKey): Promise<Attempt | null> {
     if (!request.recoveryTag) return null;
     try {
-      const saved = await this.readAttempt(request, 'RECEIPT');
-      return saved?.outcome?.status === 'SIMULATED' ? saved.outcome : null;
+      return await this.readAttempt(request, 'RECEIPT');
     } catch (error) {
       if (error instanceof RastaError) throw error;
       throw RastaError.internal('Insurance simulation store unavailable');

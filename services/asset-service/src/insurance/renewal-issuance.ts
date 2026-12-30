@@ -13,6 +13,8 @@ import {
   attemptReferenceSchema,
   recoveryTag,
   simulationSchema,
+  unresolvedDispatch,
+  type Attempt,
   type Receipt,
   type RenewalTags,
   type Simulation,
@@ -55,12 +57,14 @@ const maxRenewalChoices = 20;
 const renewalChoiceSchema = z.string().regex(/^rc1_[a-f0-9]{64}$/);
 const renewalChoiceFields = {
   includeChoices: z.literal(true).optional(),
+  reconcileUnresolved: z.literal(true).optional(),
   choice: renewalChoiceSchema.optional(),
 };
 const renewalLookup = reviewedRenewal
   .extend(renewalChoiceFields)
   .refine(
-    ({ attemptReference, includeChoices, choice }) =>
+    ({ attemptReference, includeChoices, reconcileUnresolved, choice }) =>
+      (!reconcileUnresolved || includeChoices === true) &&
       [attemptReference, includeChoices, choice].filter(Boolean).length <= 1,
   );
 type RenewalRecovery = Recovery | { status: 'CHOICES'; choices: string[] };
@@ -149,8 +153,10 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
       matched: BoundReview,
       stillUnique?: () => Promise<boolean>,
     ): Promise<Recovery> => {
-      const receipt = await this.readSealed(key, userId, context, matched, recheckRenewal);
-      if (!receipt || (stillUnique && !(await stillUnique()))) return { status: 'UNVERIFIED' };
+      const receipt = (await this.readReviewAttempt(key, userId, context, matched, recheckRenewal))
+        ?.outcome;
+      if (receipt?.status !== 'SIMULATED' || (stillUnique && !(await stillUnique())))
+        return { status: 'UNVERIFIED' };
       await recheckRenewal();
       const { selection, ownershipBinding } = matched;
       return { status: 'RECOVERED', reference: receipt.reference, selection, ownershipBinding };
@@ -219,16 +225,61 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     const candidate = candidates[0];
     const { key, review: matched } = candidate;
     if (candidates.length > 1) {
-      // Only offer the complete set of sealed receipts for the reviewed terms.
-      // Never resolve an uncertain dispatch or expose the stored key as a choice.
-      const sealed = [];
+      // Listing and selecting are read-only. Even on explicit reconciliation,
+      // validate every sibling before consulting the original simulator once.
+      const sealed: { createdAtMs: number; reference: Receipt['reference'] }[] = [];
+      let pending: { row: typeof candidate; index: number; createdAtMs: number } | undefined;
       for (const row of candidates) {
-        const receipt = await this.readSealed(row.key, userId, context, row.review, recheckRenewal);
-        if (!receipt || row.createdAtMs === undefined) return { status: 'UNVERIFIED' };
-        sealed.push({ createdAtMs: row.createdAtMs, reference: receipt.reference });
+        const attempt = await this.readReviewAttempt(
+          row.key,
+          userId,
+          context,
+          row.review,
+          recheckRenewal,
+        );
+        if (!attempt || attempt.token !== row.claimToken || row.createdAtMs === undefined)
+          return { status: 'UNVERIFIED' };
+        if (attempt.outcome?.status === 'SIMULATED') {
+          sealed.push({ createdAtMs: row.createdAtMs, reference: attempt.outcome.reference });
+          continue;
+        }
+        if (
+          !target.data?.reconcileUnresolved ||
+          savedOnly ||
+          pending ||
+          (attempt.outcome && attempt.outcome.status !== unresolvedDispatch.status)
+        )
+          return { status: 'UNVERIFIED' };
+        pending = { row, index: sealed.length, createdAtMs: row.createdAtMs };
       }
-      if (new Set(sealed.map(({ reference }) => reference)).size !== sealed.length)
-        return { status: 'UNVERIFIED' };
+      const references = new Set(sealed.map(({ reference }) => reference));
+      if (references.size !== sealed.length) return { status: 'UNVERIFIED' };
+      if (pending) {
+        const { row, index, createdAtMs } = pending;
+        const before = await match();
+        if (!before || hashRequest(before) !== hashRequest(candidates))
+          return { status: 'UNVERIFIED' };
+        const prepared = await this.prepareReview(row.key, userId, row.review, 'lookup');
+        const result = await this.runPrepared(prepared, 'lookup');
+        if (result.status !== 'SIMULATED' || references.has(result.reference))
+          return { status: 'UNVERIFIED' };
+        const confirmed = await this.readReviewAttempt(
+          row.key,
+          userId,
+          context,
+          row.review,
+          recheckRenewal,
+        );
+        if (
+          confirmed?.outcome?.status !== 'SIMULATED' ||
+          confirmed.outcome.reference !== result.reference
+        )
+          return { status: 'UNVERIFIED' };
+        // Only this claim may have acquired a new seal. Preserve key order
+        // for tied timestamps and bind every selection to the final set.
+        candidates[index] = { ...row, claimToken: confirmed.token };
+        sealed.splice(index, 0, { createdAtMs, reference: result.reference });
+      }
       const snapshot = hashRequest(candidates);
       const current = await match();
       if (!current || hashRequest(current) !== snapshot) return { status: 'UNVERIFIED' };
@@ -259,7 +310,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
       };
     }
     // A changed set must not silently select the last remaining receipt.
-    if (choice !== undefined) return { status: 'UNVERIFIED' };
+    if (choice !== undefined || target.data?.reconcileUnresolved) return { status: 'UNVERIFIED' };
     const stillUnique = async (): Promise<boolean> => {
       const current = await match();
       return (
@@ -283,19 +334,19 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     };
   }
 
-  private async readSealed(
+  private async readReviewAttempt(
     key: string,
     userId: string,
     context: ReceiptContext,
     review: BoundReview,
     recheckRenewal: () => Promise<void>,
-  ): Promise<Receipt | null> {
+  ): Promise<Attempt | null> {
     const { assetId, renewalPolicyId, selection, ownershipBinding } = review;
     if (hashRequest(selection.window) !== hashRequest(context.window)) return null;
     // The reference only locates a row. Verify its exact sealed review without
     // preparing a dispatch, requesting a fresh price or consulting a provider.
     const requestHash = renewalHash(key, userId, review);
-    return this.attempts.savedReceipt({
+    return this.attempts.readReceiptAttempt({
       key,
       requestHash,
       ...renewalTags(key, userId, assetId, renewalPolicyId, context, ownershipBinding),
@@ -463,8 +514,8 @@ export const simulationRequestSchema = z.union([
       receipt: z.literal('BOUND_V1'),
     })
     .refine(
-      ({ review, includeChoices, choice }) =>
-        renewalLookup.safeParse({ ...review, includeChoices, choice }).success,
+      ({ review, includeChoices, reconcileUnresolved, choice }) =>
+        renewalLookup.safeParse({ ...review, includeChoices, reconcileUnresolved, choice }).success,
     ),
   z
     .strictObject({
@@ -730,6 +781,7 @@ export class InsuranceSimulations {
         result = await this.renewals.recover(assetId, renewalPolicyId, {
           ...body.review,
           includeChoices: body.includeChoices,
+          reconcileUnresolved: body.reconcileUnresolved,
           choice: body.choice,
         });
         return result;

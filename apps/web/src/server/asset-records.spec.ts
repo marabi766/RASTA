@@ -3184,6 +3184,58 @@ describe('reading', () => {
               expect(calls).toEqual([...pair, ...pair]);
             });
 
+            it('requires CSRF for group reconciliation and rejects even a signed singleton reply', async () => {
+              const { recoveryReference } = await renewalConfirmation();
+              const form = new FormData();
+              const reconcile = () =>
+                submitReviewedRenewalRecovery(
+                  ASSET,
+                  renewal.id,
+                  recoveryReference,
+                  form,
+                  'RECONCILE_WITH_CHOICES',
+                );
+              const denied = answering([]);
+              await withFetch(denied.impl, async () => {
+                expect(await reconcile()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+                form.set(CSRF_FIELD, manager.csrfToken);
+                form.set(SUBMISSION_FIELD, 'forged');
+                expect(await reconcile()).toEqual({ kind: 'UNAVAILABLE' });
+                form.delete(SUBMISSION_FIELD);
+              });
+              expect(denied.urls).toEqual([]);
+              const requests: unknown[] = [];
+              await withFetch(
+                async (url, init) => {
+                  if (String(url) === endpoint + '/insurance-policies')
+                    return answering([renewal]).impl(url, init);
+                  requests.push(JSON.parse(String(init?.body)));
+                  return answering({
+                    ...recovered,
+                    receiptProof: proof(
+                      new Headers(init?.headers),
+                      manager.subject,
+                      undefined,
+                      recovered,
+                    ),
+                  }).impl(url, init);
+                },
+                async () => {
+                  expect(await reconcile()).toEqual({ kind: 'UNAVAILABLE' });
+                },
+              );
+              expect(requests).toEqual([
+                {
+                  operation: 'RENEWAL_REVIEW_RECOVERY',
+                  renewalPolicyId: renewal.id,
+                  receipt: 'BOUND_V1',
+                  review: { ownershipBinding: binding, selection },
+                  includeChoices: true,
+                  reconcileUnresolved: true,
+                },
+              ]);
+            });
+
             it('binds ordered renewal choices and the selected receipt to one reviewed policy', async () => {
               const { recoveryReference } = await renewalConfirmation();
               const otherReview = (await renewalConfirmation()).recoveryReference;
