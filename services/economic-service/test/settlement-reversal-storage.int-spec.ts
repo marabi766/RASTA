@@ -2069,6 +2069,9 @@ describe('settlement reversal storage (real database, runtime role)', () => {
 
     it.each([
       'valid',
+      'valid sibling',
+      'duplicate sibling journal',
+      'mismatched sibling journal',
       'missing release',
       'missing escrow credit',
       'SETTLEMENT',
@@ -2081,13 +2084,53 @@ describe('settlement reversal storage (real database, runtime role)', () => {
         const part = { gross: 1_000n, commission: 100n, net: 900n };
         const reversalId = await open(fixture, { sourceReference: returnRequestId });
         await propose(reversalId, part);
-        await apply(fixture, reversalId, part, 'PARTIALLY_REVERSED');
+        const journalId = await apply(fixture, reversalId, part, 'PARTIALLY_REVERSED');
+        let siblingJournalId: string | undefined;
+        if (
+          fault === 'valid sibling' ||
+          fault === 'duplicate sibling journal' ||
+          fault === 'mismatched sibling journal'
+        ) {
+          const siblingId = await open(fixture, { sourceType: 'MANUAL' });
+          // Equal amounts make a reused credit indistinguishable by its legs alone.
+          const siblingPart =
+            fault === 'duplicate sibling journal'
+              ? part
+              : { gross: 2_000n, commission: 200n, net: 1_800n };
+          await propose(siblingId, siblingPart);
+          siblingJournalId = await apply(fixture, siblingId, siblingPart, 'PARTIALLY_REVERSED');
+          expect(siblingJournalId).not.toEqual(journalId);
+        }
 
         // The storage guards reject corrupt postings. Fault only the result of the
         // real read, leaving the posted journals and their headers untouched.
         const injected = jest.fn();
+        const shiftCommission = (
+          entries: { organizationId?: string; amountMinor?: bigint }[] | undefined,
+        ): void => {
+          // Keep both sides balanced while shifting one rial to commission.
+          const supplier = entries?.find((leg) => leg.organizationId === chargedPayee);
+          const commission = entries?.find(
+            (leg) => leg.organizationId === PLATFORM_ORGANIZATION_ID,
+          );
+          if (!supplier?.amountMinor || !commission?.amountMinor)
+            throw new Error('Expected the supplier and commission legs');
+          supplier.amountMinor -= 1n;
+          commission.amountMinor += 1n;
+          injected();
+        };
         const client = prisma.client.$extends({
           query: {
+            settlementReversal: {
+              async findMany({ args, query }) {
+                const cases = await query(args);
+                if (fault !== 'duplicate sibling journal') return cases;
+                expect(cases).toHaveLength(1);
+                expect(cases[0]?.journalId).toBe(siblingJournalId);
+                injected();
+                return cases.map((row) => ({ ...row, journalId }));
+              },
+            },
             walletHold: {
               async findMany({ args, query }) {
                 const holds = await query(args);
@@ -2110,17 +2153,15 @@ describe('settlement reversal storage (real database, runtime role)', () => {
               async findFirst({ args, query }) {
                 const row = await query(args);
                 if (!row || row.journalType !== fault) return row;
-                // Keep both sides balanced while shifting one rial to commission.
-                const supplier = row.entries?.find((leg) => leg.organizationId === chargedPayee);
-                const commission = row.entries?.find(
-                  (leg) => leg.organizationId === PLATFORM_ORGANIZATION_ID,
-                );
-                if (!supplier?.amountMinor || !commission?.amountMinor)
-                  throw new Error('Expected the supplier and commission legs');
-                supplier.amountMinor -= 1n;
-                commission.amountMinor += 1n;
-                injected();
+                shiftCommission(row.entries);
                 return row;
+              },
+              async findMany({ args, query }) {
+                const rows = await query(args);
+                if (fault !== 'mismatched sibling journal') return rows;
+                expect(rows).toHaveLength(2);
+                shiftCommission(rows.find((row) => row.id === siblingJournalId)?.entries);
+                return rows;
               },
             },
           },
@@ -2149,7 +2190,8 @@ describe('settlement reversal storage (real database, runtime role)', () => {
         const read = asActor({ organizationId: payer }, () =>
           settlements.returnReversal(payer, fixture.settlementId, returnRequestId),
         );
-        if (fault === 'valid') {
+        const valid = fault === 'valid' || fault === 'valid sibling';
+        if (valid) {
           await expect(read).resolves.toEqual({
             ...fixture,
             returnRequestId,
@@ -2161,7 +2203,7 @@ describe('settlement reversal storage (real database, runtime role)', () => {
         } else {
           await expect(read).rejects.toMatchObject({ code: 'NOT_FOUND' });
         }
-        expect(injected).toHaveBeenCalledTimes(fault === 'valid' ? 0 : 1);
+        expect(injected).toHaveBeenCalledTimes(valid ? 0 : 1);
       },
     );
 

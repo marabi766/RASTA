@@ -92,13 +92,15 @@ function fixture(businessLine: string | null = 'PARTS', sourceQuarantine: object
     },
     settlementReversal: {
       findFirst: jest.fn().mockResolvedValue(applied),
-      aggregate: jest.fn().mockResolvedValue({ _sum: amounts }),
+      findMany: jest.fn().mockResolvedValue([]),
+      aggregate: jest.fn().mockResolvedValue({ _count: 1, _sum: amounts }),
       update: write,
     },
     journal: {
       findFirst: jest.fn<Promise<unknown>, [{ where: { id: string } }]>(
         async ({ where }) => [original, reversal].find((item) => item.id === where.id) ?? null,
       ),
+      findMany: jest.fn().mockResolvedValue([]),
       create: write,
     },
     walletHold: { findMany: jest.fn().mockResolvedValue([]), update: write },
@@ -127,6 +129,30 @@ function fixture(businessLine: string | null = 'PARTS', sourceQuarantine: object
       { simulated },
     ).returnReversal(tenant, settlementId, returnRequestId);
   return { tx, db, read, settlement, transaction, write, original, reversal };
+}
+
+function siblingFixture(split = amounts) {
+  const data = fixture();
+  const { tx, reversal } = data;
+  const sibling = { ...split, id: 'SRV_' + 'D'.repeat(26), journalId: 'sibling-journal' };
+  const journal = {
+    ...reversal,
+    id: sibling.journalId,
+    entries: [
+      leg('CREDIT', 'WALLET', 'payer', split.grossMinor),
+      leg('DEBIT', 'WALLET', 'supplier', split.netMinor),
+      leg('DEBIT', 'COMMISSION_REVENUE', 'platform', split.commissionMinor),
+    ].filter((entry) => entry.amountMinor > 0n),
+  };
+  const sum = {
+    grossMinor: amounts.grossMinor + split.grossMinor,
+    commissionMinor: amounts.commissionMinor + split.commissionMinor,
+    netMinor: amounts.netMinor + split.netMinor,
+  };
+  tx.settlementReversal.aggregate.mockResolvedValue({ _count: 2, _sum: sum });
+  tx.settlementReversal.findMany.mockResolvedValue([sibling]);
+  tx.journal.findMany.mockResolvedValue([journal, reversal]);
+  return { ...data, sibling, journal };
 }
 
 function escrowFixture() {
@@ -336,18 +362,127 @@ describe('simulated post-settlement return evidence', () => {
       status ? { ...applied, status, journalId: null } : null,
     );
     expect((await read()).outcome).toEqual({ status: expected });
+    expect(tx.settlementReversal.findMany).not.toHaveBeenCalled();
+    expect(tx.journal.findMany).not.toHaveBeenCalled();
     expect(tx.journal.findFirst).not.toHaveBeenCalled();
     expect(tx.$queryRaw).not.toHaveBeenCalled();
   });
 
   it('allows the exact cumulative cap, showing only this return', async () => {
-    const { tx, read, transaction } = fixture();
-    tx.settlementReversal.aggregate.mockResolvedValue({
-      _sum: { grossMinor: 100n, commissionMinor: 10n, netMinor: 90n },
+    const { tx, read, transaction, sibling, write } = siblingFixture({
+      grossMinor: 60n,
+      commissionMinor: 6n,
+      netMinor: 54n,
     });
     transaction.status = 'REVERSED';
     expect((await read()).outcome).toEqual({ status: 'APPLIED', grossMinor: '40', reversalId });
+    expect(tx.settlementReversal.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({ where: { ...scope, status: 'APPLIED', id: { not: reversalId } } }),
+    );
+    expect(tx.journal.findMany).toHaveBeenCalledTimes(1);
+    expect(tx.journal.findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          organizationId: scope.organizationId,
+          transactionId: scope.transactionId,
+          journalType: 'SETTLEMENT_REVERSAL',
+          id: { in: [applied.journalId, sibling.journalId] },
+        },
+      }),
+    );
+    expect(write).not.toHaveBeenCalled();
   });
+
+  it('reconciles equal partial credits only with separate journals', async () => {
+    const { tx, read, sibling, write } = siblingFixture();
+    expect((await read()).outcome).toEqual({ status: 'APPLIED', grossMinor: '40', reversalId });
+    sibling.journalId = applied.journalId;
+    await expect(read()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(tx.journal.findMany).toHaveBeenCalledTimes(1);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('rejects a journal reused by two siblings even when the requested credit is distinct', async () => {
+    const { tx, read, sibling, write } = siblingFixture({
+      grossMinor: 20n,
+      commissionMinor: 2n,
+      netMinor: 18n,
+    });
+    tx.settlementReversal.aggregate.mockResolvedValue({
+      _count: 3,
+      _sum: { grossMinor: 80n, commissionMinor: 8n, netMinor: 72n },
+    });
+    tx.settlementReversal.findMany.mockResolvedValue([
+      sibling,
+      { ...sibling, id: 'SRV_' + 'E'.repeat(26) },
+    ]);
+    await expect(read()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(tx.journal.findMany).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['missing journal', null],
+    ['unrelated journal', { id: 'other' }],
+    ['another tenant', { organizationId: 'other' }],
+    ['another transaction', { transactionId: 'other' }],
+    ['wrong type', { journalType: 'SETTLEMENT' }],
+    ['generic reversal', { reversesId: originalPosting.id }],
+    ['already undone', { reversedBy: { id: 'undo' } }],
+  ] as const)('withholds the requested return for a sibling with %s', async (_, patch) => {
+    const { tx, read, reversal, journal, write } = siblingFixture();
+    tx.journal.findMany.mockResolvedValue(
+      patch ? [reversal, { ...journal, ...patch }] : [reversal],
+    );
+    await expect(read()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('rejects a repeated journal row even when both cases have equal amounts', async () => {
+    const { tx, read, reversal, write } = siblingFixture();
+    tx.journal.findMany.mockResolvedValue([reversal, reversal]);
+    await expect(read()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('rejects a balanced sibling posting with the wrong split', async () => {
+    const { read, journal, write } = siblingFixture();
+    journal.entries[1]!.amountMinor -= 1n;
+    journal.entries[2]!.amountMinor += 1n;
+    await expect(read()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['missing case', null],
+    ['repeated case', { id: reversalId }],
+    ['missing journal reference', { journalId: null }],
+    ['original settlement journal', { journalId: originalPosting.id }],
+    ['missing gross', { grossMinor: null }],
+    ['missing commission', { commissionMinor: undefined }],
+    ['invalid split', { netMinor: 37n }],
+    ['valid split inconsistent with the aggregate', { commissionMinor: 5n, netMinor: 35n }],
+  ] as const)('rejects inconsistent applied sibling evidence (%s)', async (_, patch) => {
+    const { tx, read, sibling, write } = siblingFixture();
+    tx.settlementReversal.findMany.mockResolvedValue(patch ? [{ ...sibling, ...patch }] : []);
+    await expect(read()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+    expect(tx.journal.findMany).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [61n, 6n, 55n],
+    [59n, 7n, 52n],
+    [59n, 4n, 55n],
+    [60n, 6n, 54n],
+  ])(
+    'checks cumulative caps and status even when every posting matches (%#)',
+    async (grossMinor, commissionMinor, netMinor) => {
+      const { read, write } = siblingFixture({ grossMinor, commissionMinor, netMinor });
+      await expect(read()).rejects.toMatchObject({ code: 'NOT_FOUND' });
+      expect(write).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     undefined,
@@ -374,6 +509,7 @@ describe('simulated post-settlement return evidence', () => {
     async (grossMinor, commissionMinor, netMinor) => {
       const { tx, read } = fixture();
       tx.settlementReversal.aggregate.mockResolvedValue({
+        _count: 1,
         _sum: { grossMinor, commissionMinor, netMinor },
       });
       await expect(read()).rejects.toMatchObject({ code: 'NOT_FOUND' });
@@ -498,7 +634,7 @@ describe('simulated post-settlement return evidence', () => {
       const { read, tx, reversal, write } = fixture();
       const split = { grossMinor: netMinor + commissionMinor, commissionMinor, netMinor };
       tx.settlementReversal.findFirst.mockResolvedValue({ ...applied, ...split });
-      tx.settlementReversal.aggregate.mockResolvedValue({ _sum: split });
+      tx.settlementReversal.aggregate.mockResolvedValue({ _count: 1, _sum: split });
       reversal.entries = [
         leg('CREDIT', 'WALLET', 'payer', split.grossMinor),
         leg('DEBIT', 'WALLET', 'supplier', netMinor),
