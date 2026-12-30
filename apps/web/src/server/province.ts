@@ -82,14 +82,29 @@ export function provinceApiEnabled(pathname: string): boolean {
   }
 }
 
+type DiscoveryView = 'aggregations' | 'buyer' | 'supplier' | 'detail';
+
+function discoveryModule(view: DiscoveryView): ProvinceModule {
+  return view === 'aggregations' ? 'procurement' : 'rfq';
+}
+
 /** Deployment gate only. 'detail' denotes the confidential RFQ route. */
-export function provinceDiscoveryEnabled(
-  view: 'aggregations' | 'buyer' | 'supplier' | 'detail',
-): boolean {
-  return moduleEnabled(view === 'aggregations' ? 'procurement' : 'rfq');
+export function provinceDiscoveryEnabled(view: DiscoveryView): boolean {
+  return moduleEnabled(discoveryModule(view));
 }
 
 export function provincePageEnabled(href: string): boolean {
+  const requirement = provincePageRequirement(href);
+  if (typeof requirement === 'boolean') return requirement;
+  return 'module' in requirement
+    ? moduleEnabled(requirement.module)
+    : serviceEnabled(requirement.service);
+}
+
+type PageRequirement = boolean | { module: ProvinceModule } | { service: ProvinceService };
+
+/** The live gate and the planner resolve the same route, including contextual discovery views. */
+export function provincePageRequirement(href: string): PageRequirement {
   const [target = ''] = href.split('#', 1);
   const queryAt = target.indexOf('?');
   const pathname = queryAt < 0 ? target : target.slice(0, queryAt);
@@ -105,26 +120,26 @@ export function provincePageEnabled(href: string): boolean {
   switch (root) {
     case 'drivers':
     case 'usage':
-      return serviceEnabled('fleet');
+      return { service: 'fleet' };
     case 'maintenance':
-      return serviceEnabled('maintenance');
+      return { service: 'maintenance' };
     case 'fleet-insights':
-      return serviceEnabled('analytics');
+      return { service: 'analytics' };
     case 'projects':
     case 'tenders':
-      return serviceEnabled('construction');
+      return { service: 'construction' };
     case 'contracts':
-      return serviceEnabled('contract');
+      return { service: 'contract' };
     case 'suppliers':
-      return serviceEnabled('supplier');
+      return { service: 'supplier' };
     case 'wallet':
     case 'transactions':
     case 'settlements':
-      return serviceEnabled('economic');
+      return { service: 'economic' };
     case 'marketplace':
     case 'orders':
     case 'returns':
-      return moduleEnabled('parts');
+      return { module: 'parts' };
     case 'procurement':
       if (section === 'discovery') {
         // An encoded slash in a single RFQ id must never create a window route.
@@ -134,40 +149,42 @@ export function provincePageEnabled(href: string): boolean {
           operation !== 'rfq' &&
           !child &&
           !/%2f/i.test(pathname);
-        if (detail && !isAggregationWindow) return provinceDiscoveryEnabled('detail');
+        if (detail && !isAggregationWindow) return { module: discoveryModule('detail') };
         const views = new URLSearchParams(queryAt < 0 ? '' : target.slice(queryAt)).getAll('view');
         for (const value of views) {
           const view = value.trim().toLowerCase();
-          if (view === 'buyer' || view === 'supplier') return provinceDiscoveryEnabled(view);
+          if (view === 'buyer' || view === 'supplier') return { module: discoveryModule(view) };
         }
-        return provinceDiscoveryEnabled('aggregations');
+        return { module: discoveryModule('aggregations') };
       }
-      return moduleEnabled(
-        section === 'rfqs' || section === 'rfq' || operation === 'rfq' ? 'rfq' : 'procurement',
-      );
+      return {
+        module:
+          section === 'rfqs' || section === 'rfq' || operation === 'rfq' ? 'rfq' : 'procurement',
+      };
     case 'rfqs':
     case 'purchase-orders':
-      return moduleEnabled('rfq');
+      return { module: 'rfq' };
     case 'inventory':
-      return moduleEnabled(section === 'return-shipments' ? 'return-shipments' : 'inventory');
+      return { module: section === 'return-shipments' ? 'return-shipments' : 'inventory' };
     case 'warehouses':
     case 'stock':
     case 'shipments':
-      return moduleEnabled('inventory');
+      return { module: 'inventory' };
     case 'return-shipments':
-      return moduleEnabled('return-shipments');
+      return { module: 'return-shipments' };
     case 'rewards':
-      return moduleEnabled('rewards');
+      return { module: 'rewards' };
     case 'insurance':
     case 'insurance-policies':
-      return moduleEnabled('insurance');
+      return { module: 'insurance' };
     case 'assets': {
       // Strip Next.js's suffix only on the last segment. Decoding the whole
       // path first could shift the operation when an asset ID contains %2F.
       const segments = pathname.split('/');
       const last = decodeURIComponent(segments.pop() ?? '').replace(/\.rsc$/i, '');
       segments.push(encodeURIComponent(last));
-      return moduleEnabled(provinceApiModule(`/v1/${segments.join('/')}`));
+      const required = provinceApiModule(`/v1/${segments.join('/')}`);
+      return required === undefined ? true : { module: required };
     }
     default:
       return true;

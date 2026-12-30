@@ -32,6 +32,12 @@ export interface ModuleOption {
   readonly services: readonly string[];
 }
 
+export interface NavigationFunction {
+  readonly label: string;
+  readonly providers: readonly ProvinceModule[];
+  readonly service?: string;
+}
+
 const undoMessages = {
   import: {
     description: 'پیش‌نویس قبلی تا ویرایش یا بازنشانی انتخاب‌ها در همین صفحه می‌ماند.',
@@ -909,6 +915,7 @@ function compare(options: readonly ModuleOption[], selected: ReadonlySet<Provinc
   const closure = dependencyClosure(options, selected);
   return {
     ...selectionChanges(options, new Set(current.map((item) => item.id)), selected),
+    proposed,
     closure,
     missing: options.filter((x) => closure.has(x.id) && !selected.has(x.id)),
     valid: proposed.length === selected.size && closure.size === selected.size && selected.size > 0,
@@ -1052,7 +1059,41 @@ function previewImport(
   };
 }
 
-function PlanImpact({ plan }: { plan: ReturnType<typeof compare> }): ReactElement {
+interface PlanImpactProps {
+  readonly plan: ReturnType<typeof compare>;
+  readonly navigation: readonly NavigationFunction[];
+}
+
+function NavigationImpact({ plan, navigation }: PlanImpactProps): ReactElement {
+  const removed: string[] = [];
+  const retained: string[] = [];
+  for (const item of navigation) {
+    if (!plan.removed.some(({ id }) => item.providers.includes(id))) continue;
+    const remaining = plan.proposed.filter(({ id }) => item.providers.includes(id));
+    if (!remaining.length) {
+      removed.push(item.label);
+    } else if (item.service) {
+      const modules = remaining.map(({ label }) => label).join(' و ');
+      retained.push(`${item.label} (سرویس ${item.service} با ${modules})`);
+    }
+  }
+  return (
+    <div role="group" aria-label="اثر بر فهرست فعلی شما" dir="rtl">
+      <p className="font-semibold">اثر بر فهرست فعلی شما</p>
+      <p className="text-sm leading-7 text-content-muted">
+        فقط گزینه‌های قابل مشاهده با نقش و سازمان فعلی شما بررسی می‌شوند. این طرح دسترسی تازه‌ای
+        نمی‌دهد.
+      </p>
+      {!removed.length && <p>با اجرای طرح، هیچ گزینه‌ای از فهرست فعلی شما حذف نمی‌شود.</p>}
+      <dl>
+        {changes('گزینه‌هایی که با اجرای طرح حذف می‌شوند', removed)}
+        {changes('گزینه‌هایی که با سرویس مشترک می‌مانند', retained)}
+      </dl>
+    </div>
+  );
+}
+
+function PlanImpact({ plan, navigation }: PlanImpactProps): ReactElement {
   const { added, removed, valid, changed, nextServices, newServices, retiredServices } = plan;
   return (
     <>
@@ -1065,6 +1106,7 @@ function PlanImpact({ plan }: { plan: ReturnType<typeof compare> }): ReactElemen
       {valid && changed && !newServices.length && !retiredServices.length && (
         <p className="pb-3 text-sm text-content-muted">سرویس‌های موردنیاز تغییری نمی‌کنند.</p>
       )}
+      {valid && changed && <NavigationImpact plan={plan} navigation={navigation} />}
       {valid && (
         <details className="border-t border-border py-3 text-sm">
           <summary className="cursor-pointer py-1 font-medium text-content focus-visible:outline-focus">
@@ -1079,16 +1121,16 @@ function PlanImpact({ plan }: { plan: ReturnType<typeof compare> }): ReactElemen
 
 function FileImpact({
   plan,
+  navigation,
   options,
   replacing = false,
-}: {
-  plan: ReturnType<typeof compare>;
+}: PlanImpactProps & {
   options: readonly ModuleOption[];
   replacing?: boolean;
 }): ReactElement {
   return (
     <>
-      <PlanImpact plan={plan} />
+      <PlanImpact plan={plan} navigation={navigation} />
       {!plan.changed && <p>{reviewMessages.unchanged}</p>}
       {!plan.valid &&
         (compare(options, plan.closure).valid ? (
@@ -1265,10 +1307,12 @@ function CleanupChoices({
 /** A local draft; neither this view nor its export changes runtime configuration. */
 export function ProvincePlanner({
   options,
+  navigation = [],
   source,
   children,
 }: {
   options: readonly ModuleOption[];
+  navigation?: readonly NavigationFunction[];
   source: string;
   children: ReactNode;
 }): ReactElement {
@@ -1815,6 +1859,7 @@ export function ProvincePlanner({
                   </p>
                   <FileImpact
                     plan={filePlan}
+                    navigation={navigation}
                     options={options}
                     replacing={draftDiff?.changed === true}
                   />
@@ -1888,7 +1933,12 @@ export function ProvincePlanner({
                             ? 'تفاوت پیش‌نویس ترکیبی با وضعیت فعلی'
                             : 'تفاوت پیش‌نویس جایگزین با وضعیت فعلی'}
                         </p>
-                        <FileImpact plan={reviewed.plan} options={options} replacing={!adding} />
+                        <FileImpact
+                          plan={reviewed.plan}
+                          navigation={navigation}
+                          options={options}
+                          replacing={!adding}
+                        />
                       </>
                     )}
                   </Alert>
@@ -2278,7 +2328,7 @@ export function ProvincePlanner({
                       ? 'تغییرهای طرح تکمیل‌شده نسبت به وضعیت فعلی'
                       : 'طرح تکمیل‌شده با وضعیت فعلی یکسان می‌شود.'}
                   </p>
-                  <PlanImpact plan={completion} />
+                  <PlanImpact plan={completion} navigation={navigation} />
                   <div className="flex flex-wrap gap-2">
                     <Button type="button" tone="secondary" onClick={togglePrerequisitePreview}>
                       انصراف
@@ -2295,7 +2345,7 @@ export function ProvincePlanner({
                       پیش‌نمایش تکمیل پیش‌نیازها
                     </Button>
                   )}
-                  <PlanImpact plan={plan} />
+                  <PlanImpact plan={plan} navigation={navigation} />
                 </>
               )}
               {proposal && (

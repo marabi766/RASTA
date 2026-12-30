@@ -84,6 +84,16 @@ export const DEMANDS_NAV_ITEM: SidebarItem = {
   label: 'نیازهای تدارکات',
 };
 
+export const PRESENTATION_NAV_ITEM: SidebarItem = {
+  href: '/presentation',
+  label: 'نقشه و گزارش استان',
+};
+
+/** The report also needs demands. Its fleet insights gate is fixed for the deployment. */
+export function provinceNavigationHref(item: PortalItem): string {
+  return item.href === PRESENTATION_NAV_ITEM.href ? DEMANDS_NAV_ITEM.href : item.href;
+}
+
 export const SELLER_OFFERS = '/marketplace/offers';
 export const SELLER_NEW_PRODUCT = '/marketplace/products/new';
 export const AGGREGATIONS = '/procurement/discovery';
@@ -197,7 +207,10 @@ export function portalNavFor(options: {
   return [...items.slice(0, index), SETTLEMENTS_NAV_ITEM, ...items.slice(index)];
 }
 
-export const FLEET_INSIGHTS_NAV_ITEM: SidebarItem = { href: '/fleet-insights', label: 'تحلیل ناوگان' };
+export const FLEET_INSIGHTS_NAV_ITEM: SidebarItem = {
+  href: '/fleet-insights',
+  label: 'تحلیل ناوگان',
+};
 export const PLATFORM_ORGANIZATIONS_NAV_ITEM: SidebarItem = {
   href: '/platform/organizations',
   label: 'مدیریت سازمان‌ها',

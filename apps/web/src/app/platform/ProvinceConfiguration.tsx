@@ -7,10 +7,11 @@ import {
 } from '@rasta/config';
 import type { ReactElement } from 'react';
 
-import { provinceProfile } from '@/server/province';
+import { provinceNavigationHref, type PortalItem } from '@/app/nav';
+import { provincePageRequirement, provinceProfile } from '@/server/province';
 import { StatusBadge } from '@/ui';
 import { ProvinceBackup } from './ProvinceBackup';
-import { ProvincePlanner, type ModuleOption } from './ProvincePlanner';
+import { ProvincePlanner, type ModuleOption, type NavigationFunction } from './ProvincePlanner';
 
 const labels: Record<ProvinceModule, string> = {
   parts: 'سفارش مستقیم قطعات',
@@ -51,25 +52,47 @@ const serviceLabels: Record<ProvinceService, string> = {
 // The fingerprint must use the same canonical input as scripts/province-start.mjs.
 // It detects an outdated or mismatched plan, never authorizes a change.
 
-export function ProvinceConfiguration(): ReactElement {
+export function ProvinceConfiguration({
+  navigation = [],
+}: {
+  navigation?: readonly PortalItem[];
+} = {}): ReactElement {
   const profile = provinceProfile();
   const enabled = new Set(profile.modules);
   const source = createHash('sha256')
     .update(JSON.stringify([profile.provinceId, [...enabled].sort()]))
     .digest('hex');
-  const options: ModuleOption[] = groups.flatMap(({ modules }) =>
-    modules.map((id) => ({
-      id,
-      label: labels[id],
-      selected: enabled.has(id),
-      requires: PROVINCE_MODULE_REGISTRY[id],
-      services: [...provinceServices({ ...profile, modules: [id] })].map(
-        (service) => serviceLabels[service],
-      ),
-    })),
+  const dependencies = groups.flatMap(({ modules }) =>
+    modules.map((id) => ({ id, services: provinceServices({ ...profile, modules: [id] }) })),
   );
+  const options: ModuleOption[] = dependencies.map(({ id, services }) => ({
+    id,
+    label: labels[id],
+    selected: enabled.has(id),
+    requires: PROVINCE_MODULE_REGISTRY[id],
+    services: [...services].map((service) => serviceLabels[service]),
+  }));
+  // Only project the already visible sidebar. Contextual URLs and role data stay on the server.
+  const scoped: NavigationFunction[] = [];
+  for (const item of navigation) {
+    const requirement = provincePageRequirement(provinceNavigationHref(item));
+    if (typeof requirement === 'boolean') continue;
+    if ('module' in requirement) {
+      if (enabled.has(requirement.module)) {
+        scoped.push({ label: item.label, providers: [requirement.module] });
+      }
+      continue;
+    }
+    const providers = dependencies
+      .filter(({ services }) => services.has(requirement.service))
+      .map(({ id }) => id);
+    // Fixed services survive every valid selection, including deployments with existing operations.
+    if (providers.length === dependencies.length || !providers.some((id) => enabled.has(id)))
+      continue;
+    scoped.push({ label: item.label, providers, service: serviceLabels[requirement.service] });
+  }
   return (
-    <ProvincePlanner options={options} source={source} key={source}>
+    <ProvincePlanner options={options} navigation={scoped} source={source} key={source}>
       <p className="text-sm text-content-muted">
         این وضعیت‌ها از تنظیمات وب خوانده می‌شوند. دسترسی هر کاربر به نقش و مجوزهای او بستگی دارد.
       </p>
