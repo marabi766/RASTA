@@ -4,6 +4,7 @@ import type { ReactNode } from 'react';
 
 import InventoryPage from '@/app/inventory/page';
 import { submitInventoryCommand } from '@/app/inventory/inventory-actions';
+import { submitShipmentReservation } from '@/app/inventory/shipment-reservation-action';
 import { IDLE_INVENTORY_FORM } from '@/app/inventory/inventory-form-state';
 import { CONSIGNEE_FIELD, ORDER_FIELD, legField } from '@/lib/inventory-commands';
 import { saveUnresolvedInventory, clearUnresolvedInventory } from '@/lib/unresolved-inventory';
@@ -1201,4 +1202,360 @@ it('refuses a warehouse owned by another organization', async () => {
   );
   expect(selected.getByText(/آماده‌سازی محموله ممکن نیست/)).toBeVisible();
   expect(selected.queryByRole('form')).toBeNull();
+});
+
+describe('reserving confirmed order stock from the selected warehouse', () => {
+  const formName = { name: 'رزرو همهٔ اقلام سفارش' };
+  const retryName = { name: 'پیگیری همان درخواست رزرو' };
+  const write = jest.mocked(callGatewayWrite);
+  const otherWarehouse = 'WHS_01J0000000000000000000000B';
+  const lines = [
+    { stockItemId: 'SKI_01J0000000000000000000000A', quantity: 10 },
+    { stockItemId: 'SKI_01J0000000000000000000000B', quantity: 20 },
+  ];
+
+  function available(id: string, units = 30) {
+    return { ...balance(id, units, 3), id: id.replace('PRD_', 'SKI_') };
+  }
+
+  function accepted(items = lines, warehouseId = origin.id) {
+    return {
+      data: {
+        reservations: items.map(({ stockItemId, quantity }) => ({
+          id: stockItemId.replace('SKI_', 'SRV_'),
+          organizationId: SUPPLIER,
+          holderOrganizationId: SUPPLIER,
+          warehouseId,
+          stockItemId,
+          quantity,
+          orderReference: ORDER_ID,
+          status: 'ACTIVE',
+          createdAt: order.createdAt,
+          expiresAt: null,
+          endedAt: null,
+          version: 1,
+        })),
+      },
+      correlationId: 'test-reserve',
+    };
+  }
+
+  async function ready(
+    stock = (id: string): object => page([available(id)]),
+    current = supplier.current,
+  ) {
+    const { selected, session } = await preview(stock, current);
+    const form = selected.getByRole<HTMLFormElement>('form', formName);
+    const fields = new FormData(form);
+    expect([...fields.keys()].sort()).toEqual(['csrf', 'replay']);
+    expect(write).not.toHaveBeenCalled();
+    gateway.mockClear();
+    return { selected, session, form, fields };
+  }
+
+  it('sends one complete order-linked request and retries a lost reply with the very same key', async () => {
+    const { selected, form, session } = await ready();
+    expectedWrites = 2;
+    write
+      .mockResolvedValueOnce({ data: null, correlationId: 'lost' })
+      .mockResolvedValueOnce(accepted());
+    fireEvent.submit(form);
+    const retry = await selected.findByRole('button', retryName);
+    expect(selected.getByText(/نتیجهٔ رزرو مشخص نیست/)).toBeVisible();
+    expect(write).toHaveBeenCalledTimes(1);
+    fireEvent.click(retry);
+    expect(await selected.findByText('رسید ثبت رزرو اقلام سفارش')).toBeVisible();
+    expect(selected.queryByRole('form', formName)).toBeNull();
+    for (const { id } of accepted().data.reservations) expect(selected.getByText(id)).toBeVisible();
+    const paths = [
+      orderPath,
+      originPath,
+      ...[productA, productB].map(
+        (id) => `/v1/stock?limit=20&warehouseId=${origin.id}&productId=${id}`,
+      ),
+    ];
+    expect(gateway.mock.calls.map(([r]) => r.path)).toEqual([...paths, ...paths]);
+    const first = write.mock.calls[0]?.[0];
+    expect(first?.idempotencyKey).toEqual(expect.any(String));
+    expect(first?.replayDeadline).toEqual(expect.any(Number));
+    for (const [request] of write.mock.calls) {
+      expect(request).toMatchObject({
+        path: '/v1/stock/reservations',
+        method: 'POST',
+        idempotencyKey: first?.idempotencyKey,
+        replayDeadline: first?.replayDeadline,
+      });
+      expect(request.body).toEqual({
+        holderOrganizationId: SUPPLIER,
+        orderReference: ORDER_ID,
+        lines,
+      });
+      expect(credentialHeaders(request.credential)).toEqual({
+        authorization: `Bearer ${session.accessToken}`,
+        'x-organization-id': SUPPLIER,
+      });
+    }
+  });
+
+  it('keeps a pending retry across refreshed stamps, then drops it on a new supplier login', async () => {
+    const { link, session } = await startPreparation((id) => page([available(id)]));
+    const params = Object.fromEntries(new URL(link.href).searchParams);
+    const draw = async (): Promise<ReactNode> => {
+      const result = await InventoryPage({
+        searchParams: Promise.resolve({ ...params, warehouse: origin.id }),
+      });
+      return (result.props as { children: ReactNode }).children;
+    };
+    const view = render(<>{await draw()}</>);
+    const selected = within(view.container);
+    const form = await selected.findByRole('form', formName);
+    expect(selected.getByText(/همان اقلام را دوباره رزرو کند/)).toBeVisible();
+    const review = selected.getByRole<HTMLAnchorElement>('link', { name: 'بررسی رزروهای انبار' });
+    expect(new URL(review.href).searchParams.get('warehouse')).toBe(origin.id);
+    expectedWrites = 1;
+    write.mockResolvedValueOnce({ data: null, correlationId: 'lost' });
+    fireEvent.submit(form);
+    expect(await selected.findByRole('button', retryName)).toBeVisible();
+    view.rerender(<>{await draw()}</>);
+    expect(selected.getByRole('button', retryName)).toBeVisible();
+    expect(selected.queryByRole('form', formName)).toBeNull();
+    jest.mocked(currentSession).mockResolvedValue({ ...session, csrfToken: 'new-login' });
+    view.rerender(<>{await draw()}</>);
+    const fresh = await selected.findByRole<HTMLFormElement>('form', formName);
+    expect(new FormData(fresh).get('csrf')).toBe('new-login');
+    expect(selected.queryByRole('button', retryName)).toBeNull();
+  });
+
+  it('keeps duplicates bound to the same submission without embedding prices or buyer data', async () => {
+    const { fields } = await ready();
+    const [payload] = String(fields.get('replay')).split('.');
+    const stamp = JSON.parse(Buffer.from(payload!, 'base64url').toString('utf8')) as Record<
+      string,
+      unknown
+    >;
+    expect(Object.keys(stamp).sort()).toEqual([
+      'exp',
+      'orderId',
+      'orderTag',
+      'stockTag',
+      'submission',
+      'warehouseId',
+    ]);
+    expectedWrites = 2;
+    write.mockResolvedValueOnce(accepted()).mockResolvedValueOnce(accepted());
+    const [first, duplicate] = await Promise.all([
+      submitShipmentReservation(fields),
+      submitShipmentReservation(fields),
+    ]);
+    expect(first.kind).toBe('RECEIPT');
+    expect(duplicate).toEqual(first);
+    const original = write.mock.calls[0]![0];
+    expect(write.mock.calls[1]![0]).toMatchObject({
+      path: '/v1/stock/reservations',
+      idempotencyKey: original.idempotencyKey,
+      replayDeadline: original.replayDeadline,
+      body: original.body,
+    });
+  });
+
+  it('does not turn a queued submit into a retry during the server delay', async () => {
+    const { selected, form } = await ready();
+    expectedWrites = 1;
+    write.mockRejectedValueOnce(
+      new GatewayRequestError(409, 'busy', { code: 'CONFLICT', message: 'private' }, 30),
+    );
+    act(() => {
+      fireEvent.submit(form);
+      fireEvent.submit(form);
+    });
+    expect(await selected.findByText(/نتیجهٔ رزرو مشخص نیست/)).toBeVisible();
+    expect(selected.getByRole('button', { name: 'در حال بررسی رزرو…' })).toBeDisabled();
+    expect(selected.queryByText(/private/)).toBeNull();
+    expect(selected.queryByRole('form', formName)).toBeNull();
+  });
+
+  it('keeps the original outcome uncertain when balances change after a lost reply', async () => {
+    let changed = false;
+    const { selected, form } = await ready((id) => page([available(id, changed ? 0 : 30)]));
+    expectedWrites = 1;
+    write.mockResolvedValueOnce({ data: null, correlationId: 'lost' });
+    fireEvent.submit(form);
+    const retry = await selected.findByRole('button', retryName);
+    changed = true;
+    fireEvent.click(retry);
+    expect(await selected.findByText(/پیگیری از این فرم دیگر ممکن نیست/)).toBeVisible();
+    expect(selected.queryByRole('button', retryName)).toBeNull();
+    expect(selected.queryByText(/امکان رزرو نیست|رسید ثبت رزرو/)).toBeNull();
+    const review = selected.getByRole<HTMLAnchorElement>('link', { name: 'بررسی رزروهای انبار' });
+    expect(new URL(review.href).searchParams.get('warehouse')).toBe(origin.id);
+  });
+
+  it('rechecks the original deadline even if it expires during the final stock read', async () => {
+    const now = Date.now();
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+    try {
+      let slow = false;
+      const { fields } = await ready((id) => {
+        if (slow && id === productB) clock.mockReturnValue(now + 24 * 60 * 60 * 1000);
+        return page([available(id)]);
+      });
+      slow = true;
+      expect(await submitShipmentReservation(fields)).toMatchObject({ kind: 'REFUSED' });
+      expect(gateway.mock.calls.filter(([r]) => r.path.startsWith('/v1/stock?'))).toHaveLength(2);
+      gateway.mockClear();
+      expect(await submitShipmentReservation(fields)).toMatchObject({ kind: 'REFUSED' });
+      expect(gateway).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('reports a last-moment shortage from inventory without retrying individual lines', async () => {
+    const { selected, form } = await ready();
+    expectedWrites = 1;
+    write.mockRejectedValueOnce(
+      new GatewayRequestError(422, 'short', {
+        code: 'BUSINESS_RULE_VIOLATION',
+        message: 'private',
+        details: [{ path: 'lines', code: 'INSUFFICIENT_AVAILABLE_STOCK', message: 'private' }],
+      }),
+    );
+    fireEvent.submit(form);
+    expect(await selected.findByText(/موجودی آزاد برای رزرو همهٔ اقلام کافی نیست/)).toBeVisible();
+    expect(selected.queryByText(/private|رسید ثبت رزرو/)).toBeNull();
+    expect(write.mock.calls[0]?.[0].body).toMatchObject({ lines });
+  });
+
+  it('reserves repeated offers for one product once, using the full confirmed quantity', async () => {
+    const { fields } = await ready(undefined, {
+      ...supplier.current,
+      lines: supplier.current.lines.map((line) => ({ ...line, productId: productA })),
+    });
+    const combined = [{ stockItemId: available(productA).id, quantity: 30 }];
+    expectedWrites = 1;
+    write.mockResolvedValueOnce(accepted(combined));
+    expect(await submitShipmentReservation(fields)).toEqual({
+      kind: 'RECEIPT',
+      reservations: [{ ...combined[0], id: 'SRV_01J0000000000000000000000A' }],
+    });
+    expect(write.mock.calls[0]?.[0].body).toEqual({
+      holderOrganizationId: SUPPLIER,
+      orderReference: ORDER_ID,
+      lines: combined,
+    });
+    expect(gateway.mock.calls.filter(([r]) => r.path.startsWith('/v1/stock?'))).toHaveLength(1);
+  });
+
+  it.each([
+    ['short', page([available(productB, 19)])],
+    ['absent', page([])],
+    ['incomplete', page([available(productB)], 'more')],
+    ['duplicate stock identifier', page([balance(productB, 30)])],
+    [
+      'replaced stock identifier',
+      page([{ ...available(productB), id: 'SKI_01J0000000000000000000000C' }]),
+    ],
+    ['inconsistent', page([{ ...available(productB), reservedQuantity: 0 }])],
+    ['wrong warehouse', page([{ ...available(productB), warehouseId: otherWarehouse }])],
+    ['foreign owner', page([{ ...available(productB), organizationId: STRANGER }])],
+    ['changed surplus', page([available(productB, 31)])],
+  ] as const)(
+    'refuses the whole request when the last balance is %s at submit',
+    async (_, next) => {
+      let changed = false;
+      const { fields } = await ready((id) =>
+        changed && id === productB ? next : page([available(id)]),
+      );
+      changed = true;
+      expect(await submitShipmentReservation(fields)).toMatchObject({ kind: 'REFUSED' });
+      expect(gateway.mock.calls.filter(([r]) => r.path.startsWith('/v1/stock?'))).toHaveLength(2);
+    },
+  );
+
+  it('offers no reservation for a shortage at selection', async () => {
+    const { selected } = await preview((id) => page([available(id, 19)]));
+    expect(selected.getByText('کسری ۱')).toBeVisible();
+    expect(selected.queryByRole('form', formName)).toBeNull();
+    expect(selected.getByRole('link', { name: 'بررسی رزروهای انبار' })).toBeVisible();
+  });
+
+  it('rechecks warehouse ownership before reading any stock', async () => {
+    const { fields } = await ready();
+    gateway
+      .mockResolvedValueOnce({ data: supplier.current, correlationId: 'order' })
+      .mockResolvedValueOnce({
+        data: { ...origin, organizationId: STRANGER },
+        correlationId: 'foreign',
+      });
+    expect(await submitShipmentReservation(fields)).toMatchObject({ kind: 'REFUSED' });
+    expect(gateway.mock.calls.map(([r]) => r.path)).toEqual([orderPath, originPath]);
+  });
+
+  it.each([
+    { availableActions: [] },
+    { supplierOrganizationId: STRANGER },
+    { buyerOrganizationId: STRANGER },
+    { lines: supplier.current.lines.map((line) => ({ ...line, productId: productA })) },
+  ])('refuses before stock reads after an order change %j', async (changes) => {
+    const { fields } = await ready();
+    gateway.mockResolvedValueOnce({
+      data: { ...supplier.current, ...changes },
+      correlationId: 'changed',
+    });
+    expect(await submitShipmentReservation(fields)).toMatchObject({ kind: 'REFUSED' });
+    expect(gateway.mock.calls.map(([r]) => r.path)).toEqual([orderPath]);
+  });
+
+  it('rejects altered, repeated or injected fields, a changed session, role or tenant before reading', async () => {
+    const { fields, session } = await ready();
+    const refuse = async (): Promise<void> => {
+      expect(await submitShipmentReservation(fields)).toMatchObject({ kind: 'REFUSED' });
+    };
+    for (const name of ['csrf', 'replay']) {
+      const original = String(fields.get(name));
+      fields.set(name, original + 'x');
+      await refuse();
+      fields.delete(name);
+      await refuse();
+      fields.append(name, original);
+      fields.append(name, original);
+      await refuse();
+      fields.set(name, original);
+    }
+    for (const name of [
+      'quantity',
+      'warehouseId',
+      'orderReference',
+      'holderOrganizationId',
+      'stockItemId',
+    ]) {
+      fields.append(name, STRANGER);
+      await refuse();
+      fields.delete(name);
+    }
+    for (const next of [
+      null,
+      { ...session, subject: 'USR_ANOTHER' },
+      { ...session, accessToken: actingAccessToken(SUPPLIER, ['SUPPLIER']) },
+      {
+        ...session,
+        organizationId: STRANGER,
+        accessToken: actingAccessToken(STRANGER, supplier.roles),
+      },
+    ]) {
+      jest.mocked(currentSession).mockResolvedValueOnce(next);
+      await refuse();
+    }
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['partial', accepted(lines.slice(0, 1))],
+    ['wrong origin', accepted(lines, otherWarehouse)],
+  ] as const)('withholds the receipt for a %s response', async (_, response) => {
+    const { fields } = await ready();
+    expectedWrites = 1;
+    write.mockResolvedValueOnce(response);
+    expect(await submitShipmentReservation(fields)).toEqual({ kind: 'UNCONFIRMED' });
+  });
 });

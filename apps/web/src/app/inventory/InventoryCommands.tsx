@@ -37,6 +37,8 @@ export interface InventoryCommandsProps {
   readonly pageHref: string;
   /** Said when there is nothing to offer and nothing unresolved; nothing is said when absent. */
   readonly emptyNote?: string;
+  /** Keep new reservations behind the same unresolved warehouse command check. */
+  readonly shipmentReservation?: React.ReactNode;
 }
 
 /**
@@ -93,6 +95,7 @@ export function InventoryCommands({
   items,
   pageHref,
   emptyNote,
+  shipmentReservation,
 }: InventoryCommandsProps) {
   const [checked, setChecked] = useState<{
     readonly slot: string;
@@ -169,6 +172,7 @@ export function InventoryCommands({
   }
   return (
     <div className="flex flex-col gap-4">
+      {!restored && shipmentReservation}
       {offered.map(({ command, submission, shipmentOrder }) => (
         <InventoryCommandForm
           // A form is one submission: a page drawn again (a link to another
