@@ -1736,6 +1736,115 @@ describe('local recovery review checklist', () => {
     return picker;
   };
 
+  const replacementLabel = 'انتخاب گزارش تمرین جایگزین';
+  const failedAttempt = {
+    ...boundFailure,
+    interrupted: false,
+    signals: [],
+    provinceInputs: { ...boundFailure.provinceInputs, dumpManifestSha256: hash(backup) },
+    error: 'private diagnostics',
+  };
+  const stopped = JSON.stringify(failedAttempt);
+  const repeat = JSON.stringify({
+    ...later,
+    province: { ...province, recovery: { ...recovery, dumpManifestSha256: hash(backup) } },
+  });
+
+  it.each([
+    ['unbound', { provinceInputs: undefined }, unfinished],
+    ['unclean', { cleanup: { passed: false } }, unfinished],
+    ['foreign', { provinceInputs: boundFailure.provinceInputs }, /شواهد با فهرست/],
+  ] as const)('withholds recheck and review for a %s failure', async (_, changes, message) => {
+    const { input, container } = open();
+    const picker = await load(input);
+    await verifySet();
+    compare();
+    expect(link()).toBeVisible();
+    select(picker, file(JSON.stringify({ ...failedAttempt, ...changes })));
+    await screen.findByText(message);
+    expect(screen.queryByLabelText(replacementLabel)).toBeNull();
+    expect(screen.getByLabelText('سرویس فایل پشتیبان')).toBeEnabled();
+    expect(screen.queryByLabelText(expectedPin)).toBeNull();
+    expect(screen.queryByText(pinMatched)).toBeNull();
+    expect(link()).toBeNull();
+    expect(container.textContent).not.toMatch(/private|rasta_|restart now|archive restore/);
+  });
+
+  it('requires a new local database check and fresh report before rebuilding the review', async () => {
+    const { input, container } = open();
+    const picker = await load(input);
+    compare();
+    await verifySet();
+    const saved = reviewFile(contents());
+    select(screen.getByLabelText(reviewPicker), saved);
+    await screen.findByText(reviewMatch);
+    select(picker, file(stopped));
+    const replacement = await screen.findByLabelText(replacementLabel);
+    expect(replacement).toBeDisabled();
+    expect(screen.getByLabelText('سرویس فایل پشتیبان')).toBeDisabled();
+    expect(screen.getByLabelText('سرویس فایل پشتیبان')).toHaveDisplayValue(services[1].label);
+    expect(screen.queryByLabelText(expectedPin)).toBeNull();
+    expect(screen.queryByText(reviewMatch)).toBeNull();
+    expect(screen.queryByText(pinMatched)).toBeNull();
+    expect(link()).toBeNull();
+    expect(container.textContent).not.toMatch(
+      /private|rasta_|restart now|archive restore|sensitive-filename/,
+    );
+    expect(container.innerHTML).not.toContain(hash(backup));
+    expect(container.innerHTML).not.toContain(candidate.pin);
+    expect(container.innerHTML).not.toContain(report.recoveryId);
+    expect(await axe(container)).toHaveNoViolations();
+    const forced = retryableFile(repeat);
+    select(replacement, forced);
+    expect(forced.text).not.toHaveBeenCalled();
+    const single = screen.getByLabelText('انتخاب فایل پشتیبان');
+    select(single, new File([databases[1]], 'private.dump'));
+    expect(await screen.findByText(/نام فایل با سرویس/)).toBeVisible();
+    expect(container.textContent).not.toContain('private.dump');
+    expect(replacement).toBeDisabled();
+    select(single, new File(['x'.repeat(files[1].size)], files[1].name));
+    expect(await screen.findByText(/اندازهٔ فایل یکسان است/)).toBeVisible();
+    expect(replacement).toBeDisabled();
+    select(single, files[1]);
+    await screen.findByText(/اندازه و اثر انگشت فایل با فهرست پشتیبان این سرویس/);
+    expect(replacement).toBeEnabled();
+    expect(link()).toBeNull();
+    select(replacement, file(bound(province)));
+    await screen.findByText(/شواهد با فهرست/);
+    expect(screen.queryByLabelText(expectedPin)).toBeNull();
+    expect(link()).toBeNull();
+    select(replacement, file(repeat));
+    await screen.findByLabelText(expectedPin);
+    expect(screen.queryByText(pinMatched)).toBeNull();
+    expect(link()).toBeNull();
+    compare();
+    expect(link()).toBeNull();
+    await verifySet();
+    expect(contents()).toContain(reference(repeat));
+    select(screen.getByLabelText(reviewPicker), saved);
+    await screen.findByText(reviewMismatch);
+  });
+
+  it('discards delayed rechecks on inventory change and accepts a fresh complete set', async () => {
+    const { input } = open();
+    select(await load(input), file(stopped));
+    await screen.findByLabelText(replacementLabel);
+    const finish = selectPendingFile(screen.getByLabelText('انتخاب فایل پشتیبان'), files[1]);
+    select(input, file(inventory), file(backup));
+    select(await screen.findByLabelText(reportLabel), file(stopped));
+    const replacement = await screen.findByLabelText(replacementLabel);
+    await act(finish);
+    expect(replacement).toBeDisabled();
+    await verifySet();
+    expect(replacement).toBeEnabled();
+    select(replacement, retryableFile(repeat));
+    fireEvent.click(await screen.findByRole('button', retryDrill));
+    await screen.findByLabelText(expectedPin);
+    expect(link()).toBeNull();
+    compare();
+    expect(contents()).toContain(reference(repeat));
+  });
+
   it('exports only checked coverage, fixed outcomes, blockers and the exact local bundle reference', async () => {
     const { input, container } = open();
     const picker = await load(input);
