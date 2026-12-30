@@ -12,17 +12,18 @@ import { z } from 'zod';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { verifyCsrf } from './csrf';
 import { currentSession } from './current-session';
-import { isBoundSubmissionId } from './submission';
+import { isBoundSubmissionId, mintSubmissionId } from './submission';
 import { readFromGateway, type ReadResult } from './assets';
 import { localDateFromIso } from './drivers';
 import { webServerEnv } from './env';
 import { utcInstant } from './instant';
+import type { Order } from './orders';
 import { type PageParams, pageContext, pageHref } from './page-context';
 import { moduleEnabled } from './province';
 import { tokenPerson } from './realm-roles';
 import { open, seal, type WebSession } from './session';
 import { signPayload, verifyPayload } from './signed-payload';
-import { sessionAuthority } from './session-organization';
+import { sessionAuthority, sessionOrganization } from './session-organization';
 import { writeThroughGateway, type WriteResult } from './write';
 
 const readerRoles = new Set([
@@ -1673,13 +1674,81 @@ export function readPurchaseEvaluation(
 type PurchaseMatch = { detail: string } | { evaluation: string };
 type LookupResult = PurchaseMatch | { lookup: 'invalid' | 'missing' | 'unavailable' | 'stale' };
 
+export type PurchaseOrder = Pick<
+  Order,
+  'id' | 'status' | 'buyerOrganizationId' | 'supplierOrganizationId'
+>;
+const orderPurchasePurpose = 'reward-completed-order';
+const orderSupplierId = z.string().regex(/^\S+$/);
+
+function orderPurchaseActor(session: WebSession, orderId: string): string | null {
+  if (!moduleEnabled('parts') || !purchaseOrderId.safeParse(orderId).success) return null;
+  return rewardOwner(session)?.userId.value ?? null;
+}
+
 /** The parts shortcut uses the same personal read as a manual search in rewards. */
 export function orderPurchaseLookupEnabled(session: WebSession, orderId: string): boolean {
+  return orderPurchaseActor(session, orderId) !== null;
+}
+
+export function isCompletedBuyerOrder(session: WebSession, order: PurchaseOrder): boolean {
   return (
-    rewardOwner(session) !== null &&
-    moduleEnabled('parts') &&
-    purchaseOrderId.safeParse(orderId).success
+    order.status === 'COMPLETED' &&
+    order.buyerOrganizationId === sessionOrganization(session) &&
+    orderSupplierId.safeParse(order.supplierOrganizationId).success &&
+    order.supplierOrganizationId !== order.buyerOrganizationId
   );
+}
+
+export function orderPurchaseFields(
+  session: WebSession,
+  order: PurchaseOrder,
+): { orderId: string; submissionId: string; orderProof: string } | null {
+  const actor = orderPurchaseActor(session, order.id);
+  if (!actor || !isCompletedBuyerOrder(session, order)) return null;
+
+  const submissionId = mintSubmissionId(session);
+  // The signature binds the buyer session. Seal the actor and seller to keep them out of HTML.
+  const sealed = seal(
+    {
+      actor,
+      submissionId,
+      orderId: order.id,
+      supplierOrganizationId: order.supplierOrganizationId,
+    },
+    webServerEnv().WEB_SESSION_SECRET,
+  );
+  return {
+    orderId: order.id,
+    submissionId,
+    orderProof: signPayload(session, orderPurchasePurpose, { sealed }, purchaseLinkSeconds),
+  };
+}
+
+export function readOrderPurchaseFields(
+  session: WebSession,
+  submissionId: string,
+  orderId: unknown,
+  proof: unknown,
+): { lookup: 'unavailable' | 'stale' } | { orderId: string; supplierOrganizationId: string } {
+  if (typeof orderId !== 'string') return { lookup: 'unavailable' };
+  const actor = orderPurchaseActor(session, orderId);
+  if (!actor) return { lookup: 'unavailable' };
+  const link = verifyPayload(session, orderPurchasePurpose, proof, comparisonReference);
+  const bound =
+    link &&
+    open(
+      link.sealed,
+      webServerEnv().WEB_SESSION_SECRET,
+      z.strictObject({
+        actor: z.literal(actor),
+        submissionId: z.literal(submissionId),
+        orderId: z.literal(orderId),
+        supplierOrganizationId: orderSupplierId,
+      }),
+    );
+  if (!bound) return { lookup: 'stale' };
+  return { orderId: bound.orderId, supplierOrganizationId: bound.supplierOrganizationId };
 }
 
 export async function lookupPurchase(session: WebSession, orderId: unknown): Promise<LookupResult> {
