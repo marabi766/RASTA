@@ -692,6 +692,7 @@ export class ClaimService {
   private async assertReviewedDocuments(
     tx: ExtendedPrismaClient,
     claim: ClaimRow,
+    to: ClaimStatus,
     expected: string | undefined,
   ): Promise<void> {
     const { organizationId, assetId, id: claimId } = claim;
@@ -714,6 +715,17 @@ export class ClaimService {
         : expected !== documentSetVersion(claim, this.actor(), rows.map(toDocumentView))
     ) {
       throw RastaError.optimisticLockFailed('InsuranceClaim', claimId);
+    }
+
+    // A replacement cannot restore removed evidence. The reviewer can still
+    // reject the claim against the current set, including its removal history.
+    if (to === 'APPROVED' && rows.some((row) => row.documentRemovedAt !== null)) {
+      throw RastaError.invalidStateTransition(
+        'InsuranceClaim',
+        claim.status,
+        to,
+        'A claim with a removed document cannot be approved',
+      );
     }
   }
 
@@ -740,7 +752,7 @@ export class ClaimService {
         : await this.lockClaim(tx, assetId, claimId);
 
     assertClaimTransition(current.status, to);
-    if (to !== 'SETTLED') await this.assertReviewedDocuments(tx, current, reviewedVersion);
+    if (to !== 'SETTLED') await this.assertReviewedDocuments(tx, current, to, reviewedVersion);
     const expected = { ...current, ...data, status: to };
 
     let result;

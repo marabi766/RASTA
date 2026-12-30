@@ -1313,7 +1313,11 @@ function ClaimEvidence({ claim }: { claim: ClaimFollowUp }): ReactNode {
         </div>
       )}
       {removed > 0 && claim.reviewForm && (
-        <p>با وجود مدرک حذف‌شده، آغاز بررسی و ثبت تصمیم غیرفعال است.</p>
+        <p>
+          {claim.reviewForm.status === 'UNDER_REVIEW'
+            ? 'به‌دلیل حذف مدرک، تأیید خسارت ممکن نیست. برای رد خسارت، دلیل را بنویسید.'
+            : 'با وجود مدرک حذف‌شده، آغاز بررسی غیرفعال است.'}
+        </p>
       )}
       {reviewUnavailable && evidenceHref && <ClaimEvidenceRetry href={evidenceHref} />}
       {removed > 0 && claim.reviewForm && (
@@ -1454,7 +1458,10 @@ function ClaimRows({
               <ClaimEvidence claim={claim} />
               {corrections.get(claim.anchor)?.link}
               {claim.evidence?.kind === 'OK' && claim.reviewForm?.status === claim.status && (
-                <fieldset disabled={claim.evidence.data.removed > 0} className="min-w-0">
+                <fieldset
+                  disabled={claim.status === 'SUBMITTED' && claim.evidence.data.removed > 0}
+                  className="min-w-0"
+                >
                   <ClaimReviewForm key={claim.reviewForm.version} form={claim.reviewForm} />
                 </fieldset>
               )}

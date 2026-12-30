@@ -588,6 +588,59 @@ describe('ClaimService', () => {
       });
     });
 
+    it('allows only one fresh, authorized rejection after removal and replacement', async () => {
+      const h = harness({ claim: claimRow({ status: 'UNDER_REVIEW' }) });
+      h.documents.push({ ...reference, documentRemovedAt: new Date('2026-01-11T10:00:00Z') });
+      const removed = await read(h);
+      h.documents.push({ ...reference, id: 'CLD_2', documentId: 'DOC_B' });
+      const current = await read(h);
+      const notes = 'خارج از پوشش';
+      const reject = (documentSetVersion: string, user?: Partial<RequestContext>) =>
+        run(
+          () =>
+            h.service.decide(ASSET_ID, CLAIM_ID, {
+              decision: 'REJECTED',
+              notes,
+              documentSetVersion,
+            }),
+          user,
+        );
+
+      await expect(reject(removed.documentSetVersion)).rejects.toMatchObject({
+        code: 'OPTIMISTIC_LOCK_FAILED',
+      });
+      await expect(
+        reject(current.documentSetVersion, { roles: ['FLEET_MANAGER'] }),
+      ).rejects.toMatchObject({
+        code: 'INSUFFICIENT_ROLE',
+      });
+      await expect(
+        reject(current.documentSetVersion, { organizationId: 'ORG_OTHER' }),
+      ).rejects.toMatchObject({
+        code: 'NOT_FOUND',
+      });
+      await expect(approve(h, current.documentSetVersion)).rejects.toMatchObject({
+        code: 'INVALID_STATE_TRANSITION',
+      });
+      expectNoTransition(h);
+
+      await expect(reject(current.documentSetVersion)).resolves.toMatchObject({
+        status: 'REJECTED',
+        decisionNotes: notes,
+        approvedAmountMinor: null,
+      });
+      await expect(reject(current.documentSetVersion)).rejects.toMatchObject({
+        code: 'INVALID_STATE_TRANSITION',
+      });
+      expect(h.updates).toHaveLength(1);
+      expect(h.appended).toHaveLength(1);
+      expect(h.enqueued).toHaveLength(1);
+      expect(h.enqueued[0]?.payload).toMatchObject({
+        decision: 'REJECTED',
+        approvedAmountMinor: null,
+      });
+    });
+
     it('refuses a first attachment after an empty read, missing evidence and a different reviewer', async () => {
       const h = harness({ claim: claimRow({ status: 'UNDER_REVIEW' }) });
       const empty = await read(h);

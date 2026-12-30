@@ -881,7 +881,10 @@ export type ClaimReviewFormData = {
   csrfToken: string;
   baseline: string;
   refreshHref: string;
-} & ({ status: 'SUBMITTED' } | { status: 'UNDER_REVIEW'; description: string | null });
+} & (
+  | { status: 'SUBMITTED' }
+  | { status: 'UNDER_REVIEW'; canApprove: boolean; description: string | null }
+);
 
 const CLAIM_DESCRIPTION_MIN = 10;
 const CLAIM_DESCRIPTION_MAX = 2000;
@@ -1254,12 +1257,10 @@ export async function fetchInsuranceClaims(
     const row = read.data.find(({ anchor }) => anchor === focus);
     if (row?.evidence?.kind === 'OK') {
       const { status, version } = target;
+      const canApprove = row.evidence.data.removed === 0;
       row.reviewForm = {
         ...(status === 'UNDER_REVIEW'
-          ? {
-              status,
-              description: row.evidence.data.removed === 0 ? target.facts.description : null,
-            }
+          ? { status, canApprove, description: canApprove ? target.facts.description : null }
           : { status }),
         version,
         submissionId: reviewSubmissionId,
@@ -4017,11 +4018,13 @@ export async function reviewInsuranceClaim(
     dossier.data.documents,
     'submit',
   );
+  const rejecting = command.operation === 'decision' && command.body.decision === 'REJECTED';
   if (
     !target ||
     target.status !== status ||
     target.version !== version ||
-    target.facts.documents.some(({ documentRemovedAt }) => documentRemovedAt !== null)
+    (!rejecting &&
+      target.facts.documents.some(({ documentRemovedAt }) => documentRemovedAt !== null))
   )
     return refused;
 
