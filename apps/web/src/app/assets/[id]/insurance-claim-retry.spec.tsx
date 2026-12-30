@@ -808,6 +808,49 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       return target;
     }
 
+    it('keeps the correction and its submission through an explicit new document registration', async () => {
+      const rejected = { ...other, status: 'REJECTED' };
+      answer(200, [rejected], [policy], 200, { dossier: [], evidence: [] });
+      const query = {
+        ctx: focused.ctx,
+        claimCorrection: claimHistoryAnchor(manager, assetId, rejected.id),
+      };
+      const view = render(await dossier(query));
+      const form = screen.getByRole<HTMLFormElement>('form', { name: title });
+      expect(within(form).getByText(/مدرک قابل انتخابی/)).toBeVisible();
+      expect(within(form).getByRole('button', { name: title })).toBeDisabled();
+      fireEvent.change(within(form).getByLabelText(/شرح حادثه/), {
+        target: { value: filingBody.description },
+      });
+      const before = new FormData(form);
+      const target = await register(startRegistration(form));
+      answer(200, [rejected], [policy], 200, updated);
+      view.rerender(await dossier(Object.fromEntries(target.searchParams)));
+      const resumed = screen.getByRole<HTMLFormElement>('form', { name: title });
+      const document = within(resumed).getByRole('listbox');
+      expect(document).toBeRequired();
+      expect(document).toHaveDisplayValue(registered.title);
+      const data = new FormData(resumed);
+      for (const [field, value] of before) {
+        if (field !== 'claimDocument') expect(data.get(field)).toBe(value);
+      }
+      expect(data.get('claimDocument')).toBeTruthy();
+      expect(within(resumed).getByRole('button', { name: title })).toBeEnabled();
+      expect(sent).toHaveBeenCalledTimes(1);
+
+      // Following the rejected row again is a new filing, not an upload return.
+      view.rerender(await dossier(query));
+      const restarted = screen.getByRole<HTMLFormElement>('form', { name: title });
+      expect(new FormData(restarted).get('submission')).not.toBe(data.get('submission'));
+      expect(restarted).toHaveFormValues({
+        selection: before.get('selection'),
+        description: '',
+        claimDocument: '',
+      });
+      expect(within(restarted).getByRole('button', { name: title })).toBeDisabled();
+      expect(sent).toHaveBeenCalledTimes(1);
+    });
+
     it('returns to the edited policy and private draft, then files once with the newly checked document only on explicit submit', async () => {
       answer(200, [other], [policy, secondPolicy], 200, { dossier: [], evidence: [] });
       const view = render(
@@ -1958,6 +2001,230 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       expect(retry.get('submission')).toBe(before.get('submission'));
       expect(recordClaimFormValues(retry)).toEqual(corrected);
     };
+
+    const correctionLabel = 'ثبت درخواست اصلاح‌شده';
+    const rejected = { ...other, status: 'REJECTED' };
+    const rejectedAnchor = claimHistoryAnchor(manager, assetId, rejected.id);
+    const correction = { ctx, claimCorrection: rejectedAnchor };
+
+    it('files a fresh correction with the verified policy and Tehran incident, retaining the terminal rejection', async () => {
+      // Repeated numbers are not identities. The covered policy is the second row.
+      const policies = [{ ...secondPolicy, policyNumber: policy.policyNumber }, policy];
+      answer(200, [rejected], policies, 200, files);
+      const view = render(await records({ ctx, claimPolicy: firstChoice }));
+      fillIncident(form());
+      const previousDocument = within(form()).getByRole<HTMLOptionElement>('option', {
+        name: doc.title,
+      });
+      fireEvent.change(within(form()).getByRole('listbox'), {
+        target: { value: previousDocument.value },
+      });
+      const original = new FormData(form());
+      expect(original.get('claimDocument')).toBeTruthy();
+
+      const target = link(correctionLabel);
+      expect(target.pathname).toBe('/assets/' + assetId);
+      const query = Object.fromEntries(target.searchParams);
+      expect(query).toEqual(correction);
+      view.rerender(await records(query));
+      expect(document.getElementById(target.hash.slice(1))).toContainElement(form());
+      expect(form()).toBeVisible();
+      expect(form()).toHaveAttribute('dir', 'rtl');
+      expect(within(form()).getByText(/پروندهٔ ردشده در سوابق می‌ماند/)).toBeVisible();
+      const fresh = new FormData(form());
+      expect(fresh.get('submission')).not.toBe(original.get('submission'));
+      expect(fresh.get('baseline')).not.toBe(original.get('baseline'));
+      expect(fresh.get('selection')).toBe(firstChoice);
+      expect(fresh.get('incidentAt')).toMatch(/^2026-06-01T03:30(:00)?$/);
+      for (const field of ['description', 'claimNumber', 'claimedAmountMinor', 'claimDocument'])
+        expect(fresh.get(field)).toBe('');
+      const ui = within(form());
+      expect(ui.getByRole('listbox')).toBeRequired();
+      expect(ui.getByRole('button', { name: title })).toBeDisabled();
+      expect(sent).not.toHaveBeenCalled();
+
+      fireEvent.change(ui.getByLabelText(/شرح حادثه/), {
+        target: { value: filingBody.description },
+      });
+      fireEvent.change(ui.getByLabelText(/شمارهٔ پرونده/), {
+        target: { value: filingBody.claimNumber },
+      });
+      fireEvent.change(ui.getByLabelText(/مبلغ درخواستی/), {
+        target: { value: filingBody.claimedAmountMinor },
+      });
+      const omitted = new FormData(form());
+      await expect(submitClaimRecord(assetId, null, IDLE_RECORD_FORM, omitted)).resolves.toEqual({
+        kind: 'REFUSED',
+        reason: 'SUBMISSION',
+      });
+      omitted.delete('claimDocument');
+      await expect(submitClaimRecord(assetId, null, IDLE_RECORD_FORM, omitted)).resolves.toEqual({
+        kind: 'REFUSED',
+        reason: 'SUBMISSION',
+      });
+      expect(sent).not.toHaveBeenCalled();
+      const option = ui.getByRole<HTMLOptionElement>('option', { name: doc.title });
+      fireEvent.change(ui.getByRole('listbox'), { target: { value: option.value } });
+      expect(ui.getByRole('button', { name: title })).toBeEnabled();
+      view.rerender(await records(query));
+      const data = new FormData(form());
+      expect(data.get('submission')).toBe(fresh.get('submission'));
+      expect(data.get('claimDocument')).toBe(option.value);
+      answer(200, [selected, rejected], policies, 200, { ...files, detail: receipt });
+      sent
+        .mockResolvedValueOnce({ data: receipt, correlationId: 'filed' })
+        .mockResolvedValueOnce({ data: attachment, correlationId: 'attached' });
+      await expect(submitClaimRecord(assetId, null, IDLE_RECORD_FORM, data)).rejects.toThrow(
+        'test redirect',
+      );
+      expect(sent).toHaveBeenCalledTimes(2);
+      expect(sent.mock.calls[0]?.[0]).toMatchObject({
+        method: 'POST',
+        path: claimsPath,
+        idempotencyKey: fresh.get('submission'),
+        credential: { accessToken: manager.accessToken, organizationId },
+      });
+      expect(sent.mock.calls[0]?.[0].body).toEqual(filingBody);
+      expect(sent.mock.calls[1]?.[0]).toMatchObject({
+        method: 'POST',
+        path: claimsPath + '/' + selected.id + '/documents',
+        body: { documentId: doc.documentId },
+      });
+      const refreshed = refresh();
+      expect(refreshed.claimCorrection).toBeUndefined();
+      answer(200, [selected, rejected], policies, 200, {
+        ...files,
+        detail: receipt,
+        evidence: [attachment],
+      });
+      view.rerender(await records(refreshed));
+      expect(screen.getAllByRole('listitem', { name: /خسارت [۰-۹]/ })).toHaveLength(2);
+      expect(screen.getByRole('listitem', { name: /خسارت ۱ · ثبت شده/ })).toHaveAttribute(
+        'id',
+        focus,
+      );
+      const closed = screen.getByRole('listitem', { name: /خسارت ۲ · رد ثبت شده/ });
+      expect(closed).toHaveAttribute('id', rejectedAnchor);
+      expect(closed).toContainElement(screen.getByRole('link', { name: correctionLabel }));
+      expect(within(closed).queryByRole('form')).toBeNull();
+      expect(claimReads()).toEqual([claimsPath, claimsPath + '/' + selected.id]);
+      expect(sent).toHaveBeenCalledTimes(2);
+    });
+
+    it('clears private edits and rotates the key between rejections on one policy and a regular filing', async () => {
+      const another = { ...selected, status: 'REJECTED', incidentAt: '2026-06-02T00:00:17.000Z' };
+      answer(200, [rejected, another], [policy], 200, files);
+      const view = render(await records(correction));
+      fillIncident(form());
+      const document = within(form()).getByRole<HTMLOptionElement>('option', { name: doc.title });
+      fireEvent.change(within(form()).getByRole('listbox'), { target: { value: document.value } });
+      const first = new FormData(form());
+      view.rerender(await records({ ctx, claimCorrection: focus }));
+      const second = new FormData(form());
+      expect(second.get('submission')).not.toBe(first.get('submission'));
+      expect(second.get('selection')).toBe(firstChoice);
+      expect(second.get('incidentAt')).toBe('2026-06-02T03:30:17');
+      expect(second.get('description')).toBe('');
+      expect(second.get('claimDocument')).toBe('');
+      expect(within(form()).getByRole('listbox')).toBeRequired();
+      view.rerender(await records({ ctx, claimPolicy: firstChoice }));
+      expect(new FormData(form()).get('submission')).not.toBe(second.get('submission'));
+      expect(form()).toHaveFormValues({
+        selection: firstChoice,
+        incidentAt: '',
+        claimDocument: '',
+      });
+      expect(within(form()).getByRole('listbox')).not.toBeRequired();
+      view.rerender(await records(correction));
+      fillIncident(form());
+      const current = new FormData(form()).get('submission');
+      view.rerender(await records({ ctx }));
+      const ordinary = screen.getByRole<HTMLFormElement>('form', { name: title, hidden: true });
+      expect(new FormData(ordinary).get('submission')).not.toBe(current);
+      expect(ordinary).toHaveFormValues({
+        selection: '',
+        incidentAt: '',
+        description: '',
+        claimDocument: '',
+      });
+      expect(sent).not.toHaveBeenCalled();
+    });
+
+    it('refuses stale, mixed, duplicate and foreign correction selectors without copying the draft', async () => {
+      const timed = { ...rejected, incidentAt: '2026-05-31T20:30:17.000Z' };
+      answer(200, [timed, selected], [policy], 200, files);
+      const view = render(await records(correction));
+      expect(new FormData(form()).get('incidentAt')).toBe('2026-06-01T00:00:17');
+      fillIncident(form());
+      for (const query of [
+        { ...correction, claimPolicy: firstChoice },
+        { ...correction, claimDocument: doc.documentId },
+        { ctx, claimCorrection: [rejectedAnchor, rejectedAnchor] },
+        { ctx, claimCorrection: rejected.id },
+        { ctx, claimCorrection: focus },
+        { ctx, claimCorrection: claimHistoryAnchor(manager, 'AST-OTHER', rejected.id) },
+        { ctx, claimCorrection: claimHistoryAnchor(otherTenant, assetId, rejected.id) },
+        {
+          ctx,
+          claimCorrection: claimHistoryAnchor(
+            { ...manager, csrfToken: 'other-login' },
+            assetId,
+            rejected.id,
+          ),
+        },
+      ]) {
+        view.rerender(await records(query));
+        expect(form()).toHaveFormValues({
+          selection: '',
+          incidentAt: '',
+          description: '',
+          claimDocument: '',
+        });
+      }
+      for (const row of [
+        { ...rejected, status: 'SETTLED' },
+        { ...rejected, policyId: secondPolicy.id },
+        { ...rejected, incidentAt: '2025-12-31T23:59:59.000Z' },
+      ]) {
+        answer(200, [row], [policy], 200, files);
+        view.rerender(await records(correction));
+        expect(screen.queryByRole('link', { name: correctionLabel })).toBeNull();
+        expect(form()).toHaveFormValues({ selection: '', incidentAt: '' });
+      }
+      expect(sent).not.toHaveBeenCalled();
+    });
+
+    it('keeps the original retry locked when a correction is requested during an uncertain write', async () => {
+      answer(200, [rejected], [policy, secondPolicy], 200, files);
+      const view = render(await records({ ctx, claimPolicy: secondChoice }));
+      fillIncident(form());
+      await expectLockedRetry();
+      const held = new FormData(form());
+      view.rerender(await records(correction));
+      expect(new FormData(form()).get('submission')).toBe(held.get('submission'));
+      expect(recordClaimFormValues(new FormData(form()))).toEqual(recordClaimFormValues(held));
+      expect(within(form()).getByText(/نتیجهٔ درخواست قبلی را پیگیری کنید/)).toBeVisible();
+      expect(sent).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not offer corrections to readers or on a retired asset', async () => {
+      answer(200, [rejected], [policy], 200, { ...files, assetStatus: 'DECOMMISSIONED' });
+      const view = render(await records(correction));
+      expect(screen.queryByRole('link', { name: correctionLabel })).toBeNull();
+      expect(screen.queryByText(title + '…')).toBeNull();
+      jest.mocked(currentSession).mockResolvedValue(session);
+      answer(200, [rejected], [policy], 200, files);
+      view.rerender(
+        await records({
+          ctx: pageContext(session),
+          claimCorrection: claimHistoryAnchor(session, assetId, rejected.id),
+        }),
+      );
+      expect(screen.getByRole('listitem', { name: /رد ثبت شده/ })).toBeVisible();
+      expect(screen.queryByRole('link', { name: correctionLabel })).toBeNull();
+      expect(screen.queryByText(title + '…')).toBeNull();
+      expect(sent).not.toHaveBeenCalled();
+    });
 
     it.each(['history', 'dropdown'])(
       'keeps the unsent incident and files once after correcting the policy via %s',

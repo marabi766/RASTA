@@ -1,3 +1,4 @@
+import { TZDate } from '@date-fns/tz';
 import { ID_PREFIXES, seedIdSchema } from '@rasta/contracts';
 import type { InsuranceComparison } from '@rasta/contracts/dist/common/insurance-quotes';
 import Link from 'next/link';
@@ -14,6 +15,7 @@ import {
 } from '@/ui';
 import type { ValidityWindow } from '@/lib/asset-record-fields';
 import {
+  DISPLAY_TIME_ZONE,
   formatJalaliDateLong,
   formatJalaliDateTime,
   formatMoney,
@@ -22,8 +24,11 @@ import {
 import { contextHref } from '@/lib/page-context';
 import { documentKindLabel, inspectionResultLabel, policyCoverageLabel } from '@/lib/labels';
 import type { ReadResult } from '@/server/assets';
+import { localDateTimeToIso } from '@/server/usage';
+import type { ClaimCorrection } from './AssetRecordForms';
 import { ClaimReviewForm } from './ClaimReviewForm';
 import {
+  CLAIM_FORM_ID,
   activeOverlaps,
   canCompareAfterExpiry,
   canPreviewRenewal,
@@ -74,7 +79,14 @@ import {
  */
 
 export interface AssetRecordsProps {
-  readonly claimForm?: ReactNode;
+  readonly claimForm?:
+    | {
+        readonly context: string;
+        readonly assetId: string;
+        readonly requestedCorrection: string | null | undefined;
+        readonly render: (correction: ClaimCorrection | null | undefined) => ReactNode;
+      }
+    | undefined;
   readonly claimPolicyLinks?: ReadonlyMap<string, string> | undefined;
   readonly claimAttachment?: { readonly anchor: string; readonly form: ReactNode } | undefined;
   readonly claims?: InsuranceClaimRead | undefined;
@@ -449,12 +461,34 @@ function PolicyReference({
   );
 }
 
+interface CorrectionOption {
+  link: ReactNode;
+  draft: ClaimCorrection;
+}
+type Corrections = ReadonlyMap<string, CorrectionOption>;
+
+function correctionTime(instant: string): string | undefined {
+  const date = new TZDate(instant, DISPLAY_TIME_ZONE);
+  if (!Number.isFinite(date.getTime())) return;
+  const [local] = date.toISOString().split('.');
+  if (!local) return;
+  // Only offer a date the filing form can send back as the very same instant.
+  return localDateTimeToIso(local) === new Date(date.getTime()).toISOString() ? local : undefined;
+}
+
 function claimFollowUps(
   policies: readonly InsurancePolicySummary[],
   claims: AssetRecordsProps['claims'],
-): { links: ReadonlyMap<string, ReactNode[]>; claims: AssetRecordsProps['claims'] } {
+  filing: AssetRecordsProps['claimForm'],
+  policyLinks: AssetRecordsProps['claimPolicyLinks'],
+): {
+  links: ReadonlyMap<string, ReactNode[]>;
+  claims: AssetRecordsProps['claims'];
+  corrections: Corrections;
+} {
   const links = new Map<string, ReactNode[]>();
-  if (claims?.kind !== 'OK') return { links, claims };
+  const corrections = new Map<string, CorrectionOption>();
+  if (claims?.kind !== 'OK') return { links, claims, corrections };
 
   // The server verifies the incident against the policy. Only its scoped history
   // fragment identifies the record, including for readers without quote access.
@@ -463,6 +497,11 @@ function claimFollowUps(
     const anchor = policy.historyAnchor;
     if (anchor) history.set(anchor, history.has(anchor) ? null : policy);
   }
+  const path = filing && `/assets/${encodeURIComponent(filing.assetId)}`;
+  const unique =
+    filing &&
+    hasUniquePolicyReferences(policies) &&
+    new Set(claims.data.map(({ anchor }) => anchor)).size === claims.data.length;
   const data = claims.data.map((claim, index): ClaimFollowUp => {
     if (!claim.policy) return claim;
     const [, anchor, extra] = claim.policy.href.split('#');
@@ -471,6 +510,9 @@ function claimFollowUps(
       !claim.anchor ||
       !anchor ||
       extra !== undefined ||
+      (filing &&
+        claim.policy.href !==
+          contextHref(filing.context, `${path}#${anchor}`, { policyFocus: anchor })) ||
       !policy ||
       policy.policyNumber !== claim.policy.number ||
       policy.status === 'CANCELLED'
@@ -487,6 +529,26 @@ function claimFollowUps(
       };
     }
 
+    if (filing && unique && claim.status === 'REJECTED' && policyLinks?.has(anchor)) {
+      const incidentAt = correctionTime(claim.incidentAt);
+      if (incidentAt) {
+        corrections.set(claim.anchor, {
+          link: (
+            <Link
+              href={contextHref(filing.context, `${path}#${CLAIM_FORM_ID}`, {
+                claimCorrection: claim.anchor,
+              })}
+              prefetch={false}
+              className="self-start text-sm font-medium underline underline-offset-4"
+            >
+              ثبت درخواست اصلاح‌شده
+            </Link>
+          ),
+          draft: { anchor: claim.anchor, policy: anchor, incidentAt },
+        });
+      }
+    }
+
     const items = links.get(anchor) ?? [];
     items.push(
       <li key={claim.anchor}>
@@ -499,7 +561,7 @@ function claimFollowUps(
     links.set(anchor, items);
     return claim;
   });
-  return { links, claims: { ...claims, data } };
+  return { links, claims: { ...claims, data }, corrections };
 }
 
 function policyRefresh(
@@ -1219,9 +1281,11 @@ function ClaimStages({ claims }: { claims: readonly ClaimFollowUp[] }): ReactNod
 function ClaimList({
   claims,
   attachment,
+  corrections,
 }: {
   claims: InsuranceClaimRead;
   attachment: AssetRecordsProps['claimAttachment'];
+  corrections: Corrections;
 }): ReactNode {
   if (claims.kind === 'NOT_FOUND') return <Alert tone="info">سوابق خسارت در دسترس نیست.</Alert>;
   if (claims.kind !== 'OK') {
@@ -1247,7 +1311,7 @@ function ClaimList({
   return (
     <>
       <ClaimStages claims={claims.data} />
-      <ClaimRows claims={claims.data} attachment={attachment} />
+      <ClaimRows claims={claims.data} attachment={attachment} corrections={corrections} />
     </>
   );
 }
@@ -1255,9 +1319,11 @@ function ClaimList({
 function ClaimRows({
   claims,
   attachment,
+  corrections,
 }: {
   claims: readonly ClaimFollowUp[];
   attachment: AssetRecordsProps['claimAttachment'];
+  corrections: Corrections;
 }): ReactNode {
   return (
     <ul dir="rtl" className="flex flex-col gap-3">
@@ -1285,6 +1351,7 @@ function ClaimRows({
                 بیمه‌نامهٔ زمان حادثه <Identifier>{claim.policy.number}</Identifier>
               </a>
               <ClaimEvidence claim={claim} />
+              {corrections.get(claim.anchor)?.link}
               {claim.evidence?.kind === 'OK' && claim.reviewForm?.status === claim.status && (
                 <fieldset disabled={claim.evidence.data.removed > 0} className="min-w-0">
                   <ClaimReviewForm key={claim.reviewForm.version} form={claim.reviewForm} />
@@ -1321,9 +1388,15 @@ export function AssetRecords({
   policyForm,
   inspectionForm,
 }: AssetRecordsProps) {
-  const { links: followUps, claims } = claimFollowUps(
+  const {
+    links: followUps,
+    claims,
+    corrections,
+  } = claimFollowUps(
     policies?.kind === 'OK' ? policies.data : [],
     claimRead,
+    claimForm,
+    claimPolicyLinks,
   );
   // Coverage may have changed between the policy list and the comparison request.
   const rejectedRenewalId =
@@ -1519,8 +1592,13 @@ export function AssetRecords({
           title="پیگیری پرونده‌های خسارت"
           description="زمان حادثه با دورهٔ بیمه‌نامهٔ ثبت‌شده سنجیده می‌شود. وضعیت پرونده در رستا به معنی پذیرش بیمه‌گر یا پرداخت واقعی نیست."
         >
-          <ClaimList claims={claims} attachment={claimAttachment} />
-          {claims.kind === 'OK' && claimForm}
+          <ClaimList claims={claims} attachment={claimAttachment} corrections={corrections} />
+          {claims.kind === 'OK' &&
+            claimForm?.render(
+              claimForm.requestedCorrection === undefined
+                ? undefined
+                : (corrections.get(claimForm.requestedCorrection ?? '')?.draft ?? null),
+            )}
         </Section>
       )}
 

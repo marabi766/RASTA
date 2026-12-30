@@ -667,6 +667,12 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
 // File a claim or attach a dossier document to a specific claim
 // ---------------------------------------------------------------------------
 
+export interface ClaimCorrection {
+  readonly anchor: string;
+  readonly policy: string;
+  readonly incidentAt: string;
+}
+
 interface ClaimFormProps extends RecordIdentity {
   claimAnchor: string | null;
   options: readonly ClaimOption[];
@@ -675,6 +681,7 @@ interface ClaimFormProps extends RecordIdentity {
   filingReturn?: { filingKey: string; value: string } | null | undefined;
   // A rejected policy link (null) must open a blank form, unlike an ordinary visit.
   initialSelection?: string | null | undefined;
+  correction?: ClaimCorrection | null | undefined;
 }
 
 // Never a valid document token. Require an explicit replacement or opt-out.
@@ -687,11 +694,12 @@ export function RecordClaimForm({
   baseline,
   ...props
 }: ClaimFormProps & { submitKey: string; refreshKey: string | undefined }): ReactNode {
-  // Reads and other forms can refresh the same page. Keep the original pair
-  // together until this particular form redirects after an acknowledged write.
-  const [issued, setIssued] = useState({ submitKey, submissionId, baseline });
+  // Keep the signed pair across reads and document uploads. A different
+  // correction starts a new filing only if the previous write is settled.
+  const next = { submitKey, submissionId, baseline };
+  const [issued, setIssued] = useState(next);
   if (refreshKey === issued.submitKey && issued.submitKey !== submitKey) {
-    setIssued({ submitKey, submissionId, baseline });
+    setIssued(next);
   }
   return (
     <ClaimFields
@@ -699,6 +707,7 @@ export function RecordClaimForm({
       {...props}
       submissionId={issued.submissionId}
       baseline={issued.baseline}
+      startFiling={issued.submitKey === submitKey ? undefined : () => setIssued(next)}
     />
   );
 }
@@ -710,8 +719,10 @@ function ClaimFields({
   registration,
   filingReturn,
   initialSelection,
+  correction,
+  startFiling,
   ...identity
-}: ClaimFormProps): ReactNode {
+}: ClaimFormProps & { startFiling: (() => void) | undefined }): ReactNode {
   const [response, action, pending] = useActionState<
     Awaited<ReturnType<typeof submitClaimRecord>>,
     FormData
@@ -719,6 +730,27 @@ function ClaimFields({
 
   const filing = claimAnchor === null;
   const hydrated = useHydrated();
+  const [source] = useState(correction);
+  const [returned, setReturned] = useState(false);
+  // A document return carries no original URL selection. Preserve the active
+  // draft through that round trip, but clear it on an explicit new filing.
+  const switching =
+    !!startFiling &&
+    (correction === undefined
+      ? source !== undefined && (initialSelection !== undefined || filingReturn === undefined)
+      : returned ||
+        source?.anchor !== correction?.anchor ||
+        source?.policy !== correction?.policy ||
+        source?.incidentAt !== correction?.incidentAt ||
+        source === undefined);
+  const canStart =
+    !pending &&
+    response.kind !== 'UNCONFIRMED' &&
+    response.kind !== 'ATTACHMENT_PENDING' &&
+    response.kind !== 'ATTACHMENT_BLOCKED';
+  useEffect(() => {
+    if (canStart && switching) startFiling();
+  }, [canStart, switching, startFiling]);
   // The page keys this form by actor, login, organization and asset. Within
   // that scope only the claim number belongs to the selected policy.
   const [choice, setChoice] = useState({
@@ -729,7 +761,6 @@ function ClaimFields({
   const [submission, setSubmission] = useState({ current: choice, previous: choice });
   const [documentChoice, setDocumentChoice] = useState({ draft: choice.draft, value: '' });
   const [registering, setRegistering] = useState<ClaimFormProps['registration']>();
-  const [returned, setReturned] = useState(false);
   const hasPolicy = filing && options.some(({ value }) => value === choice.value);
   const missingPolicy = returned && !hasPolicy;
   const selectedDocument = documentChoice.draft === choice.draft ? documentChoice.value : '';
@@ -758,7 +789,7 @@ function ClaimFields({
       link: initialSelection,
       value: hasPolicy ? choice.value : '',
     });
-  } else if (choice.link !== initialSelection) {
+  } else if (!switching && choice.link !== initialSelection) {
     setRegistering(undefined);
     setReturned(false);
     setChoice({
@@ -800,6 +831,7 @@ function ClaimFields({
     ? `${initialSelection}:${submission.current.value}`
     : (initialSelection ?? '');
   const title = filing ? 'ثبت درخواست خسارت' : 'افزودن مدرک به پروندهٔ خسارت';
+  if (switching && canStart) return null;
   if (state.kind === 'ATTACHMENT_BLOCKED') {
     return (
       <Alert tone="warning">
@@ -838,8 +870,11 @@ function ClaimFields({
     );
   }
   const retry = state.kind === 'UNCONFIRMED';
+  const correcting = !!source && choice.draft === 0;
   const submissionBlocked =
-    !!registering || pending || (!retry && (missingDocument || missingPolicy));
+    !!registering ||
+    pending ||
+    (!retry && (missingDocument || missingPolicy || (correcting && !selectedDocument)));
   const values = retry || state.kind === 'INVALID' ? state.values : undefined;
   const errors = state.kind === 'INVALID' ? state.fieldErrors : {};
   const banner =
@@ -883,6 +918,15 @@ function ClaimFields({
           }
         />
         {banner}
+        {correcting && !retry && (
+          <Alert tone="info">
+            درخواست اصلاح‌شده به‌صورت پرونده‌ای تازه ثبت می‌شود. پروندهٔ ردشده در سوابق می‌ماند.
+            بیمه‌نامه و زمان حادثه را بررسی کنید و مدرک را دوباره انتخاب کنید.
+          </Alert>
+        )}
+        {retry && switching && (
+          <Alert tone="warning">پیش از ثبت درخواست تازه، نتیجهٔ درخواست قبلی را پیگیری کنید.</Alert>
+        )}
         {filing && initialSelection === null && !choice.value && state.kind === 'IDLE' && (
           <Alert tone="warning">
             بیمه‌نامهٔ انتخاب‌شده در دسترس نیست. بیمه‌نامهٔ زمان حادثه را از فهرست انتخاب کنید.
@@ -956,7 +1000,8 @@ function ClaimFields({
                       {...control}
                       name="incidentAt"
                       type="datetime-local"
-                      defaultValue={incident?.incidentAt ?? ''}
+                      step={1}
+                      defaultValue={incident?.incidentAt ?? (correcting ? source.incidentAt : '')}
                       className={controlClassName}
                     />
                   )}
@@ -1006,10 +1051,17 @@ function ClaimFields({
                     />
                   )}
                 </Field>
-                {(documentOptions.length > 0 || selectedDocument) && (
+                {(correcting || documentOptions.length > 0 || selectedDocument) && (
                   <Field
                     label="مدرک پیوست از پروندهٔ همین دارایی"
-                    hint="اختیاری. مدرک انتخاب‌شده پس از ثبت درخواست، جداگانه پیوست می‌شود."
+                    required={correcting}
+                    hint={
+                      !correcting
+                        ? 'اختیاری. مدرک انتخاب‌شده پس از ثبت درخواست، جداگانه پیوست می‌شود.'
+                        : documentOptions.length
+                          ? 'مدرک پس از ثبت درخواست، جداگانه پیوست می‌شود.'
+                          : 'مدرک قابل انتخابی برای این دارایی در دسترس نیست.'
+                    }
                     error={
                       missingDocument
                         ? 'مدرک قبلی در دسترس نیست. دوباره انتخاب کنید.'
@@ -1020,6 +1072,7 @@ function ClaimFields({
                       <select
                         {...control}
                         name="claimDocument"
+                        required={correcting}
                         size={Math.min(4, documentOptions.length + (missingDocument ? 2 : 1))}
                         value={selectedDocument}
                         onChange={(event) =>
@@ -1030,7 +1083,9 @@ function ClaimFields({
                         }
                         className={controlClassName}
                       >
-                        <option value="">بدون پیوست</option>
+                        <option value="">
+                          {correcting ? 'مدرک را انتخاب کنید' : 'بدون پیوست'}
+                        </option>
                         {missingDocument && (
                           <option value={selectedDocument}>مدرک قبلی در دسترس نیست</option>
                         )}
