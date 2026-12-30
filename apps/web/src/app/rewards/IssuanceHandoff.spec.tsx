@@ -1,4 +1,5 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { currentSession, missingSessionReason } from '@/server/current-session';
 import {
   issuanceHandoffRef,
@@ -6,15 +7,18 @@ import {
   readIssuanceReceipt,
   readIssuanceStatement,
 } from '@/server/rewards';
+import { mintSubmissionId } from '@/server/submission';
 import { writeThroughGateway } from '@/server/write';
-import { issued, member, revoked } from '@/test/reward-issuance';
+import { issued, member, reversedStatement, revoked } from '@/test/reward-issuance';
 import { actingAccessToken } from '@/test/session-token';
 import {
   absentOutcome,
   issuedAfterCompensation,
   issuedBreakdown,
   preAwardRevocation,
+  reversedBreakdown,
 } from './__tests__/issuance-history.fixture';
+import { submitIssuanceLookup, submitIssuanceReceipt, submitIssuanceStatements } from './actions';
 import { IssuanceHandoff } from './IssuanceHandoff';
 
 jest.mock('next/navigation', () => ({
@@ -55,7 +59,26 @@ const revocation = {
 const write = jest.mocked(writeThroughGateway);
 const active = jest.mocked(currentSession);
 const posted = { source: 'FIXTURE', outcome: issuedBreakdown };
+const compensated = { source: 'FIXTURE', outcome: reversedBreakdown };
+const receipt = { ...reversedBreakdown, receiptRef: '01'.repeat(32) };
+const recheck = { name: 'بررسی دوبارهٔ امتیاز این صدور' };
+const viewStatement = { name: 'مشاهدهٔ صورت‌حساب صدور' };
+const viewReceipt = { name: 'مشاهدهٔ رسید کسر امتیاز' };
 const privateFields = /private-|issuanceId|beneficiaryUserId|USR-TEST|ORG-A/;
+
+function policyForm(submission: string, reference: string): FormData {
+  const form = new FormData();
+  form.set(CSRF_FIELD, session.csrfToken);
+  form.set(SUBMISSION_FIELD, submission);
+  form.set('handoffRef', reference);
+  return form;
+}
+
+async function expectDenied(form: FormData): Promise<void> {
+  expect(await submitIssuanceLookup(form)).toEqual({ kind: 'forbidden' });
+  expect(await submitIssuanceStatements(form, 'single')).toEqual({ kind: 'forbidden' });
+  expect(await submitIssuanceReceipt(form)).toEqual({ kind: 'forbidden' });
+}
 
 beforeEach(() => {
   write.mockReset();
@@ -85,6 +108,8 @@ it('waits for an explicit lookup and sends only the sealed target through the cu
   fireEvent.click(button);
 
   expect(await screen.findByRole('status')).toHaveTextContent('۱۲٬۳۴۵');
+  expect(screen.getByRole('button', viewStatement)).toBeEnabled();
+  expect(screen.queryByRole('button', viewReceipt)).toBeNull();
   expect(write).toHaveBeenCalledTimes(1);
   expect(write).toHaveBeenCalledWith(
     session,
@@ -99,12 +124,130 @@ it('waits for an explicit lookup and sends only the sealed target through the cu
   expect(window.location.href).not.toMatch(privateFields);
 });
 
+it('inspects the selected deduction and retries only its unavailable receipt in place', async () => {
+  write
+    .mockResolvedValueOnce({ kind: 'CREATED', correlationId: 'test', data: compensated })
+    .mockResolvedValueOnce({
+      kind: 'CREATED',
+      correlationId: 'test',
+      data: { source: 'FIXTURE', statement: reversedStatement },
+    })
+    .mockResolvedValueOnce({ kind: 'UNKNOWN_OUTCOME', correlationId: 'test' })
+    .mockResolvedValueOnce({
+      kind: 'CREATED',
+      correlationId: 'test',
+      data: { source: 'FIXTURE', receipt },
+    });
+  const { container } = render(
+    <IssuanceHandoff session={session} evidence={{ ...evidence, issuance: revocation }} />,
+  );
+  fireEvent.click(screen.getByRole('button'));
+  expect(await screen.findByRole('status')).toHaveTextContent('−۲٬۰۰۱');
+  fireEvent.click(screen.getByRole('button', viewStatement));
+  expect(await screen.findByRole('status')).toHaveTextContent('صورت‌حساب آزمایشی این صدور');
+  expect(screen.getByRole('status')).toHaveTextContent('−۲٬۰۰۱');
+  const button = screen.getByRole('button', viewReceipt);
+  fireEvent.click(button);
+  expect(button).toBeDisabled();
+  expect(screen.getByRole('button', viewStatement)).toBeDisabled();
+  expect(screen.queryByRole('status')).toBeNull();
+  fireEvent.click(button);
+  expect(await screen.findByRole('alert')).toHaveTextContent('رسید کسر امتیاز تأیید نشد');
+  expect(container).not.toHaveTextContent('−۲٬۰۰۱');
+  expect(container).not.toHaveTextContent(receipt.receiptRef);
+  fireEvent.click(screen.getByRole('button', { name: 'تلاش دوباره برای دریافت رسید کسر امتیاز' }));
+  expect(await screen.findByText(receipt.receiptRef)).toHaveAttribute('dir', 'ltr');
+  expect(screen.getByRole('status')).toHaveTextContent('اعتبار قابل خرج ایجاد نمی‌کنند');
+  expect(screen.getByRole('status')).toHaveTextContent('−۲٬۰۰۱');
+  expect(container.querySelector('input, a, [action]')).toBeNull();
+  expect(container.innerHTML).not.toMatch(privateFields);
+  expect(window.location.href).not.toContain(receipt.receiptRef);
+  expect(active).toHaveBeenCalledTimes(4);
+  expect(write.mock.calls).toEqual(
+    ['outcome', 'statement', 'compensation-receipt', 'compensation-receipt'].map((path) => [
+      session,
+      expect.objectContaining({
+        path: '/v1/rewards/me/issuance/' + path,
+        method: 'POST',
+        idempotency: 'NONE',
+        body: { issuanceId: revoked.issuanceId },
+      }),
+    ]),
+  );
+});
+
 it('cannot use the handoff as proof of a posting or a compensation', async () => {
-  const ref = issuanceHandoffRef(session, evidence);
+  const submission = mintSubmissionId(session);
+  const ref = issuanceHandoffRef(session, evidence, submission);
   expect(ref).not.toBeNull();
   expect(await readIssuanceStatement(session, ref)).toEqual({ kind: 'forbidden' });
   expect(await readIssuanceReceipt(session, ref)).toEqual({ kind: 'forbidden' });
+  expect(await readIssuanceStatement(session, ref, submission)).toEqual({ kind: 'forbidden' });
+  expect(await readIssuanceReceipt(session, ref, submission)).toEqual({ kind: 'forbidden' });
   expect(write).not.toHaveBeenCalled();
+});
+
+it('rejects substitutions, mixed inputs and changes of context before any follow-up read', async () => {
+  const submission = mintSubmissionId(session);
+  const other = mintSubmissionId(session);
+  const ref = issuanceHandoffRef(session, { ...evidence, issuance: revocation }, submission);
+  const otherRef = issuanceHandoffRef(session, evidence, other);
+  if (!ref || !otherRef) throw new Error('Expected both policy handoffs');
+  write.mockResolvedValueOnce({ kind: 'CREATED', correlationId: 'test', data: compensated });
+  const lookup = await submitIssuanceLookup(policyForm(submission, ref));
+  if (lookup.kind !== 'found') throw new Error('Expected a verified deduction');
+  const proof = lookup.recheckRef;
+  await expectDenied(policyForm(submission, otherRef));
+  await expectDenied(policyForm(other, proof));
+  await expectDenied(policyForm(submission, proof + 'x'));
+  for (const field of ['handoffRef', 'recheckRef', 'issuanceReference', SUBMISSION_FIELD]) {
+    const mixed = policyForm(submission, proof);
+    mixed.append(field, otherRef);
+    await expectDenied(mixed);
+  }
+  const wrongCsrf = policyForm(submission, proof);
+  wrongCsrf.set(CSRF_FIELD, 'invalid');
+  await expectDenied(wrongCsrf);
+  const manual = policyForm(submission, proof);
+  manual.delete('handoffRef');
+  manual.set('recheckRef', proof);
+  await expectDenied(manual);
+  const form = policyForm(submission, proof);
+  expect(await submitIssuanceReceipt(form, 'reviewed')).toEqual({ kind: 'forbidden' });
+  expect(await submitIssuanceStatements(form)).toEqual({ kind: 'forbidden' });
+  active.mockResolvedValue(member('ORG-B'));
+  await expectDenied(form);
+  expect(write).toHaveBeenCalledTimes(1);
+});
+
+it('preserves the original policy expiry through a deduction and a confirmed receipt', async () => {
+  const start = Date.now();
+  const clock = jest.spyOn(Date, 'now').mockReturnValue(start);
+  try {
+    const submission = mintSubmissionId(session);
+    const ref = issuanceHandoffRef(session, { ...evidence, issuance: revocation }, submission);
+    if (!ref) throw new Error('Expected a policy handoff');
+    write
+      .mockResolvedValueOnce({ kind: 'CREATED', correlationId: 'test', data: compensated })
+      .mockResolvedValueOnce({
+        kind: 'CREATED',
+        correlationId: 'test',
+        data: { source: 'FIXTURE', receipt },
+      });
+    const minute = 60_000;
+    clock.mockReturnValue(start + 30 * minute);
+    const lookup = await submitIssuanceLookup(policyForm(submission, ref));
+    if (lookup.kind !== 'found') throw new Error('Expected a verified deduction');
+    const result = await submitIssuanceReceipt(policyForm(submission, lookup.recheckRef));
+    if (result.kind !== 'receiptConfirmed') throw new Error('Expected a confirmed receipt');
+    clock.mockReturnValue(start + 61 * minute);
+    for (const expired of [ref, lookup.recheckRef, result.recheckRef]) {
+      await expectDenied(policyForm(submission, expired));
+    }
+    expect(write).toHaveBeenCalledTimes(2);
+  } finally {
+    clock.mockRestore();
+  }
 });
 
 it('hides the handoff for missing evidence, foreign owners and an ineligible role', () => {
@@ -143,7 +286,7 @@ it.each([
     { ...evidence, issuance: { ...revocation, revokedAt: '2999-01-01T00:00:00Z' } },
   ],
 ])('refuses %s before minting a reference', (_reason, invalid) => {
-  expect(issuanceHandoffRef(session, invalid)).toBeNull();
+  expect(issuanceHandoffRef(session, invalid, mintSubmissionId(session))).toBeNull();
 });
 
 it.each([
@@ -176,7 +319,7 @@ it('removes previously confirmed points and the retry when the session ends', as
   fireEvent.click(screen.getByRole('button'));
   expect(await screen.findByRole('status')).toHaveTextContent('۱۲٬۳۴۵');
   active.mockResolvedValue(null);
-  fireEvent.click(screen.getByRole('button'));
+  fireEvent.click(screen.getByRole('button', recheck));
   expect(await screen.findByRole('alert')).toHaveTextContent('نشست شما پایان یافته است');
   expect(container).not.toHaveTextContent('۱۲٬۳۴۵');
   expect(screen.queryByRole('button')).toBeNull();
@@ -199,11 +342,11 @@ it('requires another click for a late posting, clears it on outage and shows a c
   expect(write).toHaveBeenCalledTimes(1);
   fireEvent.click(screen.getByRole('button'));
   expect(await screen.findByRole('status')).toHaveTextContent('۱۲٬۳۴۵');
-  fireEvent.click(screen.getByRole('button'));
+  fireEvent.click(screen.getByRole('button', recheck));
   expect(await screen.findByRole('alert')).toHaveTextContent('دریافت امتیاز صدور ممکن نشد');
   expect(container).not.toHaveTextContent('۱۲٬۳۴۵');
   expect(screen.queryByRole('link')).toBeNull();
-  fireEvent.click(screen.getByRole('button'));
+  fireEvent.click(screen.getByRole('button', recheck));
   expect(await screen.findByRole('status')).toHaveTextContent('به‌طور کامل کسر شده است');
   expect(
     screen
@@ -240,6 +383,8 @@ it('discards a late response after changing the policy and shows only the new co
   });
   expect(view.container).not.toHaveTextContent('۱۲٬۳۴۵');
   expect(screen.getByRole('status')).toHaveTextContent('هیچ امتیازی اضافه نشده است');
+  expect(screen.queryByRole('button', viewStatement)).toBeNull();
+  expect(screen.queryByRole('button', viewReceipt)).toBeNull();
   expect(write).toHaveBeenLastCalledWith(
     session,
     expect.objectContaining({ body: { issuanceId: revoked.issuanceId } }),

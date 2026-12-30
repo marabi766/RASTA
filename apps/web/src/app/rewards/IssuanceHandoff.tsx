@@ -1,5 +1,6 @@
 import { issuanceHandoffRef, type OfflineIssuanceEvidence } from '@/server/rewards';
 import type { WebSession } from '@/server/session';
+import { sessionOrganization } from '@/server/session-organization';
 import { mintSubmissionId } from '@/server/submission';
 import { IssuanceLookup } from './IssuanceLookup';
 
@@ -11,14 +12,12 @@ export function IssuanceHandoff({
   session: WebSession;
   evidence: OfflineIssuanceEvidence | null;
 }): React.JSX.Element | null {
-  const handoffRef = issuanceHandoffRef(session, evidence);
+  if (!evidence || !sessionOrganization(session)) return null;
+  const submission = mintSubmissionId(session);
+  const handoffRef = issuanceHandoffRef(session, evidence, submission);
   if (!handoffRef) return null;
 
   return (
-    <IssuanceLookup
-      csrf={session.csrfToken}
-      submission={mintSubmissionId(session)}
-      handoffRef={handoffRef}
-    />
+    <IssuanceLookup csrf={session.csrfToken} submission={submission} handoffRef={handoffRef} />
   );
 }
