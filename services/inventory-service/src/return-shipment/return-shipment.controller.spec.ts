@@ -32,7 +32,12 @@ function fixture(raw: string | undefined) {
     assertCanMove: jest.fn(),
     assertReplay: jest.fn(),
   };
-  const fence = { mirrorFacts: jest.fn(), shipmentOf: jest.fn(), withdraw: jest.fn() };
+  const fence = {
+    receiptEvidence: jest.fn(),
+    mirrorFacts: jest.fn(),
+    shipmentOf: jest.fn(),
+    withdraw: jest.fn(),
+  };
   const execute = jest.fn();
   const controller = new ReturnShipmentController(
     shipments as unknown as ReturnShipmentService,
@@ -75,6 +80,7 @@ describe('return shipment deployment selection', () => {
       () => controller.receive(id, { expectedVersion: 1, lines: [] }, headers),
       () => controller.inspect(id, { expectedVersion: 2 }, headers),
       () => controller.resolve(id, { expectedVersion: 3, dispositions: [] }, headers),
+      () => internal.receiptEvidence(dispatch.returnRequestId),
       () => internal.mirrorFacts(dispatch.returnRequestId),
       () => internal.shipmentOf(dispatch.returnRequestId),
       () => internal.withdraw(dispatch.returnRequestId, withdrawal),
@@ -120,6 +126,8 @@ describe('return shipment deployment selection', () => {
       shipment,
     );
     expect(shipments.dispatch).toHaveBeenCalledTimes(1);
+    await internal.receiptEvidence(dispatch.returnRequestId);
+    expect(fence.receiptEvidence).toHaveBeenCalledWith(dispatch.returnRequestId);
     await internal.mirrorFacts(dispatch.returnRequestId);
     expect(fence.mirrorFacts).toHaveBeenCalledWith(dispatch.returnRequestId);
     await internal.shipmentOf(dispatch.returnRequestId);
