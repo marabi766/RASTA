@@ -8,7 +8,8 @@ import {
 } from '@rasta/config';
 
 import { portalNavAppearance, provinceNavigationHref, type PortalItem } from '@/app/nav';
-import { withContext } from '@/lib/page-context';
+import { REVIEW_PATH, reviewsHref } from '@/app/suppliers/reviews/review-navigation';
+import { CONTEXT_PARAM, withContext } from '@/lib/page-context';
 import { provincePageProviders } from '@/server/province';
 
 export const groups = [
@@ -39,6 +40,20 @@ function navigationKey(item: PortalItem): string {
   return createHash('sha256')
     .update(JSON.stringify([item.label, item.destination, withContext('', item.href)]))
     .digest('hex');
+}
+
+function currentLiveHref(item: PortalItem, href: string | undefined): string | null {
+  if (!href) return null;
+  const [path, query] = href.split(/[?#]/, 2);
+  if (path !== REVIEW_PATH && item.destination !== REVIEW_PATH) return href;
+  // The stable key omits ctx. Only open the default inbox bound to this same tenant.
+  const context = new URLSearchParams(query).get(CONTEXT_PARAM);
+  return item.destination === REVIEW_PATH &&
+    context &&
+    href === item.href &&
+    href === reviewsHref(context)
+    ? href
+    : null;
 }
 
 // The public source matches scripts/province-start.mjs. Local review keys are
@@ -85,7 +100,7 @@ export function plannerScope(
       label: item.label,
       ...gate,
       entryKey,
-      liveHref: active ? (live.get(entryKey) ?? null) : null,
+      liveHref: active ? currentLiveHref(item, live.get(entryKey)) : null,
     });
   }
   // A new catalog or menu invalidates the editor, including imported evidence.

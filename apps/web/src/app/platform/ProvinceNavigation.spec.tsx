@@ -1,7 +1,13 @@
 import { createHash, randomBytes, webcrypto } from 'node:crypto';
 import { fireEvent, render, screen, within, type RenderResult } from '@testing-library/react';
 
-import { prospectivePortalNavigation } from '@/app/PortalSidebar';
+import {
+  PortalSidebar,
+  prospectivePortalNavigation,
+  visiblePortalNavigation,
+} from '@/app/PortalSidebar';
+import { REVIEW_PATH, reviewsHref } from '@/app/suppliers/reviews/review-navigation';
+import { pageContext } from '@/server/page-context';
 import { provincePageEnabled, provinceProfile } from '@/server/province';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
@@ -41,12 +47,12 @@ beforeEach(() => {
 });
 afterEach(() => jest.restoreAllMocks());
 
-function navigation(
+function actor(
   roles: string[],
   global: string[] = [],
   organizationId: string | null = 'ORG-A',
-): ReturnType<typeof prospectivePortalNavigation> {
-  const session: WebSession = {
+): WebSession {
+  return {
     subject: 'test-reader',
     username: 'test-reader',
     organizationId,
@@ -56,8 +62,44 @@ function navigation(
     csrfToken: 'test-csrf',
     issuedAt: 1_900_000_000,
   };
-  return prospectivePortalNavigation(session);
 }
+
+function navigation(
+  ...args: Parameters<typeof actor>
+): ReturnType<typeof prospectivePortalNavigation> {
+  return prospectivePortalNavigation(actor(...args));
+}
+
+it('scopes both reviewer menus to the acting membership, even for a directory reader elsewhere', () => {
+  const reviewerInbox = 'صف بررسی صلاحیت تأمین‌کنندگان';
+  const reviewer = {
+    ...actor(['UNION_ADMIN']),
+    accessToken: actingAccessToken('ORG-A', ['UNION_ADMIN'], {
+      org_ids: ['ORG-A', 'ORG-B'],
+      org_roles: ['ORG-A:UNION_ADMIN', 'ORG-B:SUPPLIER'],
+    }),
+  };
+  const other = { ...reviewer, organizationId: 'ORG-B' };
+  const href = reviewsHref(pageContext(reviewer));
+  for (const menu of [visiblePortalNavigation, prospectivePortalNavigation]) {
+    expect(menu(reviewer)).toContainEqual({ label: reviewerInbox, destination: REVIEW_PATH, href });
+    expect(menu(other).some(({ href }) => href === '/suppliers')).toBe(true);
+    for (const denied of [
+      other,
+      actor(['UNION_ADMIN', 'AUDITOR']),
+      actor([], ['SYSTEM_ADMIN'], null),
+    ]) {
+      expect(menu(denied).some(({ destination }) => destination === REVIEW_PATH)).toBe(false);
+    }
+  }
+  const view = render(<PortalSidebar session={reviewer} currentHref={REVIEW_PATH} />);
+  const link = screen.getByRole('link', { name: reviewerInbox });
+  expect(link).toHaveAttribute('href', href);
+  expect(link).toHaveAttribute('aria-current', 'page');
+  view.rerender(<PortalSidebar session={other} currentHref={REVIEW_PATH} />);
+  expect(screen.queryByRole('link', { name: reviewerInbox })).toBeNull();
+  expect(view.container.innerHTML).not.toContain(href);
+});
 
 function openFreshPlanner(): void {
   expect(screen.queryByRole('button', download)).toBeNull();
