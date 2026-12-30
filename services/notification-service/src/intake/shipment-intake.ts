@@ -12,6 +12,7 @@ import {
 } from '@rasta/contracts';
 import type { EventDelivery, RequestContext } from '@rasta/nest-common';
 import { POISON_REASONS, PoisonEventError } from './intake';
+import { shipmentDispatchNotice, type ShipmentDispatchNotice } from './shipment-dispatch';
 
 const INVENTORY_TOPIC = topicFor('inventory');
 const SHIPMENT_EVENT_VERSION = 1;
@@ -26,16 +27,18 @@ export interface ShipmentCursor {
   readonly events: readonly { readonly eventId: string; readonly trackingEventId: string }[];
 }
 
-export type ShipmentIntakeDecision =
-  | { readonly kind: 'ACCEPTED'; readonly cursor: ShipmentCursor }
-  | { readonly kind: 'DUPLICATE' }
-  | { readonly kind: 'GAP'; readonly expectedSeq: number };
+type ShipmentAdvance = { readonly kind: 'ACCEPTED'; readonly cursor: ShipmentCursor };
+type ShipmentUnchanged =
+  { readonly kind: 'DUPLICATE' } | { readonly kind: 'GAP'; readonly expectedSeq: number };
 
+export type ShipmentIntakeDecision = ShipmentAdvance | ShipmentUnchanged;
 export type ShipmentScope = Pick<ShipmentCursor, 'organizationId' | 'shipmentId'>;
 
 interface PreparedShipmentIntake {
   readonly scope: ShipmentScope;
-  decide(previous: ShipmentCursor | null): ShipmentIntakeDecision;
+  decide(
+    previous: ShipmentCursor | null,
+  ): ShipmentUnchanged | (ShipmentAdvance & { readonly dispatch: ShipmentDispatchNotice | null });
 }
 
 /**
@@ -112,7 +115,7 @@ export function decideShipmentIntake(
   }
 
   const { eventId } = envelope;
-  function decide(current: ShipmentCursor | null): ShipmentIntakeDecision {
+  function transition(current: ShipmentCursor | null): ShipmentIntakeDecision {
     if (
       current &&
       (current.organizationId !== organizationId ||
@@ -155,7 +158,24 @@ export function decideShipmentIntake(
     };
   }
 
-  return previous === undefined
-    ? { scope: { organizationId, shipmentId }, decide }
-    : decide(previous);
+  if (previous !== undefined) return transition(previous);
+  // Capture the validated stream before awaiting the lock. Build the intent
+  // only after checking the consignee and sequence against the locked cursor.
+  const original = { topic: INVENTORY_TOPIC, key: shipmentId, partition: delivery.partition };
+  return {
+    scope: { organizationId, shipmentId },
+    decide(current) {
+      const decision = transition(current);
+      if (decision.kind !== 'ACCEPTED') return decision;
+      const dispatch =
+        name === INVENTORY_SHIPMENT_EVENTS.SHIPMENT_DISPATCHED
+          ? shipmentDispatchNotice(
+              { ...envelope, payload: payload.data },
+              original,
+              decision.cursor.consigneeOrganizationId,
+            )
+          : null;
+      return { ...decision, dispatch };
+    },
+  };
 }

@@ -1,6 +1,7 @@
 import { ERROR_CODES } from '@rasta/contracts';
 import type { EventDelivery, RequestContext } from '@rasta/nest-common';
 import { PoisonEventError } from './intake';
+import type { ShipmentDispatchNotice } from './shipment-dispatch';
 import {
   decideShipmentIntake,
   type ShipmentCursor,
@@ -11,12 +12,14 @@ import {
 export interface ShipmentCursorTransaction {
   readonly current: ShipmentCursor | null;
   advance(next: ShipmentCursor): Promise<void>;
+  stageDispatch(notice: ShipmentDispatchNotice): Promise<void>;
 }
 
 /**
  * Serialize read, decision and advance for (organizationId, shipmentId), including
- * concurrent first inserts. The adapter must constrain writes to the locked scope,
- * commit the advance and audit together, roll back on error and resolve after commit.
+ * concurrent first inserts. Constrain the cursor to the locked owner and shipment,
+ * the pending intent to its consignee. Commit both with the audit, roll back on
+ * error and resolve after commit. No recipient lookup or sending in this transaction.
  */
 export interface ShipmentCursorStore {
   transaction<T>(
@@ -43,6 +46,7 @@ export class ShipmentIntakeCaller {
         const decision = decide(tx.current);
         if (decision.kind !== 'ACCEPTED') return decision;
         await tx.advance(decision.cursor);
+        if (decision.dispatch) await tx.stageDispatch(decision.dispatch);
         return { kind: 'ACCEPTED' };
       });
     } catch (error) {
