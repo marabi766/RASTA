@@ -1392,6 +1392,20 @@
     {
       "principal": "notification-service",
       "resourceType": "TOPIC",
+      "resourceName": "rasta.inventory.v1.retry",
+      "patternType": "LITERAL",
+      "operation": "READ"
+    },
+    {
+      "principal": "notification-service",
+      "resourceType": "TOPIC",
+      "resourceName": "rasta.inventory.v1",
+      "patternType": "LITERAL",
+      "operation": "READ"
+    },
+    {
+      "principal": "notification-service",
+      "resourceType": "TOPIC",
       "resourceName": "rasta.maintenance.v1.retry",
       "patternType": "LITERAL",
       "operation": "READ"
@@ -1430,6 +1444,20 @@
       "resourceName": "rasta.notification.v1",
       "patternType": "LITERAL",
       "operation": "WRITE"
+    },
+    {
+      "principal": "notification-service",
+      "resourceType": "TOPIC",
+      "resourceName": "rasta.procurement.v1.retry",
+      "patternType": "LITERAL",
+      "operation": "READ"
+    },
+    {
+      "principal": "notification-service",
+      "resourceType": "TOPIC",
+      "resourceName": "rasta.procurement.v1",
+      "patternType": "LITERAL",
+      "operation": "READ"
     },
     {
       "principal": "notification-service",

@@ -24,16 +24,31 @@ describe('AppModule dispatcher subscriptions', () => {
 
   it.each([
     { modules: ['procurement'], topics: withSuppliers },
-    { modules: ['inventory'], topics: inspections },
+    { modules: ['inventory'], topics: [...inspections, SOURCE_TOPICS.inventory] },
     { modules: ['insurance'], topics: inspections },
-    { modules: ['procurement', 'inventory', 'insurance'], topics: withSuppliers },
+    {
+      modules: ['procurement', 'inventory', 'insurance'],
+      topics: [...withSuppliers, SOURCE_TOPICS.inventory],
+    },
     { modules: ['parts'], topics: withParts },
     {
       modules: ['procurement', 'rfq'],
       topics: [...withFinance, SOURCE_TOPICS.supplier, SOURCE_TOPICS.procurement],
     },
     { modules: ['rewards'], topics: withFinance },
-    { modules: ['parts', 'inventory', 'return-shipments'], topics: withParts },
+    {
+      modules: ['procurement', 'rfq', 'inventory'],
+      topics: [
+        ...withFinance,
+        SOURCE_TOPICS.supplier,
+        SOURCE_TOPICS.procurement,
+        SOURCE_TOPICS.inventory,
+      ],
+    },
+    {
+      modules: ['parts', 'inventory', 'return-shipments'],
+      topics: [...withParts, SOURCE_TOPICS.inventory],
+    },
     {
       modules: ['parts', 'procurement', 'rfq', 'insurance'],
       topics: [...withParts, SOURCE_TOPICS.procurement],
