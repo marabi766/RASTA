@@ -147,6 +147,7 @@ const closedCase = {
 const snapshots = {
   delayed: captured,
   unknown: captured,
+  unknownWithoutCredit: captured,
   reversing: { ...captured, failureReason: 'REFUNDED_NOT_REVERSED' },
   refunded,
   refundedWithoutJournal: refunded,
@@ -248,11 +249,18 @@ async function serve(
         case paymentPath:
           if (snapshot === 'delayed' || snapshot === 'refundedDelayed') return reply({}, 504);
           if (snapshot === 'denied') return reply({ ...intent, message: 'private-denial' }, 403);
+          // Only the detail route supplies independent journal evidence.
+          if (snapshot === 'unknownWithoutCredit') return reply(intent);
           if (snapshot === 'refunded')
-            return reply({ ...intent, refundJournal: 'POSTED', refundJournalPostedAt });
+            return reply({
+              ...intent,
+              creditJournal: 'POSTED',
+              refundJournal: 'POSTED',
+              refundJournalPostedAt,
+            });
           if (snapshot === 'refundedWithoutPostingTime')
-            return reply({ ...intent, refundJournal: 'POSTED' });
-          return reply(intent);
+            return reply({ ...intent, creditJournal: 'POSTED', refundJournal: 'POSTED' });
+          return reply({ ...intent, creditJournal: 'POSTED' });
         case creditPath:
           return reply(credits[creditSnapshot], creditSnapshot === 'denied' ? 403 : 200);
       }
