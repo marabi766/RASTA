@@ -180,6 +180,7 @@ export function issuanceBeneficiary(organizationId: string): string | undefined 
   const context = tryGetContext();
   if (
     context?.authType !== 'USER' ||
+    context.platformUserId !== true ||
     context.organizationId !== organizationId ||
     context.roles.includes('AUDITOR')
   )

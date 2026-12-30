@@ -934,7 +934,7 @@ describe('GET insurance-quotes', () => {
             .query(params);
 
         beforeEach(() => {
-          context = { ...context, userId: proof.beneficiaryUserId };
+          context = { ...context, userId: proof.beneficiaryUserId, platformUserId: true };
           insurance = service(
             '{"provinceId":"sample","modules":["insurance","rewards"]}',
             undefined,
@@ -1002,6 +1002,7 @@ describe('GET insurance-quotes', () => {
 
         it.each<Partial<RequestContext>>([
           { authType: 'SERVICE' },
+          { platformUserId: false },
           { userId: '' },
           { roles: ['DRIVER'] },
           { roles: ['FLEET_MANAGER', 'AUDITOR'] },

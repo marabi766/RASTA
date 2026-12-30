@@ -29,7 +29,13 @@ import {
   type InsuranceQuoteResponse,
 } from '../insurance/insurance-quotes';
 import type { SchemaObject } from '@nestjs/swagger/dist/interfaces/open-api-spec.interface';
-import { RastaError, Roles, toJsonSchema, zodPipe } from '@rasta/nest-common';
+import {
+  RastaError,
+  RequirePlatformUserId,
+  Roles,
+  toJsonSchema,
+  zodPipe,
+} from '@rasta/nest-common';
 import { ValidatedBody, ValidatedQuery } from '../openapi/validated';
 import { AssetRepository } from './asset.repository';
 import { AssetService } from './asset.service';
@@ -259,6 +265,7 @@ export class AssetController {
   }
 
   @Get(':id/insurance-policies/issuance')
+  @RequirePlatformUserId()
   @Roles(...INSURANCE_QUOTE_ROLES)
   @Header('Cache-Control', 'private, no-store')
   @ApiOperation({
