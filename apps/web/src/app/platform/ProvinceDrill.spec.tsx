@@ -1597,6 +1597,176 @@ function selectPendingFile(picker: HTMLElement, evidence: File): () => Promise<v
   return finish;
 }
 
+describe('local recovery review checklist', () => {
+  const inventory = JSON.stringify({ profileDigest: source, targets: databases });
+  const backup = JSON.stringify({
+    profileDigest: source,
+    dumps: dumps.map((item) => ({ ...item, bytes: Buffer.byteLength(item.database) })),
+  });
+  const files = databases.map((db) => new File([db], db + '.dump'));
+  const bound = (run: typeof province | typeof planned): string =>
+    writeReport({ ...run, recovery: { ...run.recovery, dumpManifestSha256: hash(backup) } });
+  const reference = (text: string, targets = inventory): string =>
+    hash(JSON.stringify(['rasta-recovery-review-v1', backup, targets, text]));
+  const setPicker = 'انتخاب مجموعهٔ پشتیبان';
+  const download = { name: 'دریافت چک‌لیست بازبینی بازیابی' };
+  const link = (): HTMLElement | null => screen.queryByRole('link', download);
+  const contents = (): string => {
+    const control = screen.getByRole('link', download);
+    const prefix = 'data:text/plain;charset=utf-8,';
+    expect(control).toHaveAttribute('download', 'rasta-province-recovery-review.txt');
+    const href = control.getAttribute('href') ?? '';
+    expect(href.startsWith(prefix)).toBe(true);
+    return decodeURIComponent(href.slice(prefix.length));
+  };
+  const change = (label: string, value: string): void => {
+    fireEvent.change(screen.getByLabelText(label), { target: { value } });
+  };
+  const compare = (label = rejectedPin): void => {
+    change(expectedPin, previous.pin);
+    change(label, candidate.pin);
+    change(expectedProfile, targetDigest);
+  };
+  const verifySet = async (): Promise<void> => {
+    select(screen.getByLabelText(setPicker), ...[...files].reverse());
+    expect(await screen.findByText(/یکپارچگی مجموعه نسبت به فهرست پشتیبان تأیید شد/)).toBeVisible();
+  };
+  const load = async (input: HTMLElement, targets = inventory): Promise<HTMLElement> => {
+    select(input, file(targets), file(backup));
+    const picker = await screen.findByLabelText(reportLabel);
+    select(picker, file(bound(province)));
+    await screen.findByLabelText(expectedPin);
+    return picker;
+  };
+
+  it('exports only checked coverage, fixed outcomes, blockers and the exact local bundle reference', async () => {
+    const { input, container } = open();
+    const picker = await load(input);
+    select(screen.getByLabelText(previousFileLabel), digestFile(previous.pin));
+    select(screen.getByLabelText(rejectedFileLabel), digestFile(candidate.pin));
+    select(
+      screen.getByLabelText(targetLabel),
+      new File([JSON.stringify(targetEvidence)], 'private-plan.json'),
+    );
+    await screen.findByText(pinMatched);
+    await screen.findByText(rejectedMatched);
+    await screen.findByText(profileMatched);
+    expect(link()).toBeNull();
+    expect(screen.getByText('یکپارچگی مجموعهٔ کامل فایل‌های پشتیبان را بررسی کنید.')).toBeVisible();
+    await verifySet();
+    const text = contents();
+    expect(text.match(/[a-f0-9]{32,}/g)).toEqual([reference(bound(province))]);
+    expect(text).toContain(
+      'هر ' + new Intl.NumberFormat('fa-IR').format(files.length) + ' پایگاه داده',
+    );
+    expect(text).toContain('سفارش مستقیم قطعه، تقاضای گروهی و استعلام محرمانه');
+    expect(text).toContain('اثر انگشت نمایهٔ مقصد');
+    expect(text).toMatch(matching);
+    expect(text).toContain('ساخت ردشده را به کار نبرید');
+    expect(text).toContain('اگر شناسهٔ بسته متفاوت است، ادامه ندهید');
+    expect(text).toContain('پشتیبان قدیمی را روی داده‌های جاری ننویسید');
+    expect(text).toContain('مجوز بازیابی، راه‌اندازی یا استقرار نیست');
+    expect(text).not.toMatch(/rasta_|\.dump|private|sensitive|restore-drill|آزمایش|\/v1\/|\{|\}/);
+    expect(await axe(container)).toHaveNoViolations();
+
+    select(picker, file(bound(planned)));
+    expect(link()).toBeNull();
+    await screen.findByLabelText(replacedPin);
+    expect(link()).toBeNull();
+    compare(replacedPin);
+    expect(contents()).toContain(reference(bound(planned)));
+    expect(contents()).toMatch(plannedRollback);
+    expect(contents()).not.toContain('ساخت ردشده');
+    select(picker, file(raw));
+    expect(link()).toBeNull();
+    expect(await screen.findByText(/شواهد با فهرست/)).toBeVisible();
+    expect(link()).toBeNull();
+  });
+
+  it('revokes the checklist on mismatches and ignores a late build read after manual correction', async () => {
+    const { input } = open();
+    await load(input);
+    await verifySet();
+    compare();
+    expect(link()).toBeVisible();
+    const finish = selectPendingFile(
+      screen.getByLabelText(previousFileLabel),
+      digestFile(previous.pin),
+    );
+    expect(link()).toBeNull();
+    change(expectedPin, candidate.pin);
+    await act(finish);
+    expect(link()).toBeNull();
+    change(expectedPin, previous.pin);
+    expect(link()).toBeVisible();
+    change(rejectedPin, previous.pin);
+    expect(link()).toBeNull();
+    change(rejectedPin, candidate.pin);
+    change(expectedProfile, source);
+    expect(link()).toBeNull();
+    change(expectedProfile, targetDigest);
+    expect(link()).toBeVisible();
+    const corrupt = new File([databases[0]!.toUpperCase()], files[0]!.name);
+    select(screen.getByLabelText(setPicker), corrupt, ...files.slice(1));
+    expect(link()).toBeNull();
+    expect(await screen.findByText(/اندازهٔ فایل یکسان است، اما اثر انگشت/)).toBeVisible();
+    expect(link()).toBeNull();
+  });
+
+  it('requires both inventories again after replacements and clears the review on profile changes', async () => {
+    const { input, rerender } = open();
+    select(input, file(backup));
+    select(await screen.findByLabelText(reportLabel), file(bound(province)));
+    await screen.findByLabelText(expectedPin);
+    compare();
+    await verifySet();
+    expect(link()).toBeNull();
+    expect(screen.getByText('فهرست بازیابی همین بسته را هم انتخاب کنید.')).toBeVisible();
+    await load(input);
+    compare();
+    expect(link()).toBeNull();
+    await verifySet();
+    expect(contents()).toContain(reference(bound(province)));
+    const replacement = inventory + '\n';
+    const reloading = load(input, replacement);
+    expect(link()).toBeNull();
+    await reloading;
+    compare();
+    expect(link()).toBeNull();
+    await verifySet();
+    expect(contents()).toContain(reference(bound(province), replacement));
+    rerender(<ProvinceBackup source={targetDigest} services={services} />);
+    expect(link()).toBeNull();
+    expect(screen.queryByLabelText(expectedPin)).toBeNull();
+  });
+
+  it('never restores an older report after a late hash or offers a lossy bundle reference', async () => {
+    const { input } = open();
+    const picker = await load(input);
+    await verifySet();
+    compare();
+    expect(link()).toBeVisible();
+    let finish!: (value: ArrayBuffer) => void;
+    const pending = new Promise<ArrayBuffer>((resolve) => {
+      finish = resolve;
+    });
+    const hashing = jest.spyOn(crypto.subtle, 'digest').mockReturnValueOnce(pending);
+    select(picker, file(bound(province)));
+    expect(link()).toBeNull();
+    await waitFor(() => expect(hashing).toHaveBeenCalledTimes(1));
+    select(picker, file(bound(planned)));
+    await screen.findByLabelText(replacedPin);
+    compare(replacedPin);
+    await act(async () => finish(new ArrayBuffer(32)));
+    expect(contents()).toContain(reference(bound(planned)));
+    const decoded = file(bound(province));
+    select(picker, { ...decoded, size: decoded.size + 3 });
+    expect(await screen.findByText(/شناسهٔ بسته محاسبه نشد/)).toBeVisible();
+    compare();
+    expect(link()).toBeNull();
+  });
+});
+
 it('isolates pending build reads across file, manual and report replacements', async () => {
   const { input } = open();
   select(input, file(manifest));
