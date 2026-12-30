@@ -1,5 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { RastaError, getContext } from '@rasta/nest-common';
+import { RastaError, currentActor, getContext } from '@rasta/nest-common';
 import type { CursorPage } from '@rasta/contracts';
 import { PrismaService } from '../prisma/prisma.service';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
@@ -48,6 +48,7 @@ import { ENV } from '../tokens';
  * supplier submits for its own organization ({@link assertActingAsSupplier},
  * which platform scope does not exempt); a platform operator from a *different*
  * organization decides ({@link assertCanDecideAbout}, which no role exempts).
+ * The original submitter remains disqualified even after leaving that organization.
  * Neither call site can reach the other's gate: they are separate functions and
  * each command wires exactly one.
  *
@@ -245,13 +246,25 @@ export class QualificationService {
     // happens to hold.
     assertCanDecideAbout(supplier);
 
-    const qualification = await this.repository.findQualification(qualificationId);
+    const qualification = await this.repository.findQualification(qualificationId, supplier);
     // Checked against the supplier in the path, so a caller cannot decide one
     // supplier's qualification through another supplier's URL — which would
     // otherwise slip past the self-judgement check by naming an unrelated
     // profile in the path.
-    if (!qualification || qualification.supplierId !== supplierId) {
+    if (
+      !qualification ||
+      qualification.supplierId !== supplierId ||
+      qualification.organizationId !== supplier.organizationId
+    ) {
       throw RastaError.notFound('Qualification', qualificationId);
+    }
+
+    // A submission may have recorded the token subject when rasta_uid was
+    // absent. A reviewer needs a platform id so switching to a subject-only
+    // token cannot hide a prior submission under that id.
+    const { userId: actor, subject } = currentActor({ requirePlatformUserId: true });
+    if (qualification.submittedBy === actor || qualification.submittedBy === subject) {
+      throw RastaError.forbidden('A submitter may not decide their own qualification');
     }
 
     assertQualificationTransition(
@@ -261,7 +274,6 @@ export class QualificationService {
     );
 
     const context = getContext();
-    const actor = requireActor();
 
     await this.prisma.transaction(async (tx) => {
       // D-5: the database's instant, so `decided_at >= submitted_at` compares
@@ -270,8 +282,11 @@ export class QualificationService {
 
       const changed = await this.repository.recordDecision(tx, {
         qualificationId,
+        supplierId,
+        organizationId: supplier.organizationId,
         state,
         decidedBy: actor,
+        decidedSubject: subject,
         decidedAt,
         decidedCorrelationId: context.correlationId,
         decisionNote: decision.note,
@@ -281,11 +296,9 @@ export class QualificationService {
       });
 
       if (changed === 0) {
-        // Another reviewer decided it between the read and this write. Thrown
-        // inside the transaction, so the event rolls back with it — a lost race
-        // publishes nothing.
+        // A lost race or a changed authorization predicate must publish nothing.
         throw RastaError.businessRule(
-          `Qualification ${qualificationId} was decided by somebody else first`,
+          `Qualification ${qualificationId} is no longer available for this decision`,
           { qualificationId },
         );
       }
@@ -382,7 +395,7 @@ export class QualificationService {
     qualificationId: string,
     supplier: SupplierOwnership & { readonly status: string },
   ): Promise<QualificationView> {
-    const row = await this.repository.findQualification(qualificationId);
+    const row = await this.repository.findQualification(qualificationId, supplier);
     if (!row) {
       throw RastaError.internal('The qualification disappeared immediately after being written');
     }

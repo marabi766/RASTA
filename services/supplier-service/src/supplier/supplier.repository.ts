@@ -41,10 +41,9 @@ import type { QualificationRow } from './views';
  *   no tenant at all, would get a 500 from `getOrganizationId()` instead.
  *   `supplier.repository.spec.ts` holds each of these open.
  *
- *   What contains them is the object-level check the service has already made,
- *   not the query: every one of the three is reached only after
- *   `assertCanDecideAbout` has passed on the located supplier row, and each
- *   matches on a primary key or on the `supplierId` that check was made against.
+ *   All three require `assertCanDecideAbout` on the located supplier. A
+ *   qualification decision also binds the write to that supplier and its
+ *   organization and excludes the submitter even after membership ends.
  *
  * Nothing else crosses. The supplier-side writes — registration, capability
  * declaration, a qualification submission and its evidence — stay scoped, so the
@@ -298,18 +297,20 @@ export class SupplierRepository {
    * Returns the number of rows changed rather than the row, because "did I win"
    * is the only question the caller has at this point.
    *
-   * Unscoped: the decider is a platform operator from another organization by
-   * rule (`assertCanDecideAbout`), so scoping this to the caller's tenant would
-   * make every decision lose its own race. The qualification is addressed by
-   * primary key and the caller has already been checked against the supplier
-   * that owns it.
+   * Bind the write to the supplier and organization checked by
+   * `assertCanDecideAbout`. The operator may have no active tenant. Compare the
+   * persisted submitter with the actor being recorded in the same update.
    */
   async recordDecision(
     tx: ExtendedPrismaClient,
     input: {
       qualificationId: string;
+      supplierId: string;
+      organizationId: string;
       state: Exclude<QualificationStateName, 'SUBMITTED'>;
       decidedBy: string;
+      /** Only for matching submissions recorded under a subject. Never persisted. */
+      decidedSubject: string | null;
       decidedAt: Date;
       decidedCorrelationId: string;
       decisionNote: string | null;
@@ -322,7 +323,15 @@ export class SupplierRepository {
         'after assertCanDecideAbout has checked the caller against the supplier that owns it',
       () =>
         tx.qualification.updateMany({
-          where: { id: input.qualificationId, state: 'SUBMITTED' },
+          where: {
+            id: input.qualificationId,
+            supplierId: input.supplierId,
+            organizationId: input.organizationId,
+            state: 'SUBMITTED',
+            submittedBy: input.decidedSubject
+              ? { notIn: [input.decidedBy, input.decidedSubject] }
+              : { not: input.decidedBy },
+          },
           data: {
             state: input.state,
             decidedBy: input.decidedBy,
@@ -513,11 +522,19 @@ export class SupplierRepository {
     );
   }
 
-  async findQualification(id: string) {
-    return runUnscoped('a qualification is located before its supplier is checked', () =>
+  async findQualification(
+    id: string,
+    supplier: Pick<Supplier, 'id' | 'organizationId'>,
+  ): Promise<(Qualification & Pick<QualificationRow, 'evidence'>) | null> {
+    return runUnscoped('a platform review is scoped to the checked supplier organization', () =>
       this.prisma.client.qualification.findUnique({
-        where: { id },
-        include: { evidence: { select: { documentId: true, label: true } } },
+        where: { id, supplierId: supplier.id, organizationId: supplier.organizationId },
+        include: {
+          evidence: {
+            where: { organizationId: supplier.organizationId },
+            select: { documentId: true, label: true },
+          },
+        },
       }),
     );
   }

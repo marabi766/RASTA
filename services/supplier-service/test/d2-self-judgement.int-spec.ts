@@ -1,8 +1,10 @@
 import request from 'supertest';
 import { runUnscoped } from '@rasta/nest-common';
 import { PrismaService } from '../src/prisma/prisma.service';
+import { SupplierRepository } from '../src/supplier/supplier.repository';
 import {
   apiTenant,
+  bearer,
   multiMemberActor,
   platformAdmin,
   startApi,
@@ -10,7 +12,7 @@ import {
   systemAdminWithoutTenant,
   type ApiHarness,
 } from './api-helpers';
-import { cleanup } from './helpers';
+import { cleanup, newUserId, outboxFor } from './helpers';
 
 /**
  * D-2 — a platform operator must not decide their own organization's case,
@@ -52,11 +54,9 @@ import { cleanup } from './helpers';
  *
  * ## What is deliberately preserved
  *
- * A `SYSTEM_ADMIN` with no active tenant and no memberships still decides
- * freely — that is the justified platform-operator case, and the tests below
- * pin it so a later tightening cannot quietly remove it. A caller who belongs
- * to no organization is not thereby suspect; a caller who belongs to the
- * supplier's is.
+ * An independent `SYSTEM_ADMIN` with no active tenant and no memberships can
+ * still decide. The original submitter remains excluded after leaving the
+ * supplier, even when their new token has no organization at all.
  */
 describe('D-2 — self-judgement cannot be reached by selecting another tenant', () => {
   let api: ApiHarness;
@@ -82,7 +82,7 @@ describe('D-2 — self-judgement cannot be reached by selecting another tenant',
   });
 
   /** Registers a profile for a fresh organization and submits it for qualification. */
-  async function registerAndSubmit(): Promise<{
+  async function registerAndSubmit(submitterId = newUserId()): Promise<{
     supplierId: string;
     qualificationId: string;
     supplierOrg: string;
@@ -96,9 +96,16 @@ describe('D-2 — self-judgement cannot be reached by selecting another tenant',
       .send({ displayName: 'کارگاه فردوس', capabilities: ['WORKSHOP_SERVICE'] })
       .expect(201);
 
+    const submitter = bearer({
+      sub: `sub-${submitterId}`,
+      rastaUserId: submitterId,
+      organizationId: supplierOrg,
+      organizationIds: [supplierOrg],
+      roles: ['SUPPLIER'],
+    });
     const submitted = await request(api.app.getHttpServer())
       .post(`/v1/suppliers/${registered.body.id}/qualifications`)
-      .set('authorization', `Bearer ${supplierActor(supplierOrg)}`)
+      .set('authorization', `Bearer ${submitter}`)
       .send({ capability: 'WORKSHOP_SERVICE', statement: 'we service loaders', evidence: [] })
       .expect(201);
 
@@ -115,6 +122,94 @@ describe('D-2 — self-judgement cannot be reached by selecting another tenant',
   // -------------------------------------------------------------------------
   // The bypass itself
   // -------------------------------------------------------------------------
+
+  it.each([
+    { action: 'approve', state: 'APPROVED', event: 'SUPPLIER_QUALIFIED' },
+    { action: 'reject', state: 'REJECTED', event: 'SUPPLIER_REJECTED' },
+  ] as const)(
+    'blocks a former member trying to $action their submission and commits one independent decision',
+    async ({ action, state, event }) => {
+      const submitterId = newUserId();
+      const { supplierId, qualificationId, supplierOrg } = await registerAndSubmit(submitterId);
+      const formerMember = bearer({
+        sub: `sub-${submitterId}`,
+        rastaUserId: submitterId,
+        organizationIds: [],
+        roles: ['SYSTEM_ADMIN'],
+      });
+      const decide = (token: string) =>
+        request(api.app.getHttpServer())
+          .post(`/v1/suppliers/${supplierId}/qualifications/${qualificationId}/${action}`)
+          .set('authorization', `Bearer ${token}`)
+          .send(
+            action === 'approve' ? { note: 'Private review note' } : { reason: 'Missing evidence' },
+          );
+      const read = () =>
+        runUnscoped('check the decision audit for this supplier organization', () =>
+          prisma.client.qualification.findUniqueOrThrow({
+            where: { id: qualificationId, supplierId, organizationId: supplierOrg },
+          }),
+        );
+      const events = async () =>
+        (await outboxFor(prisma, supplierOrg)).filter((row) => row.aggregateId === qualificationId);
+
+      const submitted = await read();
+      expect(submitted).toMatchObject({
+        submittedBy: submitterId,
+        state: 'SUBMITTED',
+        decidedBy: null,
+        decidedAt: null,
+        decidedCorrelationId: null,
+        decisionNote: null,
+        rejectionReason: null,
+      });
+      const refusal = await decide(formerMember).expect(403);
+      expect(refusal.body.code).toBe('FORBIDDEN');
+      expect(await read()).toEqual(submitted);
+      expect(await events()).toEqual([]);
+
+      // Exercise the predicate even if a stale pre-check were to allow the write.
+      const repository = api.app.get(SupplierRepository);
+      const changed = await prisma.transaction((tx) =>
+        repository.recordDecision(tx, {
+          qualificationId,
+          supplierId,
+          organizationId: supplierOrg,
+          state,
+          decidedBy: submitterId,
+          decidedSubject: `sub-${submitterId}`,
+          decidedAt: submitted.submittedAt,
+          decidedCorrelationId: 'refused-decision',
+          decisionNote: null,
+          rejectionReason: state === 'REJECTED' ? 'Missing evidence' : null,
+        }),
+      );
+      expect(changed).toBe(0);
+      expect(await read()).toEqual(submitted);
+
+      const reviewer = newUserId();
+      const independent = bearer({
+        sub: `sub-${reviewer}`,
+        rastaUserId: reviewer,
+        organizationIds: [],
+        roles: ['SYSTEM_ADMIN'],
+      });
+      await decide(independent).expect(200);
+      const decided = await read();
+      expect(decided).toMatchObject({
+        state,
+        submittedBy: submitterId,
+        decidedBy: reviewer,
+        decidedAt: expect.any(Date),
+        decidedCorrelationId: expect.any(String),
+      });
+      await decide(independent).expect(422);
+      expect(await read()).toEqual(decided);
+      expect(await events()).toMatchObject([
+        { eventName: event, correlationId: decided.decidedCorrelationId },
+      ]);
+    },
+  );
 
   it('refuses an approval by an operator who also belongs to the supplier', async () => {
     const { supplierId, qualificationId, supplierOrg } = await registerAndSubmit();
