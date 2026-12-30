@@ -925,7 +925,8 @@ describe('payment from a reconciliation case', () => {
     const queueFetch = globalThis.fetch;
     globalThis.fetch = async (input, init = {}) => {
       const url = new URL(String(input));
-      if ([QUEUE, DISCLOSURE, detailPath(0)].includes(url.pathname)) return queueFetch(input, init);
+      if ([QUEUE, DISCLOSURE, detailPath(0), REQUEUE].includes(url.pathname))
+        return queueFetch(input, init);
       walletReads.push({ url, init, session: actor });
       switch (url.pathname) {
         case '/v1/wallets/me':
@@ -1032,6 +1033,182 @@ describe('payment from a reconciliation case', () => {
     async function fromWallet(): Promise<Record<string, string>> {
       return follow(await wallet({}), label, '/wallet/reconciliation#refund-detail');
     }
+
+    describe('review the exact escalation from a wallet credit', () => {
+      const reviewLabel = 'بررسی بازگرداندن همین پرونده به صف';
+      const eligible = { ...active, resolutions: [] };
+      const idle = { kind: 'IDLE' } as const;
+      const record = {
+        ...requeue,
+        requestedBy: 'USR-SECOND',
+        reason,
+        createdAt: '2026-10-10T09:30:00.000Z',
+      };
+      const completed = { ...done, requeues: [record] };
+
+      beforeEach(() => {
+        actor = asResolver();
+        detailResponse = eligible;
+        paymentResponse = () => Response.json(refund);
+        creditResponse = () => Response.json(originalCredit(refunded));
+        onRequeue = jest.fn(() => new Response(null, { status: 504 }));
+      });
+
+      async function reviewLink(): Promise<Record<string, string>> {
+        const html = await render(await fromWallet());
+        expect(html).toContain(readOnly);
+        return follow(html, reviewLabel, '/wallet/reconciliation#refund-detail');
+      }
+
+      async function reviewedForm(): Promise<FormData> {
+        const html = await render(await reviewLink(), true);
+        expect(html).toContain('واریز اولیهٔ این پرداخت');
+        expect(html).not.toContain(refund.transactionId);
+        expect(walletReads.slice(-3).map(({ url }) => url.pathname)).toEqual(ownerPaths);
+        const form = decisionForm(html);
+        expect(form.getAll('ticket')).toHaveLength(1);
+        const payload = Buffer.from(String(form.get('ticket')).split('.')[0]!, 'base64url');
+        expect(payload.toString()).not.toMatch(/TXN-A|PAY-A-|PRT_|9007199254740993|private-/);
+        form.set('reason', reason);
+        form.set('confirm', 'requeue');
+        return form;
+      }
+
+      it('keeps one submission for the same escalation in the wallet and queue', async () => {
+        const walletForm = await reviewedForm();
+        response = refundOnly;
+        const queueForm = decisionForm(await render(selected(await render()), true));
+        expect(queueForm.getAll('submission')).toContain(walletForm.get('submission'));
+        expect(onRequeue).not.toHaveBeenCalled();
+      });
+
+      it('keeps a shared credit or a missing simulation disclosure read-only', async () => {
+        paymentRows = [{ ...refund, id: 'PAY-OTHER', failureReason: null }, refund];
+        expect(await render(await fromWallet())).not.toContain(reviewLabel);
+        paymentRows = [refund];
+        const link = await reviewLink();
+        for (disclosure of [{ simulated: false }, {}]) {
+          expect(await render(await fromWallet())).not.toContain(reviewLabel);
+          expect(await render(link)).toContain(stale);
+        }
+        expect(onRequeue).not.toHaveBeenCalled();
+      });
+
+      it('treats a queued second confirmation as a read and distinguishes closure from a posted refund', async () => {
+        const form = await reviewedForm();
+        const lost = await submitRequeue(idle, form);
+        expect(lost.kind).toBe('UNCONFIRMED');
+        detailResponse = {
+          ...completed,
+          task: { ...completed.task, resolution: 'REFUND_DECLINED' },
+        };
+        paymentResponse = () =>
+          Response.json({ ...refund, failureReason: null, refundJournal: null });
+        const recovered = await submitRequeue(lost, form);
+        if (recovered.kind !== 'REQUEUE_RECORDED') throw new Error('missing status ticket');
+        const check = statusForm(recovered.statusTicket);
+        expect(await refreshRequeueStatus(check)).toEqual({
+          kind: 'CLOSED',
+          doneAt: decidedAt,
+          progress: 'CAPTURED',
+        });
+        creditResponse = () =>
+          Response.json({ ...originalCredit(refunded), organizationId: 'ORG-B' });
+        expect(await refreshRequeueStatus(check)).toEqual({ kind: 'UNAVAILABLE' });
+        walletResponse = () => new Response(null, { status: 403 });
+        expect(await refreshRequeueStatus(check)).toEqual({ kind: 'UNAVAILABLE' });
+        expect(await submitRequeue(recovered, form)).toEqual({ kind: 'STALE' });
+        expect(onRequeue).toHaveBeenCalledTimes(1);
+      });
+
+      it('recovers a completed refund after a lost reply using only authenticated reads', async () => {
+        const form = await reviewedForm();
+        const lost = await submitRequeue(idle, form);
+        expect(lost).toMatchObject({ kind: 'UNCONFIRMED', submissionId: form.get('submission') });
+        form.delete('confirm');
+        form.set('checkRequeue', '1');
+        const unresolved = { ...lost, checked: true };
+        expect(await submitRequeue(lost, form)).toEqual(unresolved);
+        detailResponse = { ...completed, requeues: [{ ...record, requestedBy: 'USR-OTHER' }] };
+        expect(await submitRequeue(lost, form)).toEqual(unresolved);
+        detailResponse = {
+          ...completed,
+          requeues: [record, { ...record, id: 'PRQ_' + '2'.repeat(26) }],
+        };
+        expect(await submitRequeue(lost, form)).toEqual(unresolved);
+        detailResponse = completed;
+        paymentResponse = () => Response.json(refunded);
+        const recovered = await submitRequeue(lost, form);
+        expect(recovered).toMatchObject({
+          kind: 'REQUEUE_RECORDED',
+          recordedAt: record.createdAt,
+          submissionId: form.get('submission'),
+        });
+        if (recovered.kind !== 'REQUEUE_RECORDED') throw new Error('missing status ticket');
+        const check = statusForm(recovered.statusTicket);
+        const result = {
+          kind: 'POSTED',
+          doneAt: decidedAt,
+          postedAt: refunded.refundJournalPostedAt,
+          progress: 'REFUNDED',
+        };
+        expect(await refreshRequeueStatus(check)).toEqual(result);
+        expect(await refreshRequeueStatus(check)).toEqual(result);
+        paymentResponse = () => Response.json(unposted);
+        expect(await refreshRequeueStatus(check)).toEqual({ kind: 'UNAVAILABLE' });
+        const changed = { ...refunded, amountMinor: '500' };
+        paymentResponse = () => Response.json(changed);
+        creditResponse = () => Response.json(originalCredit(changed));
+        expect(await refreshRequeueStatus(check)).toEqual({ kind: 'UNAVAILABLE' });
+        actor = asResolver('USR-SECOND', 'ORG-B');
+        expect(await refreshRequeueStatus(check)).toEqual({ kind: 'UNAVAILABLE' });
+        expect(requests.some(({ url }) => url.pathname === QUEUE)).toBe(false);
+        expect(onRequeue).toHaveBeenCalledTimes(1);
+      });
+
+      it('refuses ambiguous selections, replaced tasks, pending proposals and foreign credit', async () => {
+        const link = await reviewLink();
+        expect(
+          await render({ ...link, requeueReview: [link.requeueReview!, link.requeueReview!] }),
+        ).toContain(stale);
+        detailResponse = { ...eligible, task: { ...eligible.task, id: items[1]!.id } };
+        expect(await render(link)).toContain(stale);
+        detailResponse = active;
+        expect(await render(link)).toContain(stale);
+        detailResponse = eligible;
+        creditResponse = () =>
+          Response.json({ ...originalCredit(refunded), organizationId: 'ORG-B' });
+        expect(await render(link)).toContain(stale);
+        actor = asResolver('USR-SECOND', 'ORG-B');
+        expect(await render(link)).toContain(stale);
+        expect(onRequeue).not.toHaveBeenCalled();
+      });
+
+      it('revalidates the signed review, tenant, credit and escalation at the command boundary', async () => {
+        const form = await reviewedForm();
+        form.set('csrf', 'invalid');
+        expect(await submitRequeue(idle, form)).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+        form.set('csrf', actor.csrfToken);
+        actor = asResolver('USR-SECOND', 'ORG-B');
+        expect(await submitRequeue(idle, form)).toMatchObject({ kind: 'STALE' });
+        actor = asResolver('USR-OTHER');
+        expect(await submitRequeue(idle, form)).toMatchObject({ kind: 'STALE' });
+        actor = session('ORG-A', ['MEMBER']);
+        expect(await submitRequeue(idle, form)).toEqual({ kind: 'REFUSED', reason: 'ACCESS' });
+        actor = asResolver();
+        disclosure = { simulated: false };
+        expect(await submitRequeue(idle, form)).toMatchObject({ kind: 'STALE' });
+        disclosure = { simulated: true };
+        detailResponse = { ...eligible, task: { ...eligible.task, escalatedAt: proposedAt } };
+        expect(await submitRequeue(idle, form)).toMatchObject({ kind: 'STALE' });
+        detailResponse = eligible;
+        const changed = { ...refunded, amountMinor: '500' };
+        paymentResponse = () => Response.json({ ...refund, amountMinor: changed.amountMinor });
+        creditResponse = () => Response.json(originalCredit(changed));
+        expect(await submitRequeue(idle, form)).toMatchObject({ kind: 'STALE' });
+        expect(onRequeue).not.toHaveBeenCalled();
+      });
+    });
 
     function toHistory(html: string): Record<string, string> {
       return follow(html, 'بازگشت به کیف پول', '/wallet#payment-history');
@@ -3503,6 +3680,13 @@ it.each([
   expect(requests.at(-1)?.url.pathname).toBe(detailPath(0));
 });
 
+function statusForm(ticket: string): FormData {
+  const check = new FormData();
+  check.set('csrf', actor.csrfToken);
+  check.set('statusTicket', ticket);
+  return check;
+}
+
 function decisionForm(html: string): FormData {
   expect(html.match(/<input[^>]*name="confirm"[^>]*>/)?.[0]).toContain('required');
   const form = new FormData();
@@ -3602,13 +3786,6 @@ describe('admin requeue', () => {
       refundJournal: null,
       refundJournalPostedAt: null,
     };
-
-    function statusForm(ticket: string): FormData {
-      const check = new FormData();
-      check.set('csrf', actor.csrfToken);
-      check.set('statusTicket', ticket);
-      return check;
-    }
 
     async function confirmedReceipt(kind = receipt.kind) {
       actor = asResolver();

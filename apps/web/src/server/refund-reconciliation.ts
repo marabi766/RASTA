@@ -16,8 +16,12 @@ import {
   paymentId,
   pendingRefund,
   precedes,
+  refundCreditReference,
+  type PaymentDetail,
   type PaymentHistoryFields,
+  type PaymentPage,
   type PaymentRow,
+  type PaymentSelection,
 } from './payment-intents';
 import { tokenPerson } from './realm-roles';
 import { rolesGuardAdmits } from './roles-guard';
@@ -142,9 +146,14 @@ function readQueueView(session: WebSession, fields: QueuePaymentFields): QueueVi
 
 const selectionPayload = z.object({ snapshot: z.string() });
 const PAYMENT_CASE_PURPOSE = 'wallet-payment-refund-case';
+const WALLET_CREDIT_PURPOSE = 'wallet-refund-credit';
+const CASE_REVIEW_PURPOSE = 'wallet-payment-requeue-review';
 const paymentCaseQuery = z.strictObject({ refundCase: z.string() });
+const caseRequest = paymentCaseQuery.extend({ requeueReview: z.string().min(1).optional() });
 const sealedCase = paymentCaseTarget.extend({
   history: paymentHistoryFields.optional(),
+  credit: z.string().optional(),
+  marker: pendingRefund.optional(),
 });
 const walletCaseQuery = paymentCaseQuery.extend({
   paymentRefresh: z.literal('true').optional(),
@@ -210,8 +219,11 @@ const proposalLocator = z.strictObject({
 });
 const requeueTarget = escalation
   .pick({ paymentIntentId: true, id: true, kind: true, escalatedAt: true })
-  .extend({ createdAt: utcInstant });
-const requeueTicket = decisionTicket.extend({ target: z.string() });
+  .extend({ createdAt: utcInstant, credit: z.string().optional() });
+const requeueTicket = decisionTicket.extend({
+  target: z.string(),
+  requeueReview: z.string().optional(),
+});
 const requeueLookup = requeueTicket
   .pick({ target: true, mode: true, submissionId: true })
   .extend({ reasonDigest: z.string(), recordedAt: utcInstant.optional() });
@@ -454,6 +466,29 @@ function validatedHistory(
   };
 }
 
+// Keep one idempotency key across both entry points, refreshes and tabs.
+// Economic binds the key to the actor, target and reason.
+function requeueTargetFor(
+  session: WebSession,
+  task: ReconciliationTask,
+  { paymentIntentId, proposals, requeuedAt }: RefundHistory,
+): RefundDetail['requeue'] {
+  if (!task.escalatedAt) return null;
+  return {
+    id: task.id,
+    kind: task.kind,
+    createdAt: task.createdAt,
+    escalatedAt: task.escalatedAt,
+    submissionId: requestDigest(session, REQUEUE_PURPOSE, {
+      organizationId: actingOrganizationId(session),
+      paymentIntentId,
+      taskId: task.id,
+      since: Date.parse(task.escalatedAt),
+    }),
+    baseline: requestDigest(session, REQUEUE_PURPOSE, { task, proposals, requeuedAt }),
+  };
+}
+
 async function readDetail(
   session: WebSession,
   row: Escalation,
@@ -482,7 +517,7 @@ async function readDetail(
   const history = validatedHistory(parsed.data, task, since, response.correlationId);
   if (history.kind !== 'OK') return history;
   const { pending } = history;
-  const { proposals, requeuedAt } = history.detail;
+  const { requeuedAt } = history.detail;
   const actorId = resolverId(session);
   const rejection =
     pending && actorId && pending.proposedBy !== actorId
@@ -492,23 +527,7 @@ async function readDetail(
           submissionId: rejectionKey(session, pending, actorId),
         }
       : null;
-  // A refresh or a second tab must not give the same operator a new key for
-  // this escalation. Economic binds the key to the actor, target and reason.
-  const requeue = pending
-    ? null
-    : {
-        id: task.id,
-        kind: task.kind,
-        createdAt: task.createdAt,
-        escalatedAt: task.escalatedAt,
-        submissionId: requestDigest(session, REQUEUE_PURPOSE, {
-          organizationId: actingOrganizationId(session),
-          paymentIntentId,
-          taskId: task.id,
-          since,
-        }),
-        baseline: requestDigest(session, REQUEUE_PURPOSE, { task, proposals, requeuedAt }),
-      };
+  const requeue = pending ? null : requeueTargetFor(session, task, history.detail);
   // Only an unanswered refund can take a provider observation. Economic
   // remains authoritative for resolver grants and separation of duties.
   const { failureReason } = parsed.data;
@@ -569,12 +588,49 @@ function paymentCaseKey(session: WebSession): string {
   });
 }
 
+function creditDigest(
+  session: WebSession,
+  walletId: string,
+  { id, amountMinor, createdAt }: PaymentRow,
+  { transactionId, capturedAt }: { transactionId: string; capturedAt: string },
+): string {
+  return requestDigest(session, WALLET_CREDIT_PURPOSE, {
+    walletId,
+    id,
+    amountMinor,
+    createdAt,
+    capturedAt,
+    transactionId,
+  });
+}
+
+function matchesCredit(
+  session: WebSession,
+  walletId: string,
+  payment: PaymentDetail,
+  credit: string,
+): boolean {
+  return (
+    payment.originalCredit === 'POSTED' &&
+    !!payment.capturedAt &&
+    creditDigest(session, walletId, payment, {
+      transactionId: payment.verifiedTransactionId,
+      capturedAt: payment.capturedAt,
+    }) === credit
+  );
+}
+
 // Only the wallet's validated rows supply targets. Keep even the payment ID out
 // of the readable signed payload and use a distinct purpose from queue actions.
 export function paymentRefundCaseLinks(
   session: WebSession,
   rows: readonly PaymentRow[],
   history: PaymentHistoryFields,
+  source: {
+    walletId: string;
+    page: PaymentPage | undefined;
+    selection: PaymentSelection | undefined;
+  },
 ): ReadonlyMap<string, string> {
   const links = new Map<string, string>();
   if (!mayReadRefundQueue(session)) return links;
@@ -582,8 +638,17 @@ export function paymentRefundCaseLinks(
   for (const row of rows) {
     const refunded = row.progress === 'REFUNDED';
     if (!refunded && !pendingRefund.safeParse(row.progress).success) continue;
+    const reference = !refunded && refundCreditReference(source.page, source.selection, row.id);
+    const credit = reference ? creditDigest(session, source.walletId, row, reference) : undefined;
     const target = seal(
-      { paymentIntentId: row.id, createdAt: row.createdAt, refunded, history },
+      {
+        paymentIntentId: row.id,
+        createdAt: row.createdAt,
+        refunded,
+        history,
+        credit,
+        marker: credit ? row.progress : undefined,
+      },
       key,
     );
     links.set(
@@ -606,9 +671,13 @@ export type PaymentRefundCase =
   | {
       kind: 'ESCALATED';
       selection: CaseSelection;
-      detail: RefundHistory;
+      detail: RefundHistory & {
+        requeue?: NonNullable<RefundDetail['requeue']> & { credit: string };
+      };
       escalatedAt: string;
       attempts: number;
+      review?: string;
+      reviewedMode?: 'SIMULATED';
     }
   | { kind: 'PENDING'; selection: CaseSelection; createdAt: string }
   | { kind: 'DONE'; selection: CaseSelection; doneAt: string }
@@ -617,13 +686,13 @@ export type PaymentRefundCase =
   | Exclude<RefundQueue, { kind: 'OK' | 'UNAVAILABLE' }>;
 
 // The owner returns the latest task for this payment, including cases outside
-// the escalation queue. This read must never produce a queue action target.
+// the escalation queue. A case alone never authorizes a queue action.
 export async function fetchPaymentRefundCase(
   session: WebSession,
   page: PageParamsResult,
 ): Promise<PaymentRefundCase> {
   if (!mayReadRefundQueue(session)) return { kind: 'FORBIDDEN' };
-  const query = paymentCaseQuery.safeParse(page.params);
+  const query = caseRequest.safeParse(page.params);
   if (page.kind !== 'valid' || !query.success) return { kind: 'STALE' };
   const signed = verifyPayload(
     session,
@@ -633,7 +702,8 @@ export async function fetchPaymentRefundCase(
   );
   const opened = signed && open(signed.target, paymentCaseKey(session), sealedCase);
   if (!opened) return { kind: 'STALE' };
-  const { history: paymentHistory, ...target } = opened;
+  const { history: paymentHistory, credit, marker, ...target } = opened;
+  const { refundCase, requeueReview } = query.data;
 
   try {
     const response = await readReconciliation(session, target.paymentIntentId);
@@ -642,7 +712,8 @@ export async function fetchPaymentRefundCase(
     if (!parsed.success) return malformed;
     const { paymentIntentId, failureReason, task, resolutions } = parsed.data;
     if (paymentIntentId !== target.paymentIntentId) return { kind: 'STALE' };
-    const selection = { caseTarget: target, fields: query.data, history: paymentHistory };
+    if (requeueReview && task?.status !== 'ESCALATED') return { kind: 'STALE' };
+    const selection = { caseTarget: target, fields: { refundCase }, history: paymentHistory };
     if (!task) return { kind: 'MISSING' };
     if (
       task.kind !== 'REFUND' ||
@@ -695,15 +766,46 @@ export async function fetchPaymentRefundCase(
       Date.parse(task.escalatedAt),
       response.correlationId,
     );
-    return history.kind === 'OK'
-      ? {
-          kind: 'ESCALATED',
-          selection,
-          detail: history.detail,
-          escalatedAt: task.escalatedAt,
-          attempts: task.attempts,
-        }
-      : history;
+    if (history.kind !== 'OK') return history;
+    const review =
+      credit && marker === failureReason && !history.pending && resolverId(session)
+        ? requestDigest(session, CASE_REVIEW_PURPOSE, { refundCase, snapshot: parsed.data })
+        : undefined;
+    const result = {
+      kind: 'ESCALATED',
+      selection,
+      detail: history.detail,
+      escalatedAt: task.escalatedAt,
+      attempts: task.attempts,
+      review,
+    } as const;
+    if (!requeueReview) return result;
+    if (requeueReview !== review || !credit) return { kind: 'STALE' };
+    const reviewedMode = await fetchDemoMode(session);
+    if (reviewedMode !== 'SIMULATED') return { kind: 'STALE' };
+    const wallet = await fetchWallet(session);
+    const payment =
+      wallet.kind === 'OK'
+        ? await fetchPaymentIntent(session, wallet.data, paymentIntentId)
+        : wallet;
+    if (payment.kind !== 'OK')
+      return payment.kind === 'UNAVAILABLE'
+        ? { ...payment, retryCase: refundCase }
+        : payment.kind === 'NOT_FOUND'
+          ? { kind: 'STALE' }
+          : payment;
+    if (
+      wallet.kind !== 'OK' ||
+      payment.data.progress !== failureReason ||
+      !payment.data.capturedAt ||
+      precedes(task.createdAt, payment.data.capturedAt) ||
+      !matchesCredit(session, wallet.data.id, payment.data, credit)
+    )
+      return { kind: 'STALE' };
+    const requeue = requeueTargetFor(session, task, history.detail);
+    return requeue
+      ? { ...result, reviewedMode, detail: { ...result.detail, requeue: { ...requeue, credit } } }
+      : { kind: 'STALE' };
   } catch (error) {
     if (!(error instanceof GatewayRequestError)) throw error;
     if (error.status === 401 || error.status === 403) return { kind: 'FORBIDDEN' };
@@ -945,20 +1047,56 @@ export function reconciliationOffer(
     };
   }
   if (!result.detail.requeue || awaitingReview === 'true') return null;
-  const { submissionId, baseline, ...task } = result.detail.requeue;
+  const filter = refundKind.optional().safeParse(kind);
+  if (!filter.success || Array.isArray(cursor)) return null;
+  return requeueOffer(session, result.detail.paymentIntentId, result.detail.requeue, {
+    selection,
+    kind: filter.data,
+    cursor: cursor ?? null,
+    mode,
+  });
+}
+
+export function paymentRequeueOffer(
+  session: WebSession,
+  result: PaymentRefundCase,
+): ReturnType<typeof requeueOffer> | null {
+  if (
+    result.kind !== 'ESCALATED' ||
+    !result.reviewedMode ||
+    !result.review ||
+    !result.detail.requeue
+  )
+    return null;
+  return requeueOffer(session, result.detail.paymentIntentId, result.detail.requeue, {
+    selection: result.selection.fields.refundCase,
+    kind: 'REFUND',
+    cursor: null,
+    mode: result.reviewedMode,
+    requeueReview: result.review,
+  });
+}
+
+function requeueOffer(
+  session: WebSession,
+  paymentIntentId: string,
+  requeue: NonNullable<RefundDetail['requeue']> & { credit?: string },
+  source: Pick<
+    z.infer<typeof requeueTicket>,
+    'selection' | 'kind' | 'cursor' | 'mode' | 'requeueReview'
+  >,
+): { operation: 'requeue'; ticket: string; submissionId: string } {
+  const { submissionId, baseline, ...task } = requeue;
   // A requeued task leaves the queue. Keep its exact locator private even
   // when the browser loses the entire action response.
-  const target = seal(
-    { paymentIntentId: result.detail.paymentIntentId, ...task },
-    statusKey(session, submissionId),
-  );
+  const target = seal({ paymentIntentId, ...task }, statusKey(session, submissionId));
   return {
     operation: 'requeue',
     submissionId,
     ticket: signPayload(
       session,
       REQUEUE_PURPOSE,
-      { selection, kind, cursor: cursor ?? null, mode, baseline, submissionId, target },
+      { ...source, baseline, submissionId, target },
       LINK_TTL_SECONDS,
     ),
   };
@@ -1202,6 +1340,7 @@ interface RequeueHistory {
   task: ReconciliationTask;
   failureReason: string | null;
   recordedAt: string;
+  credit?: string;
 }
 
 async function readRequeueHistory(
@@ -1265,6 +1404,7 @@ async function readRequeueHistory(
       task,
       failureReason: parsed.data.failureReason,
       recordedAt: entry.createdAt,
+      credit: target.credit,
     };
   } catch (error) {
     if (!(error instanceof GatewayRequestError)) throw error;
@@ -1272,8 +1412,8 @@ async function readRequeueHistory(
   }
 }
 
-// Detail has no idempotency key. Report only corroborated pending history,
-// never a receipt for the original POST or a conclusion about the refund.
+// The worker can finish before the first read after a lost reply. Report only
+// the matched history entry. Settlement still needs an independent status read.
 export async function readRequeueRecord(
   session: WebSession,
   ticket: FormDataEntryValue | null,
@@ -1284,7 +1424,11 @@ export async function readRequeueRecord(
   if (!signed || signed.submissionId !== submissionId) return null;
   const lookup = receiptLookup(session, signed, reason);
   const history = await readRequeueHistory(session, lookup);
-  if (history?.task.status !== 'PENDING') return null;
+  if (
+    !history ||
+    (history.task.status !== 'PENDING' && !(history.credit && completedRefund(history)))
+  )
+    return null;
   const { recordedAt } = history;
   return {
     kind: 'REQUEUE_RECORDED',
@@ -1303,6 +1447,18 @@ export type RequeueStatus =
   | { kind: 'POSTED'; doneAt: string; postedAt: string; progress: 'REFUNDED' }
   | { kind: 'CLOSED'; doneAt: string; progress?: 'CAPTURED' | null }
   | { kind: 'UNAVAILABLE' };
+
+function completedRefund({ task, recordedAt, failureReason }: RequeueHistory): boolean {
+  return (
+    task.status === 'DONE' &&
+    task.kind === 'REFUND' &&
+    !!task.doneAt &&
+    !!task.resolvedBy?.trim() &&
+    !precedes(task.doneAt, recordedAt) &&
+    failureReason === null &&
+    refundResolution.safeParse(task.resolution).success
+  );
+}
 
 function closedWithoutReversalProof(history: RequeueHistory): boolean {
   const { task, failureReason } = history;
@@ -1359,12 +1515,17 @@ export async function fetchRequeueStatus(
   if (task.kind !== 'REFUND' || lookup.mode !== 'SIMULATED') return closed ?? unavailable;
   if (!closed && (task.resolution !== 'REFUNDED' || failureReason !== null)) return unavailable;
 
-  // The receipt proves closure independently of access to the wallet.
-  // Only expose progress from the same payment and verified original credit.
+  // Only queue receipts can prove closure independently of wallet access.
+  // Wallet-originated checks must still match the selected credit.
   const unreadable = closed ? { ...closed, progress: null } : unavailable;
   const wallet = await fetchWallet(session);
-  if (wallet.kind !== 'OK') return unreadable;
+  if (wallet.kind !== 'OK') return history.credit ? unavailable : unreadable;
   const payment = await fetchPaymentIntent(session, wallet.data, paymentIntentId);
+  if (
+    history.credit &&
+    (payment.kind !== 'OK' || !matchesCredit(session, wallet.data.id, payment.data, history.credit))
+  )
+    return unavailable;
   if (
     payment.kind !== 'OK' ||
     payment.data.originalCredit !== 'POSTED' ||
@@ -1398,16 +1559,30 @@ export async function requeueRefund(
   if (!mayReadRefundQueue(session)) return { kind: 'REFUSED', reason: 'ACCESS' };
   const signed = verifyPayload(session, REQUEUE_PURPOSE, ticket, requeueTicket);
   if (!signed || signed.submissionId !== submissionId) return { kind: 'STALE' };
-  if ((await fetchDemoMode(session)) !== signed.mode) return { kind: 'STALE' };
-  // Re-read both the original queue page and this exact escalation. Neither
-  // a posted payment ID nor a link from the review queue is a write target.
-  const result = await fetchRefundQueue(session, {
-    kind: 'valid',
-    params: { selection: signed.selection, kind: signed.kind, cursor: signed.cursor ?? undefined },
-  });
+  // Repeat the exact source review. No client-supplied payment ID is a target.
+  if (
+    signed.requeueReview
+      ? signed.mode !== 'SIMULATED'
+      : (await fetchDemoMode(session)) !== signed.mode
+  )
+    return { kind: 'STALE' };
+  const result = signed.requeueReview
+    ? await fetchPaymentRefundCase(session, {
+        kind: 'valid',
+        params: { refundCase: signed.selection, requeueReview: signed.requeueReview },
+      })
+    : await fetchRefundQueue(session, {
+        kind: 'valid',
+        params: {
+          selection: signed.selection,
+          kind: signed.kind,
+          cursor: signed.cursor ?? undefined,
+        },
+      });
   if (result.kind === 'FORBIDDEN') return { kind: 'REFUSED', reason: 'ACCESS' };
   if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') return { kind: 'UNAVAILABLE' };
-  if (result.kind !== 'OK' || !result.detail?.requeue) return { kind: 'STALE' };
+  if ((result.kind !== 'OK' && result.kind !== 'ESCALATED') || !result.detail?.requeue)
+    return { kind: 'STALE' };
   const { paymentIntentId, requeue } = result.detail;
   if (requeue.baseline !== signed.baseline || requeue.submissionId !== submissionId)
     return { kind: 'STALE' };

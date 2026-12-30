@@ -18,6 +18,7 @@ import {
   fetchRefundQueue,
   proposalOffer,
   readQueueTrail,
+  paymentRequeueOffer,
   reconciliationOffer,
   refundKind,
   refundQueuePaymentFields,
@@ -422,11 +423,13 @@ function PaymentCase({
   mode,
   context,
   payment,
+  action,
 }: {
   result: PaymentRefundCase;
   mode: DemoMode;
   context: string;
   payment: ReadResult<PaymentDetail> | undefined;
+  action: JSX.Element | null;
 }): JSX.Element {
   function statusForm(refundCase: string, label: string): JSX.Element {
     return (
@@ -498,7 +501,11 @@ function PaymentCase({
             'وضعیت رسیدگی به پروندهٔ بازپرداخت'
           )
         }
-        description="این پرونده فقط برای مشاهده است."
+        description={
+          action
+            ? 'واریز اولیهٔ این پرداخت در دفتر کل شبیه‌سازی‌شده بررسی شد. بازگرداندن پرونده به صف به معنی برگشت وجه نیست.'
+            : 'این پرونده فقط برای مشاهده است.'
+        }
         actions={statusAction()}
       >
         {result.kind === 'DONE' ? (
@@ -525,6 +532,17 @@ function PaymentCase({
       {result.kind === 'ESCALATED' && (
         <ReconciliationHistory action={null} detail={result.detail} pendingOnly={false} />
       )}
+      {action ??
+        (mode === 'SIMULATED' && result.kind === 'ESCALATED' && result.review && (
+          <ButtonLink
+            href={contextHref(context, `${PATH}#${DETAIL_HEADING}`, {
+              refundCase,
+              requeueReview: result.review,
+            })}
+          >
+            بررسی بازگرداندن همین پرونده به صف
+          </ButtonLink>
+        ))}
     </div>
   );
 }
@@ -540,7 +558,10 @@ export default async function ReconciliationPage({
     session,
     await pageParamsWithContext(session, searchParams),
   );
-  const fromPayment = page.rejectedRefundCase === true || page.params.refundCase !== undefined;
+  const fromPayment =
+    page.rejectedRefundCase === true ||
+    page.params.refundCase !== undefined ||
+    page.params.requeueReview !== undefined;
   const shell = (children: JSX.Element, walletHref = '/wallet'): JSX.Element => (
     <AppShell
       key={actingScope(session)}
@@ -568,7 +589,13 @@ export default async function ReconciliationPage({
     const result = await fetchPaymentRefundCase(session, page);
     const context = pageContext(session);
     const selection = 'selection' in result ? result.selection : undefined;
-    const mode = selection ? await fetchDemoMode(session) : 'UNKNOWN';
+    const mode =
+      result.kind === 'ESCALATED' && result.reviewedMode
+        ? result.reviewedMode
+        : selection
+          ? await fetchDemoMode(session)
+          : 'UNKNOWN';
+    const offer = paymentRequeueOffer(session, result);
     let payment: ReadResult<PaymentDetail> | undefined;
     if (result.kind === 'DONE' && mode === 'SIMULATED') {
       const { caseTarget } = result.selection;
@@ -589,7 +616,17 @@ export default async function ReconciliationPage({
       mode === 'SIMULATED' && canReviewPayment(payment) ? selection?.fields : undefined,
     );
     return shell(
-      <PaymentCase result={result} mode={mode} context={context} payment={payment} />,
+      <PaymentCase
+        result={result}
+        mode={mode}
+        context={context}
+        payment={payment}
+        action={
+          offer ? (
+            <ReconciliationForm key={offer.ticket} {...offer} csrfToken={session.csrfToken} />
+          ) : null
+        }
+      />,
       walletHref,
     );
   }

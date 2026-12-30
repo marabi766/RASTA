@@ -150,6 +150,34 @@ export interface PaymentSelection {
   readonly result: ReadResult<PaymentDetail>;
 }
 
+// A list reference is a constraint on a later owner read, never proof of posting.
+// Include the lookahead row when ruling out two claims on the same credit.
+export function refundCreditReference(
+  page: PaymentPage | undefined,
+  selection: PaymentSelection | undefined,
+  id: string,
+): { transactionId: string; capturedAt: string } | undefined {
+  const rows = page && pageEvidence.get(page);
+  const listed = rows?.find((row) => row.id === id);
+  const selected = selection?.id === id ? selection.result : undefined;
+  const detail = selected?.kind === 'OK' ? selected.data : undefined;
+  const verified = detail?.originalCredit === 'POSTED' ? detail : undefined;
+  if (selected && !verified) return undefined;
+  const transactionId = verified?.verifiedTransactionId ?? listed?.transactionId;
+  const capturedAt = verified?.capturedAt ?? listed?.capturedAt;
+  if (!transactionId || !capturedAt) return undefined;
+  if (
+    selection &&
+    selection.id !== id &&
+    selection.result.kind === 'OK' &&
+    selection.result.data.originalCredit === 'POSTED' &&
+    selection.result.data.verifiedTransactionId === transactionId
+  )
+    return undefined;
+  if (rows?.some((row) => row.id !== id && row.transactionId === transactionId)) return undefined;
+  return { transactionId, capturedAt };
+}
+
 function canRead(session: WebSession, wallet: PaymentWallet): boolean {
   const reader = financialReader(session);
   return (
