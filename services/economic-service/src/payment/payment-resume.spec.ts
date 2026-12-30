@@ -1070,7 +1070,11 @@ describe('lost fixture capture reply', () => {
         const status = jest.spyOn(f.fixture, 'getStatus');
         const saved = retainClaim(f.tx.idempotencyKey);
         const read = await request(app.getHttpServer()).get(payment()).expect(200);
-        expect(read.body).toMatchObject({ status: 'AUTHORIZED', canRecheck: true });
+        expect(read.body).toMatchObject({
+          status: 'AUTHORIZED',
+          canRecheck: true,
+          creditJournal: null,
+        });
         expect(read.headers['cache-control']).toBe('private, no-store');
         expect(read.text).not.toContain(key);
         expect(read.text).not.toContain(creator.subject);
@@ -1084,7 +1088,13 @@ describe('lost fixture capture reply', () => {
         expect(updated.body).toMatchObject({
           status: 'CAPTURED',
           transactionId: f.intent.transactionId,
+          creditJournal: 'POSTED',
+          refundJournal: null,
         });
+        f.tx.journal.findMany.mockResolvedValueOnce([]);
+        const unverified = await request(app.getHttpServer()).get(payment()).expect(200);
+        expect(unverified.body).toMatchObject({ status: 'CAPTURED', creditJournal: 'UNVERIFIED' });
+        expect(unverified.body).not.toHaveProperty('journalId');
         caller = { ...creator, subject: 'another-user' };
         await recheck().expect(403);
         caller = creator;

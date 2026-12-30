@@ -67,7 +67,7 @@ import {
   type RefundSource,
 } from './payment-replay';
 import { REFUND_MARKERS } from './payment-reconciliation.decision';
-import type { ListPaymentsQuery, RefundJournalStatus, TopUpDto } from './dto';
+import type { ListPaymentsQuery, PaymentJournalStatus, TopUpDto } from './dto';
 import {
   TerminalRefusalError,
   type IdempotentAnswer,
@@ -1901,11 +1901,12 @@ export class PaymentService {
   async get(intentId: string): Promise<{
     intent: PaymentIntent;
     canRecheck?: true;
-    refundJournal: RefundJournalStatus;
+    creditJournal: PaymentJournalStatus;
+    refundJournal: PaymentJournalStatus;
     refundJournalPostedAt: Date | null;
   }> {
     const intent = await this.ownIntent(intentId);
-    if (intent.status !== 'REFUNDED') {
+    if (intent.status !== 'REFUNDED' && intent.status !== 'CAPTURED') {
       const canRecheck =
         canCheckAuthorization(this.provider, this.env, intent) &&
         isTopUpCreator(intent) &&
@@ -1915,27 +1916,39 @@ export class PaymentService {
       return {
         intent,
         ...(canRecheck && { canRecheck: true as const }),
+        creditJournal: null,
         refundJournal: null,
         refundJournalPostedAt: null,
       };
     }
-    const refundJournalPostedAt = await this.verifiedRefundPostedAt(intent);
+    const posting = await this.verifiedPosting(intent);
+    const refundJournalPostedAt = posting?.reversalPostedAt ?? null;
     return {
       intent,
-      refundJournal: refundJournalPostedAt ? 'POSTED' : 'UNVERIFIED',
+      creditJournal: posting ? 'POSTED' : 'UNVERIFIED',
+      refundJournal:
+        intent.status === 'CAPTURED' ? null : refundJournalPostedAt ? 'POSTED' : 'UNVERIFIED',
       refundJournalPostedAt,
     };
   }
 
   // ADR-064. Only the matching reversal can supply the posting time. The
   // payment's refundedAt is recorded separately, after the ledger operation.
-  private async verifiedRefundPostedAt(intent: PaymentIntent): Promise<Date | null> {
+  private async verifiedPosting(
+    intent: PaymentIntent,
+  ): Promise<{ reversalPostedAt: Date | null } | null> {
     if (
       !intent.capturedAt ||
-      !intent.refundedAt ||
       intent.failedAt !== null ||
       intent.createdAt > intent.capturedAt ||
-      intent.capturedAt > intent.refundedAt ||
+      (intent.status !== 'CAPTURED' && intent.status !== 'REFUNDED') ||
+      (intent.status === 'CAPTURED' &&
+        (!intent.authorizedAt ||
+          intent.authorizedAt < intent.createdAt ||
+          intent.authorizedAt > intent.capturedAt ||
+          intent.refundedAt !== null)) ||
+      (intent.status === 'REFUNDED' &&
+        (!intent.refundedAt || intent.capturedAt > intent.refundedAt)) ||
       !isMockReference(intent.id, intent.providerReference)
     )
       return null;
@@ -1954,14 +1967,18 @@ export class PaymentService {
         intent,
         this.provider,
         platformId,
-        'REFUNDED',
+        intent.status,
       );
-      return reversalJournalId &&
-        reversalPostedAt &&
-        reversalPostedAt >= intent.capturedAt &&
-        reversalPostedAt <= intent.refundedAt
-        ? reversalPostedAt
-        : null;
+      return {
+        reversalPostedAt:
+          reversalJournalId &&
+          reversalPostedAt &&
+          intent.refundedAt &&
+          reversalPostedAt >= intent.capturedAt &&
+          reversalPostedAt <= intent.refundedAt
+            ? reversalPostedAt
+            : null,
+      };
     } catch (error) {
       // Inconsistent evidence blocks replay, but the owner may still read the intent.
       if (error instanceof RastaError && error.code === ERROR_CODES.INTERNAL_ERROR) {

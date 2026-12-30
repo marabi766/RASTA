@@ -33,7 +33,7 @@ import {
   type ListPaymentsQuery,
   type PaymentIntentView,
   type RecheckPaymentDto,
-  type RefundJournalStatus,
+  type PaymentJournalStatus,
   type RefundPaymentDto,
 } from './dto';
 
@@ -101,22 +101,26 @@ export class PaymentController {
       'or `REFUND_DECLINED_RELEASE_PENDING` (ADR-064). For REFUNDED intents, `refundJournal` ' +
       'is POSTED only for a verified matching reversal, otherwise UNVERIFIED. It is null for other states. ' +
       '`refundJournalPostedAt` is the UTC posting time of that verified reversal, otherwise null. ' +
+      'For CAPTURED or REFUNDED intents, `creditJournal` is POSTED only for a verified ' +
+      'settled top-up and matching ledger journal, otherwise UNVERIFIED. It is null for other states. ' +
       'Only the creator can receive canRecheck=true for a simulated authorization. ' +
       'This flag is not evidence of a capture or a posted credit.',
   })
   async get(@Param('id') id: string): Promise<
     PaymentIntentView & {
       canRecheck?: true;
-      refundJournal: RefundJournalStatus;
+      creditJournal: PaymentJournalStatus;
+      refundJournal: PaymentJournalStatus;
       refundJournalPostedAt: string | null;
     }
   > {
     assertNotAuditor();
-    const { intent, canRecheck, refundJournal, refundJournalPostedAt } =
+    const { intent, canRecheck, creditJournal, refundJournal, refundJournalPostedAt } =
       await this.payments.get(id);
     return {
       ...toPaymentIntentView(intent),
       ...(canRecheck && { canRecheck }),
+      creditJournal,
       refundJournal,
       refundJournalPostedAt: refundJournalPostedAt?.toISOString() ?? null,
     };
