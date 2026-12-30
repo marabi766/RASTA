@@ -30,7 +30,12 @@ import {
 import { SERVICE_NAME, type EconomicEnv } from '../config/env';
 import { visibleHistoryDimensions } from '../config/province-profile';
 import { transactionHistoryScope } from '../shared/history';
-import { readReturnReversal, type PostingReader, type ReversalPosting } from './return-reversal';
+import {
+  readReturnReversal,
+  type PostingReader,
+  type ReversalPosting,
+  type ReversalPostings,
+} from './return-reversal';
 import type { ReturnReversal } from './dto';
 import { ENV, PAYMENT_PROVIDER } from '../tokens';
 import {
@@ -568,37 +573,45 @@ export class SettlementService {
   private async verifyReturnPostings(
     tx: PostingReader,
     settlement: SettlementRow,
-    reversal: ReversalPosting,
+    postings: ReversalPostings,
     invalid: () => RastaError,
   ): Promise<void> {
+    const expected = new Map(postings.map((posting) => [posting.journalId, posting]));
+    if (expected.size !== postings.length) throw invalid();
     // Returns are payer-only. Keep the tenant guard on for every read in this snapshot.
     await this.verifyOriginalPosting(tx, settlement, invalid);
     const { organizationId, transactionId } = settlement;
-    const journal = await tx.journal.findFirst({
-      where: {
-        id: reversal.journalId,
-        organizationId,
-        transactionId,
-        journalType: 'SETTLEMENT_REVERSAL',
-      },
-      select: { ...settlementJournalSelect, reversedBy: { select: { id: true } } },
-    });
-    if (
-      !journal ||
-      journal.id !== reversal.journalId ||
-      journal.organizationId !== organizationId ||
-      journal.transactionId !== transactionId ||
-      journal.journalType !== 'SETTLEMENT_REVERSAL' ||
-      journal.reversesId !== null ||
-      journal.reversedBy !== null
-    )
-      throw invalid();
-    this.verifyPostingLegs(
-      settlement,
-      journal.entries,
-      { type: 'SETTLEMENT_REVERSAL', ...reversal },
-      invalid,
-    );
+    const where = { organizationId, transactionId, journalType: 'SETTLEMENT_REVERSAL' } as const;
+    const select = { ...settlementJournalSelect, reversedBy: { select: { id: true } } } as const;
+    const journals =
+      postings.length === 1
+        ? [await tx.journal.findFirst({ where: { ...where, id: postings[0].journalId }, select })]
+        : await tx.journal.findMany({
+            where: { ...where, id: { in: [...expected.keys()] } },
+            select,
+          });
+    // Match by ID, never by amount or query order. Each journal proves one case.
+    for (const journal of journals) {
+      if (!journal) throw invalid();
+      const posting = expected.get(journal.id);
+      if (
+        !posting ||
+        journal.organizationId !== organizationId ||
+        journal.transactionId !== transactionId ||
+        journal.journalType !== 'SETTLEMENT_REVERSAL' ||
+        journal.reversesId !== null ||
+        journal.reversedBy !== null
+      )
+        throw invalid();
+      this.verifyPostingLegs(
+        settlement,
+        journal.entries,
+        { type: 'SETTLEMENT_REVERSAL', ...posting },
+        invalid,
+      );
+      expected.delete(journal.id);
+    }
+    if (expected.size !== 0) throw invalid();
   }
 
   returnReversal(
