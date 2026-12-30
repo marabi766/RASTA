@@ -12,8 +12,10 @@ import {
   type ClaimFormValues,
   type RecordPolicyField,
   type RecordPolicyFormValues,
+  attachFiledClaim,
   checkPolicyHistory,
   openAssetRecordBaseline,
+  openClaimBaseline,
   type PolicyHistoryCheck,
   parseClaimForm,
   parseRecordInspectionForm,
@@ -30,7 +32,7 @@ import { currentSession } from '@/server/current-session';
 import { isBoundSubmissionId, SUBMISSION_FIELD } from '@/server/submission';
 
 import type { RecordFormState } from './record-form-state';
-import { runRecord } from './record-runner';
+import { redirectToClaim, runRecord } from './record-runner';
 
 /**
  * Policy, inspection and claim forms run through `record-runner.ts`.
@@ -145,23 +147,106 @@ export async function submitRecordInspection(
   );
 }
 
+type PendingAttachment = {
+  readonly kind: 'ATTACHMENT_PENDING';
+  readonly submissionId: string;
+  readonly baseline: string;
+  readonly receipt: string;
+  readonly correlationId: string;
+};
+type AttachmentState = PendingAttachment | { readonly kind: 'ATTACHMENT_BLOCKED' };
+type ClaimState = State<ClaimFormValues, ClaimField> | AttachmentState;
+
+// Action state comes from the browser. Require the original signed baseline,
+// a signed filing receipt and an exact attachment-only form even on retries.
+async function retryFiledAttachment(
+  assetId: string,
+  claimAnchor: string | null,
+  previous: PendingAttachment,
+  form: FormData,
+): Promise<AttachmentState> {
+  const session = await currentSession();
+  const fields = [CSRF_FIELD, SUBMISSION_FIELD, BASELINE_FIELD, 'attachmentReceipt', 'claimIntent'];
+  const submissionId = form.get(SUBMISSION_FIELD);
+  const baseline = form.get(BASELINE_FIELD);
+  const receipt = form.get('attachmentReceipt');
+  if (
+    !session ||
+    claimAnchor !== null ||
+    !verifyCsrf(session, form).ok ||
+    !isBoundSubmissionId(submissionId, session) ||
+    typeof baseline !== 'string' ||
+    openClaimBaseline(session, baseline, submissionId, null)?.assetId !== assetId ||
+    typeof receipt !== 'string' ||
+    submissionId !== previous.submissionId ||
+    baseline !== previous.baseline ||
+    receipt !== previous.receipt ||
+    form.get('claimIntent') !== 'attach' ||
+    Array.from(form.keys()).some((name) => !fields.includes(name)) ||
+    fields.some((name) => form.getAll(name).length !== 1 || typeof form.get(name) !== 'string')
+  )
+    return { kind: 'ATTACHMENT_BLOCKED' };
+
+  const result = await attachFiledClaim(session, assetId, submissionId, receipt);
+  if (!result || result.kind === 'FORBIDDEN') return { kind: 'ATTACHMENT_BLOCKED' };
+  if (result.kind === 'CREATED') {
+    redirectToClaim(session, assetId, null, submissionId, result.data.id);
+  }
+  return {
+    kind: 'ATTACHMENT_PENDING',
+    baseline,
+    submissionId,
+    receipt,
+    correlationId: result.correlationId,
+  };
+}
+
 export async function submitClaimRecord(
   assetId: string,
   claimAnchor: string | null,
-  previous: State<ClaimFormValues, ClaimField>,
+  previous: ClaimState,
   form: FormData,
-): Promise<State<ClaimFormValues, ClaimField>> {
+): Promise<ClaimState> {
+  if (previous?.kind === 'ATTACHMENT_PENDING' && form instanceof FormData) {
+    return retryFiledAttachment(assetId, claimAnchor, previous, form);
+  }
+  if (previous?.kind === 'ATTACHMENT_PENDING' || previous?.kind === 'ATTACHMENT_BLOCKED') {
+    return { kind: 'ATTACHMENT_BLOCKED' };
+  }
   if (!(form instanceof FormData)) return { kind: 'REFUSED', reason: 'SUBMISSION' };
-  return runRecord(
+  // An exact filing replay can settle an earlier unknown outcome. Once it
+  // does, only the attachment can be outstanding, even if its own reply is lost.
+  let continuation: AttachmentState | undefined;
+  const state = await runRecord(
     {
       record: 'claim',
       claimAnchor,
       valuesOf: recordClaimFormValues,
       parse: (values) => parseClaimForm(values, claimAnchor),
-      send: recordInsuranceClaim,
+      send: async (session, id, command, submissionId) => {
+        const filed = await recordInsuranceClaim(session, id, command, submissionId);
+        if (filed.kind !== 'CREATED' || !filed.data.attachmentReceipt) return filed;
+        const receipt = filed.data.attachmentReceipt;
+        const attached = await attachFiledClaim(session, id, submissionId, receipt);
+        if (attached?.kind !== 'CREATED') {
+          const baseline = form.get(BASELINE_FIELD);
+          continuation =
+            attached && attached.kind !== 'FORBIDDEN' && typeof baseline === 'string'
+              ? {
+                  kind: 'ATTACHMENT_PENDING',
+                  baseline,
+                  submissionId,
+                  receipt,
+                  correlationId: attached.correlationId,
+                }
+              : { kind: 'ATTACHMENT_BLOCKED' };
+        }
+        return attached ?? { kind: 'FORBIDDEN', correlationId: filed.correlationId };
+      },
     },
     assetId,
     previous,
     form,
   );
+  return continuation ?? state;
 }

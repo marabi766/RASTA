@@ -667,6 +667,7 @@ function PolicyForm(identity: PolicyFormProps): ReactNode {
 interface ClaimFormProps extends RecordIdentity {
   claimAnchor: string | null;
   options: readonly ClaimOption[];
+  documentOptions?: readonly ClaimOption[] | undefined;
   // A rejected policy link (null) must open a blank form, unlike an ordinary visit.
   initialSelection?: string | null | undefined;
 }
@@ -697,6 +698,7 @@ export function RecordClaimForm({
 function ClaimFields({
   claimAnchor,
   options,
+  documentOptions = [],
   initialSelection,
   ...identity
 }: ClaimFormProps): ReactNode {
@@ -714,6 +716,10 @@ function ClaimFields({
     draft: 0,
   });
   const [submission, setSubmission] = useState({ current: choice, previous: choice });
+  const [documentChoice, setDocumentChoice] = useState({ draft: choice.draft, value: '' });
+  const selectedDocument = documentChoice.draft === choice.draft ? documentChoice.value : '';
+  const missingDocument =
+    selectedDocument !== '' && !documentOptions.some(({ value }) => value === selectedDocument);
   if (choice.link !== initialSelection) {
     setChoice({
       link: initialSelection,
@@ -745,6 +751,43 @@ function ClaimFields({
     ? `${initialSelection}:${submission.current.value}`
     : (initialSelection ?? '');
   const title = filing ? 'ثبت درخواست خسارت' : 'افزودن مدرک به پروندهٔ خسارت';
+  if (state.kind === 'ATTACHMENT_BLOCKED') {
+    return (
+      <Alert tone="warning">
+        ادامهٔ پیوست مدرک در این فرم ممکن نیست. پیش از هر اقدام، سوابق خسارت و مدارک پرونده را
+        دوباره بررسی کنید.
+      </Alert>
+    );
+  }
+  if (state.kind === 'ATTACHMENT_PENDING') {
+    return (
+      <Disclosure summary="پیگیری پیوست مدرک خسارت…" open>
+        <form
+          ref={form}
+          action={action}
+          aria-label="پیگیری پیوست مدرک خسارت"
+          className="flex flex-col gap-4"
+          dir="rtl"
+        >
+          <Hidden
+            csrfToken={identity.csrfToken}
+            baseline={state.baseline}
+            submissionId={state.submissionId}
+          />
+          <input type="hidden" name="attachmentReceipt" value={state.receipt} />
+          <input type="hidden" name="claimIntent" value="attach" />
+          <Alert tone="warning">
+            درخواست خسارت ثبت شد، اما پیوست مدرک هنوز تأیید نشده است. ثبت درخواست به معنی تأیید
+            خسارت یا پرداخت نیست. فقط پیوست همان مدرک را دوباره امتحان کنید. کد پیگیری:{' '}
+            {state.correlationId}
+          </Alert>
+          <Button type="submit" disabled={pending}>
+            تلاش دوباره فقط برای پیوست مدرک
+          </Button>
+        </form>
+      </Disclosure>
+    );
+  }
   const retry = state.kind === 'UNCONFIRMED';
   const values = retry || state.kind === 'INVALID' ? state.values : undefined;
   const errors = state.kind === 'INVALID' ? state.fieldErrors : {};
@@ -797,6 +840,9 @@ function ClaimFields({
                 <input type="hidden" name="description" value={values.description} />
                 <input type="hidden" name="claimNumber" value={values.claimNumber} />
                 <input type="hidden" name="claimedAmountMinor" value={values.claimedAmountMinor} />
+                {values.claimDocument && (
+                  <input type="hidden" name="claimDocument" value={values.claimDocument} />
+                )}
               </>
             )}
             <input type="hidden" name="claimIntent" value="retry" />
@@ -891,9 +937,46 @@ function ClaimFields({
                     />
                   )}
                 </Field>
+                {(documentOptions.length > 0 || selectedDocument) && (
+                  <Field
+                    label="مدرک پیوست از پروندهٔ همین دارایی"
+                    hint="اختیاری. مدرک انتخاب‌شده پس از ثبت درخواست، جداگانه پیوست می‌شود."
+                    error={
+                      missingDocument
+                        ? 'مدرک قبلی در دسترس نیست. دوباره انتخاب کنید.'
+                        : errors.claimDocument
+                    }
+                  >
+                    {(control) => (
+                      <select
+                        {...control}
+                        name="claimDocument"
+                        size={Math.min(4, documentOptions.length + (missingDocument ? 2 : 1))}
+                        value={selectedDocument}
+                        onChange={(event) =>
+                          setDocumentChoice({
+                            draft: choice.draft,
+                            value: event.currentTarget.value,
+                          })
+                        }
+                        className={controlClassName}
+                      >
+                        <option value="">بدون پیوست</option>
+                        {missingDocument && (
+                          <option value={selectedDocument}>مدرک قبلی در دسترس نیست</option>
+                        )}
+                        {documentOptions.map(({ value, label }) => (
+                          <option key={value} value={value}>
+                            {label}
+                          </option>
+                        ))}
+                      </select>
+                    )}
+                  </Field>
+                )}
               </>
             )}
-            <Button type="submit" disabled={pending}>
+            <Button type="submit" disabled={pending || missingDocument}>
               {title}
             </Button>
           </>

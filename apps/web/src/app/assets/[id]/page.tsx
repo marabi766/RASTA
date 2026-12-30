@@ -345,6 +345,7 @@ export default async function AssetDossierPage({
         assetId={id}
         claimAnchor={claimAnchor}
         options={options}
+        documentOptions={claimAnchor === null ? claims.filingDocuments : undefined}
         initialSelection={claimAnchor ? selectedDocument : selectedPolicy}
         csrfToken={session.csrfToken}
         submissionId={submissionId}

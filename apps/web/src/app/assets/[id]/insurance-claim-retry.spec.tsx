@@ -1969,6 +1969,351 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
     });
   });
 
+  describe('filing with an existing dossier document', () => {
+    const attachmentPath = claimsPath + '/' + selected.id + '/documents';
+    const filed = { data: receipt, correlationId: 'filed' };
+    const attached = { data: attachment, correlationId: 'attached' };
+    const linkedFiles = { ...files, detail: receipt };
+
+    beforeEach(() => {
+      answer(200, [selected], [policy], 200, linkedFiles);
+    });
+
+    function withDocument(): HTMLFormElement {
+      const form = selectFirstOption(title);
+      const list = within(form).getByRole<HTMLSelectElement>('listbox');
+      expect(list.value).toBe('');
+      const option = within(list).getByRole<HTMLOptionElement>('option', { name: doc.title });
+      expect(option.value).toMatch(/^[\w-]{43}$/);
+      fireEvent.change(list, { target: { value: option.value } });
+      return form;
+    }
+
+    function attachmentRetry(form: FormData, token: string): FormData {
+      const retry = new FormData();
+      for (const name of ['csrf', 'submission', 'baseline'])
+        retry.set(name, String(form.get(name)));
+      retry.set('claimIntent', 'attach');
+      retry.set('attachmentReceipt', token);
+      return retry;
+    }
+
+    it('omits ambiguous document titles and preserves an explicit filing without evidence', async () => {
+      const duplicate = { ...doc, id: 'ADR-DUPLICATE', documentId: 'DOC-DUPLICATE' };
+      const unique = { ...doc, id: 'ADR-OTHER', documentId: 'DOC-OTHER', title: 'تصویر خسارت' };
+      answer(200, [selected], [policy], 200, { ...linkedFiles, dossier: [doc, duplicate, unique] });
+      render(await records());
+      const element = selectFirstOption(title);
+      const list = within(element).getByRole('listbox');
+      expect(within(list).queryByRole('option', { name: doc.title })).toBeNull();
+      expect(within(list).getByRole('option', { name: unique.title })).toBeVisible();
+      const form = filing(element);
+      expect(form.get('claimDocument')).toBe('');
+      sent.mockResolvedValueOnce(filed);
+      await expect(submitClaimRecord(assetId, null, IDLE_RECORD_FORM, form)).rejects.toThrow(
+        'test redirect',
+      );
+      expect(sent).toHaveBeenCalledTimes(1);
+      expect(sent.mock.calls[0]?.[0].body).toEqual(filingBody);
+      refresh();
+    });
+
+    it('rejects duplicate or raw document fields without reading or writing any records', async () => {
+      render(await records());
+      const form = filing(withDocument());
+      gateway.mockClear();
+      form.append('claimDocument', String(form.get('claimDocument')));
+      expect(await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, form)).toMatchObject({
+        kind: 'REFUSED',
+        reason: 'SUBMISSION',
+      });
+      form.set('claimDocument', 'DOC-FOREIGN');
+      const invalid = await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, form);
+      expect(invalid).toMatchObject({
+        kind: 'INVALID',
+        fieldErrors: { claimDocument: expect.any(String) },
+      });
+      expect(JSON.stringify(invalid)).not.toContain('DOC-FOREIGN');
+      expect(gateway).not.toHaveBeenCalled();
+      expect(sent).not.toHaveBeenCalled();
+    });
+
+    it('replays the filing key, recognizes the existing link and displays one claim with one attachment', async () => {
+      const view = render(await records());
+      const form = filing(withDocument());
+      sent.mockResolvedValueOnce(filed).mockResolvedValueOnce(attached);
+      await expect(submitClaimRecord(assetId, null, IDLE_RECORD_FORM, form)).rejects.toThrow(
+        'test redirect',
+      );
+      const first = refresh();
+      const credential = { accessToken: manager.accessToken, organizationId };
+      expect(sent.mock.calls[0]?.[0]).toMatchObject({
+        method: 'POST',
+        path: claimsPath,
+        credential,
+        idempotencyKey: form.get('submission'),
+      });
+      expect(sent.mock.calls[0]?.[0].body).toEqual(filingBody);
+      expect(sent.mock.calls[1]?.[0]).toMatchObject({
+        method: 'POST',
+        path: attachmentPath,
+        credential,
+      });
+      expect(sent.mock.calls[1]?.[0].body).toEqual({ documentId: doc.documentId });
+      const attachmentKey = sent.mock.calls[1]?.[0].idempotencyKey;
+      expect(attachmentKey).toMatch(/^[\w-]{43}$/);
+      expect(attachmentKey).not.toBe(form.get('submission'));
+      expect(attachmentKey).not.toBe(form.get('claimDocument'));
+
+      answer(200, [selected], [policy], 200, { ...linkedFiles, evidence: [attachment] });
+      sent.mockResolvedValueOnce(filed);
+      await expect(submitClaimRecord(assetId, null, IDLE_RECORD_FORM, form)).rejects.toThrow(
+        'test redirect',
+      );
+      expect(sent).toHaveBeenCalledTimes(3);
+      expect(sent.mock.calls[2]?.[0]).toEqual(sent.mock.calls[0]?.[0]);
+      expect(refresh()).toEqual(first);
+      view.rerender(await records(first));
+      const rows = screen.getAllByRole('listitem', { name: /خسارت [۰-۹]/ });
+      expect(rows).toHaveLength(1);
+      const row = screen.getByRole('listitem', { name: /خسارت ۱/ });
+      expect(within(row).getByText(/پیوست‌های ثبت‌شده: ۱/)).toBeVisible();
+      expect(row.innerHTML).not.toMatch(/DOC-ONE|CLM-TWO|PRIV-CLAIM-TEST|محرمانه|9007199254740993/);
+    });
+
+    it('does not send an attachment until the exact filing is confirmed, then retries only that attachment', async () => {
+      const second = { ...doc, id: 'ADR-TWO', documentId: 'DOC-TWO', title: 'تصویر صحنه' };
+      answer(200, [selected], [policy], 200, { ...linkedFiles, dossier: [doc, second] });
+      render(await records());
+      const element = withDocument();
+      const form = filing(element);
+      const choice = String(form.get('claimDocument'));
+      const other = within(element).getByRole<HTMLOptionElement>('option', { name: second.title });
+      const lost = new GatewayOutcomeUnknownError(503, 'lost', 'TRANSPORT');
+      sent.mockRejectedValueOnce(lost).mockResolvedValueOnce(filed).mockRejectedValueOnce(lost);
+      const pending = await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, form);
+      expect(pending).toMatchObject({
+        kind: 'UNCONFIRMED',
+        values: { claimDocument: form.get('claimDocument') },
+      });
+      expect(sent).toHaveBeenCalledTimes(1);
+      form.set('claimIntent', 'retry');
+      form.set('claimDocument', other.value);
+      expect(await submitClaimRecord(assetId, null, pending, form)).toEqual(pending);
+      expect(sent).toHaveBeenCalledTimes(1);
+      form.set('claimDocument', choice);
+      const partial = await submitClaimRecord(assetId, null, pending, form);
+      expect(partial.kind).toBe('ATTACHMENT_PENDING');
+      if (partial.kind !== 'ATTACHMENT_PENDING') throw new Error('Missing receipt');
+      expect(JSON.stringify(partial)).not.toMatch(
+        /DOC-ONE|CLM-TWO|PRIV-CLAIM-TEST|محرمانه|9007199254740993/,
+      );
+      expect(redirect).not.toHaveBeenCalled();
+      expect(sent.mock.calls[1]?.[0]).toEqual(sent.mock.calls[0]?.[0]);
+      const retry = attachmentRetry(form, partial.receipt);
+      sent.mockResolvedValueOnce(attached);
+      await expect(submitClaimRecord(assetId, null, partial, retry)).rejects.toThrow(
+        'test redirect',
+      );
+      refresh();
+      expect(sent.mock.calls.map(([request]) => request.path)).toEqual([
+        claimsPath,
+        claimsPath,
+        attachmentPath,
+        attachmentPath,
+      ]);
+      expect(sent.mock.calls[3]?.[0]).toEqual(sent.mock.calls[2]?.[0]);
+    });
+
+    it('never attaches after a mismatched filing receipt and keeps the original choice for retry', async () => {
+      render(await records());
+      const form = withDocument();
+      const choice = new FormData(form).get('claimDocument');
+      fillIncident(form);
+      sent.mockResolvedValueOnce({
+        ...filed,
+        data: { ...receipt, claimedAmountMinor: '9007199254740992' },
+      });
+      await act(async () => {
+        fireEvent.click(within(form).getByRole('button', { name: title }));
+      });
+      const held = new FormData(screen.getByRole<HTMLFormElement>('form', { name: title }));
+      expect(held.get('claimDocument')).toBe(choice);
+      expect(held.get('claimIntent')).toBe('retry');
+      expect(sent).toHaveBeenCalledTimes(1);
+      expect(redirect).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['removed', removedReplay],
+      ['wrong claim', { ...attachment, claimId: other.id }],
+      ['foreign organization', { ...attachment, organizationId: 'ORG_2' }],
+    ])(
+      'holds a %s attachment receipt and recovers from current evidence alone',
+      async (_label, data) => {
+        render(await records());
+        const form = filing(withDocument());
+        sent.mockResolvedValueOnce(filed).mockResolvedValueOnce({ ...attached, data });
+        const partial = await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, form);
+        if (partial.kind !== 'ATTACHMENT_PENDING') throw new Error('Missing receipt');
+        expect(redirect).not.toHaveBeenCalled();
+        answer(200, [selected], [policy], 200, { ...linkedFiles, evidence: [attachment] });
+        await expect(
+          submitClaimRecord(assetId, null, partial, attachmentRetry(form, partial.receipt)),
+        ).rejects.toThrow('test redirect');
+        refresh();
+        expect(sent.mock.calls.map(([request]) => request.path)).toEqual([
+          claimsPath,
+          attachmentPath,
+        ]);
+      },
+    );
+
+    it('replaces the filing form with a minimal attachment-only recovery even on repeated loss', async () => {
+      render(await records());
+      const form = withDocument();
+      fillIncident(form);
+      sent
+        .mockResolvedValueOnce(filed)
+        .mockRejectedValue(new GatewayOutcomeUnknownError(503, 'lost', 'TRANSPORT'));
+      await act(async () => {
+        fireEvent.click(within(form).getByRole('button', { name: title }));
+      });
+      const recovery = screen.getByRole<HTMLFormElement>('form', {
+        name: 'پیگیری پیوست مدرک خسارت',
+      });
+      expect(screen.queryByRole('form', { name: title })).toBeNull();
+      expect(within(recovery).getByText(/پیوست مدرک هنوز تأیید نشده/)).toBeVisible();
+      expect([...new FormData(recovery).keys()].sort()).toEqual([
+        'attachmentReceipt',
+        'baseline',
+        'claimIntent',
+        'csrf',
+        'submission',
+      ]);
+      expect(recovery.innerHTML).not.toMatch(
+        /DOC-ONE|CLM-TWO|PRIV-CLAIM-TEST|محرمانه|9007199254740993/,
+      );
+      await act(async () => {
+        fireEvent.click(
+          within(recovery).getByRole('button', { name: 'تلاش دوباره فقط برای پیوست مدرک' }),
+        );
+      });
+      expect(sent.mock.calls.map(([request]) => request.path)).toEqual([
+        claimsPath,
+        attachmentPath,
+        attachmentPath,
+      ]);
+      expect(sent.mock.calls[2]?.[0]).toEqual(sent.mock.calls[1]?.[0]);
+      expect(redirect).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['foreign document', { ...doc, documentId: 'DOC-FOREIGN' }],
+      ['replaced reference', { ...doc, id: 'ADR-OTHER' }],
+      ['unverified document', { ...doc, verified: false }],
+      ['removed document', { ...doc, removed: true }],
+      ['foreign organization', { ...doc, organizationId: 'ORG_2' }],
+    ])('refuses a stale selection before filing for a %s', async (_label, replacement) => {
+      render(await records());
+      const form = filing(withDocument());
+      answer(200, [selected], [policy], 200, { ...files, dossier: [replacement] });
+      const result = await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, form);
+      expect(result.kind).not.toBe('ATTACHMENT_PENDING');
+      expect(sent).not.toHaveBeenCalled();
+      expect(redirect).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['lost document', { ...files, dossier: [] }],
+      ['foreign asset document', { ...files, dossier: [{ ...doc, assetId: 'AST-OTHER' }] }],
+      ['missing claimant', files],
+      ['changed claim owner', { ...files, detail: { ...receipt, submittedBy: 'OTHER' } }],
+      ['foreign claim', { ...files, detail: { ...receipt, organizationId: 'ORG_2' } }],
+      ['changed policy', { ...files, detail: { ...receipt, policyId: secondPolicy.id } }],
+      ['closed claim', { ...files, detail: { ...receipt, status: 'REJECTED' } }],
+      ['removed evidence', { ...linkedFiles, evidence: [removedReplay] }],
+    ])('rechecks scope after filing and stops before attachment on %s', async (_label, changed) => {
+      render(await records());
+      const form = filing(withDocument());
+      sent.mockImplementationOnce(async () => {
+        answer(200, [selected], [policy], 200, changed);
+        return filed;
+      });
+      const result = await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, form);
+      expect(result.kind).toBe('ATTACHMENT_PENDING');
+      expect(sent).toHaveBeenCalledTimes(1);
+      expect(sent.mock.calls[0]?.[0].path).toBe(claimsPath);
+      expect(redirect).not.toHaveBeenCalled();
+    });
+
+    it('rejects forged recovery state, role loss, CSRF failure and document substitution without refiling', async () => {
+      render(await records());
+      const form = filing(withDocument());
+      sent
+        .mockResolvedValueOnce(filed)
+        .mockRejectedValueOnce(new GatewayOutcomeUnknownError(503, 'lost', 'TRANSPORT'));
+      const partial = await submitClaimRecord(assetId, null, IDLE_RECORD_FORM, form);
+      if (partial.kind !== 'ATTACHMENT_PENDING') throw new Error('Missing receipt');
+      const receipt = partial.receipt + 'x';
+      expect(
+        await submitClaimRecord(
+          assetId,
+          null,
+          { ...partial, receipt },
+          attachmentRetry(form, receipt),
+        ),
+      ).toEqual({ kind: 'ATTACHMENT_BLOCKED' });
+      for (const field of ['csrf', 'claimDocument', 'submission', 'baseline', 'claimIntent']) {
+        const retry = attachmentRetry(form, partial.receipt);
+        retry.set(field, 'changed');
+        expect(await submitClaimRecord(assetId, null, partial, retry)).toEqual({
+          kind: 'ATTACHMENT_BLOCKED',
+        });
+      }
+      const retry = attachmentRetry(form, partial.receipt);
+      retry.append('attachmentReceipt', partial.receipt);
+      expect(await submitClaimRecord(assetId, null, partial, retry)).toEqual({
+        kind: 'ATTACHMENT_BLOCKED',
+      });
+      retry.set('attachmentReceipt', partial.receipt);
+      expect(await submitClaimRecord('AST-OTHER', null, partial, retry)).toEqual({
+        kind: 'ATTACHMENT_BLOCKED',
+      });
+      expect(await submitClaimRecord(assetId, focus, partial, retry)).toEqual({
+        kind: 'ATTACHMENT_BLOCKED',
+      });
+      const foreign = {
+        ...manager,
+        organizationId: 'ORG_2',
+        accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+      };
+      for (const actor of [null, session, foreign, { ...manager, subject: 'ACTOR-OTHER' }]) {
+        jest.mocked(currentSession).mockResolvedValueOnce(actor);
+        expect(await submitClaimRecord(assetId, null, partial, retry)).toEqual({
+          kind: 'ATTACHMENT_BLOCKED',
+        });
+      }
+      const clock = jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 59 * 60 * 1000);
+      try {
+        expect(await submitClaimRecord(assetId, null, partial, retry)).toEqual({
+          kind: 'ATTACHMENT_BLOCKED',
+        });
+      } finally {
+        clock.mockRestore();
+      }
+      answer(200, [selected], [policy], 200, {
+        ...files,
+        dossier: [{ ...doc, documentId: 'DOC-FOREIGN' }],
+      });
+      expect((await submitClaimRecord(assetId, null, partial, retry)).kind).toBe(
+        'ATTACHMENT_PENDING',
+      );
+      expect(sent).toHaveBeenCalledTimes(2);
+      expect(redirect).not.toHaveBeenCalled();
+    });
+  });
+
   it('refreshes one claim with one attachment after an ambiguous response and an exact retry', async () => {
     answer(200, [], [policy], 200, files);
     const view = render(await records());
