@@ -89,6 +89,7 @@ import {
   expectedSessionRefusal,
   directFormArgs,
   INSURANCE_ACTIONS,
+  PROVINCE_PLAN,
   REQUEUE_STATUS,
 } from './test/direct-form-actions';
 import {
@@ -446,6 +447,7 @@ const DIRECT = new Map<string, unknown>([
     DIRECT_REFUSALS.keys(),
     (key) => [key, expectedSessionRefusal(key, 'NO_SESSION')] as const,
   ),
+  [PROVINCE_PLAN, false],
   [REQUEUE_STATUS, { kind: 'UNAVAILABLE' }],
   [
     actionKey('apps/web/src/app/assets/[id]/insurance-actions.ts', 'submitPolicyVerification'),
@@ -560,6 +562,27 @@ it.each(DIRECT_CASES)(
       expect(await action(...args)).toEqual(DIRECT.get(key));
       expect(network).not.toHaveBeenCalled();
       expect(lookupSession).toHaveBeenCalled();
+    } finally {
+      network.mockRestore();
+    }
+  },
+);
+
+// The plan check accepts only a review key and CSRF token. A held mutation
+// must never be treated as a review or trigger a directory lookup.
+it.each([UNCONFIRMED, IN_PROGRESS])(
+  'checkProvincePlan refuses a $kind retry before session lookup or dispatch',
+  async (previous) => {
+    const entry = DIRECT_CASES.find(({ key }) => key === PROVINCE_PLAN);
+    if (!entry) throw new Error('Missing checkProvincePlan read');
+    lookupSession.mockClear();
+    const network = jest
+      .spyOn(globalThis, 'fetch')
+      .mockRejectedValue(new Error('unexpected dispatch'));
+    try {
+      expect(await retry(entry.action, previous)).toBe(false);
+      expect(lookupSession).not.toHaveBeenCalled();
+      expect(network).not.toHaveBeenCalled();
     } finally {
       network.mockRestore();
     }

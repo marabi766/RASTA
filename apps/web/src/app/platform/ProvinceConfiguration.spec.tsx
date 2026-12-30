@@ -17,7 +17,9 @@ import PlatformPage from './page';
 import { ProvinceConfiguration } from './ProvinceConfiguration';
 import { ReviewedPlanDownload } from './ReviewedPlanDownload';
 
-jest.mock('./ReviewedPlanDownload');
+jest.mock('./ReviewedPlanDownload', () =>
+  jest.requireActual('./__mocks__/ReviewedPlanDownload.mock'),
+);
 
 jest.mock('@/app/PortalSidebar', () => ({
   PortalSidebar: () => null,

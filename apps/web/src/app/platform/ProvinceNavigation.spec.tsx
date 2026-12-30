@@ -8,7 +8,9 @@ import { actingAccessToken } from '@/test/session-token';
 import { ProvinceConfiguration } from './ProvinceConfiguration';
 import { ReviewedPlanDownload } from './ReviewedPlanDownload';
 
-jest.mock('./ReviewedPlanDownload');
+jest.mock('./ReviewedPlanDownload', () =>
+  jest.requireActual('./__mocks__/ReviewedPlanDownload.mock'),
+);
 
 const profile = { provinceId: 'test-scope', modules: ['parts', 'procurement', 'rfq'] };
 function digest({ provinceId, modules }: typeof profile): string {

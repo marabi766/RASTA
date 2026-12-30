@@ -18,7 +18,11 @@ import { ProvinceConfiguration } from './ProvinceConfiguration';
 import { ProvincePlanner, type ModuleOption } from './ProvincePlanner';
 import { ReviewedPlanDownload } from './ReviewedPlanDownload';
 
-jest.mock('./ReviewedPlanDownload');
+jest.mock('./ReviewedPlanDownload', () => {
+  const actual =
+    jest.requireActual<typeof import('./ReviewedPlanDownload')>('./ReviewedPlanDownload');
+  return { ReviewedPlanDownload: jest.fn(actual.ReviewedPlanDownload) };
+});
 
 jest.mock('@/server/province', () => ({ provinceProfile: jest.fn() }));
 afterEach(() => {

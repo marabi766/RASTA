@@ -70,6 +70,7 @@ const POLICY_LOOKUP = 'src/app/assets/[id]/AssetRecordsPolicyLookup.tsx';
 const PURCHASE_LOOKUP = 'src/app/rewards/PurchaseLookup.tsx';
 const NEXT_CACHE = 'pkg:next/cache';
 const SHIPMENT_ACTIONS = 'src/app/inventory/shipment-reservation-action.ts';
+const INVENTORY_ACTIONS = 'src/app/inventory/inventory-actions.ts';
 const RFQ_DECISION = 'src/server/rfq-approver-decision.ts';
 const JOSE = 'pkg:jose';
 const RFQ_PROOF_EXPORTS = new Set(['EncryptJWT', 'jwtDecrypt']);
@@ -145,6 +146,7 @@ const PACKAGES: Readonly<Record<string, '*' | Readonly<Record<string, string>>>>
       'revalidates /activity-center and /calendar only after the writer confirms the matching READ',
     [RULE_ACTIONS]: 'revalidates /rewards/rules only after confirmed creation',
     [SHIPMENT_ACTIONS]: 'refreshes /inventory after a confirmed shipment reservation or issue',
+    [INVENTORY_ACTIONS]: 'refreshes /inventory after a confirmed reservation, issue or release',
   },
   [URL_READER]: {
     [MIDDLEWARE]: 'parses redirect URLs with redacted errors without the Node config barrel',
@@ -369,7 +371,11 @@ function callsIn(
       const call = node.parent;
       const isCallee = ts.isCallExpression(call) && call.expression === node;
       if (transports.has(node.text) && !isCallee) at(node, 'uses a transport as a value');
-      if (id === SHIPMENT_ACTIONS && transports.has(node.text) && isCallee) {
+      if (
+        (id === SHIPMENT_ACTIONS || id === INVENTORY_ACTIONS) &&
+        transports.has(node.text) &&
+        isCallee
+      ) {
         const [path] = call.arguments;
         if (
           call.arguments.length !== 1 ||
@@ -455,19 +461,29 @@ it('keeps the offline policy read scoped to its two test transports and an uncha
   }
 });
 
-it('confines shipment cache refreshes to the inventory path', () => {
-  const scan = (source: string) =>
-    callsIn(
-      ts.createSourceFile(SHIPMENT_ACTIONS, source, ts.ScriptTarget.Latest, true),
-      SHIPMENT_ACTIONS,
-      new Set(),
-      new Set(['revalidatePath']),
-      false,
-    );
-  expect(scan("revalidatePath('/inventory')")).toEqual([]);
-  expect(scan("revalidatePath('/orders')")).not.toEqual([]);
-  expect(scan('revalidatePath(path)')).not.toEqual([]);
-});
+it.each([SHIPMENT_ACTIONS, INVENTORY_ACTIONS])(
+  'confines %s to the literal inventory path',
+  (id) => {
+    const scan = (source: string) =>
+      callsIn(
+        ts.createSourceFile(id, source, ts.ScriptTarget.Latest, true),
+        id,
+        new Set(),
+        new Set(['revalidatePath']),
+        false,
+      );
+    expect(scan("revalidatePath('/inventory')")).toEqual([]);
+    for (const source of [
+      "revalidatePath('/orders')",
+      "revalidatePath('/inventory/stock')",
+      "revalidatePath('/inventory', 'layout')",
+      'revalidatePath(path)',
+      'revalidatePath()',
+    ]) {
+      expect(scan(source)).toEqual([`${id}:1 refreshes a path outside inventory`]);
+    }
+  },
+);
 
 /** Every place a module reaches the platform's network globals. */
 function rawFetchesIn(file: ts.SourceFile, id: string): string[] {
@@ -809,17 +825,17 @@ describe('the guard, on each way a write could bypass the writer', () => {
   const dirOf = (set: string, label: string) =>
     `src/zz-probe-${set}-${label.replace(/[^a-z0-9]+/gi, '-').toLowerCase()}`;
   const virtual = new Map<string, string>();
+  const cacheModules = [ACTIVITY_ACTIONS, RULE_ACTIONS, SHIPMENT_ACTIONS, INVENTORY_ACTIONS];
   const cacheEscapes = [
     "import { revalidateTag as invalidate } from 'next/cache';",
     "import { revalidatePath, revalidateTag } from 'next/cache';",
     "import * as cache from 'next/cache';",
     "export { revalidatePath } from 'next/cache';",
+    "export * from 'next/cache';",
     "import('next/cache');",
     "import { revalidatePath as refresh } from 'next/cache'; export { refresh };",
   ];
-  virtual.set(join(WEB_ROOT, ACTIVITY_ACTIONS), cacheEscapes.join('\n'));
-  virtual.set(join(WEB_ROOT, RULE_ACTIONS), cacheEscapes.join('\n'));
-  virtual.set(join(WEB_ROOT, SHIPMENT_ACTIONS), cacheEscapes.join('\n'));
+  for (const id of cacheModules) virtual.set(join(WEB_ROOT, id), cacheEscapes.join('\n'));
   const reviewedHelpers = [
     [MIDDLEWARE, URL_READER, 'readUrl', 'tryReadUrl'],
     [REWARDS_RULES, NODE_UTIL, 'isDeepStrictEqual', 'inspect'],
@@ -882,9 +898,8 @@ describe('the guard, on each way a write could bypass the writer', () => {
 
   it.each(cacheEscapes)('refuses broader cache access in the reviewed actions: %s', (source) => {
     const line = cacheEscapes.indexOf(source) + 1;
-    expect(findings).toContainEqual(expect.stringContaining(`${ACTIVITY_ACTIONS}:${line} `));
-    expect(findings).toContainEqual(expect.stringContaining(`${RULE_ACTIONS}:${line} `));
-    expect(findings).toContainEqual(expect.stringContaining(`${SHIPMENT_ACTIONS}:${line} `));
+    for (const id of cacheModules)
+      expect(findings).toContainEqual(expect.stringContaining(`${id}:${line} `));
   });
 
   it.each(helperEscapes)('refuses broader access in $id: $source', ({ id, target, line }) => {

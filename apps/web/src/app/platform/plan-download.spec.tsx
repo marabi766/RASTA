@@ -3,7 +3,7 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 
 import { prospectivePortalNavigation } from '@/app/PortalSidebar';
 import { currentSession } from '@/server/current-session';
-import { callGateway } from '@/server/gateway';
+import { callGateway, callGatewayWrite } from '@/server/gateway';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import { organizationProfile } from '@/test/tenant-identity';
@@ -29,6 +29,7 @@ jest.mock('@/server/env', () => {
 jest.mock('@/server/gateway', () => ({
   ...jest.requireActual('@/server/gateway'),
   callGateway: jest.fn(),
+  callGatewayWrite: jest.fn(),
 }));
 
 const profile = {
@@ -91,6 +92,7 @@ beforeEach(() => {
 
 afterEach(() => {
   jest.restoreAllMocks();
+  expect(callGatewayWrite).not.toHaveBeenCalled();
 });
 
 async function review(): Promise<HTMLAnchorElement[]> {
@@ -105,6 +107,7 @@ async function review(): Promise<HTMLAnchorElement[]> {
   fireEvent.click(screen.getByRole('checkbox', insurance));
   expect(screen.queryByRole('link', download)).toBeNull();
   expect(screen.getByRole('button', download)).toBeEnabled();
+  current.mockClear();
   gateway.mockClear();
   return files;
 }
@@ -115,14 +118,26 @@ async function requestDownload(): Promise<void> {
   });
 }
 
+function expectReviewReads(): void {
+  const paths = gateway.mock.calls.map(([{ path, method = 'GET', ...options }]) => {
+    expect(method).toBe('GET');
+    expect(Object.keys(options).sort()).toEqual(['baseUrl', 'credential']);
+    return path;
+  });
+  expect(paths.sort()).toEqual(['/v1/organizations?limit=100', '/v1/users/me']);
+}
+
 it('rechecks every click and preserves the exact canonical file across equivalent settings', async () => {
   const files = await review();
   await requestDownload();
+  expectReviewReads();
+  gateway.mockClear();
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({
     ...profile,
     modules: [...profile.modules].reverse(),
   });
   await requestDownload();
+  expectReviewReads();
   const source = createHash('sha256')
     .update(JSON.stringify([profile.provinceId, profile.modules]))
     .digest('hex');
@@ -138,13 +153,35 @@ it('rechecks every click and preserves the exact canonical file across equivalen
         }),
     );
   }
-  for (const path of ['/v1/organizations?limit=100', '/v1/users/me']) {
-    expect(gateway.mock.calls.filter(([request]) => request.path === path)).toHaveLength(2);
-  }
   current.mockResolvedValue(null);
   await requestDownload();
   expect(files).toHaveLength(2);
   expect(screen.queryByRole('button', download)).toBeNull();
+});
+
+async function expectRefusedDownload(files: HTMLAnchorElement[]): Promise<void> {
+  await requestDownload();
+  expect(files).toHaveLength(0);
+  expect(screen.getByRole('button', { name: 'بارگذاری دوبارهٔ صفحه' })).toBeVisible();
+  expect(document.body.textContent).not.toMatch(/private-test|other-test|test-other|test-new/);
+  fireEvent.click(screen.getByRole('checkbox', insurance));
+  fireEvent.click(screen.getByRole('checkbox', insurance));
+  expect(screen.queryByRole('button', download)).toBeNull();
+}
+
+it('refuses a stale CSRF token before either directory read', async () => {
+  const files = await review();
+  current.mockResolvedValue({ ...session(), csrfToken: 'test-new' });
+  await expectRefusedDownload(files);
+  expect(current).toHaveBeenCalledTimes(1);
+  expect(gateway).not.toHaveBeenCalled();
+});
+
+it('refuses the old review after an acting organization change with valid CSRF', async () => {
+  const files = await review();
+  current.mockResolvedValue(session('ORG-TEST-B'));
+  await expectRefusedDownload(files);
+  expectReviewReads();
 });
 
 it.each<[string, () => void]>([
@@ -186,9 +223,7 @@ it.each<[string, () => void]>([
         }),
       }),
   ],
-  ['different acting organization', () => current.mockResolvedValue(session('ORG-TEST-B'))],
   ['different login', () => current.mockResolvedValue(session(undefined, undefined, 'test-other'))],
-  ['expired CSRF token', () => current.mockResolvedValue({ ...session(), csrfToken: 'test-new' })],
   ['changed identity', () => directory(undefined, 'test-other')],
   ['inactive identity', () => directory(undefined, undefined, 'SUSPENDED')],
   ['moved organization', () => directory('other-test-deployment')],
@@ -198,13 +233,7 @@ it.each<[string, () => void]>([
 ])('requires a new review after %s without disclosing settings', async (_, change) => {
   const files = await review();
   change();
-  await requestDownload();
-  expect(files).toHaveLength(0);
-  expect(screen.getByRole('button', { name: 'بارگذاری دوبارهٔ صفحه' })).toBeVisible();
-  expect(document.body.textContent).not.toMatch(/private-test|other-test|test-other|test-new/);
-  fireEvent.click(screen.getByRole('checkbox', insurance));
-  fireEvent.click(screen.getByRole('checkbox', insurance));
-  expect(screen.queryByRole('button', download)).toBeNull();
+  await expectRefusedDownload(files);
 });
 
 it('discards an in-flight approval when the draft is edited, even if the change is undone', async () => {
