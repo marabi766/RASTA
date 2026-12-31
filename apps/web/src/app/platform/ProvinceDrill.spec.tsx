@@ -963,6 +963,7 @@ describe('standalone province-rollback-drill.mjs output', () => {
     const picker = 'انتخاب گزارش قبلی تطبیق بازگشت';
     const confirmed = /تمام محتوای گزارش قبلی تطبیق بازگشت با نتیجهٔ فعلی یکسان است/;
     const mismatch = /گزارش قبلی تطبیق بازگشت با شواهد فعلی یکسان نیست/;
+    const needsProfile = /پس از انتخاب هر دو گزارش، فایل نمایهٔ پیشنهادی/;
     const suffix = ' در تمرین مستقل';
     const original = writeReport(planned);
     const sharedPrevious = previousFileLabel + ' برای هر دو گزارش';
@@ -979,7 +980,7 @@ describe('standalone province-rollback-drill.mjs output', () => {
       });
     }
 
-    async function loadReports(
+    async function chooseReports(
       input: HTMLElement,
       local = original,
       standalone = plannedText,
@@ -990,6 +991,18 @@ describe('standalone province-rollback-drill.mjs output', () => {
       fireEvent.click(screen.getByText(summary));
       select(screen.getByLabelText(label), file(standalone));
       await screen.findByText(sameRequirements);
+    }
+
+    async function verifyCandidate(candidateFile = profileFile()): Promise<void> {
+      const read = jest.spyOn(candidateFile, 'slice');
+      select(screen.getByLabelText(profileFileLabel), candidateFile);
+      await screen.findByText(profileMatched);
+      expect(read).toHaveBeenCalledTimes(1);
+    }
+
+    async function loadReports(...inputs: Parameters<typeof chooseReports>): Promise<void> {
+      await chooseReports(...inputs);
+      await verifyCandidate();
     }
 
     function checkBuilds(
@@ -1029,6 +1042,80 @@ describe('standalone province-rollback-drill.mjs output', () => {
       expect(screen.queryByLabelText(picker)).toBeNull();
       expect(screen.queryByText(confirmed)).toBeNull();
     }
+
+    it('requires the candidate file itself even after a matching digest or planner export', async () => {
+      const { input } = open();
+      await chooseReports(input);
+      checkSharedBuilds();
+      await waitFor(() => expect(screen.getAllByText(replacedMatched)).toHaveLength(2));
+      expect(screen.getByText(needsProfile)).toBeVisible();
+      expectUnavailable();
+
+      await verifyCandidate();
+      const saved = new File([await save()], 'comparison.txt');
+      select(screen.getByLabelText(picker), saved);
+      await screen.findByText(confirmed);
+      fireEvent.change(screen.getByLabelText(expectedProfile), { target: { value: targetDigest } });
+      expect(screen.getByText(profileMatched)).toBeVisible();
+      expectUnavailable();
+
+      await verifyCandidate();
+      await save();
+      select(
+        screen.getByLabelText(targetLabel),
+        new File([JSON.stringify(targetEvidence)], 'plan.json'),
+      );
+      await screen.findByText(profileMatched);
+      expectUnavailable();
+    });
+
+    it('rejects a substituted profile and binds a reopened comparison to the exact file', async () => {
+      const { input, container } = open();
+      await loadReports(input);
+      checkSharedBuilds();
+      const text = await save();
+      const saved = new File([text], 'comparison.txt');
+      select(screen.getByLabelText(picker), saved);
+      await screen.findByText(confirmed);
+
+      select(
+        screen.getByLabelText(profileFileLabel),
+        profileFile({ ...candidateProfile, provinceId: 'private-other' }),
+      );
+      expectUnavailable();
+      await screen.findByText(/اثر انگشت نمایهٔ مقصد.*در گزارش هم‌خوان نیست/);
+      expect(container.innerHTML).not.toContain('private-other');
+      expectUnavailable();
+
+      await verifyCandidate(new File([JSON.stringify(candidateProfile)], 'private-candidate.json'));
+      expect(await save()).not.toBe(text);
+      select(screen.getByLabelText(picker), saved);
+      await screen.findByText(mismatch);
+      await verifyCandidate();
+      expect(await save()).toBe(text);
+      expect(screen.queryByText(confirmed)).toBeNull();
+    });
+
+    it.each([
+      [reportLabel, original],
+      [label, plannedText],
+    ])('discards a late profile check after reselecting %s', async (field, report) => {
+      const { input } = open();
+      await loadReports(input);
+      checkSharedBuilds();
+      const text = await save();
+      const finish = selectPendingFile(screen.getByLabelText(profileFileLabel), profileFile());
+      expectUnavailable();
+      select(screen.getByLabelText(field), file(report));
+      await screen.findByLabelText(sharedPrevious);
+      checkSharedBuilds();
+      await waitFor(() => expect(screen.getAllByText(replacedMatched)).toHaveLength(2));
+      await act(finish);
+      await screen.findByText(needsProfile);
+      expectUnavailable();
+      await verifyCandidate();
+      expect(await save()).toBe(text);
+    });
 
     it.each([
       [reportLabel, original, previous.pin, expectedPin],
@@ -1091,6 +1178,9 @@ describe('standalone province-rollback-drill.mjs output', () => {
         expect(screen.getAllByText(pinMatched)).toHaveLength(1);
         expectUnavailable();
         select(screen.getByLabelText(recheck), digestFile(previous.pin));
+        await screen.findByText(needsProfile);
+        expectUnavailable();
+        await verifyCandidate();
         expect(await save()).toBe(saved);
         expect(screen.queryByText(confirmed)).toBeNull();
       },
@@ -1139,8 +1229,6 @@ describe('standalone province-rollback-drill.mjs output', () => {
       const link = (): HTMLElement | null => screen.queryByRole('link', checklist);
       expect(link()).toBeNull();
       await verifySet();
-      expect(link()).toBeNull();
-      fireEvent.change(screen.getByLabelText(expectedProfile), { target: { value: targetDigest } });
       expect(link()).toBeNull();
       await verifySource();
       const href = (await screen.findByRole('link', checklist)).getAttribute('href') ?? '';
@@ -1267,6 +1355,7 @@ describe('standalone province-rollback-drill.mjs output', () => {
       expect(screen.getAllByText(pinMatched)).toHaveLength(1);
       expectUnavailable();
       select(screen.getByLabelText(previousFileLabel + suffix), digestFile(previous.pin));
+      await verifyCandidate();
       expect(await save()).not.toBe(saved);
     });
 
@@ -1290,7 +1379,7 @@ describe('standalone province-rollback-drill.mjs output', () => {
       [planned, plannedText, replacedFileLabel, /برنامه‌ریزی‌شده بود/],
       [province, rejectedText, rejectedFileLabel, /ساخت ردشده را به کار نبرید/],
     ] as const)(
-      'rechecks all restore pairs and both builds after reopening (case %#)',
+      'rechecks all restore pairs, both builds and the exact profile after reopening (case %#)',
       async (run, text, next, outcome) => {
         const local = writeReport({
           ...run,
@@ -1308,10 +1397,18 @@ describe('standalone province-rollback-drill.mjs output', () => {
         expect(saved).toMatch(outcome);
         expect(saved).toMatch(/هر ۱۰ سرویس و پایگاه دادهٔ متناظر/);
         expect(saved).toMatch(/مجوز راه‌اندازی یا استقرار نیست/);
-        expect(saved).toContain(
-          hash(JSON.stringify(['rasta-recovery-review-v1', manifest, inventory, local])),
+        const drillRef = hash(
+          JSON.stringify(['rasta-recovery-review-v1', manifest, inventory, local]),
         );
-        expect(saved).toContain(hash(JSON.stringify(['rasta-standalone-rollback-v1', standalone])));
+        const rollbackRef = hash(JSON.stringify(['rasta-standalone-rollback-v1', standalone]));
+        const profileText = JSON.stringify(candidateProfile, null, 2) + '\n';
+        const profileRef = hash(
+          JSON.stringify(['rasta-rollback-profile-v1', drillRef, rollbackRef, profileText]),
+        );
+        expect(saved).toMatch(/نسخهٔ ۲/);
+        expect(saved).toContain(drillRef);
+        expect(saved).toContain(rollbackRef);
+        expect(saved).toContain(profileRef);
         for (const value of [
           report.temporary,
           report.recoveryId,
@@ -1320,6 +1417,10 @@ describe('standalone province-rollback-drill.mjs output', () => {
           candidate.pin,
           source,
           targetDigest,
+          hash(profileText),
+          candidateProfile.provinceId,
+          ...candidateProfile.modules,
+          'private-candidate',
           ...databases,
           'private-build',
           'sensitive-filename',
@@ -1362,6 +1463,7 @@ describe('standalone province-rollback-drill.mjs output', () => {
         expectUnavailable();
         await screen.findByText(sameRequirements);
         expectUnavailable();
+        await verifyCandidate();
         checkBuilds(
           replacedFileLabel,
           pin === previous.pin ? replacement : previous.pin,
@@ -1386,6 +1488,9 @@ describe('standalone province-rollback-drill.mjs output', () => {
         expectUnavailable();
         await screen.findByText(sameRequirements);
         checkBuilds();
+        await screen.findByText(needsProfile);
+        expectUnavailable();
+        await verifyCandidate();
         select(await screen.findByLabelText(picker), saved);
         expect(await screen.findByText(mismatch)).toBeVisible();
       },
@@ -1446,6 +1551,7 @@ describe('standalone province-rollback-drill.mjs output', () => {
           select(screen.getByLabelText(label), file(plannedText));
         }
         await screen.findByText(sameRequirements);
+        await verifyCandidate();
         checkBuilds();
         await screen.findByLabelText(picker);
         expect(screen.queryByText(confirmed)).toBeNull();

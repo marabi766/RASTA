@@ -100,6 +100,7 @@ type ComparisonField = {
 type Selection = {
   selection: number;
   reference: string | null;
+  profileBinding?: { rollbackSelection: number; reference: string };
   comparisons: Partial<Record<ComparisonKey, Comparison>>;
   retainedFiles: Partial<Record<ComparisonKey, File>>;
   sharedAttempts?: Partial<Record<ComparisonKey, number>>;
@@ -318,13 +319,13 @@ const reviewCopy = {
   rollback: {
     label: 'انتخاب گزارش قبلی تطبیق بازگشت',
     retryLabel: 'تلاش دوباره برای خواندن گزارش تطبیق بازگشت',
-    hint: 'برای ادامهٔ بازبینی، فایل متنی تطبیق بازگشت را بدون ویرایش انتخاب کنید.',
+    hint: 'پس از تطبیق فایل نمایهٔ مقصد و چکیده‌های هر دو ساخت با هر دو گزارش، فایل متنی تطبیق بازگشت را بدون ویرایش انتخاب کنید.',
     messages: {
       reading: 'در حال تطبیق گزارش قبلی بازگشت…',
       'choose-one': 'فقط یک فایل گزارش تطبیق بازگشت انتخاب کنید.',
       unreadable: 'خواندن گزارش تطبیق بازگشت ممکن نشد.',
       mismatch:
-        'گزارش قبلی تطبیق بازگشت با شواهد فعلی یکسان نیست. هر دو فهرست، گزارش‌های اصلی و فایل‌های چکیدهٔ همان دو ساخت را بررسی کنید.',
+        'گزارش قبلی تطبیق بازگشت با شواهد فعلی یکسان نیست. هر دو فهرست، گزارش‌های اصلی، فایل نمایهٔ مقصد و فایل‌های چکیدهٔ همان دو ساخت را بررسی کنید.',
       match:
         'تمام محتوای گزارش قبلی تطبیق بازگشت با نتیجهٔ فعلی یکسان است. این تطبیق اصالت یا تازگی شواهد و آمادگی بازیابی را ثابت نمی‌کند.',
     },
@@ -1337,6 +1338,7 @@ function BackupView({ services, source }: Props): ReactElement {
   const missingOwners = missingTransactionOwners(services);
   const needsOwners = missingOwners.length > 0;
   const blocked = !!recheck && batch?.kind !== 'match' && (!recheck.target || !rechecked);
+  const standalone = useReport(inspectStandaloneRollback);
   const report = useReport<DrillInspection>(
     (raw) =>
       reportSource?.manifestHash
@@ -1345,6 +1347,10 @@ function BackupView({ services, source }: Props): ReactElement {
     reportSource?.kind === 'listed' ? (report) => recoveryReference(pair, report) : undefined,
     {
       blocked,
+      rollback:
+        standalone.evidence && 'matchesRevision' in standalone.evidence
+          ? standalone.evidence
+          : undefined,
       onRead: () => setRetained(null),
       onInspected(inspection, selection, file) {
         if (inspection.kind === 'mismatch' && inspection.compareManifest) {
@@ -1431,7 +1437,7 @@ function BackupView({ services, source }: Props): ReactElement {
       current.entries === entries ? { ...current, sourceProfile: request } : current,
     );
     if (!file) return;
-    const status = await compareTargetFile(
+    const { status } = await compareTargetFile(
       file,
       (digest) => (digest === source ? 'match' : 'mismatch'),
       'profile',
@@ -1737,6 +1743,7 @@ function BackupView({ services, source }: Props): ReactElement {
     <>
       {backup}
       <StandaloneReview
+        report={standalone}
         services={services}
         drill={evidence && 'requiredRestores' in evidence ? evidence : null}
         compareDrill={report.compareShared}
@@ -1751,15 +1758,7 @@ function selectedBuild(
   return evidence && 'comparePreviousPin' in evidence ? evidence : null;
 }
 
-function useReport<T extends DrillInspection | StandaloneRollback>(
-  inspect: (raw: string) => T | Promise<T>,
-  referenceForDrill?: (report: Inventory) => Promise<string | null>,
-  options?: {
-    blocked: boolean;
-    onRead: () => void;
-    onInspected: (result: T, selection: number, file: File) => void;
-  },
-): {
+type ReportController<T> = {
   evidence: ReportResult<T> | null;
   reportControl: RefObject<HTMLInputElement | null>;
   review: ReviewProps;
@@ -1767,7 +1766,18 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
   selectReport: (event: ChangeEvent<HTMLInputElement>, retain?: ReportSelection) => Promise<void>;
   readReport: (file: File) => Promise<void>;
   resetReport: () => void;
-} {
+};
+
+function useReport<T extends DrillInspection | StandaloneRollback>(
+  inspect: (raw: string) => T | Promise<T>,
+  referenceForDrill?: (report: Inventory) => Promise<string | null>,
+  options?: {
+    blocked: boolean;
+    rollback?: StandaloneRollback & Selection;
+    onRead: () => void;
+    onInspected: (result: T, selection: number, file: File) => void;
+  },
+): ReportController<T> {
   const ticket = useRef(0);
   const reportControl = useRef<HTMLInputElement>(null);
   const [evidence, setEvidence] = useState<ReportResult<T> | null>(null);
@@ -1798,13 +1808,18 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
     const attempt = (attempts.current[key] ?? 0) + 1;
     attempts.current[key] = attempt;
 
-    function record(comparison: Comparison, retainedFile?: File): void {
+    function record(
+      comparison: Comparison,
+      retainedFile?: File,
+      profileBinding?: Selection['profileBinding'],
+    ): void {
       if (selection !== ticket.current || attempt !== attempts.current[key]) return;
       setEvidence((current) =>
         current && 'selection' in current && current.selection === selection
           ? {
               ...current,
               comparisons: { ...current.comparisons, [key]: comparison },
+              ...(key === 'compareCandidateProfileDigest' && { profileBinding }),
               retainedFiles: { ...current.retainedFiles, [key]: retainedFile },
               ...(sharedRead && {
                 sharedAttempts: { ...current.sharedAttempts, [key]: attempt },
@@ -1819,8 +1834,26 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
       const invalid = kind === 'profile' ? 'invalid-profile' : 'invalid-file';
       if (!input) return record(invalid);
       record(kind === 'profile' ? 'reading-profile' : 'reading');
-      const result = await compareTargetFile(input, field.check, kind);
-      return record(result === 'invalid' ? invalid : result);
+      const rollback = options?.rollback;
+      const { status, profileReference } = await compareTargetFile(
+        input,
+        field.check,
+        kind,
+        build.reference && rollback?.reference
+          ? {
+              drillReference: build.reference,
+              rollbackReference: rollback.reference,
+              compareRollbackProfileDigest: rollback.compareRollbackProfileDigest,
+            }
+          : undefined,
+      );
+      return record(
+        status === 'invalid' ? invalid : status,
+        undefined,
+        rollback && profileReference
+          ? { rollbackSelection: rollback.selection, reference: profileReference }
+          : undefined,
+      );
     }
     if (!input || kind === 'profile') return record('invalid-file');
     record('reading');
@@ -1945,6 +1978,12 @@ function RollbackReview({
 }): ReactElement {
   const hint = useId();
   const candidate = candidateBuildLabel(rollback.kind);
+  // A read started against a previous rollback cannot verify its replacement,
+  // even when the operator reselects an identical report.
+  const profileReference =
+    drill.profileBinding?.rollbackSelection === rollback.selection
+      ? drill.profileBinding.reference
+      : null;
   const pending: string[] = [];
   if (!drill.reference)
     pending.push(
@@ -1958,7 +1997,11 @@ function RollbackReview({
     pending.push('تطبیق فایل‌های چکیدهٔ هر دو ساخت با گزارش تمرین محلی هنوز کامل نیست.');
   if (!checkedBuilds(rollback))
     pending.push('تطبیق فایل‌های چکیدهٔ هر دو ساخت با گزارش مستقل بازگشت هنوز کامل نیست.');
-  if (pending.length || !drill.reference || !rollback.reference)
+  if (!profileReference)
+    pending.push(
+      'پس از انتخاب هر دو گزارش، فایل نمایهٔ پیشنهادی را در بخش «بررسی پوشش پشتیبان» انتخاب کنید. ورود دستی اثر انگشت یا فایل تطبیق مقصد برای این گزارش کافی نیست.',
+    );
+  if (pending.length || !drill.reference || !rollback.reference || !profileReference)
     return (
       <div role="status" className="space-y-1">
         <p className="font-semibold">برای دریافت یا بازبینی گزارش تطبیق بازگشت</p>
@@ -1973,23 +2016,27 @@ function RollbackReview({
   const limit =
     'این گزارش فقط برای بازبینی تمرین با داده‌های ساختگی است. در این بررسی هیچ بازیابی‌ای انجام نمی‌شود و نتیجه مجوز راه‌اندازی یا استقرار نیست.';
   const contents = [
-    'گزارش تطبیق بازگشت مستقل با تمرین محلی رستا — نسخهٔ ۱',
+    'گزارش تطبیق بازگشت مستقل با تمرین محلی رستا — نسخهٔ ۲',
     limit,
     rollback.kind === 'offline-rollback'
       ? 'طبق هر دو گزارش، بازگشت به ساخت قبلی برنامه‌ریزی‌شده بود.'
       : 'طبق هر دو گزارش، ساخت پیشنهادی به‌دلیل خطای مسیر پاداش رد شد. ساخت ردشده را به کار نبرید.',
     'نسخهٔ کد و نمایه‌های مبدأ و مقصد در دو گزارش یکسان است.',
+    'اثر انگشت محاسبه‌شده از فایل نمایهٔ پیشنهادی با اثر انگشت مقصد در هر دو گزارش مطابقت دارد.',
     `فایل‌های چکیدهٔ ساخت قبلی و ${candidate} با شناسه‌های متناظر در هر دو گزارش مطابقت دارند.`,
     `برای بازیابی پیش از راه‌اندازی ساخت قبلی، نام هر ${fa.format(rollback.requiredRestores.length)} سرویس و پایگاه دادهٔ متناظر در هر دو گزارش یکسان است.`,
     'شناسهٔ بستهٔ تمرین محلی شامل هر دو فهرست و گزارش نسخهٔ ۵ (SHA-256)',
     drill.reference,
     'شناسهٔ گزارش مستقل بازگشت (SHA-256)',
     rollback.reference,
-    'برای بازبینی، هر دو فهرست و هر دو گزارش اصلی را انتخاب کنید. در هر دو بخش فایل‌های چکیدهٔ همان دو ساخت را بررسی و سپس این فایل را بدون ویرایش انتخاب کنید.',
-    'اصالت و تازگی شواهد و مجوزها را جداگانه بررسی کنید.',
+    'شناسهٔ تطبیق فایل نمایهٔ پیشنهادی با هر دو گزارش (SHA-256)',
+    profileReference,
+    'برای بازبینی، هر دو فهرست و هر دو گزارش اصلی را انتخاب کنید. همان فایل نمایهٔ پیشنهادی را بدون تغییر در بخش «بررسی پوشش پشتیبان» انتخاب کنید. فایل‌های چکیدهٔ هر دو ساخت را با هر دو گزارش بسنجید و سپس این فایل را بدون ویرایش انتخاب کنید.',
+    'فایل‌های پشتیبان، اصالت و تازگی شواهد و مجوزها را جداگانه بررسی کنید.',
   ].join('\n');
   return (
     <div className="space-y-2 border-t border-border pt-3">
+      <p>فایل نمایهٔ پیشنهادی با اثر انگشت مقصد در هر دو گزارش مطابقت دارد.</p>
       <p id={hint}>{limit}</p>
       <ButtonLink
         tone="secondary"
@@ -2000,11 +2047,7 @@ function RollbackReview({
         <Download size={17} aria-hidden />
         دریافت گزارش تطبیق بازگشت
       </ButtonLink>
-      <ReviewImport
-        key={drill.reference + rollback.reference}
-        scope="rollback"
-        contents={contents}
-      />
+      <ReviewImport key={profileReference} scope="rollback" contents={contents} />
     </div>
   );
 }
@@ -2070,10 +2113,12 @@ function SharedBuildFiles({
 }
 
 function StandaloneReview({
+  report,
   drill,
   compareDrill,
   services,
 }: {
+  report: ReportController<ReturnType<typeof inspectStandaloneRollback>>;
   drill: (BoundDrill & Selection) | null;
   compareDrill: CompareShared;
   services: readonly BackupTarget[];
@@ -2081,8 +2126,7 @@ function StandaloneReview({
   const hint = useId();
   const picker = useId();
   const label = useId();
-  const { evidence, reportControl, selectReport, resetReport, review, compareShared } =
-    useReport(inspectStandaloneRollback);
+  const { evidence, reportControl, selectReport, resetReport, review, compareShared } = report;
 
   return (
     <details
