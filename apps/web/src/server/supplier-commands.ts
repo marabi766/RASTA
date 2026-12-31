@@ -29,7 +29,7 @@ import {
 } from '@/lib/supplier-fields';
 
 import { utcInstant } from './instant';
-import { tokenMemberships } from './realm-roles';
+import { tokenMemberships, tokenPerson } from './realm-roles';
 import type { WebSession } from './session';
 import { sessionAuthority, type SessionTokens } from './session-organization';
 import { signPayload, verifyPayload } from './signed-payload';
@@ -237,6 +237,11 @@ export function provenUnwritten(status: number, code: string | undefined): boole
 const answerSchema = z.object({ id: z.string().min(1) });
 export type WrittenSupplier = z.infer<typeof answerSchema>;
 
+const receiptId = z
+  .string()
+  .min(1)
+  .refine((id) => id === id.trim());
+
 export const registerSupplier = (
   session: WebSession,
   body: RegisterBody,
@@ -276,6 +281,42 @@ async function supplierHold(
   return held.kind === 'PENDING' && !held.request.former ? held.request : null;
 }
 
+// Submission returns the applicant's private QualificationView. The supplier is
+// scoped by the POST path. Only the lookup receipt below includes supplierId.
+function submissionAnswer(session: WebSession, body: SubmitBody): z.ZodType<WrittenSupplier> {
+  const actorId = tokenPerson(session.accessToken)?.actorId;
+  return z
+    .strictObject({
+      id: lookupId,
+      capability: z.literal(body.capability),
+      state: z.literal('SUBMITTED'),
+      submittedBy: receiptId.refine((id) => id === actorId),
+      submittedAt: utcInstant,
+      statement: z.string().nullable(),
+      decidedBy: z.null(),
+      decidedAt: z.null(),
+      rejectionReason: z.null(),
+      current: z.literal(false),
+      evidence: z
+        .array(z.strictObject({ documentId: z.string(), label: z.string().nullable() }))
+        .max(MAX_EVIDENCE_ITEMS),
+    })
+    .refine(
+      ({ statement, evidence }) =>
+        statement === (body.statement ?? null) &&
+        evidence.length === body.evidence.length &&
+        evidence.every(({ documentId, label }, index) => {
+          const item = body.evidence[index];
+          return (
+            item !== undefined &&
+            documentId === item.documentId.trim() &&
+            label === (item.label ?? null)
+          );
+        }),
+    )
+    .transform(({ id }) => ({ id }));
+}
+
 export async function submitQualification(
   session: WebSession,
   supplierId: string,
@@ -289,7 +330,7 @@ export async function submitQualification(
     path: `${supplierPath(supplierId)}/qualifications`,
     body,
     idempotency: 'NONE',
-    schema: answerSchema,
+    schema: submissionAnswer(session, body),
     mapping: SUBMIT_FIELD_MAPPING,
     fetchImpl,
   });
@@ -423,10 +464,6 @@ export const rejectQualification = (
     fetchImpl,
   });
 
-const receiptId = z
-  .string()
-  .min(1)
-  .refine((id) => id === id.trim());
 const receiptEpisode = z
   .object({
     id: receiptId,

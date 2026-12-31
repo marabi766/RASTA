@@ -39,6 +39,7 @@ import {
   reserveUnresolved,
   settleUnresolved,
   useUnresolvedStore,
+  type ReserveOutcome,
   type UnresolvedAttempt,
   type UnresolvedRequest,
 } from './unresolved-request';
@@ -64,8 +65,16 @@ function tokenOf(claims: Record<string, unknown>): string {
   return `h.${Buffer.from(JSON.stringify(claims)).toString('base64url')}.s`;
 }
 
-function tokenFor(organizationId: string | null, roles: string[], memberships?: string[]): string {
+const APPLICANT_ID = 'USR_APPLICANT';
+
+function tokenFor(
+  organizationId: string | null,
+  roles: string[],
+  memberships?: string[],
+  identity: { sub?: string; rasta_uid?: string } = { sub: 'user-1', rasta_uid: APPLICANT_ID },
+): string {
   return tokenOf({
+    ...identity,
     ...(organizationId === null
       ? {}
       : {
@@ -328,6 +337,19 @@ const problem = (
 });
 
 const S = session();
+const submitted = {
+  id: 'QUA_1',
+  capability: 'GOODS_SUPPLY',
+  state: 'SUBMITTED',
+  submittedBy: APPLICANT_ID,
+  submittedAt: '2026-10-23T08:00:00.000Z',
+  statement: null,
+  decidedBy: null,
+  decidedAt: null,
+  rejectionReason: null,
+  current: false,
+  evidence: [{ documentId: 'DOC_1', label: null }],
+};
 
 beforeEach(() => useUnresolvedStore(memoryUnresolvedStore()));
 afterEach(() => useUnresolvedStore());
@@ -338,8 +360,9 @@ describe('private lookup of an unresolved qualification submission', () => {
   const body = {
     capability: 'GOODS_SUPPLY' as const,
     statement: 'شرح خصوصی',
-    evidence: [{ documentId: 'DOC_PRIVATE' }],
+    evidence: [{ documentId: 'DOC_PRIVATE', label: 'برچسب خصوصی' }],
   };
+  const submission = { ...submitted, ...body };
   const receipt = {
     id: 'QUA_1',
     supplierId,
@@ -351,8 +374,8 @@ describe('private lookup of an unresolved qualification submission', () => {
   };
   const unavailable = { kind: 'UNAVAILABLE' };
 
-  async function reserve(statement = body.statement): Promise<UnresolvedAttempt> {
-    const reservation = await reserveUnresolved(S, scope, {
+  function tryReserve(statement = body.statement): Promise<ReserveOutcome> {
+    return reserveUnresolved(S, scope, {
       key: 'form-key',
       digest: requestDigest(S, SUPPLIER_WRITE_PURPOSE, {
         command: 'SUBMIT_QUALIFICATION',
@@ -365,6 +388,10 @@ describe('private lookup of an unresolved qualification submission', () => {
       deadline: null,
       windowMs: null,
     });
+  }
+
+  async function reserve(statement = body.statement): Promise<UnresolvedAttempt> {
+    const reservation = await tryReserve(statement);
     if (reservation.kind !== 'RESERVED') throw new Error(reservation.kind);
     return reservation.attempt;
   }
@@ -374,6 +401,94 @@ describe('private lookup of an unresolved qualification submission', () => {
     if (held.kind !== 'PENDING') throw new Error(held.kind);
     return held.request;
   }
+
+  it('confirms the matching applicant view with only the new qualification id', async () => {
+    const attempt = await reserve();
+    const { impl, seen } = gateway(201, submission);
+    const result = await submitQualification(S, supplierId, body, impl);
+    expect(seen).toHaveLength(1);
+    expect(result).toEqual({
+      kind: 'CREATED',
+      data: { id: submission.id },
+      correlationId: seen[0]!.headers.get('x-correlation-id'),
+    });
+    expect(await settleUnresolved(attempt, 'CONFIRMED')).toBe(true);
+    expect(await readUnresolved(S, scope)).toEqual({ kind: 'NONE' });
+  });
+
+  it.each([
+    [{ sub: S.subject }, 'CREATED'],
+    [{}, 'UNKNOWN_OUTCOME'],
+  ] as const)(
+    'uses the bearer subject only when available without a platform id #%#',
+    async (identity, kind) => {
+      const caller = session(tokenFor('ORG-A', ['SUPPLIER'], undefined, identity));
+      const { impl } = gateway(201, { ...submission, submittedBy: S.subject });
+      expect((await submitQualification(caller, supplierId, body, impl)).kind).toBe(kind);
+    },
+  );
+
+  it.each([
+    null,
+    { id: submission.id },
+    receipt,
+    { ...submission, id: ' ' },
+    { ...submission, submittedBy: undefined },
+    { ...submission, submittedBy: 'USR_OTHER' },
+    { ...submission, submittedBy: S.subject },
+    { ...submission, capability: 'CONTRACTING' },
+    { ...submission, state: 'APPROVED' },
+    { ...submission, state: 'REJECTED' },
+    { ...submission, current: true },
+    { ...submission, submittedAt: '2026-02-31T12:00:00Z' },
+    { ...submission, decidedBy: 'USR_REVIEWER' },
+    { ...submission, decidedAt: submission.submittedAt },
+    { ...submission, rejectionReason: 'private' },
+    { ...submission, decisionNote: 'private' },
+    { ...submission, statement: 'متن دیگر' },
+    { ...submission, evidence: [] },
+    { ...submission, evidence: [...body.evidence, ...body.evidence] },
+    { ...submission, evidence: [{ ...body.evidence[0], documentId: 'DOC_OTHER' }] },
+    { ...submission, evidence: [{ ...body.evidence[0], label: null }] },
+  ])('keeps an unsafe submission reply held for private lookup only #%#', async (answer) => {
+    const attempt = await reserve();
+    const write = gateway(201, answer);
+    const result = await submitQualification(S, supplierId, body, write.impl);
+    expect(write.seen).toHaveLength(1);
+    const correlationId = write.seen[0]!.headers.get('x-correlation-id');
+    expect(result).toEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId,
+      recoveryToken: expect.any(String),
+    });
+    if (!result.recoveryToken) throw new Error('Missing recovery token');
+    const decoded = Buffer.from(result.recoveryToken.split('.')[0]!, 'base64url').toString();
+    expect(JSON.parse(decoded)).toEqual({
+      holdId: attempt.id,
+      supplierId,
+      capability: body.capability,
+      correlationId,
+      exp: expect.any(Number),
+    });
+    expect(await settleUnresolved(attempt, 'UNRESOLVED')).toBe(true);
+    const held = await pending();
+    expect(held).toMatchObject({ id: attempt.id, inFlight: false });
+    const lookup = gateway(200, receipt);
+    expect(
+      await lookupQualificationSubmission(S, supplierId, result.recoveryToken, lookup.impl),
+    ).toEqual({
+      kind: 'FOUND',
+      receipt,
+    });
+    expect(lookup.seen).toHaveLength(1);
+    expect(lookup.seen[0]).toMatchObject({
+      method: 'POST',
+      url: 'http://gateway.test:3000/v1/suppliers/SUP_1/qualifications/lookup',
+    });
+    expect(lookup.seen[0]!.body).toEqual({ correlationId });
+    expect(await tryReserve()).toEqual({ kind: 'HELD', reason: 'RECONCILE_ONLY', request: held });
+    expect(await pending()).toEqual(held);
+  });
 
   async function lostResponse(): Promise<{ token: string; correlationId: string }> {
     const attempt = await reserve();
@@ -553,7 +668,7 @@ describe('what is sent to the gateway', () => {
     path: string;
     body: unknown;
     decision?: 'APPROVED' | 'REJECTED';
-    receipt?: typeof suspended | typeof active;
+    receipt?: typeof suspended | typeof active | typeof submitted;
     run: (impl: typeof fetch) => Promise<{ kind: string }>;
   }[] = [
     {
@@ -565,6 +680,7 @@ describe('what is sent to the gateway', () => {
     },
     {
       name: 'submit a qualification',
+      receipt: submitted,
       path: '/v1/suppliers/SUP_1/qualifications',
       body: { capability: 'GOODS_SUPPLY', evidence: [{ documentId: 'DOC_1' }] },
       run: (impl) =>
