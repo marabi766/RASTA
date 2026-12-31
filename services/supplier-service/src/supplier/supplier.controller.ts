@@ -34,6 +34,8 @@ import {
   standingSnapshotQuerySchema,
   submitQualificationSchema,
   suspendSupplierSchema,
+  suspensionLookupIdSchema,
+  suspensionLookupSchema,
   type ApproveQualificationDto,
   type ListQualifiedForQuery,
   type OrderEligibility,
@@ -49,6 +51,8 @@ import {
   type StandingSnapshotQuery,
   type SubmitQualificationDto,
   type SuspendSupplierDto,
+  type SuspensionLookupDto,
+  type SuspensionReceipt,
 } from './dto';
 import {
   DIRECTORY_ROLES,
@@ -349,6 +353,26 @@ export class SupplierController {
   }
 
   // -- suspension -----------------------------------------------------------
+
+  @Post(':id/suspensions/lookup')
+  @HttpCode(HttpStatus.OK)
+  @Roles(...PLATFORM_ROLES)
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'Recover a suspension or reinstatement without repeating the command',
+    description:
+      'Only the original operator with current decision authority can recover a receipt. ' +
+      'Send supplierOrganizationId, command (SUSPEND or REINSTATE) and the original correlationId ' +
+      '(UUID or ULID) in the body. The command is historical. The current supplier status alone ' +
+      'does not establish order eligibility. A missing or ambiguous match leaves the outcome ' +
+      'unconfirmed and returns 404.',
+  })
+  async lookupSuspension(
+    @Param('id', zodPipe(suspensionLookupIdSchema)) id: string,
+    @Body(zodPipe(suspensionLookupSchema)) dto: SuspensionLookupDto,
+  ): Promise<SuspensionReceipt> {
+    return this.suspensions.lookupSuspension(id, dto);
+  }
 
   @Post(':id/suspend')
   @HttpCode(HttpStatus.OK)

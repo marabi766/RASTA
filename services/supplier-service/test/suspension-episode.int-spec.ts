@@ -211,15 +211,107 @@ describe('the episode refusal over HTTP', () => {
   let api: ApiHarness;
   const supplierOrg = apiTenant('EPISODE-SUPPLIER');
   const platformOrg = apiTenant('EPISODE-PLATFORM');
+  const receiptOrg = apiTenant('EPISODE-RECEIPT');
+  const organizations = [supplierOrg, receiptOrg];
 
   beforeAll(async () => {
     api = await startApi();
-    await cleanup(api.prisma, [supplierOrg]);
+    await cleanup(api.prisma, organizations);
   });
 
   afterAll(async () => {
-    await cleanup(api.prisma, [supplierOrg]);
+    await cleanup(api.prisma, organizations);
     await api.close();
+  });
+
+  it('recovers the exact historical command privately and never rewrites an episode or its outbox', async () => {
+    const http = () => request(api.app.getHttpServer());
+    const suspender = `Bearer ${platformAdmin(platformOrg)}`;
+    const reinstater = `Bearer ${platformAdmin(platformOrg)}`;
+    const registered = await http()
+      .post('/v1/suppliers')
+      .set('authorization', `Bearer ${supplierActor(receiptOrg)}`)
+      .send({ displayName: 'A workshop', capabilities: ['WORKSHOP_SERVICE'] })
+      .expect(201);
+    const supplierId = registered.body.id as string;
+    const path = `/v1/suppliers/${supplierId}`;
+    const lookupPath = `${path}/suspensions/lookup`;
+    const suspend = (latestSuspensionId: string | null, correlationId: string) =>
+      http()
+        .post(`${path}/suspend`)
+        .set('authorization', suspender)
+        .set('x-correlation-id', correlationId)
+        .send({ reason: 'Private reason', latestSuspensionId })
+        .expect(200);
+    const reinstate = (suspensionId: string, correlationId: string) =>
+      http()
+        .post(`${path}/reinstate`)
+        .set('authorization', reinstater)
+        .set('x-correlation-id', correlationId)
+        .send({ reason: 'Private lifting', suspensionId })
+        .expect(200);
+    const recover = (token: string, body: object) =>
+      http().post(lookupPath).set('authorization', token).send(body);
+    const snapshot = async () => ({
+      episodes: await runUnscoped('inspect the test supplier’s own episode audit', () =>
+        api.prisma.client.suspension.findMany({
+          where: { supplierId, organizationId: receiptOrg },
+          orderBy: { id: 'asc' },
+        }),
+      ),
+      outbox: await outboxFor(api.prisma, receiptOrg),
+    });
+    const opening = {
+      command: 'SUSPEND',
+      supplierOrganizationId: receiptOrg,
+      correlationId: '4ea2c413-4c54-496d-8e42-98b7cfca369b',
+    };
+    const lifting = {
+      ...opening,
+      command: 'REINSTATE',
+      correlationId: '01ARZ3NDEKTSV4RRFFQ69G5FAV',
+    };
+    const first = await suspend(null, opening.correlationId);
+    const suspensionId = first.body.suspensions[0].id as string;
+    const lifted = await reinstate(suspensionId, lifting.correlationId);
+    const second = await suspend(suspensionId, '99e6fe86-6d79-49e4-8e88-81567b9d245b');
+    const secondId = second.body.suspensions[0].id as string;
+    const suspended = await snapshot();
+    await recover(reinstater, lifting).expect('Cache-Control', 'private, no-store').expect(200, {
+      supplierId,
+      suspensionId,
+      command: 'REINSTATE',
+      occurredAt: lifted.body.suspensions[0].reinstatedAt,
+      supplierStatus: 'SUSPENDED',
+    });
+    expect(await snapshot()).toEqual(suspended);
+
+    await reinstate(secondId, 'a7780dbe-08ef-41ea-a8d1-c63ed780eec6');
+    const active = await snapshot();
+    const receipt = await recover(suspender, opening)
+      .expect('Cache-Control', 'private, no-store')
+      .expect(200, {
+        supplierId,
+        suspensionId,
+        command: 'SUSPEND',
+        occurredAt: first.body.suspensions[0].suspendedAt,
+        supplierStatus: 'ACTIVE',
+      });
+    await recover(suspender, opening).expect(200, receipt.body);
+    await recover(reinstater, opening).expect(404);
+    await recover(suspender, lifting).expect(404);
+    await recover(suspender, { ...opening, command: 'REINSTATE' }).expect(404);
+    await recover(suspender, { ...opening, supplierOrganizationId: supplierOrg }).expect(404);
+    await recover(`Bearer ${platformAdmin(receiptOrg)}`, opening).expect(403);
+    await http().post(lookupPath).send(opening).expect(401);
+    expect(await snapshot()).toEqual(active);
+
+    const third = await suspend(secondId, opening.correlationId);
+    await reinstate(third.body.suspensions[0].id, lifting.correlationId);
+    const ambiguous = await snapshot();
+    await recover(suspender, opening).expect(404);
+    await recover(reinstater, lifting).expect(404);
+    expect(await snapshot()).toEqual(ambiguous);
   });
 
   it('answers 409 OPTIMISTIC_LOCK_FAILED with the closed detail code, and requires the field', async () => {

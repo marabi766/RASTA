@@ -33,6 +33,8 @@ import {
   supplierDetailViewSchema,
   supplierDirectoryViewSchema,
   suspendSupplierSchema,
+  suspensionLookupSchema,
+  suspensionReceiptSchema,
 } from '../supplier/dto';
 
 /**
@@ -77,10 +79,12 @@ const PERFORMANCE_ROUTE = 'GET /v1/suppliers/{id}/performance';
 const QUALIFICATION_LOOKUP_ROUTE = 'POST /v1/suppliers/{id}/qualifications/lookup';
 const DECISION_LOOKUP_ROUTE =
   'POST /v1/suppliers/{id}/qualifications/{qualificationId}/decision/lookup';
+const SUSPENSION_LOOKUP_ROUTE = 'POST /v1/suppliers/{id}/suspensions/lookup';
 const PRIVATE_ROUTES = new Set([
   PERFORMANCE_ROUTE,
   QUALIFICATION_LOOKUP_ROUTE,
   DECISION_LOOKUP_ROUTE,
+  SUSPENSION_LOOKUP_ROUTE,
 ]);
 const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.ZodTypeAny }> = {
   'POST /v1/suppliers': { status: '201', schema: supplierDetailViewSchema },
@@ -88,6 +92,7 @@ const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.ZodType
   [PERFORMANCE_ROUTE]: { status: '200', schema: performanceSummarySchema },
   'POST /v1/suppliers/{id}/suspend': { status: '200', schema: supplierDetailViewSchema },
   'POST /v1/suppliers/{id}/reinstate': { status: '200', schema: supplierDetailViewSchema },
+  [SUSPENSION_LOOKUP_ROUTE]: { status: '200', schema: suspensionReceiptSchema },
 
   // The catalogue-safe projection. Deliberately a different schema from the
   // detail view above, and published as one.
@@ -130,6 +135,7 @@ const REQUEST_BODIES: Record<string, z.ZodTypeAny> = {
   'POST /v1/suppliers/{id}/qualifications/{qualificationId}/reject': rejectQualificationSchema,
   'POST /v1/suppliers/{id}/suspend': suspendSupplierSchema,
   'POST /v1/suppliers/{id}/reinstate': reinstateSupplierSchema,
+  [SUSPENSION_LOOKUP_ROUTE]: suspensionLookupSchema,
 };
 
 const QUERY_SCHEMAS: Record<string, z.ZodTypeAny> = {

@@ -1,6 +1,6 @@
 import { Injectable } from '@nestjs/common';
 import { runUnscoped } from '@rasta/nest-common';
-import type { Prisma, Qualification, Supplier } from '../generated/prisma';
+import type { Prisma, Qualification, Supplier, Suspension } from '../generated/prisma';
 import { PrismaService, type ExtendedPrismaClient } from '../prisma/prisma.service';
 import { transactionNow } from '../shared/clock';
 import type { SupplierCapability } from './capabilities';
@@ -126,7 +126,30 @@ type SubmissionReceiptRow = SubmissionKey &
     supplier: SubmissionSupplier;
   };
 // Correlation ids can be reused. A second row is enough to rule out a unique match.
-const SUBMISSION_MATCH_LIMIT = 2;
+const RECEIPT_MATCH_LIMIT = 2;
+
+type SuspensionKey = Pick<Suspension, 'supplierId' | 'organizationId'> &
+  (
+    | Pick<Suspension, 'suspendedBy' | 'suspendedCorrelationId'>
+    | {
+        reinstatedBy: string;
+        reinstatedCorrelationId: string;
+      }
+  );
+type SuspensionReceiptRow = Pick<
+  Suspension,
+  'id' | 'supplierId' | 'organizationId' | 'suspendedAt'
+> &
+  Partial<
+    Pick<
+      Suspension,
+      | 'suspendedBy'
+      | 'suspendedCorrelationId'
+      | 'reinstatedBy'
+      | 'reinstatedCorrelationId'
+      | 'reinstatedAt'
+    >
+  > & { supplier: SubmissionSupplier };
 
 type DecisionKey = Pick<Qualification, 'id' | 'supplierId' | 'organizationId'> & {
   decidedBy: string;
@@ -559,7 +582,7 @@ export class SupplierRepository {
         ...key,
         supplier: { id: key.supplierId, organizationId: key.organizationId },
       },
-      take: SUBMISSION_MATCH_LIMIT,
+      take: RECEIPT_MATCH_LIMIT,
       select: {
         id: true,
         supplierId: true,
@@ -572,6 +595,35 @@ export class SupplierRepository {
         supplier: { select: { id: true, organizationId: true, status: true } },
       },
     });
+    return matches.length === 1 ? (matches[0] ?? null) : null;
+  }
+
+  /** Match the requested side of an episode, including closed and superseded episodes. */
+  async findSuspensionReceipt(key: SuspensionKey): Promise<SuspensionReceiptRow | null> {
+    const suspending = 'suspendedBy' in key;
+    const matches = await runUnscoped(
+      'the operator acts outside the supplier tenant, explicitly bound on both episode and supplier',
+      () =>
+        this.prisma.client.suspension.findMany({
+          where: {
+            ...key,
+            supplier: { id: key.supplierId, organizationId: key.organizationId },
+          },
+          take: RECEIPT_MATCH_LIMIT,
+          select: {
+            id: true,
+            supplierId: true,
+            organizationId: true,
+            suspendedAt: true,
+            suspendedBy: suspending,
+            suspendedCorrelationId: suspending,
+            reinstatedBy: !suspending,
+            reinstatedCorrelationId: !suspending,
+            reinstatedAt: !suspending,
+            supplier: { select: { id: true, organizationId: true, status: true } },
+          },
+        }),
+    );
     return matches.length === 1 ? (matches[0] ?? null) : null;
   }
 
