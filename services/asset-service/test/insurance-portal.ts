@@ -108,7 +108,17 @@ export const portal = jest.requireActual<{
     [string, unknown, ('REVIEW' | 'SAVED' | 'ATTEMPT')?]
   >;
   recoverInsuranceRenewal: PortalAction<
-    [string, ('UNIQUE' | 'PRICE_CHOICES' | 'SAVED_CHOICES' | { choice: string })?]
+    [
+      string,
+      (
+        | 'UNIQUE'
+        | 'PRICE_CHOICES'
+        | 'SAVED_CHOICES'
+        | { choice: string }
+        | { inspectPending: string }
+        | { reconcilePending: string }
+      )?,
+    ]
   >;
   recoverReviewedInsuranceRenewal: PortalAction<
     [

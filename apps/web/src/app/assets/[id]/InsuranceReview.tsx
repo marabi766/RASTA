@@ -2104,7 +2104,9 @@ function OfferTerms({
   overlapCandidates,
   saleHistoryLinks,
 }: {
-  state: Extract<InsuranceReviewState, { kind: 'REVIEWED' | 'SIMULATED' }>;
+  state:
+    | Extract<InsuranceReviewState, { kind: 'REVIEWED' | 'SIMULATED' }>
+    | Extract<InsuranceRecoveryState, { kind: 'PENDING_REVIEW' }>;
   samples: Labels;
   review: ReceiptScope;
   refresh: ReviewProps['refresh'];
@@ -2128,7 +2130,12 @@ function OfferTerms({
   return (
     <div className="flex flex-col gap-2 rounded-lg border border-border p-4 text-sm">
       <h4 className="font-bold">
-        {simulated ? 'رسید شبیه‌سازی' : 'شرایط آزمایشی'} {samples[state.sample]}
+        {simulated
+          ? 'رسید شبیه‌سازی'
+          : state.kind === 'PENDING_REVIEW'
+            ? 'شرایط ثبت‌شدهٔ تمدید بی‌پاسخ'
+            : 'شرایط آزمایشی'}{' '}
+        {samples[state.sample]}
       </h4>
       {simulated && (
         <Alert tone="info">
@@ -2158,7 +2165,7 @@ function OfferTerms({
             فرانشیز روی رسید را مستقیماً با مبالغ پیشنهادهای تازه مقایسه کرد.
           </Alert>
         </div>
-      ) : !simulated && renewal ? (
+      ) : state.kind === 'REVIEWED' && renewal ? (
         <RenewalReviewCoverage currentEnd={source?.validTo} period={state.window} />
       ) : !simulated && !(Date.parse(state.window.validFrom) < Date.parse(state.window.validTo)) ? (
         <p>دورهٔ پیشنهاد انتخاب‌شده در دسترس نیست.</p>
@@ -3688,7 +3695,9 @@ function LostReceiptLookup({
   const attemptInput = useRef<HTMLInputElement>(null);
   const [validAttempt, setValidAttempt] = useState(false);
   const [exact, setExact] = useState(false);
-  const [checkedGroup, setCheckedGroup] = useState<'all' | 'saved'>();
+  const [checkedGroup, setCheckedGroup] = useState<'all' | 'saved' | 'inspect' | 'reconcile'>();
+  const checkingUnanswered = checkedGroup === 'inspect' || checkedGroup === 'reconcile';
+  const fromSavedList = checkedGroup === 'saved' || checkingUnanswered;
   const [chosenNumber, setChosenNumber] = useState<string>();
   const [response, check, pending] = useActionState<
     InsuranceRecoveryState | null,
@@ -3696,12 +3705,40 @@ function LostReceiptLookup({
     | { choice: string }
     | { listPrices: true }
     | { savedOnly: true }
+    | { inspectPending: true }
+    | { reconcilePending: true }
     | { reconcile: true }
     | undefined
-  >(async (_, reference): Promise<InsuranceRecoveryState> => {
+  >(async (previous, reference): Promise<InsuranceRecoveryState> => {
     const form = new FormData();
     form.set(CSRF_FIELD, review.csrfToken);
     try {
+      if (typeof reference === 'object' && 'inspectPending' in reference) {
+        if (
+          !review.renewalPolicyId ||
+          reviewedOffer ||
+          previous?.kind !== 'CHOICES' ||
+          !previous.unresolved ||
+          !isReference(previous.choices[0])
+        )
+          return { kind: 'UNVERIFIED' };
+        // Every saved choice authenticates the same set, including the unresolved attempt.
+        return await submitRenewalRecovery(review.assetId, review.renewalPolicyId, form, {
+          inspectPending: previous.choices[0],
+        });
+      }
+      if (typeof reference === 'object' && 'reconcilePending' in reference) {
+        if (
+          !review.renewalPolicyId ||
+          reviewedOffer ||
+          previous?.kind !== 'PENDING_REVIEW' ||
+          !isReference(previous.reference)
+        )
+          return { kind: 'UNVERIFIED' };
+        return await submitRenewalRecovery(review.assetId, review.renewalPolicyId, form, {
+          reconcilePending: previous.reference,
+        });
+      }
       if (typeof reference === 'object' && 'choice' in reference) {
         if (!isReference(reference.choice)) return { kind: 'UNVERIFIED' };
         if (review.renewalPolicyId !== null) {
@@ -3795,8 +3832,9 @@ function LostReceiptLookup({
     (!reviewedOffer || isReference(reviewedOffer.reference)) &&
     (!response ||
       response.kind === 'UNVERIFIED' ||
-      (checkedGroup === 'saved' &&
+      (fromSavedList &&
         (response.kind === 'SIMULATED' ||
+          response.kind === 'PENDING_REVIEW' ||
           response.kind === 'UNAVAILABLE' ||
           (!reviewedOffer && response.kind === 'EXPIRED'))));
   const label = reviewedOffer
@@ -3875,6 +3913,13 @@ function LostReceiptLookup({
       {pending && checkedGroup && chosenNumber && (
         <p role="status">در حال بررسی رسید تمدید انتخاب‌شده…</p>
       )}
+      {pending && checkingUnanswered && (
+        <p role="status">
+          {checkedGroup === 'inspect'
+            ? 'در حال خواندن شرایط ثبت‌شدهٔ تمدید…'
+            : 'در حال پیگیری تمدید بی‌پاسخ…'}
+        </p>
+      )}
       {renewal &&
         (result?.kind === 'CHOICES' || result?.kind === 'SIMULATED') &&
         result.unresolved && (
@@ -3883,7 +3928,60 @@ function LostReceiptLookup({
             مشخص نیست و این رسیدها به معنی صدور بیمه‌نامه یا پرداخت نیستند.
           </Alert>
         )}
-      {result?.kind === 'SIMULATED' ? (
+      {renewal &&
+        !reviewedOffer &&
+        checkedGroup === 'saved' &&
+        result?.kind === 'CHOICES' &&
+        result.unresolved &&
+        isReference(result.choices[0]) && (
+          <Button
+            type="button"
+            tone="secondary"
+            disabled={pending}
+            aria-label={'نمایش شرایط تمدید بی‌پاسخ، بدون استعلام' + policyLabel}
+            onClick={() => {
+              setCheckedGroup('inspect');
+              startTransition(() => check({ inspectPending: true }));
+            }}
+          >
+            نمایش شرایط تمدید بی‌پاسخ، بدون استعلام
+          </Button>
+        )}
+      {result?.kind === 'PENDING_REVIEW' ? (
+        renewal &&
+        !reviewedOffer &&
+        checkedGroup === 'inspect' &&
+        isReference(result.reference) && (
+          <>
+            <Alert tone="warning">
+              نتیجهٔ این تمدید آزمایشی هنوز مشخص نیست. این شرایط هنگام درخواست ثبت شده‌اند و ممکن
+              است با پیشنهاد امروز متفاوت باشند. پیش از پیگیری، دورهٔ پوشش و مبالغ را بررسی کنید.
+            </Alert>
+            <OfferTerms
+              state={result}
+              eligibleSamples={SAMPLES}
+              samples={samples}
+              review={review}
+              refresh={refresh}
+              renewalHref={renewalHref}
+              source={undefined}
+              quote={undefined}
+              overlapCandidates={undefined}
+            />
+            <Button
+              type="button"
+              disabled={pending}
+              aria-label={'پیگیری تمدید بی‌پاسخ با همین شرایط ثبت‌شده' + policyLabel}
+              onClick={() => {
+                setCheckedGroup('reconcile');
+                startTransition(() => check({ reconcilePending: true }));
+              }}
+            >
+              پیگیری تمدید بی‌پاسخ با همین شرایط ثبت‌شده
+            </Button>
+          </>
+        )
+      ) : result?.kind === 'SIMULATED' ? (
         <>
           {chosenNumber && (
             <strong>
@@ -3959,8 +4057,9 @@ function LostReceiptLookup({
           {result.kind === 'REFUSED'
             ? reviewMessage(result)
             : {
-                UNVERIFIED:
-                  renewal && chosenNumber
+                UNVERIFIED: checkingUnanswered
+                  ? 'نتیجهٔ تمدید آزمایشی مشخص نیست. فهرست رسیدهای ذخیره‌شده را دوباره بررسی کنید.'
+                  : renewal && chosenNumber
                     ? reviewedOffer
                       ? 'رسید تمدید انتخاب‌شده تأیید نشد. برای دیدن فهرست به‌روز، دوباره با همین شرایط پیگیری کنید.'
                       : 'رسید تمدید انتخاب‌شده تأیید نشد. فهرست رسیدهای ذخیره‌شده را دوباره بررسی کنید.'
@@ -3971,8 +4070,9 @@ function LostReceiptLookup({
                           ? 'همهٔ رسیدهای تمدید آزمایشی تأیید نشدند. نتیجهٔ درخواست بی‌پاسخ همچنان مشخص نیست.'
                           : 'فهرست رسیدهای تمدید آزمایشی تأیید نشد. نتیجهٔ تمدید همچنان مشخص نیست.'
                         : unverified,
-                EXPIRED:
-                  renewal && !reviewedOffer && chosenNumber
+                EXPIRED: checkingUnanswered
+                  ? 'مهلت بررسی شرایط تمدید بی‌پاسخ تمام شده است. فهرست رسیدهای ذخیره‌شده را دوباره بررسی کنید.'
+                  : renewal && !reviewedOffer && chosenNumber
                     ? 'مهلت انتخاب این رسید تمام شده است. فهرست رسیدهای ذخیره‌شده را دوباره بررسی کنید.'
                     : 'مهلت پیگیری با این بررسی تمام شده است. پیشنهاد را دوباره بررسی کنید.',
                 TERMS_CHANGED:
@@ -3986,7 +4086,7 @@ function LostReceiptLookup({
       ) : null}
       {renewal &&
         !reviewedOffer &&
-        checkedGroup !== 'saved' &&
+        !fromSavedList &&
         (response?.kind === 'UNVERIFIED' ||
           (checkedGroup && (response?.kind === 'EXPIRED' || response?.kind === 'UNAVAILABLE'))) && (
           <>
@@ -4186,7 +4286,8 @@ function KnownReceipt({
           if (saved.kind === 'SIMULATED') return { reference, receipt: saved };
           if (saved.kind === 'REFUSED') return reviewMessage(saved);
           if (saved.kind === 'TERMS_CHANGED') return { kind: 'TERMS_CHANGED' };
-          if (saved.kind === 'CHOICES') return RECEIPT_RETRY_MESSAGE;
+          if (saved.kind === 'CHOICES' || saved.kind === 'PENDING_REVIEW')
+            return RECEIPT_RETRY_MESSAGE;
           return {
             UNVERIFIED: renewal
               ? 'رسید ذخیره‌شده برای این شناسه تأیید نشد. نتیجهٔ تمدید مشخص نیست.'

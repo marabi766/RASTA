@@ -1378,6 +1378,95 @@ describe('renewal after losing the tab receipt', () => {
   const listRenewals = { name: /مشاهدهٔ رسیدهای ذخیره‌شدهٔ تمدید/ };
   const savedOnly = { name: /فقط رسیدهای ثبت‌شدهٔ تمدید/ };
   const unanswered = /یک درخواست تمدید آزمایشی هنوز بی‌پاسخ است/;
+  const inspectPending = { name: /نمایش شرایط تمدید بی‌پاسخ، بدون استعلام/ };
+  const reconcilePending = { name: /پیگیری تمدید بی‌پاسخ با همین شرایط ثبت‌شده/ };
+  const pendingReview = {
+    kind: 'PENDING_REVIEW',
+    reference: 'encrypted-owner-review',
+    sample: receipt.sample,
+    window: receipt.window,
+    offer: receipt.offer,
+  } as const;
+
+  it('requires separate owner actions to read the lost terms and reconcile exactly that attempt', async () => {
+    const choices = ['sealed-earlier-price', 'sealed-later-price'];
+    recovery
+      .mockResolvedValueOnce({ kind: 'CHOICES', choices, unresolved: true })
+      .mockResolvedValueOnce(pendingReview)
+      .mockResolvedValueOnce(receipt);
+    const page = render(
+      <InsuranceReview {...renewalProps} review={renewal} renewalHref={renewalHref} />,
+    );
+    fireEvent.click(screen.getByRole('button', savedOnly));
+    const inspect = await screen.findByRole('button', inspectPending);
+    expect(screen.queryByRole('button', reconcilePending)).toBeNull();
+    expectNoReceipt(policyId);
+    fireEvent.click(inspect);
+    const reconcile = await screen.findByRole('button', reconcilePending);
+    expect(reconcile.closest('[dir]')).toHaveAttribute('dir', 'rtl');
+    expect(
+      screen.getByRole('heading', { name: 'شرایط ثبت‌شدهٔ تمدید بی‌پاسخ ' + samples.sampleB }),
+    ).toBeVisible();
+    expect(screen.getByText(/نتیجهٔ این تمدید آزمایشی هنوز مشخص نیست/)).toBeVisible();
+    expect(
+      screen.getByText('حق بیمهٔ نمونه ' + formatMoney(receipt.offer.premiumMinor)),
+    ).toBeVisible();
+    expect(
+      screen.getByText('فرانشیز نمونه ' + formatMoney(receipt.offer.deductibleMinor)),
+    ).toBeVisible();
+    expect(screen.queryByRole('button', policyLookup)).toBeNull();
+    expect(screen.queryByRole('heading', heading)).toBeNull();
+    expect(screen.queryByRole('group', { name: 'انتخاب رسید تمدید بیمه' })).toBeNull();
+    expect(recovery).toHaveBeenCalledTimes(2);
+    for (const token of [...choices, pendingReview.reference]) {
+      expect(page.container.innerHTML).not.toContain(token);
+      expect(JSON.stringify(sessionStorage)).not.toContain(token);
+    }
+    fireEvent.click(reconcile);
+    expect(await screen.findByRole('heading', heading)).toBeVisible();
+    expect(screen.queryByRole('button', reconcilePending)).toBeNull();
+    expect(screen.queryByText(unanswered)).toBeNull();
+    expectReceiptRecord(policyId);
+    expect(recovery.mock.calls.map((call) => call[3])).toEqual([
+      'SAVED_CHOICES',
+      { inspectPending: choices[0] },
+      { reconcilePending: pendingReview.reference },
+    ]);
+    for (const [asset, prior, form] of recovery.mock.calls) {
+      expect([asset, prior, ...form.entries()]).toEqual([
+        review.assetId,
+        policyId,
+        [CSRF_FIELD, review.csrfToken],
+      ]);
+    }
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['EXPIRED', /مهلت بررسی شرایط تمدید بی‌پاسخ تمام شده است/],
+    ['TERMS_CHANGED', /شرایط یا مبالغ بیمه‌نامه تغییر کرده است/],
+    ['UNVERIFIED', /نتیجهٔ تمدید آزمایشی مشخص نیست. فهرست رسیدهای ذخیره‌شده/],
+    ['DENIED', /اجازهٔ پیگیری این درخواست تمدید را ندارید/],
+    ['UNAVAILABLE', /پیگیری فعلاً ممکن نیست. نتیجهٔ تمدید آزمایشی مشخص نیست/],
+  ] as const)(
+    'clears the recovered amounts and reconciliation action on %s',
+    async (kind, message) => {
+      recovery
+        .mockResolvedValueOnce({ kind: 'CHOICES', choices: ['saved'], unresolved: true })
+        .mockResolvedValueOnce(pendingReview)
+        .mockResolvedValueOnce({ kind });
+      render(<InsuranceReview {...renewalProps} review={renewal} renewalHref={renewalHref} />);
+      fireEvent.click(screen.getByRole('button', savedOnly));
+      fireEvent.click(await screen.findByRole('button', inspectPending));
+      fireEvent.click(await screen.findByRole('button', reconcilePending));
+      expect(await screen.findByText(message)).toBeVisible();
+      expect(screen.queryByRole('button', reconcilePending)).toBeNull();
+      expect(screen.queryByRole('button', inspectPending)).toBeNull();
+      if (kind === 'DENIED') expect(screen.queryByRole('button', savedOnly)).toBeNull();
+      expectNoReceipt(policyId);
+      expect(action).not.toHaveBeenCalled();
+    },
+  );
 
   it('keeps an unanswered attempt visible while choosing the only saved simulation', async () => {
     const choice = 'sealed-saved-renewal';
