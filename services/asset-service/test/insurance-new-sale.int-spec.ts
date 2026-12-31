@@ -801,12 +801,22 @@ describe('durable fixture issuance', () => {
         },
       });
 
-      const { review } = z
-        .object({
-          kind: z.literal('OK'),
-          review: z.object({ tokens: z.object({ sampleB: z.string() }) }),
-        })
-        .parse(await portal.fetchInsuranceQuotes(session, assetId));
+      const comparisonPage = z.object({
+        kind: z.literal('OK'),
+        review: z.object({
+          tokens: z.object({ sampleB: z.string() }),
+          selections: z.object({ sampleB: z.string().regex(/^[\w-]{43}$/) }),
+        }),
+      });
+      const load = async () =>
+        comparisonPage.parse(await portal.fetchInsuranceQuotes(session, assetId)).review;
+      // Reload retains only this opaque choice. Even a matching choice cannot dispatch.
+      const savedChoice = (await load()).selections.sampleB;
+      const review = await load();
+      expect(review.selections.sampleB).toBe(savedChoice);
+      await expect(
+        portal.confirmInsuranceSimulation(session, assetId, null, savedChoice),
+      ).resolves.toBeUndefined();
       const reviewed = await portal.reviewInsuranceQuote(
         session,
         assetId,
@@ -823,6 +833,8 @@ describe('durable fixture issuance', () => {
       const { confirmation, recoveryReference } = z
         .object({ confirmation: z.string().min(1), recoveryReference: z.string().min(1) })
         .parse(reviewed);
+      expect(posts).toHaveLength(0);
+      await expect(attempts()).resolves.toEqual([]);
       const { ownershipBinding, saleBindings } = await asActor(actor, () =>
         currentApp().get(InsuranceService).newSaleStatusAccess(assetId),
       );
@@ -985,6 +997,7 @@ describe('durable fixture issuance', () => {
           binding,
           ownershipBinding,
           saleBindings.sampleB,
+          savedChoice,
           confirmation,
           recoveryReference,
           result.reference,
