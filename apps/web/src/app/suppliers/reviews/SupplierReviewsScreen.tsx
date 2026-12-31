@@ -19,7 +19,12 @@ import {
   StatusBadge,
 } from '@/ui';
 
-import { reviewProfileHref, reviewsHref, type ReviewQuery } from './review-navigation';
+import {
+  reviewNavigation,
+  reviewProfileHref,
+  reviewsHref,
+  type ReviewQuery,
+} from './review-navigation';
 
 function stateLabel(state: QualificationState): string {
   return state === 'SUBMITTED' ? 'در انتظار بررسی' : qualificationStateLabel(state);
@@ -97,6 +102,11 @@ export function SupplierReviewsScreen({
   }
 
   const { items, hasMore, nextCursor } = result.data;
+  const { firstHref, previousHref, nextHref } = reviewNavigation(
+    context,
+    query,
+    hasMore ? nextCursor : null,
+  );
   return (
     <div dir="rtl" className="mt-4 flex min-w-0 flex-col gap-4">
       <ReviewFilters context={context} query={query} />
@@ -104,7 +114,13 @@ export function SupplierReviewsScreen({
         {items.length === 0 ? (
           <EmptyState
             title={query.cursor ? 'در این صفحه درخواستی نیست' : 'درخواستی با این فیلترها نیست'}
-            description="برای دیدن درخواست‌های دیگر، وضعیت یا دسته‌ی صلاحیت را تغییر دهید."
+            description={
+              previousHref
+                ? 'برای دیدن درخواست‌های پیشین به صفحه‌ی قبل برگردید.'
+                : firstHref
+                  ? 'برای بررسی دوباره‌ی صف به صفحه‌ی نخست برگردید.'
+                  : 'برای دیدن درخواست‌های دیگر، وضعیت یا دسته‌ی صلاحیت را تغییر دهید.'
+            }
           />
         ) : (
           <ul className="flex min-w-0 flex-col gap-3">
@@ -151,23 +167,20 @@ export function SupplierReviewsScreen({
             ))}
           </ul>
         )}
-        {query.cursor || (hasMore && nextCursor) ? (
+        {firstHref || nextHref ? (
           <nav aria-label="صفحه‌های صف بررسی" className="mt-4 flex flex-wrap gap-2">
-            {query.cursor ? (
-              <ButtonLink
-                href={reviewsHref(context, { ...query, cursor: undefined })}
-                tone="secondary"
-                referrerPolicy="no-referrer"
-              >
+            {firstHref ? (
+              <ButtonLink href={firstHref} tone="secondary" referrerPolicy="no-referrer">
                 صفحه‌ی نخست
               </ButtonLink>
             ) : null}
-            {hasMore && nextCursor ? (
-              <ButtonLink
-                href={reviewsHref(context, { ...query, cursor: nextCursor })}
-                tone="secondary"
-                referrerPolicy="no-referrer"
-              >
+            {previousHref ? (
+              <ButtonLink href={previousHref} tone="secondary" referrerPolicy="no-referrer">
+                صفحه‌ی قبل
+              </ButtonLink>
+            ) : null}
+            {nextHref ? (
+              <ButtonLink href={nextHref} tone="secondary" referrerPolicy="no-referrer">
                 صفحه‌ی بعد
               </ButtonLink>
             ) : null}
