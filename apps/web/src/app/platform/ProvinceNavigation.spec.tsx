@@ -8,7 +8,7 @@ import {
 } from '@/app/PortalSidebar';
 import { REVIEW_PATH, reviewsHref } from '@/app/suppliers/reviews/review-navigation';
 import { pageContext } from '@/server/page-context';
-import { provincePageEnabled, provinceProfile } from '@/server/province';
+import { provinceApiEnabled, provincePageEnabled, provinceProfile } from '@/server/province';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import { ProvinceConfiguration } from './ProvinceConfiguration';
@@ -172,6 +172,102 @@ it('projects an older plan only after source verification and keeps its removal 
   expect(screen.getByRole('checkbox', parts)).toBeChecked();
   expect(screen.queryByRole('button', download)).toBeNull();
 });
+
+it.each([
+  { role: 'buyer', global: [], showsDiscovery: true },
+  { role: 'system administrator', global: ['SYSTEM_ADMIN'], showsDiscovery: false },
+])(
+  'previews the selected portal and gateway changes together for a $role and undoes both in one step',
+  async ({ global, showsDiscovery }) => {
+    jest.spyOn(globalThis, 'crypto', 'get').mockReturnValue(webcrypto as unknown as Crypto);
+    const session = actor(['PROCUREMENT_USER', 'ORGANIZATION_ADMIN'], global);
+    render(
+      <ProvinceConfiguration
+        operatorScope="synthetic-admin"
+        navigation={[
+          ...prospectivePortalNavigation(session),
+          { href: '/orders', label: 'سفارش پنهان' },
+        ]}
+        visibleNavigation={visiblePortalNavigation(session)}
+      />,
+    );
+    openFreshPlanner();
+    const origin = { provinceId: profile.provinceId, modules: ['insurance'] };
+    choosePlan(['insurance', 'inventory'], digest(origin));
+    const picker = await screen.findByLabelText('انتخاب نمایهٔ مبدأ طرح');
+    const addInsurance = { name: 'افزودن «بیمه»' };
+    expect(screen.queryByRole('checkbox', addInsurance)).toBeNull();
+    fireEvent.change(picker, {
+      target: { files: [new File([JSON.stringify(origin)], 'origin.json')] },
+    });
+    fireEvent.click(await screen.findByRole('checkbox', addInsurance));
+    const previewMix = { name: 'پیش‌نمایش افزودن و حذف موارد انتخاب‌شده' };
+    expect(screen.getByRole('button', previewMix)).toBeDisabled();
+    expect(
+      screen.getByRole('checkbox', { name: 'افزودن «مدیریت موجودی انبار»' }),
+    ).not.toBeChecked();
+    expect(screen.getByRole('checkbox', { name: 'حذف «سفارش مستقیم قطعات»' })).not.toBeChecked();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'حذف «تجمیع تقاضاها»' }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'حذف «استعلام محرمانهٔ قیمت»' }));
+    fireEvent.click(screen.getByRole('button', previewMix));
+
+    const menu = within(screen.getByRole('group', impact));
+    if (showsDiscovery) {
+      const lost = menu.getByText('گزینه‌هایی که با اجرای طرح حذف می‌شوند').nextElementSibling;
+      expect(lost).toHaveTextContent('تجمیع نیازهای خرید');
+      expect(lost).toHaveTextContent('استعلام‌های خرید');
+    } else {
+      expect(screen.getByRole('group', impact)).not.toHaveTextContent(
+        /تجمیع نیازهای خرید|استعلام‌های خرید/,
+      );
+    }
+    expect(menu.getByText('گزینه‌هایی که در دسترس می‌مانند').nextElementSibling).toHaveTextContent(
+      'سفارش‌ها',
+    );
+    expect(
+      menu.getByText('گزینه‌هایی که با اجرای طرح اضافه می‌شوند').nextElementSibling,
+    ).toHaveTextContent('بیمهٔ ماشین‌آلات (انتخاب ماشین)');
+    expect(screen.getByRole('group', impact)).not.toHaveTextContent(/سفارش پنهان|انبار/);
+    const gateway = within(screen.getByRole('group', { name: 'اثر طرح بر عملیات استان' }));
+    expect(gateway.getByText('عملیاتی که مسدود می‌شوند').nextElementSibling).toHaveTextContent(
+      'تجمیع نیازهای خرید گروهی، بررسی استعلام محرمانهٔ قیمت',
+    );
+    expect(gateway.getByText('عملیاتی که فعال می‌مانند').nextElementSibling).toHaveTextContent(
+      'ثبت سفارش مستقیم قطعات',
+    );
+    const added = gateway.getByText('عملیاتی که فعال می‌شوند').nextElementSibling;
+    expect(added).toHaveTextContent('فهرست بیمه‌نامه‌ها');
+    expect(added).not.toHaveTextContent('مشاهدهٔ انبارها');
+    const demands = { name: 'تجمیع تقاضاها' };
+    const insurance = { name: 'بیمه' };
+    const undo = { name: 'لغو افزودن و حذف هم‌زمان' };
+    expect(screen.getByRole('checkbox', demands)).toBeChecked();
+    expect(screen.getByRole('checkbox', insurance)).not.toBeChecked();
+    expect(screen.queryByRole('button', download)).toBeNull();
+    expect(screen.queryByRole('button', undo)).toBeNull();
+
+    fireEvent.click(screen.getByRole('button', { name: 'تأیید افزودن و حذف در پیش‌نویس' }));
+    expect(screen.getByRole('button', download)).toBeInTheDocument();
+    expect(jest.mocked(ReviewedPlanDownload).mock.lastCall?.[0].contents).toEqual(
+      JSON.stringify({
+        format: 'province-change-v1',
+        source,
+        modules: ['insurance', 'parts'],
+      }),
+    );
+    expect(provinceProfile().modules).toEqual(profile.modules);
+    expect(provincePageEnabled('/orders')).toBe(true);
+    expect(provinceApiEnabled('/v1/aggregations')).toBe(true);
+    expect(provinceApiEnabled('/v1/insurance-policies')).toBe(false);
+    fireEvent.click(screen.getByRole('button', undo));
+    expect(screen.getByRole('checkbox', parts)).toBeChecked();
+    expect(screen.getByRole('checkbox', demands)).toBeChecked();
+    expect(screen.getByRole('checkbox', rfq)).toBeChecked();
+    expect(screen.getByRole('checkbox', insurance)).not.toBeChecked();
+    expect(screen.queryByRole('button', download)).toBeNull();
+    expect(screen.queryByRole('button', undo)).toBeNull();
+  },
+);
 
 it('projects buyer access for only the selected extra modules and retains direct parts orders', async () => {
   jest.spyOn(globalThis, 'crypto', 'get').mockReturnValue(webcrypto as unknown as Crypto);

@@ -133,6 +133,7 @@ type ModulePreview =
       readonly kind: 'comparisonRemoval';
       readonly mode: ComparisonRemovalMode;
       readonly ids: readonly ProvinceModule[];
+      readonly additions: readonly ProvinceModule[];
     }
   | RemovalPreview;
 
@@ -773,6 +774,7 @@ function compareFileModules(
     consistentCatalog,
     canAddAll,
     hasActions: canAddAll || removable.length > 0,
+    addable: canAddAll && removable.length ? [...remaining, ...outstanding] : [],
     removable,
     remaining,
     extra,
@@ -1333,6 +1335,7 @@ function previewImport(
 interface PlanImpactProps {
   readonly plan: ReturnType<typeof compareDeployment>;
   readonly navigation: readonly NavigationFunction[];
+  readonly showUnchanged?: boolean;
   readonly renderRetention?: ((item: ModuleOption) => ReactElement | null) | undefined;
 }
 
@@ -1420,18 +1423,23 @@ function NavigationImpact({
   plan,
   navigation,
   renderRetention,
+  showUnchanged,
   fileComparison = false,
 }: PlanImpactProps & { fileComparison?: boolean }): ReactElement {
   const title = fileComparison ? 'اثر فایل بر فهرست فعلی شما' : 'اثر بر فهرست فعلی شما';
   const added: string[] = [];
   const removed: string[] = [];
   const retained: string[] = [];
+  const unchanged: string[] = [];
   const affected = new Map<ModuleOption, string[]>();
   for (const item of navigation) {
     const change = navigationChange(plan, item);
     if (change.added) added.push(item.label);
     const { lost, remaining } = change;
-    if (!lost.length) continue;
+    if (!lost.length) {
+      if (showUnchanged && !change.added && remaining.length) unchanged.push(item.label);
+      continue;
+    }
     if (!remaining.length) {
       removed.push(item.label);
       for (const provider of lost) {
@@ -1456,6 +1464,7 @@ function NavigationImpact({
         {changes('گزینه‌هایی که با اجرای طرح اضافه می‌شوند', added)}
         {changes('گزینه‌هایی که با اجرای طرح حذف می‌شوند', removed)}
         {changes('گزینه‌هایی که با سرویس مشترک می‌مانند', retained)}
+        {changes('گزینه‌هایی که در دسترس می‌مانند', unchanged)}
       </dl>
       {renderRetention &&
         [...affected].map(([provider, labels]) => {
@@ -1473,7 +1482,12 @@ function NavigationImpact({
   );
 }
 
-function PlanImpact({ plan, navigation, renderRetention }: PlanImpactProps): ReactElement {
+function PlanImpact({
+  plan,
+  navigation,
+  renderRetention,
+  showUnchanged = false,
+}: PlanImpactProps): ReactElement {
   const { added, removed, canReview, changed, nextServices, newServices, retiredServices } = plan;
   return (
     <>
@@ -1493,7 +1507,12 @@ function PlanImpact({ plan, navigation, renderRetention }: PlanImpactProps): Rea
         <p className="pb-3 text-sm text-content-muted">سرویس‌های موردنیاز تغییری نمی‌کنند.</p>
       )}
       {canReview && changed && (
-        <NavigationImpact plan={plan} navigation={navigation} renderRetention={renderRetention} />
+        <NavigationImpact
+          plan={plan}
+          navigation={navigation}
+          renderRetention={renderRetention}
+          showUnchanged={showUnchanged}
+        />
       )}
       {canReview && (
         <details className="border-t border-border py-3 text-sm">
@@ -1638,58 +1657,76 @@ function FileChoices({
   );
 }
 
-function ComparisonRemovalChoices({
+function ComparisonChoices({
+  addable,
   removable,
   choices,
   onChange,
   onPreview,
 }: {
+  addable: readonly ModuleOption[];
   removable: readonly ModuleOption[];
   choices: ReadonlySet<ProvinceModule>;
   onChange: (next: ReadonlySet<ProvinceModule>) => void;
-  onPreview: (targets: readonly ModuleOption[]) => void;
+  onPreview: (targets: readonly ModuleOption[], additions: readonly ModuleOption[]) => void;
 }): ReactElement {
   const group = useId();
   const targets = removable.filter(({ id }) => choices.has(id));
+  const additions = addable.filter(({ id }) => choices.has(id));
+  function choice(item: ModuleOption, action: 'افزودن' | 'حذف'): ReactElement {
+    const id = group + '-' + item.id;
+    const label = action + ' «' + item.label + '»';
+    return (
+      <label key={item.id} htmlFor={id} className="flex min-h-11 items-center gap-2">
+        <input
+          id={id}
+          type="checkbox"
+          className="size-5 shrink-0 accent-accent"
+          aria-label={label}
+          checked={choices.has(item.id)}
+          onChange={(event) => {
+            const next = new Set(choices);
+            if (event.currentTarget.checked) next.add(item.id);
+            else next.delete(item.id);
+            onChange(next);
+          }}
+        />
+        {label}
+      </label>
+    );
+  }
   return (
-    <fieldset className="min-w-0" dir="rtl">
-      <legend className="font-semibold">انتخاب ماژول‌های اضافی برای حذف</legend>
-      <p>
-        فقط موارد انتخاب‌شده از پیش‌نویس حذف می‌شوند. اگر ماژولی که باقی می‌ماند به یکی از این موارد
-        نیاز داشته باشد، تأیید حذف ممکن نیست.
-      </p>
-      {removable.map((item) => {
-        const id = group + '-' + item.id;
-        const label = 'حذف «' + item.label + '»';
-        return (
-          <label key={item.id} htmlFor={id} className="flex min-h-11 items-center gap-2">
-            <input
-              id={id}
-              type="checkbox"
-              className="size-5 shrink-0 accent-accent"
-              aria-label={label}
-              checked={choices.has(item.id)}
-              onChange={(event) => {
-                const next = new Set(choices);
-                if (event.currentTarget.checked) next.add(item.id);
-                else next.delete(item.id);
-                onChange(next);
-              }}
-            />
-            {label}
-          </label>
-        );
-      })}
-      <Button
-        type="button"
-        tone="secondary"
-        className="min-h-11 max-w-full"
-        disabled={!targets.length}
-        onClick={() => onPreview(targets)}
-      >
-        پیش‌نمایش حذف موارد انتخاب‌شده
-      </Button>
-    </fieldset>
+    <>
+      {addable.length > 0 && (
+        <fieldset className="min-w-0" dir="rtl">
+          <legend className="font-semibold">انتخاب ماژول‌ها برای افزودن هم‌زمان با حذف</legend>
+          <p>
+            برای تغییر هم‌زمان، موارد افزودنی و پیش‌نیازهای آن‌ها را اینجا انتخاب کنید و در بخش بعد
+            دست‌کم یک مورد را برای حذف علامت بزنید.
+          </p>
+          {addable.map((item) => choice(item, 'افزودن'))}
+        </fieldset>
+      )}
+      <fieldset className="min-w-0" dir="rtl">
+        <legend className="font-semibold">انتخاب ماژول‌های اضافی برای حذف</legend>
+        <p>
+          فقط موارد انتخاب‌شده از پیش‌نویس حذف می‌شوند. اگر ماژولی که باقی می‌ماند به یکی از این
+          موارد نیاز داشته باشد، تأیید حذف ممکن نیست.
+        </p>
+        {removable.map((item) => choice(item, 'حذف'))}
+        <Button
+          type="button"
+          tone="secondary"
+          className="min-h-11 max-w-full"
+          disabled={!targets.length}
+          onClick={() => onPreview(targets, additions)}
+        >
+          {additions.length
+            ? 'پیش‌نمایش افزودن و حذف موارد انتخاب‌شده'
+            : 'پیش‌نمایش حذف موارد انتخاب‌شده'}
+        </Button>
+      </fieldset>
+    </>
   );
 }
 
@@ -2030,7 +2067,7 @@ function PlannerEditor({
   const [draft, setDraft] = useState<Draft>(() => ({ selected: active, automatic: new Set() }));
   const { selected, automatic, previous } = draft;
   const [request, setPending] = useState<ModulePreview | null>(null);
-  const [removalChoices, setRemovalChoices] = useState<ReadonlySet<ProvinceModule>>(
+  const [comparisonChoices, setComparisonChoices] = useState<ReadonlySet<ProvinceModule>>(
     () => new Set(),
   );
   const trigger = useRef<HTMLInputElement>(null);
@@ -2093,26 +2130,41 @@ function PlannerEditor({
       }))
     : [];
   const verified = comparison?.verified;
-  if (removalChoices.size && !staleComparison?.verified) setRemovalChoices(new Set());
+  if (comparisonChoices.size && !staleComparison?.verified) setComparisonChoices(new Set());
 
   function requestRemoval(
     targets: readonly ModuleOption[],
     mode: ComparisonRemovalMode = 'cascade',
+    additions: readonly ModuleOption[] = [],
   ): void {
-    setPending({ kind: 'comparisonRemoval', mode, ids: targets.map((item) => item.id) });
+    setPending({
+      kind: 'comparisonRemoval',
+      mode,
+      ids: targets.map((item) => item.id),
+      additions: additions.map((item) => item.id),
+    });
   }
 
   const comparisonRemoval = request?.kind === 'comparisonRemoval';
-  const combined = comparisonRemoval && request.mode === 'combined';
   const selectedRemoval = comparisonRemoval && request.mode === 'selectedOnly';
+  const mixedSelection = selectedRemoval && request.additions.length > 0;
+  const combineAll = comparisonRemoval && request.mode === 'combined';
+  const combined = combineAll || mixedSelection;
   const bulkPending = request?.kind === 'bulkAddition';
-  const bulk = (bulkPending || combined) && verified && comparison?.canAddAll ? comparison : null;
+  const bulk = (bulkPending || combineAll) && verified && comparison?.canAddAll ? comparison : null;
+  // Resolve both sides from the same verified comparison. Never fall back to a partial edit.
+  const additions =
+    mixedSelection && staleComparison?.verified
+      ? staleComparison.addable.filter((item) => request.additions.includes(item.id))
+      : [];
   const targets =
-    comparisonRemoval && staleComparison?.verified && (!combined || bulk)
+    comparisonRemoval && staleComparison?.verified && (!combineAll || bulk)
       ? staleComparison.removable.filter((item) => request.ids.includes(item.id))
       : [];
   const pending = comparisonRemoval
-    ? targets.length > 0 && targets.length === request.ids.length
+    ? targets.length > 0 &&
+      targets.length === request.ids.length &&
+      additions.length === request.additions.length
       ? previewRemoval(options, draft, targets, request.mode)
       : null
     : bulkPending && !bulk
@@ -2139,16 +2191,12 @@ function PlannerEditor({
   const proposed = bulk
     ? new Set([...(removal?.remaining ?? selected), ...bulk.closure])
     : removal
-      ? removal.remaining
+      ? new Set([...removal.remaining, ...additions.map(({ id }) => id)])
       : pendingRow && prerequisites?.length
         ? new Set([...selected, pendingRow.item.id, ...prerequisites.map((dep) => dep.id)])
         : selected;
   const plan = compareDeployment(options, proposed, companions);
   const { missing, nextServices, changed, valid } = plan;
-  // An independent incomplete chain still blocks export, but not a complete local addition.
-  const canConfirm = removal
-    ? (bulkRemoval || Boolean(pendingRow)) && valid
-    : Boolean(bulk || prerequisites?.length);
   // A known prerequisite can itself require a module absent from the catalog.
   const completion =
     missing.length > 0 ? compareDeployment(options, plan.closure, companions) : null;
@@ -2178,13 +2226,18 @@ function PlannerEditor({
       requiredOperations,
     );
   }
-  const access = validatedDraft && changed ? reviewTarget(validatedDraft) : null;
-  const canRestoreModule = access && !confirmation && (!review || verified);
+  const reviewAccess = plan.canReview && changed && (!pending || mixedSelection);
+  const access = reviewAccess ? reviewTarget(proposed) : null;
+  const canRestoreModule = validatedDraft && access && !confirmation && (!review || verified);
+  // A selected mix must be valid as a whole, with a consistent gateway projection.
+  const canConfirm = removal
+    ? (bulkRemoval || Boolean(pendingRow)) && valid && (!mixedSelection || access !== null)
+    : Boolean(bulk || prerequisites?.length);
   function restoresOperation(item: ModuleOption, { id, required, owner }: Operation): boolean {
     // Suggest inactive providers only for requirements lost from the refreshed source.
-    if (selected.has(item.id) || (!item.selected && activeAccess?.has(id))) return false;
+    if (proposed.has(item.id) || (!item.selected && activeAccess?.has(id))) return false;
     // A retained line (e.g. insurance) may still lose its last economic provider.
-    return required && !selected.has(required)
+    return required && !proposed.has(required)
       ? item.id === required
       : item.services.some(({ service }) => service === owner);
   }
@@ -2345,7 +2398,7 @@ function PlannerEditor({
     }: { added?: readonly ModuleOption[]; retained?: ReadonlySet<ProvinceModule> } = {},
   ): void {
     setPending(null);
-    setRemovalChoices(new Set());
+    setComparisonChoices(new Set());
     const nextAutomatic = new Set([...retained].filter((id) => next.has(id)));
     for (const item of added) {
       if (!item.selected && !selected.has(item.id)) nextAutomatic.add(item.id);
@@ -2594,12 +2647,13 @@ function PlannerEditor({
             </Button>
           ))}
         </div>
-        {comparison.removable.length > 1 && (
-          <ComparisonRemovalChoices
+        {(comparison.removable.length > 1 || comparison.addable.length > 0) && (
+          <ComparisonChoices
+            addable={comparison.addable}
             removable={comparison.removable}
-            choices={removalChoices}
-            onChange={setRemovalChoices}
-            onPreview={(items) => requestRemoval(items, 'selectedOnly')}
+            choices={comparisonChoices}
+            onChange={setComparisonChoices}
+            onPreview={(items, additions) => requestRemoval(items, 'selectedOnly', additions)}
           />
         )}
       </div>
@@ -3275,6 +3329,7 @@ function PlannerEditor({
                       )}
                       {bulkRemoval && (
                         <dl>
+                          {changes('ماژول‌های انتخاب‌شده برای افزودن به پیش‌نویس', additions)}
                           {changes('ماژول‌های اضافی برای حذف از پیش‌نویس', removal.targets)}
                           {changes(
                             combined
@@ -3302,7 +3357,9 @@ function PlannerEditor({
                       {missing.length > 0 && (
                         <>
                           <p className="mt-2 font-medium">
-                            این پیش‌نیازها برای ماژول‌های باقی‌مانده انتخاب نشده‌اند.
+                            {mixedSelection
+                              ? 'برای تأیید این تغییر، به انتخاب‌ها برگردید و پیش‌نیازهای زیر را اضافه کنید یا نگه دارید.'
+                              : 'این پیش‌نیازها برای ماژول‌های باقی‌مانده انتخاب نشده‌اند.'}
                           </p>
                           <PrerequisiteList
                             options={options}
@@ -3387,13 +3444,14 @@ function PlannerEditor({
                   <PlanImpact
                     plan={plan}
                     navigation={navigation}
+                    showUnchanged={mixedSelection}
                     renderRetention={
                       canRestoreModule ? (item) => renderDraftAddition(item, 'retain') : undefined
                     }
                   />
                 </>
               )}
-              {validatedDraft && changed && !access && (
+              {reviewAccess && !access && (
                 <Alert tone="warning" title="وابستگی سرویس‌ها با دسترسی عملیات سازگار نیست.">
                   دریافت طرح متوقف شد. از مسئول استقرار بخواهید پیکربندی سرویس‌ها را بررسی کند.
                 </Alert>

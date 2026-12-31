@@ -107,11 +107,15 @@ export function plannerScope(
     );
     if (!gate) continue;
     const active = gate.providers.some((id) => enabled.has(id));
+    const liveHref = active ? currentLiveHref(item, live.get(entryKey)) : null;
+    // A provider alone cannot establish that this operator can currently see an entry.
+    // Keep prospective entries for modules the draft would enable.
+    if (active && operatorScope && !liveHref) continue;
     scoped.push({
       label: insurance ? INSURANCE_DESTINATION : item.label,
       ...gate,
       entryKey,
-      liveHref: active ? currentLiveHref(item, live.get(entryKey)) : null,
+      liveHref,
     });
   }
   // A new catalog or menu invalidates the editor, including imported evidence.
