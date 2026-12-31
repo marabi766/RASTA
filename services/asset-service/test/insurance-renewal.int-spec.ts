@@ -1088,12 +1088,16 @@ describe('durable fixture renewal', () => {
     await expect(attempts()).resolves.toHaveLength(2);
   });
 
-  it('reads a unique sealed renewal across replicas when the selected simulator has retired', async () => {
-    const { actor, command, replicas, provider, simulate, lookup, attempts } = await setup('valid');
+  async function pairedRenewals() {
+    const fixture = await setup('valid');
+    const { command, provider } = fixture;
     const { assetId, renewalPolicyId } = command;
     const offer = { ...fixtureOffers.sampleA, premiumMinor: '9007199254740993' };
     const quote = jest.fn((window: typeof command.selection.window) => ({ window, offer }));
-    const paired = ({ repository, assets, store }: (typeof replicas)[number], retired: boolean) => {
+    const paired = (
+      { repository, assets, store }: (typeof fixture.replicas)[number],
+      retired: boolean,
+    ) => {
       const insurance = createInsuranceService(
         repository,
         assets,
@@ -1124,6 +1128,81 @@ describe('durable fixture renewal', () => {
         adapter: new RenewalIssuanceAdapter(insurance, provider, timeoutMs, store),
       };
     };
+    return { ...fixture, assetId, renewalPolicyId, offer, quote, paired };
+  }
+
+  it('recovers only the selected persisted price on a restarted replica without a review', async () => {
+    const {
+      actor,
+      replicas,
+      assetId,
+      renewalPolicyId,
+      quote,
+      paired,
+      offer,
+      simulate,
+      lookup,
+      attempts,
+    } = await pairedRenewals();
+    const origin = paired(replicas[0], false);
+    const restarted = paired(replicas[2], false);
+    await asActor(actor, async () => {
+      const { ownershipBinding, window } = await origin.insurance.renewalReceiptContext(
+        assetId,
+        renewalPolicyId,
+      );
+      const expected = [];
+      for (const premiumMinor of ['9007199254740992', '9007199254740993']) {
+        const original = { ...offer, premiumMinor };
+        quote.mockReturnValue({ window, offer: original });
+        const review = {
+          ownershipBinding,
+          selection: { kind: 'REVIEWED', sample: 'sampleA', window, offer: original },
+        } as const;
+        const result = await origin.adapter.issue({
+          assetId,
+          renewalPolicyId,
+          idempotencyKey: randomUUID(),
+          ...review,
+        });
+        expect(result.status).toBe('SIMULATED');
+        expected.push({ ...result, status: 'RECOVERED', ...review });
+      }
+      const before = await attempts();
+      expect(before).toHaveLength(2);
+      quote.mockReturnValue({ window, offer: { ...offer, premiumMinor: '100' } }).mockClear();
+      const recover = (choice?: string) =>
+        restarted.adapter.recover(assetId, renewalPolicyId, { includePriceChoices: true, choice });
+      await expect(restarted.adapter.recover(assetId, renewalPolicyId)).resolves.toEqual(
+        unverified,
+      );
+      const listing = await recover();
+      if (listing.status !== 'CHOICES') throw new Error('Missing persisted renewal choices');
+      expect(listing.choices).toHaveLength(2);
+      const restored = await Promise.all(listing.choices.map((choice) => recover(choice)));
+      expect(restored).toEqual(expect.arrayContaining(expected));
+      const after = await attempts();
+      expect(after).toHaveLength(before.length);
+      expect(after).toEqual(expect.arrayContaining(before));
+    });
+    expect(quote).not.toHaveBeenCalled();
+    expect(simulate).toHaveBeenCalledTimes(2);
+    expect(lookup).not.toHaveBeenCalled();
+  });
+
+  it('reads a unique sealed renewal across replicas when the selected simulator has retired', async () => {
+    const {
+      actor,
+      replicas,
+      assetId,
+      renewalPolicyId,
+      quote,
+      paired,
+      offer,
+      simulate,
+      lookup,
+      attempts,
+    } = await pairedRenewals();
     const origin = paired(replicas[0], false);
     const retired = paired(replicas[2], true);
     await asActor(actor, async () => {

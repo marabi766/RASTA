@@ -60,13 +60,18 @@ const renewalChoiceFields = {
   reconcileUnresolved: z.literal(true).optional(),
   choice: renewalChoiceSchema.optional(),
 };
-const renewalLookup = reviewedRenewal
+const reviewedLookup = reviewedRenewal
   .extend(renewalChoiceFields)
   .refine(
     ({ attemptReference, includeChoices, reconcileUnresolved, choice }) =>
       (!reconcileUnresolved || includeChoices === true) &&
       [attemptReference, includeChoices, choice].filter(Boolean).length <= 1,
   );
+const renewalPriceLookup = z.strictObject({
+  includePriceChoices: z.literal(true),
+  choice: renewalChoiceSchema.optional(),
+});
+const renewalLookup = z.union([reviewedLookup, renewalPriceLookup]);
 type RenewalRecovery = Recovery | { status: 'CHOICES'; choices: string[] };
 type ReceiptContext = Awaited<ReturnType<InsuranceService['renewalReceiptContext']>>;
 type BoundReview = Omit<z.infer<typeof boundRenewalSchema>, 'idempotencyKey'>;
@@ -137,8 +142,11 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     if (!target.success) throw RastaError.validation([], 'Invalid renewal review');
     const context = await this.insurance.renewalReceiptContext(assetId, renewalPolicyId);
     const { window } = context;
-    const choice = target.data?.choice;
-    const allowChoices = target.data?.includeChoices || choice !== undefined;
+    const { data } = target;
+    const priceChoices = data !== undefined && 'includePriceChoices' in data;
+    const reviewed = priceChoices ? undefined : data;
+    const choice = data?.choice;
+    const allowChoices = priceChoices || reviewed?.includeChoices || choice !== undefined;
     const recheckRenewal = async (): Promise<void> => {
       const current = await this.insurance.renewalReceiptContext(assetId, renewalPolicyId);
       if (
@@ -161,27 +169,29 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
       const { selection, ownershipBinding } = matched;
       return { status: 'RECOVERED', reference: receipt.reference, selection, ownershipBinding };
     };
-    if (target.data?.attemptReference) {
-      return recoverSaved(target.data.attemptReference, {
+    if (reviewed?.attemptReference) {
+      return recoverSaved(reviewed.attemptReference, {
         assetId,
         renewalPolicyId,
-        selection: target.data.selection,
-        ownershipBinding: target.data.ownershipBinding,
+        selection: reviewed.selection,
+        ownershipBinding: reviewed.ownershipBinding,
       });
     }
-    const ownershipBinding = target.data?.ownershipBinding ?? context.ownershipBinding;
+    const ownershipBinding = reviewed?.ownershipBinding ?? context.ownershipBinding;
+    // Without a signed review we need the original adapter pair as well as the owner.
+    if (priceChoices && ownershipBinding === context.receiptBinding)
+      return { status: 'UNVERIFIED' };
     // Retirement changes the adapter binding. Only a paired claim that also
     // proves today's ownership history can be read under the original review.
     const savedOnly = ownershipBinding !== context.ownershipBinding;
     if (
       savedOnly &&
-      (!target.data ||
+      (!reviewed ||
         ownershipBinding === context.receiptBinding ||
-        this.insurance.renewalAdapters?.[target.data.selection.sample]?.capability !==
-          COMPARISON_ONLY)
+        this.insurance.renewalAdapters?.[reviewed.selection.sample]?.capability !== COMPARISON_ONLY)
     )
       return { status: 'UNVERIFIED' };
-    const selected = target.data && hashRequest(target.data.selection);
+    const selected = reviewed && hashRequest(reviewed.selection);
     const match = () =>
       this.attempts.recoveryCandidates<BoundReview>(
         {
@@ -225,9 +235,24 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     const candidate = candidates[0];
     const { key, review: matched } = candidate;
     if (candidates.length > 1) {
+      // The request hash already proves the exact current policy window. Only
+      // the two stored rial amounts may differ within a price-choice set.
+      if (
+        priceChoices &&
+        candidates.some(
+          ({ review: { selection } }) =>
+            selection.sample !== matched.selection.sample ||
+            selection.offer.currency !== matched.selection.offer.currency,
+        )
+      )
+        return { status: 'UNVERIFIED' };
       // Listing and selecting are read-only. Even on explicit reconciliation,
       // validate every sibling before consulting the original simulator once.
-      const sealed: { createdAtMs: number; reference: Receipt['reference'] }[] = [];
+      const sealed: {
+        createdAtMs: number;
+        reference: Receipt['reference'];
+        selection: BoundReview['selection'];
+      }[] = [];
       let pending: { row: typeof candidate; index: number; createdAtMs: number } | undefined;
       for (const row of candidates) {
         const attempt = await this.readReviewAttempt(
@@ -240,11 +265,15 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
         if (!attempt || attempt.token !== row.claimToken || row.createdAtMs === undefined)
           return { status: 'UNVERIFIED' };
         if (attempt.outcome?.status === 'SIMULATED') {
-          sealed.push({ createdAtMs: row.createdAtMs, reference: attempt.outcome.reference });
+          sealed.push({
+            createdAtMs: row.createdAtMs,
+            reference: attempt.outcome.reference,
+            selection: row.review.selection,
+          });
           continue;
         }
         if (
-          !target.data?.reconcileUnresolved ||
+          !reviewed?.reconcileUnresolved ||
           savedOnly ||
           pending ||
           (attempt.outcome && attempt.outcome.status !== unresolvedDispatch.status)
@@ -278,14 +307,20 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
         // Only this claim may have acquired a new seal. Preserve key order
         // for tied timestamps and bind every selection to the final set.
         candidates[index] = { ...row, claimToken: confirmed.token };
-        sealed.splice(index, 0, { createdAtMs, reference: result.reference });
+        sealed.splice(index, 0, {
+          createdAtMs,
+          reference: result.reference,
+          selection: row.review.selection,
+        });
       }
       const snapshot = hashRequest(candidates);
       const current = await match();
       if (!current || hashRequest(current) !== snapshot) return { status: 'UNVERIFIED' };
       await recheckRenewal();
       const scope = hashRequest({
-        purpose: 'rasta:insurance-renewal-choice:v1',
+        purpose: priceChoices
+          ? 'rasta:insurance-renewal-price-choice:v1'
+          : 'rasta:insurance-renewal-choice:v1',
         organizationId,
         userId,
         assetId,
@@ -305,12 +340,13 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
       return {
         status: 'RECOVERED',
         reference: receipt.reference,
-        selection: matched.selection,
+        selection: receipt.selection,
         ownershipBinding,
       };
     }
     // A changed set must not silently select the last remaining receipt.
-    if (choice !== undefined || target.data?.reconcileUnresolved) return { status: 'UNVERIFIED' };
+    if (priceChoices || choice !== undefined || reviewed?.reconcileUnresolved)
+      return { status: 'UNVERIFIED' };
     const stillUnique = async (): Promise<boolean> => {
       const current = await match();
       return (
@@ -506,6 +542,11 @@ export const simulationRequestSchema = z.union([
     renewalPolicyId: renewalSchema.shape.renewalPolicyId,
     receipt: z.literal('BOUND_V1'),
   }),
+  renewalPriceLookup.extend({
+    operation: z.literal('RENEWAL_RECOVERY'),
+    renewalPolicyId: renewalSchema.shape.renewalPolicyId,
+    receipt: z.literal('BOUND_V1'),
+  }),
   z
     .strictObject({
       operation: z.literal('RENEWAL_REVIEW_RECOVERY'),
@@ -516,7 +557,8 @@ export const simulationRequestSchema = z.union([
     })
     .refine(
       ({ review, includeChoices, reconcileUnresolved, choice }) =>
-        renewalLookup.safeParse({ ...review, includeChoices, reconcileUnresolved, choice }).success,
+        reviewedLookup.safeParse({ ...review, includeChoices, reconcileUnresolved, choice })
+          .success,
     ),
   z
     .strictObject({
@@ -621,14 +663,14 @@ export class InsuranceSimulations {
       if (
         !token ||
         'selection' in body ||
-        body.operation === 'RENEWAL_RECOVERY' ||
+        (body.operation === 'RENEWAL_RECOVERY' && !('includePriceChoices' in body)) ||
         (body.operation === 'RENEWAL_REVIEW_RECOVERY' && !body.includeChoices) ||
         body.choice ||
         ('review' in body && body.review.attemptReference)
       )
         throw RastaError.forbidden();
       const terms = 'review' in body ? body.review.selection : undefined;
-      const renewal = body.operation === 'RENEWAL_REVIEW_RECOVERY';
+      const renewal = 'renewalPolicyId' in body;
       const sale =
         body.operation === 'NEW_SALE_REVIEW_RECOVERY' ? body.review.selection : undefined;
       const choicesProof = createHmac('sha256', token)
@@ -639,7 +681,8 @@ export class InsuranceSimulations {
             getOrganizationId(),
             getContext().userId,
             assetId,
-            ...(renewal ? [body.renewalPolicyId, body.review.ownershipBinding] : []),
+            ...(renewal ? [body.renewalPolicyId] : []),
+            ...(body.operation === 'RENEWAL_REVIEW_RECOVERY' ? [body.review.ownershipBinding] : []),
             idempotencyKey,
             ...(terms
               ? [
@@ -775,7 +818,13 @@ export class InsuranceSimulations {
     try {
       if (!this.renewals) throw RastaError.upstreamUnavailable('asset');
       if (operation === 'RENEWAL_RECOVERY') {
-        result = await this.renewals.recover(assetId, renewalPolicyId);
+        result = await this.renewals.recover(
+          assetId,
+          renewalPolicyId,
+          'includePriceChoices' in body
+            ? { includePriceChoices: true, choice: body.choice }
+            : undefined,
+        );
         return result;
       }
       if (operation === 'RENEWAL_REVIEW_RECOVERY') {
