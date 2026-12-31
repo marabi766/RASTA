@@ -251,8 +251,7 @@ export function provenUnwritten(status: number, code: string | undefined): boole
 // Sending
 // ---------------------------------------------------------------------------
 
-const answerSchema = z.object({ id: z.string().min(1) });
-export type WrittenSupplier = z.infer<typeof answerSchema>;
+export type WrittenSupplier = { id: string };
 
 const receiptId = z
   .string()
@@ -292,6 +291,18 @@ const registrationReceipt = z.strictObject({
   supplierStatus: z.enum(SUPPLIER_STATUSES),
 });
 
+// Only a safe ID from the pinned organization's profile can drive the redirect.
+function registrationAnswer(
+  organizationId: WebSession['organizationId'],
+): z.ZodType<WrittenSupplier> {
+  return z
+    .object({
+      id: lookupId,
+      organizationId: receiptId.refine((id) => id === organizationId),
+    })
+    .transform(({ id }) => ({ id }));
+}
+
 // The service records the platform actor (or subject). Bind that identity in
 // addition to the login and organization, without putting it in the readable token.
 function registrationPurpose(session: WebSession): string | null {
@@ -317,7 +328,7 @@ export async function registerSupplier(
     path: '/v1/suppliers',
     body,
     idempotency: 'NONE',
-    schema: answerSchema,
+    schema: registrationAnswer(session.organizationId),
     mapping: REGISTER_FIELD_MAPPING,
     fetchImpl,
   });
