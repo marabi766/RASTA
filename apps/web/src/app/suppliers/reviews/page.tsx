@@ -30,7 +30,9 @@ export default async function SupplierReviewsPage({
       ? ({ kind: 'FORBIDDEN' } as const)
       : query
         ? await fetchSupplierReviewQueue({
-            ...query,
+            state: query.state,
+            capability: query.capability,
+            cursor: query.cursor,
             limit: query.limit ? Number(query.limit) : undefined,
           })
         : ({ kind: 'INVALID_QUERY' } as const);
@@ -44,7 +46,7 @@ export default async function SupplierReviewsPage({
           logoutCsrfToken={session.csrfToken}
         />
       }
-      sidebar={<PortalSidebar session={session} currentHref="/suppliers" />}
+      sidebar={<PortalSidebar session={session} currentHref={REVIEW_PATH} />}
     >
       <PageHeader
         title="صف بررسی صلاحیت‌ها"

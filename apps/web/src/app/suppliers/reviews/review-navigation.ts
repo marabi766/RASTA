@@ -23,6 +23,8 @@ export function supplierReviewsAvailable(): boolean {
 }
 
 const QUALIFICATION_PREFIX = 'QLF_';
+const MAX_HISTORY_CURSORS = 16;
+const MAX_HISTORY_LENGTH = 1024;
 const qualificationId = z
   .string()
   .startsWith(QUALIFICATION_PREFIX)
@@ -30,30 +32,80 @@ const qualificationId = z
 
 // Keep repeated URL parameters, foreign cursors and unrelated origins out of
 // both the read and its return links. The reader validates the typed query.
-export const reviewQuery = z.strictObject({
+const reviewParams = z.strictObject({
   state: z.enum(QUALIFICATION_STATES).prefault('SUBMITTED'),
   capability: z.enum(SUPPLIER_CAPABILITIES).optional(),
   cursor: qualificationId.optional(),
+  history: z.string().optional(),
   limit: z
     .string()
     .regex(/^[1-9]\d*$/)
     .refine((value) => Number(value) <= MAX_PAGE_SIZE)
     .optional(),
 });
-export type ReviewQuery = z.output<typeof reviewQuery>;
-export const reviewOrigin = reviewQuery.extend({ fromReview: qualificationId });
+export type ReviewQuery = z.output<typeof reviewParams>;
+
+// Scope the trail to the exact queue selection. None of these fields contain dots.
+function historyPrefix({ state, capability, limit }: ReviewQuery): string {
+  return `${state}.${capability ?? 'all'}.${limit ?? 'default'}.`;
+}
+
+function queueCursors(query: ReviewQuery): string[] {
+  if (query.history === undefined) return query.cursor ? [query.cursor] : [];
+  return query.history.slice(historyPrefix(query).length).split('.');
+}
+
+export const reviewQuery = reviewParams.refine((query) => {
+  const { history, cursor } = query;
+  if (history === undefined) return true;
+  if (!cursor || history.length > MAX_HISTORY_LENGTH || !history.startsWith(historyPrefix(query)))
+    return false;
+  const cursors = queueCursors(query);
+  return (
+    cursors.length >= 2 &&
+    cursors.length <= MAX_HISTORY_CURSORS &&
+    cursors.at(-1) === cursor &&
+    cursors.every(
+      (id, index) =>
+        qualificationId.safeParse(id).success && (index === 0 || id > cursors[index - 1]!),
+    )
+  );
+});
+export const reviewOrigin = reviewQuery.safeExtend({ fromReview: qualificationId });
 export type ReviewOrigin = z.output<typeof reviewOrigin>;
 
 export function reviewsHref(
   context: string,
-  { state, capability, cursor, limit }: z.input<typeof reviewQuery> = {},
+  { state, capability, cursor, limit, history }: z.input<typeof reviewQuery> = {},
 ): string {
   return contextHref(
     context,
     REVIEW_PATH,
-    { state, capability, cursor, limit },
+    { state, capability, cursor, limit, history },
     { bindPath: true },
   );
+}
+
+export function reviewNavigation(
+  context: string,
+  query: ReviewQuery,
+  nextCursor: string | null,
+): { firstHref?: string; previousHref?: string; nextHref?: string } {
+  const cursors = queueCursors(query);
+  function pageHref(ids: readonly string[]): string {
+    const history = ids.length > 1 ? historyPrefix(query) + ids.join('.') : undefined;
+    return reviewsHref(context, { ...query, cursor: ids.at(-1), history });
+  }
+
+  // A lone cursor (including older bookmarks) has no known predecessor.
+  // Always offer the first page, even after the oldest cursor has fallen off.
+  return {
+    firstHref: query.cursor ? pageHref([]) : undefined,
+    previousHref: cursors.length > 1 ? pageHref(cursors.slice(0, -1)) : undefined,
+    nextHref: nextCursor
+      ? pageHref([...cursors, nextCursor].slice(-MAX_HISTORY_CURSORS))
+      : undefined,
+  };
 }
 
 export function qualificationTarget(id: string): string {

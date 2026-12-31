@@ -18,6 +18,7 @@ import { actingAccessToken } from '@/test/session-token';
 import SupplierPage from '../[id]/page';
 import SuppliersPage from '../page';
 import SupplierReviewsPage from './page';
+import { reviewNavigation, reviewQuery, type ReviewQuery } from './review-navigation';
 
 const mockReplace = jest.fn();
 jest.mock('next/navigation', () => ({
@@ -80,6 +81,13 @@ const INBOX = '/suppliers/reviews';
 const QUEUE = '/v1/suppliers/qualifications';
 const FIRST = 'QLF_01J00000000000000000000001';
 const SECOND = 'QLF_01J00000000000000000000002';
+const THIRD = 'QLF_01J00000000000000000000003';
+const FILTERS = { state: 'SUBMITTED', capability: 'GOODS_SUPPLY', limit: '1' } as const;
+const THIRD_PAGE = {
+  ...FILTERS,
+  cursor: SECOND,
+  history: `SUBMITTED.GOODS_SUPPLY.1.${FIRST}.${SECOND}`,
+};
 const SUMMARY = {
   id: FIRST,
   supplierId: 'SUP_01J00000000000000000000004',
@@ -183,6 +191,12 @@ afterEach(() => {
 });
 
 describe('supplier review inbox', () => {
+  it('marks the review queue as the current sidebar destination', async () => {
+    respondPage();
+    const page = await SupplierReviewsPage({ searchParams: Promise.resolve({}) });
+    expect(page.props).toHaveProperty('sidebar.props.currentHref', INBOX);
+  });
+
   it.each([
     ['union', UNION_SESSION],
     ['system', SYSTEM_SESSION],
@@ -385,6 +399,111 @@ describe('supplier review inbox', () => {
       fireEvent.click(control);
     }
 
+    it('recovers the exact second page when the third empties after a profile visit', async () => {
+      session.mockResolvedValue(reviewer);
+      const start = new URL(pageHref(reviewer, INBOX, FILTERS), window.location.origin);
+      respondPage([SUBMISSION], FIRST);
+      const first = await openPage(start);
+      const pageTwo = link('صفحه‌ی بعد');
+      first.unmount();
+
+      respondPage([{ ...SUBMISSION, id: SECOND }], SECOND);
+      const second = await openPage(pageTwo);
+      const pageThree = link('صفحه‌ی بعد');
+      second.unmount();
+
+      respondPage([{ ...SUBMISSION, id: THIRD }]);
+      const third = await openPage(pageThree);
+      expect(gateway).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          path: `${QUEUE}?state=SUBMITTED&limit=1&capability=GOODS_SUPPLY&cursor=${SECOND}`,
+        }),
+      );
+      expect(link('صفحه‌ی قبل').href).toBe(pageTwo.href);
+      expect(link('صفحه‌ی نخست').href).toBe(start.href);
+      for (const label of ['تأییدشده', 'خدمات تعمیرگاهی', 'همه‌ی دسته‌ها']) {
+        const filters = link(label).searchParams;
+        expect(filters.has('cursor')).toBe(false);
+        expect(filters.has('history')).toBe(false);
+        expect(filters.get('limit')).toBe('1');
+        expect(filters.get('ctx')).toBe(start.searchParams.get('ctx'));
+      }
+      const profile = link(/مشاهده‌ی درخواست/);
+      expect(profile.hash).toBe(`#qualification-${THIRD}`);
+      third.unmount();
+
+      respond({ ...PROFILE, qualifications: [{ ...PENDING, id: THIRD }] });
+      const details = await openPage(profile);
+      const selected = within(document.getElementById(profile.hash.slice(1))!);
+      expect(selected.getByText('تأیید صلاحیت…')).toBeVisible();
+      expect(selected.getByText('رد صلاحیت…')).toBeVisible();
+      const back = link('بازگشت به صف بررسی صلاحیت‌ها');
+      expect(back.href).toBe(pageThree.href);
+      details.unmount();
+
+      respondPage();
+      const emptied = await openPage(back);
+      expect(screen.getByText('در این صفحه درخواستی نیست')).toBeVisible();
+      expect(screen.queryByRole('link', { name: 'صفحه‌ی بعد' })).toBeNull();
+      expect(screen.getByRole('link', { name: 'صفحه‌ی قبل' })).toHaveAttribute(
+        'referrerpolicy',
+        'no-referrer',
+      );
+      const previous = link('صفحه‌ی قبل');
+      expect(previous.href).toBe(pageTwo.href);
+      emptied.unmount();
+
+      respondPage([{ ...SUBMISSION, id: SECOND }]);
+      await openPage(previous);
+      expect(gateway).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          path: `${QUEUE}?state=SUBMITTED&limit=1&capability=GOODS_SUPPLY&cursor=${FIRST}`,
+        }),
+      );
+      expect(link('صفحه‌ی نخست').href).toBe(start.href);
+      expect(link(/مشاهده‌ی درخواست/).hash).toBe(`#qualification-${SECOND}`);
+    });
+
+    it('restarts an emptied queue at the first page when the state changes', async () => {
+      session.mockResolvedValue(reviewer);
+      respondPage();
+      const emptied = await openPage(pageHref(reviewer, INBOX, THIRD_PAGE));
+      const approved = link('تأییدشده');
+      emptied.unmount();
+
+      respondPage();
+      await openPage(approved);
+      expect(gateway).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          path: `${QUEUE}?state=APPROVED&limit=1&capability=GOODS_SUPPLY`,
+        }),
+      );
+      expect(screen.getByText('درخواستی با این فیلترها نیست')).toBeVisible();
+      expect(screen.queryByRole('navigation', { name: 'صفحه‌های صف بررسی' })).toBeNull();
+    });
+
+    it('hides queue navigation and decisions for an applicant or a denied reviewer', async () => {
+      const href = pageHref(reviewer, INBOX, THIRD_PAGE);
+      session.mockResolvedValue({
+        ...reviewer,
+        accessToken: actingAccessToken(REVIEWER, ['SUPPLIER']),
+      });
+      const applicant = await openPage(href);
+      expect(screen.getByText('به صف بررسی صلاحیت‌ها دسترسی ندارید.')).toBeVisible();
+      expect(gateway).not.toHaveBeenCalled();
+      expect(screen.queryByRole('navigation', { name: 'صفحه‌های صف بررسی' })).toBeNull();
+      expect(applicant.container.innerHTML).not.toMatch(/QLF_|مشاهده‌ی درخواست|<form/);
+      applicant.unmount();
+
+      session.mockResolvedValue(reviewer);
+      gateway.mockRejectedValueOnce(new GatewayRequestError(403, 'test-denial'));
+      const denied = await openPage(href);
+      expect(gateway).toHaveBeenCalledTimes(1);
+      expect(screen.getByText('به صف بررسی صلاحیت‌ها دسترسی ندارید.')).toBeVisible();
+      expect(screen.queryByRole('navigation', { name: 'صفحه‌های صف بررسی' })).toBeNull();
+      expect(denied.container.innerHTML).not.toMatch(/QLF_|مشاهده‌ی درخواست|تلاش دوباره|<form/);
+    });
+
     it('offers the independent reviewer signed decisions only for the selected request', async () => {
       session.mockResolvedValue(reviewer);
       const href = await selectRequest();
@@ -555,6 +674,75 @@ describe('supplier review inbox', () => {
     expectReadOnlyReview();
   });
 
+  it.each([
+    ['changed state', { state: 'APPROVED' }],
+    ['changed capability', { capability: 'CONTRACTING' }],
+    ['changed page size', { limit: '2' }],
+    ['missing cursor', { cursor: undefined }],
+    ['different cursor', { cursor: THIRD }],
+    ['foreign id', { history: THIRD_PAGE.history.replace(FIRST, PROFILE.id) }],
+    ['duplicate cursor', { history: THIRD_PAGE.history.replace(FIRST, SECOND) }],
+    ['out of order', { history: THIRD_PAGE.history.replace(FIRST, THIRD) }],
+    ['empty history', { history: 'SUBMITTED.GOODS_SUPPLY.1.' }],
+  ] as const)('rejects invalid history on the queue and profile (%s)', async (_, change) => {
+    const params = { ...THIRD_PAGE, ...change };
+    const queue = await openPage(pageHref(UNION_SESSION, INBOX, params));
+    expect(screen.getByText(/فیلترهای صف معتبر نیست/)).toBeVisible();
+    expect(link('نمایش درخواست‌های در انتظار بررسی').searchParams.has('history')).toBe(false);
+    queue.unmount();
+
+    await openPage(
+      pageHref(UNION_SESSION, `/suppliers/${PROFILE.id}`, { ...params, fromReview: THIRD }),
+    );
+    expect(screen.queryByRole('link', { name: 'بازگشت به صف بررسی صلاحیت‌ها' })).toBeNull();
+    expect(screen.queryByText(/تأیید صلاحیت…|رد صلاحیت…/)).toBeNull();
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('keeps history on retry and discards it when the acting organization changes', async () => {
+    gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'test-outage'));
+    const outage = await openPage(pageHref(UNION_SESSION, INBOX, THIRD_PAGE));
+    const retry = link('تلاش دوباره');
+    expect(retry.searchParams.get('history')).toBe(THIRD_PAGE.history);
+    outage.unmount();
+
+    session.mockResolvedValue({
+      ...SYSTEM_SESSION,
+      organizationId: OWNER,
+      accessToken: actingAccessToken(OWNER, ['OPERATOR'], SYSTEM),
+    });
+    const stale = await openPage(retry);
+    expect(screen.getByText(/فیلترهای صف معتبر نیست/)).toBeVisible();
+    expect(stale.container.innerHTML).not.toContain('QLF_');
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+
+  it('bounds history to the latest 16 cursors and keeps a safe route to the first page', () => {
+    function read(href: string): ReviewQuery {
+      const { searchParams } = new URL(href, window.location.origin);
+      searchParams.delete('ctx');
+      return reviewQuery.parse(Object.fromEntries(searchParams));
+    }
+
+    const ids = Array.from({ length: 17 }, (_, i) => `QLF_${String(i + 1).padStart(26, '0')}`);
+    let query: ReviewQuery = FILTERS;
+    for (const id of ids) query = read(reviewNavigation('test', query, id).nextHref!);
+    expect(query.history).not.toContain(ids[0]);
+    expect(
+      reviewQuery.safeParse({
+        ...query,
+        history: `SUBMITTED.GOODS_SUPPLY.1.${ids.join('.')}`,
+      }).success,
+    ).toBe(false);
+    for (const cursor of ids.slice(1, -1).reverse()) {
+      query = read(reviewNavigation('test', query, null).previousHref!);
+      expect(query.cursor).toBe(cursor);
+    }
+    const oldest = reviewNavigation('test', query, null);
+    expect(oldest.previousHref).toBeUndefined();
+    expect(read(oldest.firstHref!)).toEqual(FILTERS);
+  });
+
   it('distinguishes an empty filter from an exhausted page and keeps navigation available', async () => {
     respondPage();
     const empty = await openPage();
@@ -594,14 +782,17 @@ describe('supplier review inbox', () => {
     expect(screen.queryByText('درخواستی با این فیلترها نیست')).toBeNull();
   });
 
-  it.each(['cursor=foreign', 'limit=0', 'state=SUBMITTED&state=APPROVED', 'fromOrder=foreign'])(
-    'does not forward unsupported or ambiguous query %s',
-    async (query) => {
-      const base = pageHref(UNION_SESSION, INBOX, { capability: 'GOODS_SUPPLY' });
-      await openPage(`${base}&${query}`);
-      expect(screen.getByText(/فیلترهای صف معتبر نیست/)).toBeVisible();
-      expect(gateway).not.toHaveBeenCalled();
-      expect(link('نمایش درخواست‌های در انتظار بررسی').searchParams.has('cursor')).toBe(false);
-    },
-  );
+  it.each([
+    'cursor=foreign',
+    'limit=0',
+    'state=SUBMITTED&state=APPROVED',
+    'fromOrder=foreign',
+    'history=a&history=b',
+  ])('does not forward unsupported or ambiguous query %s', async (query) => {
+    const base = pageHref(UNION_SESSION, INBOX, { capability: 'GOODS_SUPPLY' });
+    await openPage(`${base}&${query}`);
+    expect(screen.getByText(/فیلترهای صف معتبر نیست/)).toBeVisible();
+    expect(gateway).not.toHaveBeenCalled();
+    expect(link('نمایش درخواست‌های در انتظار بررسی').searchParams.has('cursor')).toBe(false);
+  });
 });
