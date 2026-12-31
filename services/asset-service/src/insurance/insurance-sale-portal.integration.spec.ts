@@ -352,10 +352,19 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
 
   it('reviews only the available offer and binds the simulated receipt to a single dispatch', async () => {
     const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
-    const { confirmation } = await review();
+    const { confirmation, recoveryReference } = await review();
     expect(sampleA.quote).toHaveBeenCalled();
     expect(bindings).toHaveLength(2);
     await expectIdempotentSimulation(confirmation);
+    expect(await attempts.findMany({ where: saleAttemptScope })).toMatchObject([
+      { state: 'COMPLETED', responseBody: { status: 'SIMULATED' } },
+    ]);
+    await replace(sampleB);
+    jest.setSystemTime(tomorrow);
+    await expect(confirm(confirmation)).resolves.toEqual({ kind: 'CHANGED' });
+    await expect(status(recoveryReference)).resolves.toEqual(simulated);
+    expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+    expect(policies).toEqual([]);
     expect(audit).toHaveBeenCalledWith(simulationAudit);
     expectNotDisclosed(audit.mock.calls, [
       ...bindings,
@@ -363,7 +372,47 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       offer.deductibleMinor,
       session.accessToken,
       confirmation,
+      recoveryReference,
     ]);
+  });
+
+  it('refuses an individual sale when the only available adapter becomes comparison-only', async () => {
+    sampleA.quote.mockResolvedValue({ window, offer: highPremium });
+    sampleB.quote.mockRejectedValue(new Error('private outage'));
+    const offers = { sampleA: highPremium, sampleB: { status: 'UNAVAILABLE' } } as const;
+    const { tokens } = await comparison(offers);
+    const { confirmation } = await reviewToken(tokens.sampleA, highPremium, 'sampleA');
+    await replace(sampleB, {
+      adapterId: sampleA.adapterId,
+      quote: sampleA.quote,
+      capability: 'COMPARISON_ONLY',
+    });
+    await expect(portal.fetchInsuranceQuotes(session, assetId)).resolves.toEqual({
+      kind: 'OK',
+      data: {
+        source: 'FIXTURE',
+        window,
+        offers,
+        saleCapabilities: { sampleA: 'COMPARISON_ONLY', sampleB: 'SIMULATION' },
+      },
+      review: {
+        assetId,
+        renewalPolicyId: null,
+        csrfToken: session.csrfToken,
+        recoveryKey: expect.any(String),
+        tokens: {},
+      },
+    });
+    await expect(
+      portal.reviewInsuranceQuote(session, assetId, null, tokens.sampleA),
+    ).resolves.toEqual({
+      kind: 'CHANGED',
+    });
+    await expect(confirm(confirmation)).resolves.toEqual({ kind: 'CHANGED' });
+    expect(posts).toHaveLength(0);
+    noDispatch();
+    expect(await attempts.findMany({ where: saleAttemptScope })).toEqual([]);
+    expect(policies).toEqual([]);
   });
 
   it('keeps both prices across a capability change, retires the old review and recovers only the signed sale', async () => {
@@ -1299,7 +1348,15 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     expect(posts).toEqual([
       { key: expect.any(String), body: submission(highPremium), status: 200 },
     ]);
+    expect(await attempts.findMany({ where: saleAttemptScope })).toMatchObject([
+      { state: 'COMPLETED', responseBody: { status: 'SIMULATED' } },
+    ]);
+    await expect(status(fresh.recoveryReference)).resolves.toEqual({
+      ...simulated,
+      offer: highPremium,
+    });
     expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+    expect(policies).toEqual([]);
   });
 
   it('rejects coverage added between the final quote read and POST before claiming', async () => {

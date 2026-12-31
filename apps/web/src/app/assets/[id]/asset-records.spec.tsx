@@ -5628,6 +5628,44 @@ describe('fixture comparison', () => {
     },
   );
 
+  it('keeps the failed quote visible and removes individual review when the survivor becomes comparison-only', () => {
+    const bound = {
+      ...selectable.review,
+      recoveryKey: 'individual-sale',
+      selections: { sampleA: 'a'.repeat(43) },
+    };
+    const props = { ...renewalProps, renewal: undefined };
+    const { rerender } = render(
+      <AssetRecords {...props} quotes={{ ...selectable, review: bound }} />,
+    );
+    const choice = { name: 'بیمه‌گر نمونهٔ الف' };
+    const submission = { name: /بررسی پیشنهاد بیمه‌گر|تأیید شبیه‌سازی/ };
+    expect(screen.getByText('پیشنهاد در دسترس نیست.')).toBeVisible();
+    expect(screen.getByRole('radio', choice)).not.toBeChecked();
+    expect(screen.queryByRole('button', submission)).toBeNull();
+    fireEvent.click(screen.getByRole('radio', choice));
+    expect(screen.getByRole('button', submission)).toBeEnabled();
+    rerender(
+      <AssetRecords
+        {...props}
+        quotes={{
+          ...ok({
+            ...comparison,
+            saleCapabilities: {
+              sampleA: 'COMPARISON_ONLY' as const,
+              sampleB: 'SIMULATION' as const,
+            },
+          }),
+          review: { ...selectable.review, recoveryKey: 'individual-sale', tokens: {} },
+        }}
+      />,
+    );
+    expect(screen.getByText(/فقط برای مقایسه. امکان شبیه‌سازی/)).toBeVisible();
+    expect(screen.getByText('پیشنهاد در دسترس نیست.')).toBeVisible();
+    expect(screen.queryByRole('radio', choice)).toBeNull();
+    expect(screen.queryByRole('button', submission)).toBeNull();
+  });
+
   it('submits only an available selection, shows exact simulated terms and clears a stale review', async () => {
     const action = jest.mocked(submitInsuranceReview);
     const comparisonHref = '/assets/AST-TEST?recompare=fresh&ctx=pinned#insurance-quotes';

@@ -3147,12 +3147,138 @@ const freshSecond = {
   recoveryReference: 'status-b',
 } as const;
 
+const individualSale = {
+  ...review,
+  recoveryKey: 'sale-scope',
+  renewalPolicyId: null,
+  tokens: { sampleB: 'individual-b' },
+  selections: { sampleB: 'b'.repeat(43) },
+};
+
+function individualPage(requireSelection = false): React.ReactElement {
+  return (
+    <InsuranceReview
+      samples={samples}
+      canRefreshSale
+      requireSelection={requireSelection}
+      newSale={{
+        window: coverageWindow,
+        offers: { sampleA: { status: 'UNAVAILABLE' }, sampleB: freshSecond.offer },
+      }}
+      review={individualSale}
+    />
+  );
+}
+
 describe('resuming a new sale before confirmation', () => {
   const slot = 'rasta:insurance:sale-scope';
   const draft = `${slot}:selection`;
   const selections = { sampleA: 'a'.repeat(43), sampleB: 'b'.repeat(43) };
   const sale = { ...review, recoveryKey: 'sale-scope', renewalPolicyId: null, selections };
   const radioB = { name: samples.sampleB };
+
+  it.each([false, true])(
+    'requires an explicit individual choice even with a matching draft (%s)',
+    async (saved) => {
+      if (saved) sessionStorage.setItem(draft, selections.sampleB);
+      render(individualPage());
+      expect(screen.getByText(/پیشنهاد موجود را برای بررسی جداگانه/)).toHaveTextContent(
+        samples.sampleA,
+      );
+      expect(screen.getAllByRole('radio')).toHaveLength(1);
+      const choice = screen.getByRole('radio', radioB);
+      expect(choice).not.toBeChecked();
+      expect(choice).toHaveAccessibleDescription(/۵۱۰٬۰۰۰ ریال.*۳۵٬۰۰۰ ریال/);
+      expect(sessionStorage.getItem(draft)).toBeNull();
+      expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      fireEvent.click(choice);
+      expect(action).not.toHaveBeenCalled();
+      action.mockResolvedValueOnce(freshSecond);
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', reviewSecond));
+      });
+      expect([...reviewCall(0)[3]]).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [BASELINE_FIELD, individualSale.tokens.sampleB],
+      ]);
+      expect(screen.getByRole('button', confirm)).toBeEnabled();
+      expect(action).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('clears confirmation when a comparison-only sibling drops out without rotating the signed offer', async () => {
+    action.mockResolvedValueOnce(freshSecond);
+    const { rerender } = render(
+      <InsuranceReview
+        samples={samples}
+        canRefreshSale
+        requireSelection
+        newSale={{
+          window: coverageWindow,
+          offers: preview.offers,
+          saleCapabilities: { sampleA: 'COMPARISON_ONLY', sampleB: 'SIMULATION' },
+        }}
+        review={{ ...individualSale, selections: { sampleB: 'p'.repeat(43) } }}
+      />,
+    );
+    fireEvent.click(screen.getByRole('radio', radioB));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', reviewSecond));
+    });
+    expect(screen.getByRole('button', confirm)).toBeEnabled();
+
+    rerender(individualPage(true));
+    expect(screen.getByRole('radio', radioB)).not.toBeChecked();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { ...freshSecond, window: shiftedWindow },
+    { ...freshSecond, offer: { ...freshSecond.offer, premiumMinor: '510001' } },
+  ])(
+    'refuses confirmation when the individual review silently changes terms %#',
+    async (result) => {
+      action.mockResolvedValueOnce(result);
+      render(individualPage());
+      fireEvent.click(screen.getByRole('radio', radioB));
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', reviewSecond));
+      });
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(action).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('requires a new choice and token after refreshing an expired individual offer', async () => {
+    refreshOffers.mockResolvedValueOnce({
+      kind: 'COMPARISON',
+      quote: {
+        source: 'FIXTURE',
+        window: shiftedWindow,
+        offers: { sampleA: { status: 'UNAVAILABLE' }, sampleB: freshSecond.offer },
+      },
+      tokens: { sampleB: 'rotated' },
+      selections: { sampleB: 'c'.repeat(43) },
+    });
+    render(individualPage());
+    fireEvent.click(screen.getByRole('radio', radioB));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', refreshComparison));
+    });
+    expect(screen.getByRole('radio', radioB)).not.toBeChecked();
+    expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+    action.mockResolvedValueOnce({ ...freshSecond, window: shiftedWindow });
+    fireEvent.click(screen.getByRole('radio', radioB));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', reviewSecond));
+    });
+    expect(reviewCall(0)[3].getAll(BASELINE_FIELD)).toEqual(['rotated']);
+    expect(screen.getByRole('button', confirm)).toBeEnabled();
+  });
 
   it('restores a radio choice before review only within its scope and forgets a discarded choice', async () => {
     const first = render(<InsuranceReview {...choiceProps} requireSelection review={sale} />);
@@ -4667,6 +4793,38 @@ describe('same-offer repricing', () => {
     },
   } as const;
 
+  it('requires renewed consent for a repriced individual offer after confirmation', async () => {
+    action
+      .mockResolvedValueOnce(freshSecond)
+      .mockResolvedValueOnce(changed)
+      .mockResolvedValueOnce({
+        ...freshSecond,
+        offer: { ...freshSecond.offer, ...changed.repricing.fresh },
+        confirmation: 'consent-b',
+      });
+    render(individualPage());
+    fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', reviewSecond));
+    });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', confirm));
+    });
+    expect(reviewCall(1)[3].getAll(SUBMISSION_FIELD)).toEqual([freshSecond.confirmation]);
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', restart));
+    });
+    expect([...reviewCall(2)[3]]).toEqual([
+      [CSRF_FIELD, individualSale.csrfToken],
+      [BASELINE_FIELD, changed.restartToken],
+    ]);
+    const button = screen.getByRole('button', confirm);
+    expect(button).toBeEnabled();
+    expect(new FormData(button.closest('form')!).getAll(SUBMISSION_FIELD)).toEqual(['consent-b']);
+    expect(action).toHaveBeenCalledTimes(3);
+  });
+
   it('only remembers revised terms after explicit review and never restores the confirmation', async () => {
     const key = 'rasta:insurance:sale-scope:selection';
     const sale = {
@@ -5614,6 +5772,26 @@ describe('new sale refusal at review or confirmation', () => {
     ]);
     expect(action).toHaveBeenCalledTimes(3);
     expect(sessionStorage.getItem(slot)).toBe(next.recoveryReference);
+  });
+
+  it('keeps the previous terms when a bound individual offer is withdrawn during review', async () => {
+    action.mockResolvedValueOnce({
+      kind: 'CHANGED',
+      replacement: { ...alternative, selections: { sampleA: 'a'.repeat(43) } },
+    });
+    const { container } = render(individualPage());
+    fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+
+    expect(await screen.findByRole('radio', { name: samples.sampleA })).not.toBeChecked();
+    const previous = screen.getByRole('region', previousComparison);
+    expect(previous).toHaveTextContent(formatMoney(freshSecond.offer.premiumMinor));
+    expect(previous).toHaveTextContent(`پیشنهاد تازهٔ ${samples.sampleB} در دسترس نیست`);
+    expect(container).toHaveTextContent(formatJalaliDateTime(shiftedWindow.validFrom));
+    expect(screen.queryByRole('button', reviewFirst)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(sessionStorage.getItem(slot)).toBeNull();
   });
 
   it('requires selection, review and confirmation of a newly available alternative after withdrawal', async () => {

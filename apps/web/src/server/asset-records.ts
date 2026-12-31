@@ -525,6 +525,7 @@ function insuranceDigest(
     | 'slot'
     | 'status'
     | 'sale-selection'
+    | 'individual-sale-selection'
     | 'sale-choice'
     | 'renewal-choice'
     | 'renewal-pending'
@@ -1814,8 +1815,11 @@ function saleSelectionHint(
   sample: Sample,
 ): string | undefined {
   if (!selectedAdapter(data, sample)) return undefined;
+  // A tab choice made with both offers visible cannot stand in for an
+  // individual choice (or vice versa). Only the hint depends on the outage.
+  const individual = Object.values(data.offers).some((offer) => offer.status === 'UNAVAILABLE');
   return insuranceDigest(
-    'sale-selection',
+    individual ? 'individual-sale-selection' : 'sale-selection',
     session,
     assetId,
     JSON.stringify([sample, termsDigest(data, sample)]),
