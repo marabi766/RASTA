@@ -2596,6 +2596,92 @@ describe('staging changes from a verified comparison', () => {
     return screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' });
   }
 
+  const removalChoices = { name: 'انتخاب ماژول‌های اضافی برای حذف' };
+  const previewSelected = { name: 'پیش‌نمایش حذف موارد انتخاب‌شده' };
+  const chooseDemands = { name: 'حذف «تجمیع تقاضاها»' };
+  const chooseRfq = { name: 'حذف «استعلام محرمانهٔ قیمت»' };
+
+  async function selectExtras(): Promise<HTMLElement> {
+    pick(file(raw));
+    await screen.findByLabelText(originLabel);
+    chooseOrigin(original);
+    return within(staleDraft()).findByRole('group', removalChoices);
+  }
+
+  it('rejects selected removals that would leave RFQ without grouped demands', async () => {
+    await expectLocalOnly(async () => {
+      boot(['parts', 'procurement', 'rfq', 'inventory']);
+      const before = checkedModules();
+      const choices = within(await selectExtras());
+      expect(choices.queryByRole('checkbox', { name: 'حذف «سفارش مستقیم قطعات»' })).toBeNull();
+      fireEvent.click(choices.getByRole('checkbox', chooseDemands));
+      fireEvent.click(choices.getByRole('button', previewSelected));
+      expect(
+        screen.getByText('این پیش‌نیازها برای ماژول‌های باقی‌مانده انتخاب نشده‌اند.'),
+      ).toBeInTheDocument();
+      expect(confirmRemoval()).toBeDisabled();
+      fireEvent.click(confirmRemoval());
+      expect(checkedModules()).toEqual(before);
+      expect(getPlan()).toBeNull();
+
+      fireEvent.click(screen.getByRole('button', { name: 'انصراف' }));
+      const revised = within(screen.getByRole('group', removalChoices));
+      expect(revised.getByRole('checkbox', chooseDemands)).toBeChecked();
+      fireEvent.click(revised.getByRole('checkbox', chooseRfq));
+      fireEvent.click(revised.getByRole('button', previewSelected));
+      fireEvent.click(confirmRemoval());
+      expect(JSON.parse(download()).modules).toEqual(['inventory', 'parts']);
+      restoreRemoval();
+      expect(checkedModules()).toEqual(before);
+      expect(screen.getByRole('button', previewSelected)).toBeDisabled();
+      expect(getPlan()).toBeNull();
+    });
+  });
+
+  it('protects draft-only dependents and forgets the selection when a comparison is discarded', async () => {
+    const { container } = boot(['parts', 'procurement', 'inventory']);
+    toggle('استعلام محرمانهٔ قیمت');
+    const before = download();
+    const choices = within(await selectExtras());
+    expect(choices.queryByRole('checkbox', chooseRfq)).toBeNull();
+    const demands = choices.getByRole('checkbox', chooseDemands);
+    fireEvent.click(demands);
+    fireEvent.click(demands);
+    expect(choices.getByRole('button', previewSelected)).toBeDisabled();
+    fireEvent.click(demands);
+    expect(await axe(container)).toHaveNoViolations();
+    fireEvent.click(choices.getByRole('button', previewSelected));
+    expect(confirmRemoval()).toBeDisabled();
+    fireEvent.click(fileReview().getByRole('button', { name: 'کنار گذاشتن فایل' }));
+    expect(download()).toBe(before);
+    const fresh = within(await selectExtras());
+    expect(fresh.getByRole('checkbox', chooseDemands)).not.toBeChecked();
+    expect(fresh.getByRole('button', previewSelected)).toBeDisabled();
+  });
+
+  it.each([false, true])(
+    'discards the selected extras on a province switch (preview %s)',
+    async (previewing) => {
+      const modules: ProvinceModule[] = ['parts', 'procurement', 'rfq', 'inventory'];
+      const { rerender } = boot(modules);
+      const choices = within(await selectExtras());
+      fireEvent.click(choices.getByRole('checkbox', chooseRfq));
+      if (previewing) {
+        fireEvent.click(choices.getByRole('button', previewSelected));
+        expect(confirmRemoval()).toBeEnabled();
+      }
+      jest
+        .mocked(provinceProfile)
+        .mockReturnValue(parseProvinceProfile({ provinceId: 'other-test-province', modules }));
+      rerender(<ProvinceConfiguration />);
+      fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+      expectNoStaleNavigation();
+      expect(screen.queryByRole('group', removalChoices)).toBeNull();
+      expect(screen.queryByRole('button', { name: 'تأیید حذف از پیش‌نویس' })).toBeNull();
+      expect(getPlan()).toBeNull();
+    },
+  );
+
   async function reviewCombined(contents = partsAndRfq, profile = original): Promise<HTMLElement> {
     pick(file(contents));
     await screen.findByLabelText(originLabel);
