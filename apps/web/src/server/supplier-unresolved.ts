@@ -1,5 +1,6 @@
 import { ReleaseScope } from './release-scope';
-import type { UnresolvedScope } from './unresolved-request';
+import type { WebSession } from './session';
+import { requestDigest, type UnresolvedScope } from './unresolved-request';
 
 /**
  * Which unresolved supplier write a request belongs to
@@ -17,6 +18,25 @@ export function supplierWriteScope(supplierId: string | null): UnresolvedScope {
     purpose: SUPPLIER_WRITE_PURPOSE,
     target: supplierId === null ? 'register' : `supplier:${supplierId}`,
   };
+}
+
+/**
+ * Match the form reserved by runOnSupplier. The action adds the episode from
+ * the signed baseline only when sending, so bind it separately in the receipt
+ * reference. The private reason stays out of that reference and the lookup.
+ */
+export function suspensionWriteDigest(
+  session: WebSession,
+  supplierId: string,
+  command: 'SUSPEND' | 'REINSTATE',
+  reason: string,
+): string {
+  return requestDigest(session, SUPPLIER_WRITE_PURPOSE, {
+    command,
+    supplierId,
+    qualificationId: null,
+    body: { reason },
+  });
 }
 
 /** What a supplier page's release acts on (`settleRelease`). */
