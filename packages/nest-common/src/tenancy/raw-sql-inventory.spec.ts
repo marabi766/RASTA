@@ -902,15 +902,16 @@ describe('interpolated SQL fragments and compensation guards', () => {
     [
       issuanceFixture,
       {
-        reference: '1ed0a179933658718e45074f3094e4f2e0d8d42ef3fcaf7351b9bca5936b94eb',
+        issuanceFixtureReference:
+          '0df1f76a7fece68036fee4c4fad846e9b60bd1067154ba428c516b21a58659c8',
         fixtureTriggerPrefix: 'a0d4179b2e78f7836d9050879872ec29438b624e189d58d6ebd0f48b5ebee5f2',
-        storedGrant: '1f5c481ff65d4b27e45ec67431f26a582215e772f5b97570169744e2c1043874',
+        storedGrant: '166179b65f421dc1c99d0f23289292f0338154d6fb7840f42a2ab3f477a7c625',
         'issuanceFixtureSchema()':
           'b69a6e95bd0e7190eef9918b95f656dba0c23abc13cddc4bdea4ce85eb7cef3a',
         'postgresStorage()': 'c2239429d36a7e0f7bda012bb36aeeb73f09925245f4607376f6da3da6c89ba5',
         'postgres()': 'c1e613f27c0bd7cab0a9417ea253d696dff8afbdae85a58944ec066c1a097d1b',
         'reconcile()': '6e59f33b6d6941b47e9e4166a61a8dc488cdd14138bf1c81f86e4471e00c7f15',
-        'withGrant()': 'f3ba2c9b30c4bb6f3893bcf703c017a78bd42392296f089cbedba8fcfb1b0433',
+        'withGrant()': '95f7f853be9739d42e2c41a9739494e3957a6f49e26b2210f2907d52fdbb1fa8',
       },
     ],
     // A retained read must preserve source verification, the lock order, cap accounting and the no-write boundary.
@@ -1200,6 +1201,18 @@ describe('interpolated SQL fragments and compensation guards', () => {
     ['postgresStorage()', 'if (!row) return null;', ''],
     ['postgresStorage()', 'rows.map(({ snapshot }) => snapshot)', '[]'],
     ['postgresStorage()', 'written !== 1', 'false'],
+    [
+      'issuanceFixtureReference',
+      'grantId: issuanceReversalScope.shape.issuanceId',
+      'grantId: z.string()',
+    ],
+    [
+      'issuanceFixtureReference',
+      'ruleId: frozenIssuanceGrantSchema.shape.ruleId',
+      'ruleId: z.string()',
+    ],
+    ['storedGrant', 'issuanceFixtureReference.extend(', 'issuanceReversalScope.extend('],
+    ['withGrant()', 'issuanceFixtureReference.safeParse(input).data', 'input'],
     ['withGrant()', 'issuanceDeliveryRefusal(key.organizationId)', 'false'],
     ['withGrant()', 'saved.organizationId !== scope.organizationId', 'false'],
     ['storedGrant', 'creditAmountMinor: z.literal(0n)', 'creditAmountMinor: z.bigint()'],
