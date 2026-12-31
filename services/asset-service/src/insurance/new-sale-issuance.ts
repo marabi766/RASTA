@@ -696,15 +696,24 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     if (choice !== undefined) return unverified;
     const { key, review: selection } = candidate;
     const prepared = await prepareLookup(candidate);
-    const result = await this.runPrepared(prepared, 'lookup');
+    // A local status read can predate a seal committed by another replica.
+    // Check the exact reviewed receipt before joining that in-flight lookup.
+    const saved =
+      target.data && selection.adapterBinding
+        ? await this.attempts.readReceiptAttempt(receiptRequest(key, selection))
+        : undefined;
+    if (saved && saved.token !== candidate.claimToken) return unverified;
+    const receipt = saved?.outcome?.status === 'SIMULATED' ? saved.outcome : undefined;
+    const result = receipt ?? (await this.runPrepared(prepared, 'lookup'));
     if (result.status !== 'SIMULATED') return result;
 
-    // Reconciliation can race another attempt or a transfer.
+    // Only reconciliation may have changed the selected claim's seal.
     const current = await match();
     if (
       current?.length !== 1 ||
       current[0]?.key !== key ||
-      current[0].requestHash !== candidate.requestHash
+      current[0].requestHash !== candidate.requestHash ||
+      (receipt && current[0].claimToken !== candidate.claimToken)
     )
       return unverified;
     await recheckAccess(prepared.request);
