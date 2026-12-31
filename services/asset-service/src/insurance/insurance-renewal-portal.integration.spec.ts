@@ -817,6 +817,16 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
         'RECONCILE_WITH_CHOICES',
       );
     const unknown = { kind: 'UNVERIFIED' };
+    // An interrupted write has no sealed timeout. Never present it as one.
+    await expect(
+      portal.recoverReviewedInsuranceRenewal(
+        session,
+        assetId,
+        selected.id,
+        fresh.recoveryReference,
+        'SAVED_CHOICES',
+      ),
+    ).resolves.toEqual(unknown);
     await expect(
       portal.recoverReviewedInsuranceRenewal(
         session,
@@ -977,6 +987,105 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
   const twoChoices = z.strictObject({
     kind: z.literal('CHOICES'),
     choices: z.tuple([z.string(), z.string()]),
+  });
+
+  it('keeps a timeout separate from the saved prices and their successor policies after restart', async () => {
+    const saved = await saveRepricedRenewals();
+    const first = saved[0]!;
+    jest.setSystemTime(now.getTime() + 2);
+    sampleB.quote.mockResolvedValue({ window, offer: first.original });
+    const lost = await review(selected.id, first.original);
+    sampleB.simulate.mockRejectedValueOnce(new Error('Fixture timed out'));
+    await expect(confirm(lost.confirmation)).resolves.toEqual({
+      kind: 'UNVERIFIED',
+      confirmation: lost.confirmation,
+    });
+    expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+    await app.close();
+    sampleB = adapter(sampleB.adapterId, offer);
+    sampleA.quote.mockClear();
+    await startApp();
+    const writes = jest.spyOn(attempts, 'updateMany');
+    const unknown = { kind: 'UNVERIFIED' };
+    const listSaved = () =>
+      portal.recoverInsuranceRenewal(session, assetId, selected.id, 'SAVED_CHOICES');
+    const reviewed = (token: string, choice?: string) =>
+      portal.recoverReviewedInsuranceRenewal(
+        session,
+        assetId,
+        selected.id,
+        token,
+        choice ? { choice } : 'SAVED_CHOICES',
+      );
+    await expect(listRenewals()).resolves.toEqual(unknown);
+    const list = await listSaved();
+    const { choices } = twoChoices.extend({ unresolved: z.literal(true) }).parse(list);
+    const raw = z.object({ choices: twoChoices.shape.choices }).parse(replies.at(-1));
+    expectNotDisclosed(list, [
+      ...raw.choices,
+      ...saved.flatMap(({ original, reference }) => [
+        original.premiumMinor,
+        original.deductibleMinor,
+        reference,
+      ]),
+    ]);
+    const matching = await reviewed(lost.recoveryReference);
+    const {
+      choices: [choice],
+    } = z
+      .strictObject({
+        kind: z.literal('CHOICES'),
+        choices: z.tuple([z.string()]),
+        unresolved: z.literal(true),
+      })
+      .parse(matching);
+    const before = posts.length;
+    await expect(chooseRenewal(choices[0], sibling.id)).resolves.toEqual(unknown);
+    await expect(chooseRenewal(choice)).resolves.toEqual(unknown);
+    await expect(reviewed(saved[1]!.recoveryReference, choice)).resolves.toEqual(unknown);
+    policies = [sibling, { ...selected, validTo: new Date('2028-03-01T00:00:00Z') }];
+    await expect(chooseRenewal(choices[1])).resolves.toEqual({ kind: 'TERMS_CHANGED' });
+    await expect(reviewed(lost.recoveryReference, choice)).resolves.toEqual({
+      kind: 'TERMS_CHANGED',
+    });
+    expect(posts).toHaveLength(before);
+    policies = [sibling, selected];
+    await expect(reviewed(lost.recoveryReference, choice)).resolves.toEqual({
+      ...simulated,
+      offer: first.original,
+      unresolved: true,
+    });
+    expect(replies.at(-1)).toMatchObject({ status: 'RECOVERED', reference: first.reference });
+    jest.setSystemTime(new Date(window.validFrom));
+    for (const [index, { original, reference }] of saved.entries()) {
+      const picked = await chooseRenewal(choices[index]!);
+      expect(picked).toEqual({ ...simulated, offer: original, unresolved: true });
+      expect(posts.at(-1)?.body).toEqual({
+        operation: 'RENEWAL_RECOVERY',
+        renewalPolicyId: selected.id,
+        receipt: 'BOUND_V1',
+        includePriceChoices: true,
+        savedOnly: true,
+        choice: raw.choices[index],
+      });
+      expect(replies.at(-1)).toMatchObject({
+        status: 'RECOVERED',
+        reference,
+        selection: { ...terms, offer: original },
+      });
+      await expectScopedSuccessor(picked, original.premiumMinor);
+      policies.shift();
+    }
+    transferAwayAndBack();
+    await expect(chooseRenewal(choices[0])).resolves.toEqual(unknown);
+    await expect(listSaved()).resolves.toEqual(unknown);
+    expect(writes).not.toHaveBeenCalled();
+    expect(attempts.createMany).toHaveBeenCalledTimes(3);
+    for (const current of [sampleA, sampleB]) {
+      expect(current.quote).not.toHaveBeenCalled();
+      expect(current.lookup).not.toHaveBeenCalled();
+      expect(current.simulate).not.toHaveBeenCalled();
+    }
   });
 
   it('pairs each lost renewal with its own sealed price across restart and rollover', async () => {

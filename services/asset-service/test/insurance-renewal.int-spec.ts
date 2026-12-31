@@ -1271,7 +1271,7 @@ describe('durable fixture renewal', () => {
   });
 
   it('reconciles one persisted lost reply beside a sealed renewal across replicas without redispatch', async () => {
-    const { actor, command, replicas, attempts, simulate, lookup, accepted, policy } =
+    const { actor, org, command, replicas, attempts, simulate, lookup, accepted, policy } =
       await setup('lost');
     const { assetId, renewalPolicyId } = command;
     const { ownershipBinding, window } = await asActor(actor, () =>
@@ -1309,6 +1309,44 @@ describe('durable fixture renewal', () => {
       key: hashRequest({ organizationId: actor.organizationId, key: sealedKey }),
       responseBody: sealed,
     });
+    const savedList = await asActor(actor, () =>
+      replicas[2].adapter.recover(assetId, renewalPolicyId, {
+        ...review,
+        includeChoices: true,
+        savedOnly: true,
+      }),
+    );
+    if (savedList.status !== 'CHOICES') throw new Error('Missing saved renewal choices');
+    expect(savedList).toEqual({
+      status: 'CHOICES',
+      choices: [expect.stringMatching(/^rc1_/)],
+      unresolved: true,
+    });
+    const selectSaved = () =>
+      replicas[0].adapter.recover(assetId, renewalPolicyId, {
+        ...review,
+        choice: savedList.choices[0],
+        savedOnly: true,
+      });
+    await expect(asActor(actor, selectSaved)).resolves.toEqual({
+      status: 'RECOVERED',
+      reference: `SIM-${secondReply.reference}`,
+      ...review,
+    });
+    await expect(asActor({ ...actor, organizationId: org.b }, selectSaved)).rejects.toMatchObject({
+      status: 404,
+    });
+    await expect(asActor({ ...actor, roles: ['DRIVER'] }, selectSaved)).rejects.toMatchObject({
+      status: 403,
+    });
+    await expect(asActor({ ...actor, userId: 'USR-OTHER' }, selectSaved)).resolves.toEqual(
+      unverified,
+    );
+    const unchanged = await attempts();
+    expect(unchanged).toHaveLength(2);
+    expect(unchanged).toEqual(expect.arrayContaining(before));
+    expect(lookup).not.toHaveBeenCalled();
+    expect(simulate).toHaveBeenCalledTimes(2);
     const group = () =>
       asActor(actor, () =>
         replicas[2].adapter.recover(assetId, renewalPolicyId, {
@@ -1326,6 +1364,7 @@ describe('durable fixture renewal', () => {
     if (listing.status !== 'CHOICES') throw new Error('Missing persisted renewal choices');
     expect(listing.choices).toHaveLength(2);
     expect(new Set(listing.choices).size).toBe(2);
+    await expect(asActor(actor, selectSaved)).resolves.toEqual(unverified);
     await expect(group()).resolves.toEqual(listing);
     const after = await attempts();
     expect(after).toHaveLength(2);
