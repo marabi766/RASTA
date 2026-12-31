@@ -989,6 +989,9 @@ describe('province recovery evidence', () => {
       const unverified = /فایل‌های پشتیبان مقصد هنوز بررسی نشده‌اند/;
       const planning = /فقط برای برنامه‌ریزی/;
       const reverse = { name: 'دریافت فایل طرح بازگشت' };
+      const reversePicker = 'انتخاب فایل دریافتی طرح بازگشت';
+      const reverseMatched = /فایل انتخابی بایت‌به‌بایت با طرح بازگشت این بررسی یکسان است/;
+      const reverseMismatch = /فایل انتخابی با طرح بازگشت این بررسی یکسان نیست/;
       const report = { name: 'دریافت گزارش تطبیق پشتیبان مقصد' };
       const reviewPicker = 'انتخاب گزارش قبلی تطبیق پشتیبان مقصد';
       const retryReview = { name: 'تلاش دوباره برای خواندن گزارش تطبیق پشتیبان مقصد' };
@@ -1007,6 +1010,17 @@ describe('province recovery evidence', () => {
         return new File([body], 'never-render-review.txt', { type: 'text/plain' });
       }
 
+      function reverseFile(body: string): File {
+        return new File([body], 'never-render-reverse.json', { type: 'application/json' });
+      }
+
+      async function reopenReverse(): Promise<void> {
+        await screen.findByLabelText(reversePicker);
+        expect(screen.queryByLabelText(drillPicker)).toBeNull();
+        replace(reversePicker, reverseFile(downloadText(screen.getByRole('link', reverse))));
+        await screen.findByText(reverseMatched);
+      }
+
       function chooseLists(manifest = setManifest): void {
         replace(
           listsPicker,
@@ -1019,11 +1033,12 @@ describe('province recovery evidence', () => {
         chooseLists(manifest);
         await screen.findByLabelText(destinationPicker);
         replace(destinationPicker, ...files);
-        await screen.findByLabelText(drillPicker);
+        await screen.findByText(confirmed);
       }
 
       async function matchDestinationRehearsal(input = file(rehearsal)): Promise<void> {
         await verifyDestinationDumps();
+        if (screen.queryByRole('link', reverse)) await reopenReverse();
         expect(screen.queryByRole('button', recheckDrill)).toBeNull();
         replace(drillPicker, input);
         await screen.findByText(drillMatched);
@@ -1239,8 +1254,10 @@ describe('province recovery evidence', () => {
           new File([setManifest], 'dumps.json'),
         );
         expectRecordPending();
+        expect(screen.queryByText(reverseMatched)).toBeNull();
         await screen.findByLabelText(destinationPicker);
         replace(destinationPicker, ...files);
+        await reopenReverse();
         fireEvent.click(await screen.findByRole('button', recheckDrill));
         await screen.findByText(drillMatched);
         await saveDrillRecord();
@@ -1249,6 +1266,7 @@ describe('province recovery evidence', () => {
 
         view.rerender(destination(digest, plan + '\n'));
         expectRecordPending();
+        expect(screen.queryByText(reverseMatched)).toBeNull();
         await matchDestinationRehearsal();
         await saveDrillRecord();
         replace(recordPicker, saved);
@@ -1336,6 +1354,106 @@ describe('province recovery evidence', () => {
         return { container, request, store, toggle, href };
       }
 
+      function delayNextByteRead(): () => Promise<void> {
+        let finish!: () => Promise<void>;
+        jest.spyOn(FileReader.prototype, 'readAsArrayBuffer').mockImplementationOnce(function (
+          this: FileReader,
+          part: Blob,
+        ) {
+          finish = () =>
+            new Promise<void>((done) => {
+              this.addEventListener('loadend', () => done(), { once: true });
+              this.readAsArrayBuffer(part);
+            });
+        });
+        return () => finish();
+      }
+
+      it('requires the exact reverse JSON for the staged destination and rejects the forward direction and byte edits', async () => {
+        const { container, request, store } = await openReverse();
+        expect(screen.queryByLabelText(reversePicker)).toBeNull();
+        await verifyDestinationDumps();
+        const picker = screen.getByLabelText(reversePicker);
+        expect(picker).toHaveAttribute('accept', '.json,application/json');
+        expect(picker).toHaveAccessibleDescription(/در همین مرورگر.*به سرور فرستاده نمی‌شود/);
+        expect(screen.queryByLabelText(drillPicker)).toBeNull();
+        const body = downloadText(screen.getByRole('link', reverse));
+        const format = 'province-change-v1';
+        expect(body).toBe(
+          JSON.stringify({ format, source: recovery.profileDigest, modules: ['parts'] }),
+        );
+        const forward = JSON.stringify({ format, source, modules: [...active.modules].sort() });
+        replace(reversePicker, reverseFile(forward));
+        await screen.findByText(reverseMismatch);
+        expect(picker).toHaveAttribute('aria-invalid', 'true');
+        expect(screen.queryByLabelText(drillPicker)).toBeNull();
+
+        await reopenReverse();
+        expect(picker).toHaveAccessibleDescription(reverseMatched);
+        expect(picker).toHaveAttribute('aria-invalid', 'false');
+        expect(screen.getByText(reverseMatched)).toHaveTextContent('مجوز بازیابی نیست');
+        replace(drillPicker, file(rehearsal));
+        await screen.findByText(drillMatched);
+
+        const reordered = JSON.stringify({
+          format,
+          modules: ['parts'],
+          source: recovery.profileDigest,
+        });
+        expect(reordered).toHaveLength(body.length);
+        replace(reversePicker, reverseFile(reordered));
+        expect(screen.queryByText(reverseMatched)).toBeNull();
+        expect(screen.queryByText(drillMatched)).toBeNull();
+        await screen.findByText(reverseMismatch);
+        expect(screen.queryByLabelText(drillPicker)).toBeNull();
+        const extra = reverseFile(body + '\n');
+        const read = jest.spyOn(extra, 'slice');
+        replace(reversePicker, extra);
+        await screen.findByText(reverseMismatch);
+        expect(read).not.toHaveBeenCalled();
+        await reopenReverse();
+        expect(screen.getByText(drillPending)).toBeVisible();
+        expect(screen.getByRole('button', recheckDrill)).toBeVisible();
+        expect(container.textContent).not.toMatch(
+          /never-render|private-example|rasta_|[a-f0-9]{64}/,
+        );
+        expect(fetchRequest).not.toHaveBeenCalled();
+        expect(request).not.toHaveBeenCalled();
+        expect(store).not.toHaveBeenCalled();
+      });
+
+      it('discards a late reverse JSON retry when identical destination evidence is reselected', async () => {
+        const { container } = await openReverse();
+        await verifyDestinationDumps();
+        await reopenReverse();
+        const saved = reverseFile(downloadText(screen.getByRole('link', reverse)));
+        const read = jest.spyOn(saved, 'slice');
+        replace(reversePicker, saved, saved);
+        expect(screen.getByText(/فقط یک فایل طرح بازگشت/)).toBeVisible();
+        expect(read).not.toHaveBeenCalled();
+        expect(screen.queryByLabelText(drillPicker)).toBeNull();
+        read.mockImplementationOnce(() => {
+          throw new Error('never-render-read-error');
+        });
+        replace(reversePicker, saved);
+        const retry = await screen.findByRole('button', {
+          name: 'تلاش دوباره برای خواندن فایل طرح بازگشت',
+        });
+        expect(container.textContent).not.toContain('never-render');
+        expect(screen.queryByText(reverseMatched)).toBeNull();
+        const finish = delayNextByteRead();
+        fireEvent.click(retry);
+        expect(screen.getByLabelText(reversePicker)).toHaveFocus();
+        expect(screen.getByText(/در حال تطبیق فایل طرح بازگشت/)).toBeVisible();
+        replace(destinationPicker, ...files);
+        expect(screen.queryByLabelText(reversePicker)).toBeNull();
+        await screen.findByLabelText(reversePicker);
+        await act(finish);
+        expect(screen.queryByText(reverseMatched)).toBeNull();
+        await reopenReverse();
+        expect(screen.getByText(drillPending)).toBeVisible();
+      });
+
       it('retries a destination report privately and ignores a late match after replacement', async () => {
         const { container, request, store } = await openReverse();
         chooseLists();
@@ -1355,17 +1473,7 @@ describe('province recovery evidence', () => {
         await screen.findByText(/خواندن گزارش تطبیق پشتیبان مقصد ممکن نشد/);
         expect(screen.getByLabelText(reviewPicker)).toHaveAttribute('aria-invalid', 'true');
 
-        let finish!: () => Promise<void>;
-        jest.spyOn(FileReader.prototype, 'readAsArrayBuffer').mockImplementationOnce(function (
-          this: FileReader,
-          part: Blob,
-        ) {
-          finish = () =>
-            new Promise<void>((done) => {
-              this.addEventListener('loadend', () => done(), { once: true });
-              this.readAsArrayBuffer(part);
-            });
-        });
+        const finish = delayNextByteRead();
         fireEvent.click(screen.getByRole('button', retryReview));
         expect(screen.getByText(/در حال تطبیق گزارش قبلی پشتیبان مقصد/)).toBeVisible();
         expect(screen.queryByRole('button', retryReview)).toBeNull();
@@ -1406,11 +1514,11 @@ describe('province recovery evidence', () => {
         await screen.findByLabelText(destinationPicker);
         expect(screen.queryByLabelText(drillPicker)).toBeNull();
         replace(destinationPicker, ...files);
-        await screen.findByLabelText(drillPicker);
-        const before = downloadText(screen.getByRole('link', report));
+        const before = downloadText(await screen.findByRole('link', report));
         const saved = reviewFile(before);
         replace(reviewPicker, saved);
         await screen.findByText(reviewMatched);
+        await reopenReverse();
         expect(screen.getByText(drillPending)).toBeVisible();
         expect(screen.queryByLabelText(drillPrevious)).toBeNull();
         replace(drillPicker, file(reportText({ recovery: reviewed })));
@@ -1541,7 +1649,7 @@ describe('province recovery evidence', () => {
         );
         await screen.findByLabelText(destinationPicker);
         replace(destinationPicker, ...files);
-        await screen.findByLabelText(drillPicker);
+        await reopenReverse();
         let finish!: (value: ArrayBuffer) => void;
         const pending = new Promise<ArrayBuffer>((resolve) => {
           finish = resolve;
@@ -1602,6 +1710,7 @@ describe('province recovery evidence', () => {
 
         replace(destinationPicker, new File([contents[1]], files[0].name), ...files.slice(1));
         expectRecordPending();
+        expect(screen.queryByText(reverseMatched)).toBeNull();
         expect(screen.queryByText(drillMatched)).toBeNull();
         expect(screen.queryByText(pinMatched)).toBeNull();
         expect(screen.queryByLabelText(drillProfile)).toBeNull();
@@ -1611,6 +1720,7 @@ describe('province recovery evidence', () => {
         expect(screen.queryByRole('link', reverse)).toBeNull();
         expect(screen.queryByRole('link', report)).toBeNull();
         replace(repairPicker, files[0]);
+        await reopenReverse();
         await screen.findByText(drillPending);
         expect(read).toHaveBeenCalledTimes(1);
         const recheck = screen.getByRole('button', recheckDrill);

@@ -416,6 +416,22 @@ export async function readExactBytes(file: File, expected: number): Promise<Arra
   return bytes.byteLength === expected ? bytes : null;
 }
 
+export async function compareReview(
+  file: File,
+  contents: string,
+): Promise<'match' | 'mismatch' | 'unreadable'> {
+  try {
+    const expected = new TextEncoder().encode(contents);
+    if (file.size !== expected.byteLength) return 'mismatch';
+    const bytes = await readExactBytes(file, expected.byteLength);
+    if (!bytes) return 'unreadable';
+    const actual = new Uint8Array(bytes);
+    return expected.every((byte, index) => byte === actual[index]) ? 'match' : 'mismatch';
+  } catch {
+    return 'unreadable';
+  }
+}
+
 function dumpSizeIssue(file: File, entry: DumpEntry): 'unsupported' | 'size-mismatch' | null {
   const { size } = file;
   if (

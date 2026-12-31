@@ -14,6 +14,7 @@ import {
 import type { ProvinceService } from '@rasta/config';
 import { Alert, Button, ButtonLink, controlClassName, Field } from '@/ui';
 import {
+  compareReview,
   databaseName,
   DESTINATION_LIST_COUNT,
   inspectDestinationLists,
@@ -359,6 +360,20 @@ const reviewCopy = {
         'تمام محتوای گزارش قبلی با گزارش تطبیق فعلی پشتیبان مقصد یکسان است. این تطبیق اصالت یا تازگی شواهد و آمادگی برای بازیابی را ثابت نمی‌کند.',
     },
   },
+  reversePlan: {
+    label: 'انتخاب فایل دریافتی طرح بازگشت',
+    retryLabel: 'تلاش دوباره برای خواندن فایل طرح بازگشت',
+    hint: 'برای ادامهٔ تمرین مقصد، فایل JSON طرح بازگشت را که دریافت کرده‌اید بدون ویرایش انتخاب کنید.',
+    messages: {
+      reading: 'در حال تطبیق فایل طرح بازگشت…',
+      'choose-one': 'فقط یک فایل طرح بازگشت انتخاب کنید.',
+      unreadable: 'خواندن فایل طرح بازگشت ممکن نشد.',
+      mismatch:
+        'فایل انتخابی با طرح بازگشت این بررسی یکسان نیست. مبدأ و مقصد را بررسی کنید و فایل اصلی همین طرح را انتخاب کنید.',
+      match:
+        'فایل انتخابی بایت‌به‌بایت با طرح بازگشت این بررسی یکسان است. این تطبیق مجوز بازیابی نیست.',
+    },
+  },
   destinationDrill: {
     label: 'انتخاب سابقهٔ قبلی تمرین بازیابی مقصد',
     retryLabel: 'تلاش دوباره برای خواندن سابقهٔ تمرین مقصد',
@@ -375,22 +390,6 @@ const reviewCopy = {
   },
 };
 
-async function compareReview(
-  file: File,
-  contents: string,
-): Promise<'match' | 'mismatch' | 'unreadable'> {
-  try {
-    const expected = new TextEncoder().encode(contents);
-    if (file.size !== expected.byteLength) return 'mismatch';
-    const bytes = await readExactBytes(file, expected.byteLength);
-    if (!bytes) return 'unreadable';
-    const actual = new Uint8Array(bytes);
-    return expected.every((byte, index) => byte === actual[index]) ? 'match' : 'mismatch';
-  } catch {
-    return 'unreadable';
-  }
-}
-
 type ReviewRead =
   | { kind: 'reading' | 'choose-one' | 'match' | 'mismatch' }
   | { kind: 'unreadable'; file: File; attempt: number };
@@ -398,9 +397,11 @@ type ReviewRead =
 function ReviewImport({
   contents,
   scope,
+  children,
 }: {
   contents: string;
   scope: keyof typeof reviewCopy;
+  children?: ReactNode;
 }): ReactElement {
   const { label, hint, messages, retryLabel } = reviewCopy[scope];
   const picker = useId();
@@ -443,7 +444,7 @@ function ReviewImport({
           ref={control}
           id={picker}
           type="file"
-          accept=".txt,text/plain"
+          accept={scope === 'reversePlan' ? '.json,application/json' : '.txt,text/plain'}
           aria-labelledby={picker + '-label'}
           aria-describedby={`${picker}-hint ${picker}-status`}
           aria-invalid={status === 'mismatch' || status === 'unreadable' || status === 'choose-one'}
@@ -466,6 +467,7 @@ function ReviewImport({
           <RotateCcw size={16} aria-hidden /> {retryLabel}
         </Button>
       )}
+      {status === 'match' && children}
     </div>
   );
 }
@@ -1235,6 +1237,17 @@ function DestinationReviewView({
     if (isCurrent() && result) setReview({ ...review, batch: result });
   }
 
+  const drill = review.kind === 'listed' && verified && (
+    <DestinationDrill
+      source={source}
+      services={targets}
+      lists={review}
+      reverseReference={batch.kind === 'linked' ? batch.reference : null}
+      retained={drillFile}
+      onFileChange={setDrillFile}
+    />
+  );
+
   return (
     <div dir="rtl" className="min-w-0 space-y-2">
       <p id={picker + '-hint'}>
@@ -1313,7 +1326,8 @@ function DestinationReviewView({
         {drillFile && !verified && (
           <p>
             فایل گزارش تمرین مقصد در حافظهٔ این صفحه نگه داشته شده است. پس از تطبیق همهٔ فایل‌های
-            پشتیبان مقصد می‌توانید گزارش را دوباره بررسی کنید.
+            پشتیبان مقصد{plan !== null && ' و فایل طرح بازگشت'} می‌توانید گزارش را دوباره بررسی
+            کنید.
           </p>
         )}
         {planning && plan !== null && (
@@ -1344,16 +1358,13 @@ function DestinationReviewView({
           )}
         </div>
       )}
-      {review.kind === 'listed' && verified && (
-        <DestinationDrill
-          source={source}
-          services={targets}
-          lists={review}
-          reverseReference={batch.kind === 'linked' ? batch.reference : null}
-          retained={drillFile}
-          onFileChange={setDrillFile}
-        />
-      )}
+      {plan === null
+        ? drill
+        : batch?.kind === 'linked' && (
+            <ReviewImport key={batch.reference} scope="reversePlan" contents={plan}>
+              {drill}
+            </ReviewImport>
+          )}
     </div>
   );
 }
