@@ -759,6 +759,16 @@ type SelectionChange = Selection['picked'] | Limits | CeilingAdjustment | 'LEAVE
 
 const subscribe = (): (() => void) => () => {};
 
+// Only bound new-sale offers have selection hints. An outage must never
+// implicitly choose the other provider, even on a return to the same tab.
+function unavailableSaleSibling(
+  review: InsuranceReviewForm,
+  sale: Quote | undefined,
+): keyof Labels | undefined {
+  if (review.renewalPolicyId !== null || !review.selections) return;
+  return SAMPLES.find((id) => sale?.offers[id].status === 'UNAVAILABLE');
+}
+
 export function InsuranceReview(props: ReviewProps): ReactElement {
   // Don't offer a fresh submission before the tab's pending status is known.
   const hydrated = useSyncExternalStore(
@@ -775,6 +785,8 @@ export function InsuranceReview(props: ReviewProps): ReactElement {
     props.review.csrfToken,
     props.canRecoverWithoutQuotes,
     props.reopenedSale?.context,
+    // A comparison-only sibling can disappear without changing any review token.
+    unavailableSaleSibling(props.review, props.newSale),
   ]);
   return <ScopedReview key={scope} {...props} />;
 }
@@ -5005,7 +5017,7 @@ async function submitWithRecovery(
   review: InsuranceReviewForm,
   slot: string | undefined,
   isActive: () => boolean,
-  { refreshedQuote, newSale }: { refreshedQuote: Quote | undefined; newSale: Quote | undefined },
+  { expectedQuote, newSale }: { expectedQuote: Quote | undefined; newSale: Quote | undefined },
   refreshOffers: RefreshOffers,
   previous: OfferReviewState,
   form: FormData | RenewalReceiptChoice,
@@ -5058,8 +5070,16 @@ async function submitWithRecovery(
       if (isActive() && (result.kind === 'CHANGED' || result.kind === 'REFUSED'))
         rememberSaleSelection(slot, review, undefined);
       if (result.kind === 'REVIEWED' && result.sample === sample) {
-        // A refreshed selection must still match the amounts and period the buyer chose.
-        if (refreshedQuote && !matchesQuote(refreshedQuote, result)) {
+        // Check the period and amounts actually chosen, including an explicit
+        // restart at the new price while the original comparison stays visible.
+        const repriced = restart && previous.repricing;
+        if (
+          expectedQuote &&
+          !(repriced
+            ? sameCoverageWindow(expectedQuote.window, result.window) &&
+              sameAmounts(repriced.fresh, result.offer)
+            : matchesQuote(expectedQuote, result))
+        ) {
           if (isActive()) rememberSaleSelection(slot, review, undefined);
           return { kind: 'CHANGED', failedSample: sample };
         }
@@ -5246,6 +5266,7 @@ function OfferReview({
   const references = useSavedReferences(slot);
   const saved = references ?? [];
   const [initial] = useState(() => restore(slot));
+  const unavailableSibling = unavailableSaleSibling(review, newSale);
   const [savedSelection] = useState(() =>
     !revision &&
     !refreshed &&
@@ -5260,11 +5281,11 @@ function OfferReview({
     if (
       savedSelection !== undefined &&
       newSale &&
-      !SAMPLES.some((id) => review.selections?.[id] === savedSelection) &&
+      (unavailableSibling || !SAMPLES.some((id) => review.selections?.[id] === savedSelection)) &&
       readSaleSelection(slot) === savedSelection
     )
       rememberSaleSelection(slot, review, undefined);
-  }, [newSale, review, savedSelection, slot]);
+  }, [newSale, review, savedSelection, slot, unavailableSibling]);
   function select(change: SelectionChange): void {
     rememberSaleSelection(
       slot,
@@ -5286,7 +5307,7 @@ function OfferReview({
       review,
       slot,
       isActive,
-      { refreshedQuote, newSale },
+      { expectedQuote: refreshedQuote ?? (unavailableSibling ? newSale : undefined), newSale },
       refreshOffers,
     ),
     initial,
@@ -5393,12 +5414,15 @@ function OfferReview({
     (id) => review.tokens[id] && quote?.saleCapabilities?.[id] !== 'COMPARISON_ONLY',
   );
   const choices = comparison.matches.filter((id) => eligible.includes(id));
-  const resuming = savedSelection !== undefined && !limits && !refreshed;
+  const resuming = !unavailableSibling && savedSelection !== undefined && !limits && !refreshed;
   const resumed = resuming
     ? choices.find((id) => savedSelection && review.selections?.[id] === savedSelection)
     : undefined;
   const explicit =
-    resuming || requireSelection || (renewal && (limits !== undefined || returnedFromReceipt));
+    !!unavailableSibling ||
+    resuming ||
+    requireSelection ||
+    (renewal && (limits !== undefined || returnedFromReceipt));
   const reopened = state.kind === 'SIMULATED' && state.reopened;
   const chosenLabel = chosen
     ? 'رسید شبیه‌سازی تمدید شمارهٔ ' + toPersianDigits(String(saved.indexOf(chosen.reference) + 1))
@@ -5716,7 +5740,11 @@ function OfferReview({
     SAMPLES.every((id) => newSale.offers[id].status === 'UNAVAILABLE')
       ? newSale.window
       : undefined;
-  const initialSaleWindow = completeComparison ? saleQuote?.window : unavailableWindow;
+  // A withdrawal during review keeps the previous terms and its own retry control.
+  const initialSaleWindow =
+    completeComparison || (!refreshed && unavailableSibling)
+      ? saleQuote?.window
+      : unavailableWindow;
   const saleWindow =
     beforeReview && refreshed?.origin === 'SALE'
       ? refreshed.originalWindow
@@ -5883,7 +5911,11 @@ function OfferReview({
           {showRadios && (
             <fieldset disabled={pending} className="flex flex-wrap gap-3">
               <legend className="mb-2 text-sm">
-                {renewal ? 'پیشنهاد تمدید را انتخاب کنید' : 'پیشنهاد بیمه را انتخاب کنید'}
+                {unavailableSibling
+                  ? `پیشنهاد ${samples[unavailableSibling]} در دسترس نیست. پیشنهاد موجود را برای بررسی جداگانه انتخاب کنید.`
+                  : renewal
+                    ? 'پیشنهاد تمدید را انتخاب کنید'
+                    : 'پیشنهاد بیمه را انتخاب کنید'}
               </legend>
               {choices.map((id) => (
                 <label

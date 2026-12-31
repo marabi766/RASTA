@@ -5354,6 +5354,13 @@ describe('reading', () => {
           }
           const saved = await read(paired);
           expect(await read(paired)).toBe(saved);
+          const partial = {
+            ...paired,
+            offers: { ...paired.offers, sampleA: { status: 'UNAVAILABLE' } },
+          };
+          const individual = await read(partial);
+          expect(individual).not.toBe(saved);
+          expect(await read(partial)).toBe(individual);
           expect(
             await read({ ...paired, saleBindings: { ...saleBindings, sampleA: 'C'.repeat(43) } }),
           ).toBe(saved);
