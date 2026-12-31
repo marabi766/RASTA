@@ -135,7 +135,7 @@ const REVIEWED_READERS: Record<string, Record<string, string>> = {
       'one operator-selected local file. readReport checks positive safe size and MAX_LIST_BYTES before every read, including retries',
   },
   'apps/web/src/app/platform/province-backup.ts': {
-    'return { raw: await file.text(), size };':
+    'return { raw: await file.text(), size, file };':
       'readInventory checks a positive safe size up to MAX_LIST_BYTES before reading each local file (two on import, one on repair)',
   },
   'apps/web/src/app/auth/logout/route.ts': {
