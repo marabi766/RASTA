@@ -683,6 +683,7 @@ describe('policy history and claim follow-up', () => {
           expect(write).toHaveBeenCalledTimes(1);
           expect(write.mock.calls[0][1].body).toEqual({
             operation: renewal ? 'RENEWAL_RECOVERY' : 'NEW_SALE_RECOVERY',
+            ...(!renewal && { includePriceChoices: true }),
             ...(renewal && { renewalPolicyId: recorded.id }),
             receipt: 'BOUND_V1',
           });
