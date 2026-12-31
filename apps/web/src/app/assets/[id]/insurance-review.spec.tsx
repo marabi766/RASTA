@@ -1375,6 +1375,76 @@ describe('renewal after losing the tab receipt', () => {
   } as const;
   const heading = { name: 'رسید شبیه‌سازی ' + samples.sampleB };
   const recovery = jest.mocked(submitRenewalRecovery);
+  const listRenewals = { name: /مشاهدهٔ رسیدهای ذخیره‌شدهٔ تمدید/ };
+
+  it('discloses only the chosen original renewal after losing the reference and repricing', async () => {
+    const choices = ['sealed-earlier-price', 'sealed-later-price'];
+    recovery
+      .mockResolvedValueOnce({ kind: 'UNVERIFIED' })
+      .mockResolvedValueOnce({ kind: 'CHOICES', choices })
+      .mockResolvedValueOnce(receipt);
+    const page = render(
+      <InsuranceReview {...renewalProps} review={renewal} renewalHref={renewalHref} />,
+    );
+    fireEvent.click(screen.getByRole('button', lookup));
+    const list = await screen.findByRole('button', listRenewals);
+    expect(list.closest('[dir]')).toHaveAttribute('dir', 'rtl');
+    expect(recovery).toHaveBeenCalledTimes(1);
+    fireEvent.click(list);
+    await screen.findByRole('group', { name: 'انتخاب رسید تمدید بیمه' });
+    expect(screen.getByText(/حق بیمه و فرانشیز هر تمدید ممکن است متفاوت باشد/)).toBeVisible();
+    expect(screen.queryByText(/ریال/)).toBeNull();
+    expectNoReceipt(policyId);
+    expect(recovery).toHaveBeenCalledTimes(2);
+    for (const token of choices) expect(page.container.innerHTML).not.toContain(token);
+    fireEvent.click(screen.getByRole('button', { name: 'نمایش رسید تمدید شمارهٔ ۲' }));
+    expect(await screen.findByRole('heading', heading)).toBeVisible();
+    expect(screen.getByText('رسید تمدید آزمایشی شمارهٔ ۲')).toBeVisible();
+    expect(
+      screen.getByText('حق بیمهٔ نمونه ' + formatMoney(receipt.offer.premiumMinor)),
+    ).toBeVisible();
+    expect(
+      screen.getByText('فرانشیز نمونه ' + formatMoney(receipt.offer.deductibleMinor)),
+    ).toBeVisible();
+    expectReceiptRecord(policyId);
+    expect(recovery.mock.calls.map((call) => call[3])).toEqual([
+      undefined,
+      'PRICE_CHOICES',
+      { choice: choices[1] },
+    ]);
+    for (const [asset, prior, form] of recovery.mock.calls) {
+      expect([asset, prior, ...form.entries()]).toEqual([
+        review.assetId,
+        policyId,
+        [CSRF_FIELD, review.csrfToken],
+      ]);
+    }
+    expect(sessionStorage).toHaveLength(0);
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('requires a new list after a choice expires and clears the list when access is denied', async () => {
+    const choices = ['sealed-older-renewal', 'sealed-newer-renewal'];
+    recovery
+      .mockResolvedValueOnce({ kind: 'UNVERIFIED' })
+      .mockResolvedValueOnce({ kind: 'CHOICES', choices })
+      .mockResolvedValueOnce({ kind: 'EXPIRED' })
+      .mockResolvedValueOnce({ kind: 'DENIED' });
+    render(<InsuranceReview {...renewalProps} review={renewal} renewalHref={renewalHref} />);
+    fireEvent.click(screen.getByRole('button', lookup));
+    fireEvent.click(await screen.findByRole('button', listRenewals));
+    fireEvent.click(await screen.findByRole('button', { name: 'نمایش رسید تمدید شمارهٔ ۱' }));
+    expect(await screen.findByText(/مهلت انتخاب این رسید تمام شده است/)).toBeVisible();
+    expect(screen.queryByRole('group', { name: 'انتخاب رسید تمدید بیمه' })).toBeNull();
+    fireEvent.click(screen.getByRole('button', listRenewals));
+    expect(await screen.findByText(/اجازهٔ پیگیری این درخواست تمدید را ندارید/)).toBeVisible();
+    expect(screen.queryByRole('button', listRenewals)).toBeNull();
+    expect(screen.queryByText(/ریال/)).toBeNull();
+    expectNoReceipt(policyId);
+    expect(recovery).toHaveBeenCalledTimes(4);
+    expect(action).not.toHaveBeenCalled();
+  });
+
   describe('lookup by the reviewed renewal', () => {
     const specific = { name: /پیگیری تمدید با همین شرایط/ };
     const recoverReview = jest.mocked(submitReviewedRenewalRecovery);

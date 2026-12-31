@@ -897,6 +897,10 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
     await expect(portal.recoverInsuranceRenewal(session, assetId, selected.id)).resolves.toEqual(
       unknown,
     );
+    // A reference-free list cannot expose a partial set or reconcile a pending dispatch.
+    await expect(
+      portal.recoverInsuranceRenewal(session, assetId, selected.id, 'PRICE_CHOICES'),
+    ).resolves.toEqual(unknown);
     await expect(recover(fresh.recoveryReference, sibling.id)).resolves.toEqual(unknown);
     await expect(recover(earlier.recoveryReference)).resolves.toEqual({
       ...simulated,
@@ -941,6 +945,134 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
     expect(attempts.createMany).toHaveBeenCalledTimes(2);
     expect(sampleB.quote).not.toHaveBeenCalled();
     expect(sampleB.simulate).not.toHaveBeenCalled();
+    expect(sampleB.lookup).not.toHaveBeenCalled();
+  });
+
+  async function saveRepricedRenewals() {
+    const saved = [];
+    for (const [index, original] of [
+      { ...offer, premiumMinor: '9223372036854775806', deductibleMinor: '9007199254740992' },
+      { ...offer, premiumMinor: '9223372036854775807', deductibleMinor: '9007199254740993' },
+    ].entries()) {
+      jest.setSystemTime(now.getTime() + index);
+      sampleB.quote.mockResolvedValue({ window, offer: original });
+      const { confirmation, recoveryReference } = await review(selected.id, original);
+      await expect(confirm(confirmation)).resolves.toEqual({ ...simulated, offer: original });
+      const { reference } = signedReceiptSchema.parse(replies.at(-1));
+      saved.push({ original, reference, recoveryReference });
+    }
+    expect(sampleB.simulate).toHaveBeenCalledTimes(2);
+    expect(new Set(saved.map(({ reference }) => reference)).size).toBe(2);
+    await app.close();
+    sampleA.quote.mockClear();
+    sampleB = adapter(sampleB.adapterId, offer);
+    await startApp();
+    return saved;
+  }
+
+  const listRenewals = () =>
+    portal.recoverInsuranceRenewal(session, assetId, selected.id, 'PRICE_CHOICES');
+  const chooseRenewal = (choice: string, id = selected.id) =>
+    portal.recoverInsuranceRenewal(session, assetId, id, { choice });
+  const twoChoices = z.strictObject({
+    kind: z.literal('CHOICES'),
+    choices: z.tuple([z.string(), z.string()]),
+  });
+
+  it('pairs each lost renewal with its own sealed price across restart and rollover', async () => {
+    const saved = await saveRepricedRenewals();
+    const writes = jest.spyOn(attempts, 'updateMany');
+    const unknown = { kind: 'UNVERIFIED' };
+    await expect(portal.recoverInsuranceRenewal(session, assetId, selected.id)).resolves.toEqual(
+      unknown,
+    );
+    const list = await listRenewals();
+    const { choices } = twoChoices.parse(list);
+    const raw = z.object({ choices: twoChoices.shape.choices }).parse(replies.at(-1));
+    expect(posts.at(-1)?.body).toEqual({
+      operation: 'RENEWAL_RECOVERY',
+      renewalPolicyId: selected.id,
+      includePriceChoices: true,
+      receipt: 'BOUND_V1',
+    });
+    expectNotDisclosed(list, [
+      ...raw.choices,
+      ...saved.flatMap(({ original, reference, recoveryReference }) => [
+        original.premiumMinor,
+        original.deductibleMinor,
+        reference,
+        recoveryReference,
+      ]),
+    ]);
+    const before = posts.length;
+    await expect(chooseRenewal(choices[0], sibling.id)).resolves.toEqual(unknown);
+    await expect(chooseRenewal(raw.choices[0])).resolves.toEqual(unknown);
+    await expect(
+      portal.recoverReviewedInsuranceRenewal(
+        session,
+        assetId,
+        selected.id,
+        saved[0]!.recoveryReference,
+        {
+          choice: choices[0],
+        },
+      ),
+    ).resolves.toEqual(unknown);
+    expect(posts).toHaveLength(before);
+
+    jest.setSystemTime(new Date(window.validFrom));
+    for (const [index, { original, reference }] of saved.entries()) {
+      const picked = await chooseRenewal(choices[index]!);
+      expect(picked).toEqual({ ...simulated, offer: original });
+      expect(posts.at(-1)?.body).toEqual({
+        operation: 'RENEWAL_RECOVERY',
+        renewalPolicyId: selected.id,
+        receipt: 'BOUND_V1',
+        includePriceChoices: true,
+        choice: raw.choices[index],
+      });
+      expect(replies.at(-1)).toMatchObject({
+        status: 'RECOVERED',
+        reference,
+        selection: { ...terms, offer: original },
+      });
+      expectNotDisclosed(picked, [reference, raw.choices[index]!, choices[index]!]);
+      await expectScopedSuccessor(picked, original.premiumMinor);
+      policies.shift();
+    }
+    expect(writes).not.toHaveBeenCalled();
+    expect(attempts.createMany).toHaveBeenCalledTimes(2);
+    for (const current of [sampleA, sampleB]) {
+      expect(current.quote).not.toHaveBeenCalled();
+      expect(current.lookup).not.toHaveBeenCalled();
+      expect(current.simulate).not.toHaveBeenCalled();
+    }
+  });
+
+  it('invalidates price choices on a changed source window, ownership history or receipt set', async () => {
+    await saveRepricedRenewals();
+    const { choices } = twoChoices.parse(await listRenewals());
+    const before = posts.length;
+    policies = [sibling, { ...selected, validTo: new Date('2028-03-01T00:00:00Z') }];
+    await expect(chooseRenewal(choices[1])).resolves.toEqual({ kind: 'TERMS_CHANGED' });
+    expect(posts).toHaveLength(before);
+    await expect(listRenewals()).resolves.toEqual({ kind: 'UNVERIFIED' });
+    policies = [sibling, selected];
+    const third = await review();
+    await expect(confirm(third.confirmation)).resolves.toEqual(simulated);
+    await expect(chooseRenewal(choices[1])).resolves.toEqual({ kind: 'UNVERIFIED' });
+    const refreshed = z
+      .object({ choices: z.array(z.string()).length(3) })
+      .parse(await listRenewals());
+    const read = attempts.findFirst.bind(attempts);
+    jest.spyOn(attempts, 'findFirst').mockImplementationOnce((query) => {
+      transferAwayAndBack();
+      return read(query);
+    });
+    await expect(chooseRenewal(refreshed.choices[0]!)).resolves.toEqual({ kind: 'DENIED' });
+    await expect(listRenewals()).resolves.toEqual({ kind: 'UNVERIFIED' });
+    expect(attempts.createMany).toHaveBeenCalledTimes(3);
+    expect(sampleB.simulate).toHaveBeenCalledTimes(1);
     expect(sampleB.lookup).not.toHaveBeenCalled();
   });
 

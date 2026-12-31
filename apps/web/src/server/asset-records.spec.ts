@@ -3123,6 +3123,129 @@ describe('reading', () => {
           };
           const read = () => recoverInsuranceRenewal(manager, ASSET, renewal.id);
 
+          it('requires an authenticated price list and explicit choice when the review is lost', async () => {
+            const form = new FormData();
+            const list = () => submitRenewalRecovery(ASSET, renewal.id, form, 'PRICE_CHOICES');
+            const choose = (choice: string) =>
+              submitRenewalRecovery(ASSET, renewal.id, form, { choice });
+            const choices = ['rc1_' + '1'.repeat(64), 'rc1_' + '2'.repeat(64)];
+            const denied = answering([]);
+            await withFetch(denied.impl, async () => {
+              expect(await list()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+              form.set(CSRF_FIELD, manager.csrfToken);
+              expect(await choose(choices[1]!)).toEqual({ kind: 'UNVERIFIED' });
+            });
+            const request = {
+              operation: 'RENEWAL_RECOVERY',
+              renewalPolicyId: renewal.id,
+              includePriceChoices: true,
+              receipt: 'BOUND_V1',
+            };
+            const load = (variant: 'policy' | 'reordered' | 'premature' | 'valid') =>
+              withFetch(async (url, init) => {
+                if (String(url) === endpoint + '/insurance-policies')
+                  return answering([renewal]).impl(url, init);
+                expect(String(url)).toBe(endpoint + '/insurance-simulations');
+                expect(JSON.parse(String(init?.body))).toEqual(request);
+                const headers = new Headers(init?.headers);
+                if (variant === 'premature')
+                  return answering({ ...recovered, receiptProof: proof(headers) }).impl(url, init);
+                const choicesProof = createHmac('sha256', manager.accessToken)
+                  .update(
+                    JSON.stringify([
+                      'rasta:insurance-renewal-choices:v1',
+                      request.operation,
+                      manager.organizationId,
+                      manager.subject,
+                      ASSET,
+                      variant === 'policy' ? 'INS-SEED-0009' : renewal.id,
+                      headers.get('Idempotency-Key'),
+                      choices,
+                    ]),
+                  )
+                  .digest('base64url');
+                return answering({
+                  status: 'CHOICES',
+                  choices: variant === 'reordered' ? [...choices].reverse() : choices,
+                  choicesProof,
+                }).impl(url, init);
+              }, list);
+            for (const variant of ['policy', 'reordered', 'premature'] as const)
+              expect(await load(variant)).toEqual({ kind: 'UNAVAILABLE' });
+            const result = await load('valid');
+            if (result.kind !== 'CHOICES') throw new Error('Missing renewal choices');
+            expect(result.choices).toHaveLength(2);
+            for (const value of [...choices, binding, receipt.reference, renewal.policyNumber])
+              expect(JSON.stringify(result)).not.toContain(value);
+            const token = result.choices[1]!;
+            await withFetch(denied.impl, async () => {
+              form.delete(CSRF_FIELD);
+              expect(await choose(token)).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+              form.set(CSRF_FIELD, manager.csrfToken);
+              expect(await choose('x' + token)).toEqual({ kind: 'UNVERIFIED' });
+              for (const session of [
+                {
+                  ...manager,
+                  organizationId: 'ORG_2',
+                  accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+                },
+                { ...manager, subject: 'USR_2' },
+              ])
+                expect(
+                  await recoverInsuranceRenewal(session, ASSET, renewal.id, { choice: token }),
+                ).toEqual({ kind: 'UNVERIFIED' });
+            });
+            const changed = answering([{ ...renewal, premiumMinor: '9007199254740993' }]);
+            expect(await withFetch(changed.impl, () => choose(token))).toEqual({
+              kind: 'TERMS_CHANGED',
+            });
+            expect(changed.urls).toEqual([endpoint + '/insurance-policies']);
+
+            const retrieve = (signedChoice?: string, status = 200) =>
+              withFetch(
+                async (url, init) => {
+                  if (String(url) === endpoint + '/insurance-policies')
+                    return answering([renewal]).impl(url, init);
+                  expect(String(url)).toBe(endpoint + '/insurance-simulations');
+                  expect(JSON.parse(String(init?.body))).toEqual({
+                    ...request,
+                    choice: choices[1],
+                  });
+                  if (status !== 200)
+                    return answering(
+                      { code: status === 403 ? 'FORBIDDEN' : 'NOT_FOUND', message: 'Denied' },
+                      status,
+                    ).impl(url, init);
+                  return answering(
+                    {
+                      ...recovered,
+                      receiptProof: proof(
+                        new Headers(init?.headers),
+                        manager.subject,
+                        signedChoice,
+                      ),
+                    },
+                    status,
+                  ).impl(url, init);
+                },
+                () => choose(token),
+              );
+            for (const status of [403, 404])
+              expect(await retrieve(undefined, status)).toEqual({ kind: 'DENIED' });
+            expect(await retrieve()).toEqual({ kind: 'UNAVAILABLE' });
+            expect(await retrieve(choices[0])).toEqual({ kind: 'UNAVAILABLE' });
+            expect(await retrieve(choices[1])).toEqual({
+              kind: 'SIMULATED',
+              policyLookup: expect.any(String),
+              sample: selection.sample,
+              window: selection.window,
+              offer: selected,
+            });
+            jest.setSystemTime(new Date('2037-01-01T00:00:00Z'));
+            expect(await withFetch(denied.impl, () => choose(token))).toEqual({ kind: 'EXPIRED' });
+            expect(denied.urls).toEqual([]);
+          });
+
           describe('recovery by the reviewed terms', () => {
             const lookup = (reference: unknown, session: WebSession = manager) =>
               recoverReviewedInsuranceRenewal(session, ASSET, renewal.id, reference);
