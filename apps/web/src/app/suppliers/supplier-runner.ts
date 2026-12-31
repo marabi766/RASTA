@@ -68,14 +68,18 @@ import { withContext } from '@/lib/page-context';
  * between: a retry would then be a second qualification (Codex review of PR 366,
  * round 3). So the request is **reserved on the server before it is sent**
  * (`reserveUnresolved`: one atomic step per supplier, or per registration), and
- * kept when the answer is ambiguous — a lost response to the browser loses
- * nothing, because nothing lives in the response (round 4). Nothing new is sent
+ * kept when the answer is ambiguous. A lost response to the browser can lose
+ * the optional receipt lookup token, but the hold survives. Nothing new is sent
  * for that slot until the person says, on the page, that they re-read the record
  * (`reconcileSupplierWrite`), and the request is never sent again (no key). The
  * hold is checked before the form is read, so an invalid resubmission cannot
  * replace the warning; the pages read the same record, so navigation and a
  * remount keep it. The store unreachable is not "no hold": nothing is sent.
  */
+
+type SupplierWrite<F extends string> = WriteResult<WrittenSupplier, F> & {
+  readonly recoveryToken?: string;
+};
 
 export interface SupplierCommandSpec<V, B, F extends string> {
   readonly command: SupplierCommand;
@@ -86,7 +90,7 @@ export interface SupplierCommandSpec<V, B, F extends string> {
     session: WebSession,
     baseline: SupplierBaseline,
     body: B,
-  ) => Promise<WriteResult<WrittenSupplier, F>>;
+  ) => Promise<SupplierWrite<F>>;
 }
 
 const supplierPath = (session: WebSession, supplierId: string, flash: string): string =>
@@ -160,7 +164,7 @@ function outcomeOf(result: WriteResult<WrittenSupplier, string>): SettleOutcome 
 
 type Sent<F extends string> =
   | { readonly sent: false; readonly state: SupplierFormState<never, never> }
-  | { readonly sent: true; readonly result: WriteResult<WrittenSupplier, F> };
+  | { readonly sent: true; readonly result: SupplierWrite<F> };
 
 /**
  * Reserves the slot, sends, and settles — in that order, so that a response
@@ -172,7 +176,7 @@ async function sendReserved<F extends string>(
   supplierId: string | null,
   submissionId: string,
   body: unknown,
-  send: () => Promise<WriteResult<WrittenSupplier, F>>,
+  send: () => Promise<SupplierWrite<F>>,
 ): Promise<Sent<F>> {
   const reserved = await reserveUnresolved(session, supplierWriteScope(supplierId), {
     key: submissionId,
@@ -204,7 +208,7 @@ async function sendReserved<F extends string>(
   }
   const { attempt } = reserved;
 
-  let result: WriteResult<WrittenSupplier, F>;
+  let result: SupplierWrite<F>;
   try {
     result = await send();
   } catch (error) {
@@ -379,6 +383,17 @@ export async function runOnSupplier<V, B, F extends string>(
     redirect(
       supplierPath(session, baseline.supplierId, mintFlash(session, baseline.supplierId, 'stale')),
     );
+  }
+  if (
+    command.command === 'SUBMIT_QUALIFICATION' &&
+    (result.kind === 'UNKNOWN_OUTCOME' || result.kind === 'IN_PROGRESS') &&
+    result.recoveryToken
+  ) {
+    return {
+      kind: 'UNCONFIRMED',
+      correlationId: result.correlationId,
+      recoveryToken: result.recoveryToken,
+    };
   }
   return failure(result, submissionId, values);
 }

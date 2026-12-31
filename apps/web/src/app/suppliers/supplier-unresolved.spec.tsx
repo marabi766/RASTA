@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
 
-import { SUBMISSION_FIELD } from '@/lib/form-fields';
+import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import type { SupplierFormState } from './supplier-form-state';
 import { reviewQualification, reviewRegistration } from './supplier-registration.fixture';
 import { nonStandardSpelling } from '@/test/orthography';
@@ -14,6 +14,7 @@ import { nonStandardSpelling } from '@/test/orthography';
 
 const act_ = jest.fn<Promise<SupplierFormState<unknown, string>>, [string]>();
 const reconcile = jest.fn();
+const lookup = jest.fn();
 jest.mock('./supplier-actions', () => ({
   submitRegisterSupplier: (...args: unknown[]) => act_('register', ...(args as [])),
   submitQualificationRequest: (...args: unknown[]) => act_('submit', ...(args as [])),
@@ -22,6 +23,7 @@ jest.mock('./supplier-actions', () => ({
   submitSuspendSupplier: (...args: unknown[]) => act_('suspend', ...(args as [])),
   submitReinstateSupplier: (...args: unknown[]) => act_('reinstate', ...(args as [])),
   reconcileSupplierWrite: (...args: unknown[]) => reconcile(...args),
+  readQualificationSubmission: (...args: unknown[]) => lookup(...args),
 }));
 
 Object.assign(process.env, {
@@ -65,6 +67,7 @@ const FORMS = {
 beforeEach(() => {
   act_.mockReset();
   reconcile.mockReset();
+  lookup.mockReset();
 });
 
 describe.each(Object.entries(FORMS))('the %s form', (name, draw) => {
@@ -97,6 +100,110 @@ describe.each(Object.entries(FORMS))('the %s form', (name, draw) => {
       expect(act_).toHaveBeenCalledTimes(1);
       expect(screen.getByText(new RegExp(`corr-${name}`))).toBeInTheDocument();
       expect(container.querySelector('button[type="submit"]')).toBeDisabled();
+    }
+  });
+});
+
+describe.each([390, 1280])('applicant receipt at %ipx', (width) => {
+  const token = 'signed-lookup-reference';
+  const button = 'بررسی رسید درخواست صلاحیت';
+  const found = {
+    kind: 'FOUND',
+    receipt: {
+      id: 'QUA_' + 'A'.repeat(60),
+      supplierId: BOUND.supplierId,
+      capability: 'GOODS_SUPPLY',
+      state: 'SUBMITTED',
+      supplierStatus: 'ACTIVE',
+      current: false,
+      submittedAt: '2026-10-23T08:00:00.000Z',
+    },
+  };
+
+  async function activate(name: string): Promise<void> {
+    const control = screen.getByRole('button', { name });
+    await act(async () => {
+      if (width === 390) {
+        fireEvent.touchStart(control);
+        fireEvent.touchEnd(control);
+      } else {
+        control.focus();
+        expect(control).toHaveFocus();
+      }
+      fireEvent.click(control);
+    });
+  }
+
+  it('checks a lost submission privately and keeps the hold across success, misses and a late read', async () => {
+    const viewport = jest.replaceProperty(window, 'innerWidth', width);
+    try {
+      act_.mockResolvedValueOnce({
+        kind: 'UNCONFIRMED',
+        correlationId: 'corr-lost',
+        recoveryToken: token,
+      });
+      const { container, rerender } = render(<div dir="rtl">{FORMS.submit(false)}</div>);
+      fireEvent.change(container.querySelector('textarea[name="statement"]')!, {
+        target: { value: 'شرح خصوصی درخواست' },
+      });
+      await reviewQualification(container);
+      await activate('ارسال درخواست صلاحیت');
+      expect(screen.getByText('پیگیری درخواست صلاحیت')).toHaveFocus();
+      expect(screen.getByText('corr-lost')).toHaveAttribute('dir', 'ltr');
+      expect(container.querySelector('form')).toBeNull();
+      expect(container.innerHTML).not.toContain(token);
+      expect(container.textContent).not.toContain('شرح خصوصی درخواست');
+      expect(lookup).not.toHaveBeenCalled();
+
+      lookup.mockResolvedValueOnce(found);
+      await activate(button);
+      const [supplierId, reference, proof] = lookup.mock.calls[0]!;
+      expect([supplierId, reference, ...proof.entries()]).toEqual([
+        BOUND.supplierId,
+        token,
+        [CSRF_FIELD, BOUND.csrfToken],
+      ]);
+      const status = screen.getByRole('status');
+      expect(status).toHaveTextContent('تأمین کالا');
+      expect(status).toHaveTextContent('ارسال‌شده');
+      expect(status).toHaveTextContent('این صلاحیت در حال حاضر معتبر نیست');
+      expect(status).toHaveTextContent('وضعیت تأمین‌کننده: فعال');
+      expect(status.textContent).not.toContain(found.receipt.submittedAt);
+      expect(screen.getByText(found.receipt.id)).toHaveClass('break-all');
+      expect(screen.getByText(found.receipt.id)).toHaveAttribute('dir', 'ltr');
+      expect(screen.getByText(/برای رفع محدودیت ارسال/)).toBeInTheDocument();
+      expect(nonStandardSpelling(container.textContent ?? '')).toBeNull();
+
+      // Missing, expired and foreign all arrive as UNAVAILABLE. Transport failures look identical.
+      lookup.mockResolvedValueOnce({ kind: 'UNAVAILABLE' }).mockRejectedValueOnce(new Error(token));
+      await activate(button);
+      const warning = status.textContent;
+      expect(warning).toContain('نتوانستیم رسید این درخواست را تأیید کنیم');
+      expect(warning).not.toContain(found.receipt.id);
+      await activate(button);
+      expect(status.textContent).toBe(warning);
+      expect(container.innerHTML).not.toContain(token);
+
+      let finish!: (value: typeof found) => void;
+      lookup.mockReturnValueOnce(
+        new Promise<typeof found>((resolve) => {
+          finish = resolve;
+        }),
+      );
+      await activate(button);
+      expect(screen.getByRole('button')).toBeDisabled();
+      expect(status).toHaveAttribute('aria-busy', 'true');
+      fireEvent.click(screen.getByRole('button'));
+      expect(lookup).toHaveBeenCalledTimes(4);
+      rerender(<div dir="rtl">{FORMS.submit(true)}</div>);
+      await act(async () => finish(found));
+      expect(screen.queryByText(found.receipt.id)).toBeNull();
+      expect(screen.queryByText(button)).toBeNull();
+      expect(container.querySelector('button[type="submit"]')).toBeDisabled();
+      expect(act_).toHaveBeenCalledTimes(1);
+      expect(reconcile).not.toHaveBeenCalled();
+    } finally {
+      viewport.restore();
     }
   });
 });

@@ -40,6 +40,7 @@ export type SupplierFormState<V, F extends string> =
   | { readonly kind: 'NOT_CHECKED' }
   /** This login holds the most unresolved requests allowed: nothing was sent. */
   | { readonly kind: 'CAPACITY' }
-  | UnconfirmedWriteState;
+  /** For the applicant's receipt lookup only. This proof cannot release the hold. */
+  | (UnconfirmedWriteState & { readonly recoveryToken?: string });
 
 export const IDLE_SUPPLIER_FORM = { kind: 'IDLE' } as const;
