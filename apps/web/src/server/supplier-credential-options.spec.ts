@@ -11,7 +11,12 @@ jest.mock('./current-session', () => ({
   currentSession: jest.fn(),
   sessionTemporarilyUnavailable: jest.fn(),
 }));
-jest.mock('./env', () => ({ webServerEnv: () => ({ API_GATEWAY_URL: 'http://gateway.test' }) }));
+jest.mock('./env', () => ({
+  webServerEnv: () => ({
+    API_GATEWAY_URL: 'http://gateway.test',
+    WEB_SESSION_SECRET: 'synthetic-picker-key'.repeat(2),
+  }),
+}));
 jest.mock('@/server/province', () => ({ ...jest.requireActual('@/server/province') }));
 
 const OWNER = 'ORG-OWNER';
@@ -99,6 +104,20 @@ function pendingPage(first: number) {
 
 function answer(body: unknown, status = 200): void {
   jest.mocked(globalThis.fetch).mockResolvedValueOnce(Response.json(body, { status }));
+}
+
+async function filteredWindow(offset = 0): Promise<string> {
+  answer(PROFILE);
+  for (const first of [101, 76, 51, 26]) answer(pendingPage(first + offset));
+  const result = await fetchSupplierCredentialOptions(SUPPLIER_ID, {});
+  expect(result).toStrictEqual({
+    kind: 'OK',
+    data: { items: [], truncated: true, nextCursor: expect.any(String) },
+  });
+  expect(fetch).toHaveBeenCalledTimes(5);
+  if (result.kind !== 'OK' || !result.data.nextCursor) throw new Error('Missing continuation');
+  jest.mocked(fetch).mockClear();
+  return result.data.nextCursor;
 }
 
 beforeEach(() => {
@@ -393,5 +412,136 @@ describe('applicant credential picker', () => {
       data: { items: [], truncated: true },
     });
     expect(fetch).toHaveBeenCalledTimes(5);
+  });
+});
+
+describe('applicant credential continuation', () => {
+  it('resumes below the hidden fourth-page boundary and offers only clean fifth-page evidence', async () => {
+    const cursor = await filteredWindow(1);
+    const boundary = documentId(3);
+    const envelope = Buffer.from(cursor.split('.')[0] ?? '', 'base64url').toString('utf8');
+    for (const value of [
+      boundary,
+      PENDING.filename,
+      PENDING.createdBy,
+      SESSION.subject,
+      SESSION.csrfToken,
+      OWNER,
+      SUPPLIER_ID,
+    ]) {
+      expect(cursor).not.toContain(value);
+      expect(envelope).not.toContain(value);
+    }
+
+    answer(PROFILE);
+    answer({ items: [{ ...PENDING, id: documentId(2) }, CLEAN], nextCursor: null });
+    expect(await fetchSupplierCredentialOptions(SUPPLIER_ID, { cursor })).toStrictEqual({
+      kind: 'OK',
+      data: { items: [OPTION], truncated: false },
+    });
+    const calls = jest.mocked(fetch).mock.calls;
+    expect(calls.map(([url]) => url)).toEqual([PROFILE_URL, DOCUMENTS_URL + '&cursor=' + boundary]);
+    for (const [, init] of calls) {
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBe('Bearer ' + SESSION.accessToken);
+      expect(headers.get('x-organization-id')).toBe(OWNER);
+    }
+  });
+
+  it('bounds each additional window and advances past its last filtered row', async () => {
+    const cursor = await filteredWindow(100);
+    answer(PROFILE);
+    const page = pendingPage(101);
+    answer({ ...page, items: [{ ...CLEAN, id: documentId(101) }, ...page.items.slice(1)] });
+    for (const first of [76, 51, 26]) answer(pendingPage(first));
+    const result = await fetchSupplierCredentialOptions(SUPPLIER_ID, { cursor });
+    expect(result).toStrictEqual({
+      kind: 'OK',
+      data: {
+        items: [{ ...OPTION, documentId: documentId(101) }],
+        truncated: true,
+        nextCursor: expect.any(String),
+      },
+    });
+    expect(fetch).toHaveBeenCalledTimes(5);
+    if (result.kind !== 'OK' || !result.data.nextCursor) throw new Error('Missing continuation');
+    answer(PROFILE);
+    answer({ items: [CLEAN], nextCursor: null });
+    expect(
+      await fetchSupplierCredentialOptions(SUPPLIER_ID, { cursor: result.data.nextCursor }),
+    ).toStrictEqual({ kind: 'OK', data: { items: [OPTION], truncated: false } });
+    expect(jest.mocked(fetch).mock.calls[6]?.[0]).toBe(DOCUMENTS_URL + '&cursor=' + documentId(2));
+  });
+
+  it('rejects expired, malformed, tampered and raw cursors without restarting the read', async () => {
+    const now = Date.now();
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(now);
+    const cursor = await filteredWindow();
+    const tampered = (cursor.startsWith('A') ? 'B' : 'A') + cursor.slice(1);
+    for (const invalid of ['', documentId(2), tampered, cursor + '=', 'A'.repeat(513)]) {
+      expect(await fetchSupplierCredentialOptions(SUPPLIER_ID, { cursor: invalid })).toStrictEqual({
+        kind: 'INVALID_QUERY',
+      });
+    }
+    clock.mockReturnValue(now + 15 * 60 * 1000 + 1);
+    expect(await fetchSupplierCredentialOptions(SUPPLIER_ID, { cursor })).toStrictEqual({
+      kind: 'INVALID_QUERY',
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['another applicant', { ...SESSION, subject: 'USR-OTHER' }, SUPPLIER_ID],
+    ['another login', { ...SESSION, csrfToken: 'new-login' }, SUPPLIER_ID],
+    [
+      'another tenant',
+      { ...SESSION, organizationId: OTHER, accessToken: actingAccessToken(OTHER, ['SUPPLIER']) },
+      SUPPLIER_ID,
+    ],
+    ['another supplier', SESSION, 'SUP_01J00000000000000000000005'],
+  ] as const)('rejects a cursor for %s before either private read', async (_label, session, id) => {
+    const cursor = await filteredWindow();
+    jest.mocked(currentSession).mockResolvedValue(session);
+    expect(await fetchSupplierCredentialOptions(id, { cursor })).toStrictEqual({
+      kind: 'INVALID_QUERY',
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('rechecks supplier-side authority before accepting a continuation', async () => {
+    const cursor = await filteredWindow();
+    jest.mocked(currentSession).mockResolvedValue({
+      ...SESSION,
+      accessToken: actingAccessToken(OWNER, ['UNION_ADMIN']),
+    });
+    expect(await fetchSupplierCredentialOptions(SUPPLIER_ID, { cursor })).toStrictEqual({
+      kind: 'FORBIDDEN',
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['suspension', SUSPENDED, 'SUSPENDED'],
+    ['inconsistent evidence', { ...SUSPENDED, suspensions: [] }, 'UNAVAILABLE'],
+    ['changed ownership', { ...SUSPENDED, organizationId: OTHER }, 'FORBIDDEN'],
+  ])('stops at the current profile on %s', async (_label, profile, kind) => {
+    const cursor = await filteredWindow();
+    answer(profile);
+    expect(await fetchSupplierCredentialOptions(SUPPLIER_ID, { cursor })).toStrictEqual({ kind });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['repeated boundary', { ...PENDING, id: documentId(2) }],
+    ['ascending boundary', { ...PENDING, id: documentId(3) }],
+    ['foreign filtered row', { ...PENDING, organizationId: OTHER }],
+  ])('rejects a resumed stream with a %s', async (_label, row) => {
+    const cursor = await filteredWindow();
+    answer(PROFILE);
+    answer({ items: [row], nextCursor: null });
+    expect(await fetchSupplierCredentialOptions(SUPPLIER_ID, { cursor })).toStrictEqual({
+      kind: 'UNAVAILABLE',
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
   });
 });

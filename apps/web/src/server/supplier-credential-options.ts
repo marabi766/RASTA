@@ -14,14 +14,19 @@ import { callGateway, GatewayRequestError } from './gateway';
 import { utcInstant } from './instant';
 import { currentReviewProfile, provinceApiEnabled } from './province';
 import { rolesGuardAdmits } from './roles-guard';
-import type { WebSession } from './session';
+import { open, seal, type WebSession } from './session';
 import { tenantCredential } from './session-organization';
+import { signPayload, verifyPayload } from './signed-payload';
 import { canActAsSupplier, supplierActor } from './supplier-commands';
 import { fetchSupplier, type SupplierDetail } from './suppliers';
+import { requestDigest } from './unresolved-request';
 
 const DOCUMENTS_PATH = '/v1/documents';
 const CREDENTIAL_CLASS = 'SUPPLIER_CREDENTIAL';
 const MAX_PAGES = 4;
+const CURSOR_PURPOSE = 'supplier-credential-options';
+const CURSOR_TTL_SECONDS = 15 * 60;
+const MAX_CURSOR_LENGTH = 512;
 // document-service access/access.ts. A supplier-side role alone need not admit a document read.
 const DOCUMENT_ROLES = [
   'SYSTEM_ADMIN',
@@ -79,6 +84,33 @@ const pageSchema = z.strictObject({
   items: z.array(documentSchema).max(DEFAULT_PAGE_SIZE),
   nextCursor: documentId.nullable(),
 });
+const pageRequest = z.strictObject({
+  cursor: z.string().min(1).max(MAX_CURSOR_LENGTH).optional(),
+});
+const cursorPayload = z.strictObject({ target: z.string().min(1).max(MAX_CURSOR_LENGTH) });
+
+interface Continuation {
+  readonly key: string;
+  readonly after: string | null;
+}
+
+function resolveContinuation(
+  session: WebSession,
+  provinceId: string,
+  supplierId: string,
+  query: unknown,
+): Continuation | null {
+  const parsed = pageRequest.safeParse(query);
+  if (!parsed.success) return null;
+  // The signature binds the person, login, acting tenant and expiry. Seal the raw
+  // boundary separately for this deployment and supplier, even when it was filtered out.
+  const key = requestDigest(session, CURSOR_PURPOSE, { provinceId, supplierId });
+  const { cursor } = parsed.data;
+  if (cursor === undefined) return { key, after: null };
+  const payload = verifyPayload(session, CURSOR_PURPOSE, cursor, cursorPayload);
+  const after = payload && open(payload.target, key, documentId);
+  return after ? { key, after } : null;
+}
 
 export interface SupplierCredentialOption {
   readonly documentId: string;
@@ -93,6 +125,8 @@ export type SupplierCredentialOptionsResult =
         readonly items: readonly SupplierCredentialOption[];
         /** More documents exist beyond the read budget. Even an empty selection can be partial. */
         readonly truncated: boolean;
+        /** Opaque continuation for callers that requested pagination, only while truncated. */
+        readonly nextCursor?: string;
       };
     }
   | { readonly kind: 'INVALID_QUERY' }
@@ -131,14 +165,16 @@ function selectable(row: z.infer<typeof documentSchema>): boolean {
 async function readOptions(
   session: WebSession,
   organizationId: string,
+  continuation?: Continuation,
 ): Promise<SupplierCredentialOptionsResult> {
   const search = new URLSearchParams({
     documentClass: CREDENTIAL_CLASS,
     limit: String(DEFAULT_PAGE_SIZE),
   });
   const items: SupplierCredentialOption[] = [];
-  let previous: string | null = null;
+  let previous = continuation?.after ?? null;
   for (let page = 0; page < MAX_PAGES; page++) {
+    if (previous !== null) search.set('cursor', previous);
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
       path: DOCUMENTS_PATH + '?' + search.toString(),
@@ -161,18 +197,28 @@ async function readOptions(
     // The last raw row can be unselectable. Its id stays in this server-side traversal.
     if (rows.length !== DEFAULT_PAGE_SIZE || nextCursor !== previous)
       return { kind: 'UNAVAILABLE' };
-    search.set('cursor', nextCursor);
   }
-  return { kind: 'OK', data: { items, truncated: true } };
+  const data = { items, truncated: true };
+  if (!continuation || previous === null) return { kind: 'OK', data };
+  const nextCursor = signPayload(
+    session,
+    CURSOR_PURPOSE,
+    { target: seal(previous, continuation.key) },
+    CURSOR_TTL_SECONDS,
+  );
+  return { kind: 'OK', data: { ...data, nextCursor } };
 }
 
 /**
  * Server-side picker for the applicant's own supplier profile. Resolve authority afresh on
  * every read. A selectable document is scan-ready only. Qualification submission (including
  * during suspension) and evidence reuse remain decisions of supplier-service.
+ * Pass {} to start a paginated read, then { cursor: data.nextCursor } for the next window.
+ * Omitting the query keeps the single-window picker response free of continuation tokens.
  */
 export async function fetchSupplierCredentialOptions(
   supplierId: string,
+  query?: z.input<typeof pageRequest>,
 ): Promise<SupplierCredentialOptionsResult> {
   try {
     const session = await currentSession();
@@ -199,6 +245,11 @@ export async function fetchSupplierCredentialOptions(
       return { kind: 'FORBIDDEN' };
     }
     if (!supplierIdSchema.safeParse(supplierId).success) return { kind: 'INVALID_QUERY' };
+    const continuation =
+      query === undefined
+        ? undefined
+        : resolveContinuation(session, profile.provinceId, supplierId, query);
+    if (continuation === null) return { kind: 'INVALID_QUERY' };
     const supplier = await fetchSupplier(session, supplierId);
     if (supplier.kind !== 'OK') {
       if (
@@ -214,7 +265,7 @@ export async function fetchSupplierCredentialOptions(
     if (!canActAsSupplier(actor, supplier.data.organizationId)) return { kind: 'FORBIDDEN' };
     const status = supplierStatus(supplier.data);
     if (status !== 'ACTIVE') return { kind: status };
-    return await readOptions(session, actor.organizationId);
+    return await readOptions(session, actor.organizationId, continuation);
   } catch (error) {
     if (error instanceof GatewayRequestError && [401, 403, 404].includes(error.status)) {
       return { kind: 'FORBIDDEN' };
