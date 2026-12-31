@@ -31,35 +31,56 @@ const targetEvidence = z.strictObject({
 });
 
 export type TargetFileKind = 'profile' | 'evidence';
+type RollbackPair = {
+  drillReference: string;
+  rollbackReference: string;
+  compareRollbackProfileDigest: DigestCheck;
+};
 
 // Keep the two inputs distinct. A planner export cannot attest to the contents of a profile.
 export async function compareTargetFile(
   file: File,
   check: DigestCheck,
   kind: TargetFileKind,
-): Promise<PinComparison> {
+  pair?: RollbackPair,
+): Promise<{ status: PinComparison; profileReference?: string }> {
+  const invalid = { status: 'invalid' } as const;
   try {
     const { size } = file;
-    if (!Number.isSafeInteger(size) || size < 1 || size > MAX_TARGET_BYTES) return 'invalid';
+    if (!Number.isSafeInteger(size) || size < 1 || size > MAX_TARGET_BYTES) return invalid;
     const bytes = await readExactBytes(file, size);
-    if (!bytes) return 'invalid';
+    if (!bytes) return invalid;
     const raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
     if (kind === 'profile') {
       const profile = candidateProfile.parse(JSON.parse(raw));
       // A valid profile is flat. Count fields outside strings to catch duplicate
       // keys lost by JSON.parse, including escaped spellings, without changing IDs.
       const fields = raw.replace(/"(?:[^"\\]|\\.)*"/g, '').match(/:/g);
-      if (fields?.length !== Object.keys(profile).length) return 'invalid';
+      if (fields?.length !== Object.keys(profile).length) return invalid;
       // scripts/province-start.mjs profileDigest hashes this UTF-8 tuple for the drill.
       const canonical = JSON.stringify([profile.provinceId, [...profile.modules].sort()]);
-      return check(await hashBytes(new TextEncoder().encode(canonical)));
+      const encoder = new TextEncoder();
+      const digest = await hashBytes(encoder.encode(canonical));
+      const status = check(digest);
+      if (status !== 'match' || !pair || pair.compareRollbackProfileDigest(digest) !== 'match')
+        return { status };
+      // Bind the exact UTF-8 file from this same read, including its formatting.
+      // Only the opaque reference leaves this function.
+      const bundle = JSON.stringify([
+        'rasta-rollback-profile-v1',
+        pair.drillReference,
+        pair.rollbackReference,
+        raw,
+      ]);
+      const profileReference = await hashBytes(encoder.encode(bundle));
+      return sha256.safeParse(profileReference).success ? { status, profileReference } : invalid;
     }
     const { format, targetDigest, modules } = targetEvidence.parse(JSON.parse(raw));
     if (raw.trim() !== JSON.stringify({ format, targetDigest, modules: [...modules].sort() }))
-      return 'invalid';
-    return check(targetDigest);
+      return invalid;
+    return { status: check(targetDigest) };
   } catch {
-    return 'invalid';
+    return invalid;
   }
 }
 
@@ -305,6 +326,7 @@ export type StandaloneRollback = PinChecks &
   RestoreSet & {
     kind: z.infer<typeof standalone>['mode'];
     matchesRevision: (revision: string) => boolean;
+    compareRollbackProfileDigest: DigestCheck;
   };
 export type RollbackDifference =
   'scenario' | 'revision' | 'previousPin' | 'candidatePin' | 'source' | 'target';
@@ -405,6 +427,7 @@ export function inspectStandaloneRollback(
     kind: mode,
     requiredRestores,
     matchesRevision: (value) => value === revision,
+    compareRollbackProfileDigest: digestCheck(candidate.profileDigest),
     comparePreviousPin: digestCheck(recovery.pin),
     compareCandidatePin: digestCheck(candidate.pin),
   };
@@ -436,7 +459,8 @@ function bindRestores(
       if (rollback.comparePreviousPin(pin) !== 'match') differences.push('previousPin');
       if (rollback.compareCandidatePin(candidate.pin) !== 'match') differences.push('candidatePin');
       if (profileDigest !== fixturePrevious) differences.push('source');
-      if (candidate.profileDigest !== fixtureCandidate) differences.push('target');
+      if (rollback.compareRollbackProfileDigest(candidate.profileDigest) !== 'match')
+        differences.push('target');
       return {
         differences,
         missing: absentRestores(rollback.requiredRestores, requiredRestores),
