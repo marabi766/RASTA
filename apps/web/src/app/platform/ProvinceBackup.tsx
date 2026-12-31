@@ -50,6 +50,7 @@ import {
   type MatchedDrill,
   type PinComparison,
   type StandaloneRollback,
+  type TargetFileKind,
   type TransactionOwner,
 } from './province-drill';
 import { ProvinceDrillComparison } from './ProvinceDrillComparison';
@@ -65,7 +66,14 @@ type ComparisonKey = 'comparePreviousPin' | 'compareCandidatePin' | 'compareCand
 type DigestComparison = PinComparison | 'matches-other-build';
 type BuildFileComparison =
   Exclude<DigestComparison, 'match'> | 'build-file-match' | 'unreadable-file';
-type Comparison = DigestComparison | BuildFileComparison | 'reading' | 'invalid-file' | null;
+type Comparison =
+  | DigestComparison
+  | BuildFileComparison
+  | 'reading'
+  | 'reading-profile'
+  | 'invalid-file'
+  | 'invalid-profile'
+  | null;
 type ComparisonField = {
   key: ComparisonKey;
   check: MatchedDrill['comparePreviousPin'];
@@ -89,7 +97,11 @@ type ReportResult<T> =
   | (T & Selection);
 type ReviewProps = {
   build: ((MatchedDrill | StandaloneRollback) & Selection) | null;
-  compare: (field: ComparisonField, input: File | string | null) => Promise<void>;
+  compare: (
+    field: ComparisonField,
+    input: File | string | null,
+    kind?: TargetFileKind,
+  ) => Promise<void>;
   retry: (() => void) | null;
 };
 const reviewSuffix = {
@@ -100,6 +112,7 @@ const reviewSuffix = {
 type ReviewScope = keyof typeof reviewSuffix;
 const pickerStyle =
   'inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-lg border border-border px-4 font-medium focus-within:outline focus-within:outline-2 focus-within:outline-offset-2';
+const candidateProfileFile = 'فایل نمایهٔ پیشنهادی';
 
 function matchingEvidence(outcome: string): string {
   return `شواهد تمرین با فهرست پشتیبان و نمایهٔ فعال هم‌خوان است. طبق گزارش تمرین، ${outcome}. نسخهٔ کد را با نسخهٔ مورد تأیید بسنجید و بازیابی فایل‌های اصلی را در محیط جداگانه بیازمایید.`;
@@ -165,6 +178,8 @@ function compareDigest(field: ComparisonField, value: string): DigestComparison 
 }
 
 function comparisonError(field: ComparisonField, comparison: Comparison): string | undefined {
+  if (comparison === 'invalid-profile')
+    return 'بررسی فایل نمایهٔ پیشنهادی ممکن نشد. فایل JSON اصلی نمایه را با شناسهٔ استان و فهرست ماژول‌ها انتخاب کنید.';
   if (comparison === 'unreadable-file')
     return `خواندن ${field.fileSubject} ممکن نشد. فایل انتخاب‌شده فقط در حافظهٔ این صفحه نگه داشته می‌شود.`;
   if (comparison === 'invalid-file')
@@ -1692,7 +1707,11 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
 
   const attempts = useRef<Partial<Record<ComparisonKey, number>>>({});
 
-  async function compare(field: ComparisonField, input: File | string | null): Promise<void> {
+  async function compare(
+    field: ComparisonField,
+    input: File | string | null,
+    kind: TargetFileKind = 'evidence',
+  ): Promise<void> {
     if (!build || build.selection !== ticket.current) return;
     const { selection } = build;
     const { key } = field;
@@ -1713,12 +1732,16 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
     }
 
     if (typeof input === 'string') return record(input ? compareDigest(field, input) : null);
-    if (!input) return record('invalid-file');
+    if (key === 'compareCandidateProfileDigest') {
+      const invalid = kind === 'profile' ? 'invalid-profile' : 'invalid-file';
+      if (!input) return record(invalid);
+      record(kind === 'profile' ? 'reading-profile' : 'reading');
+      const result = await compareTargetFile(input, field.check, kind);
+      return record(result === 'invalid' ? invalid : result);
+    }
+    if (!input || kind === 'profile') return record('invalid-file');
     record('reading');
-    const result =
-      key === 'compareCandidateProfileDigest'
-        ? await compareTargetFile(input, field.check)
-        : await compareBuildFile(input, field);
+    const result = await compareBuildFile(input, field);
     if (result === 'unreadable-file' && !('matchesRevision' in build))
       return record('invalid-file');
     record(
@@ -2003,7 +2026,7 @@ function comparisonFields(
       key: 'compareCandidateProfileDigest',
       check: build.compareCandidateProfileDigest,
       label: `اثر انگشت مورد انتظار ${profile}`,
-      hint: 'فایل تطبیق مقصدِ طرح تأییدشده فقط در همین مرورگر بررسی می‌شود (JSON تا ۴ کیلوبایت) و جایگزین مقدار دستی می‌شود. برای ورود دستی، مقدار ۶۴ نویسه‌ای targetDigest را از همان فایل، مستقل از گزارش تمرین، وارد کنید.',
+      hint: 'برای محاسبهٔ اثر انگشت، فایل نمایهٔ پیشنهادی را انتخاب کنید. می‌توانید فایل تطبیق مقصدِ طرح تأییدشده را هم به‌جای آن انتخاب کنید. هر فایل فقط در همین مرورگر بررسی می‌شود (JSON تا ۴ کیلوبایت) و جایگزین مقدار قبلی می‌شود. برای ورود دستی، مقدار ۶۴ نویسه‌ای targetDigest را از فایل تطبیق مقصد، مستقل از گزارش تمرین، وارد کنید.',
       subject: `اثر انگشت ${profile}`,
       fileSubject: 'فایل تطبیق مقصد',
       match: `اثر انگشت نمایهٔ ${candidateLabel} با اثر انگشت ${profile} هم‌خوان است.`,
@@ -2052,13 +2075,14 @@ function ComparisonInput({
   const manual = useRef<HTMLInputElement>(null);
   const fileControl = useRef<HTMLInputElement>(null);
   const target = field.key === 'compareCandidateProfileDigest';
+  const pickers: TargetFileKind[] = target ? ['profile', 'evidence'] : ['evidence'];
 
-  function selectFile(event: ChangeEvent<HTMLInputElement>): void {
+  function selectFile(event: ChangeEvent<HTMLInputElement>, kind: TargetFileKind): void {
     const files = event.currentTarget.files;
     const file = files?.length === 1 ? files[0] : null;
     event.currentTarget.value = '';
     if (manual.current) manual.current.value = '';
-    void compare(field, file);
+    void compare(field, file, kind);
   }
 
   return (
@@ -2076,26 +2100,32 @@ function ComparisonInput({
             ref={manual}
             onChange={(event) => void compare(field, event.currentTarget.value)}
           />
-          <label htmlFor={control.id + '-file'} className={`${pickerStyle} self-start`}>
-            <Files size={17} aria-hidden />
-            <span id={control.id + '-file-label'}>
-              انتخاب {field.fileSubject}
-              {suffix}
-            </span>
-            <input
-              id={control.id + '-file'}
-              ref={fileControl}
-              aria-labelledby={control.id + '-file-label'}
-              aria-describedby={[!target && buildHint, control['aria-describedby']]
-                .filter(Boolean)
-                .join(' ')}
-              aria-invalid={control['aria-invalid']}
-              className="sr-only"
-              type="file"
-              accept={target ? '.json,application/json' : undefined}
-              onChange={selectFile}
-            />
-          </label>
+          {pickers.map((kind) => {
+            const id = control.id + '-' + kind;
+            const subject = kind === 'profile' ? candidateProfileFile : field.fileSubject;
+            return (
+              <label key={kind} htmlFor={id} className={`${pickerStyle} self-start`}>
+                <Files size={17} aria-hidden />
+                <span id={id + '-label'}>
+                  انتخاب {subject}
+                  {suffix}
+                </span>
+                <input
+                  id={id}
+                  ref={kind === 'evidence' ? fileControl : undefined}
+                  aria-labelledby={id + '-label'}
+                  aria-describedby={[!target && buildHint, control['aria-describedby']]
+                    .filter(Boolean)
+                    .join(' ')}
+                  aria-invalid={control['aria-invalid']}
+                  className="sr-only"
+                  type="file"
+                  accept={target ? '.json,application/json' : undefined}
+                  onChange={(event) => selectFile(event, kind)}
+                />
+              </label>
+            );
+          })}
           {retryFile && (
             <Button
               type="button"
@@ -2179,7 +2209,11 @@ function ReportReview({
           </p>
         )}
         {checks.map(({ key, fileSubject, comparison }) =>
-          comparison === 'reading' ? <p key={key}>در حال بررسی {fileSubject}…</p> : null,
+          comparison === 'reading' || comparison === 'reading-profile' ? (
+            <p key={key}>
+              در حال بررسی {comparison === 'reading-profile' ? candidateProfileFile : fileSubject}…
+            </p>
+          ) : null,
         )}
         {checks.map(({ key, subject, comparison }) =>
           comparison === null ? <p key={key}>{subject} هنوز بررسی نشده است.</p> : null,

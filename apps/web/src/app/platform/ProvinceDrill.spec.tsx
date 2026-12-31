@@ -873,6 +873,7 @@ const verifySet = async (): Promise<void> => {
 const reportLabel = 'انتخاب گزارش تمرین';
 const retryDrill = { name: 'تلاش دوباره برای خواندن گزارش تمرین' };
 const targetLabel = 'انتخاب فایل تطبیق مقصد';
+const profileFileLabel = 'انتخاب فایل نمایهٔ پیشنهادی';
 const previousFileLabel = 'انتخاب فایل چکیدهٔ ساخت قبلی';
 const replacedFileLabel = 'انتخاب فایل چکیدهٔ ساخت جایگزین‌شده';
 const rejectedFileLabel = 'انتخاب فایل چکیدهٔ ساخت ردشده';
@@ -882,6 +883,12 @@ const targetEvidence = {
   targetDigest,
   modules: [...profile.modules, 'rewards'].sort(),
 };
+const candidateProfile = {
+  modules: [...targetEvidence.modules].reverse(),
+  provinceId: profile.provinceId,
+};
+const profileFile = (value: unknown = candidateProfile): File =>
+  new File([JSON.stringify(value, null, 2) + '\n'], 'private-candidate.json');
 const matching = /ساخت پیشنهادی به‌دلیل خطای مسیر پاداش رد شد و ساخت قبلی بازگردانده شد/;
 const plannedRollback = /بازگشت برنامه‌ریزی‌شده/;
 const expectedPin = 'شناسهٔ مورد انتظار ساخت قبلی';
@@ -2425,6 +2432,76 @@ it('forgets evidence across replacement, reset and profile changes even when rea
   expect(screen.queryByLabelText(reportLabel)).toBeNull();
 });
 
+it('rejects invalid local profiles and never trusts an embedded or substituted digest', async () => {
+  const { input, container } = open();
+  select(input, file(manifest));
+  select(await screen.findByLabelText(reportLabel), file(raw));
+  const picker = await screen.findByLabelText(profileFileLabel);
+  const invalid = /بررسی فایل نمایهٔ پیشنهادی ممکن نشد/;
+  const oversized = new File([' '.repeat(4097)], 'private-oversized.json');
+  const read = jest.spyOn(oversized, 'slice');
+  const duplicate = JSON.stringify(candidateProfile).replace(
+    '"provinceId"',
+    '"provin\\u0063eId":"private-other","provinceId"',
+  );
+  for (const files of [
+    [profileFile(targetEvidence)],
+    [profileFile({ ...candidateProfile, targetDigest })],
+    [profileFile({ ...candidateProfile, provinceId: 'private other' })],
+    [profileFile({ ...candidateProfile, provinceId: 'private\u200fother' })],
+    [profileFile({ ...candidateProfile, modules: [] })],
+    [profileFile({ ...candidateProfile, modules: ['parts', 'parts'] })],
+    [profileFile({ ...candidateProfile, modules: ['unknown'] })],
+    [profileFile({ ...candidateProfile, modules: ['rfq'] })],
+    [new File([duplicate], 'private-duplicate.json')],
+    [new File([Uint8Array.of(0xff)], 'private-encoding.json')],
+    [profileFile(), profileFile()],
+    [oversized],
+  ]) {
+    select(picker, ...files);
+    expect(await screen.findByText(invalid)).toBeVisible();
+    expect(screen.queryByText(profileMatched)).toBeNull();
+  }
+  expect(read).not.toHaveBeenCalled();
+  select(picker, profileFile());
+  expect(await screen.findByText(profileMatched)).toBeVisible();
+  jest.spyOn(crypto.subtle, 'digest').mockRejectedValueOnce(new Error('private-failure'));
+  select(picker, profileFile());
+  expect(screen.queryByText(profileMatched)).toBeNull();
+  expect(await screen.findByText(invalid)).toBeVisible();
+  expect(container.innerHTML).not.toMatch(/private-|private other/);
+  expect(container.innerHTML).not.toContain(targetDigest);
+});
+
+it('discards late profile reads after a different report or newer comparison is selected', async () => {
+  const { input } = open();
+  select(input, file(manifest));
+  const report = await screen.findByLabelText(reportLabel);
+  select(report, file(raw));
+  const finish = selectPendingFile(await screen.findByLabelText(profileFileLabel), profileFile());
+  expect(screen.getByText(/در حال بررسی فایل نمایهٔ پیشنهادی/)).toBeVisible();
+  select(report, file(writeReport(planned)));
+  expect(await screen.findByText(plannedRollback)).toBeVisible();
+  const hashing = jest.spyOn(crypto.subtle, 'digest');
+  await act(async () => {
+    await finish();
+    await waitFor(() => expect(hashing).toHaveBeenCalledTimes(1));
+    await hashing.mock.results[0].value;
+  });
+  expect(screen.getByText(profilePending)).toBeVisible();
+  expect(screen.queryByText(profileMatched)).toBeNull();
+
+  const finishNext = selectPendingFile(screen.getByLabelText(profileFileLabel), profileFile());
+  fireEvent.change(screen.getByLabelText(expectedProfile), { target: { value: hash('other') } });
+  await act(async () => {
+    await finishNext();
+    await waitFor(() => expect(hashing).toHaveBeenCalledTimes(2));
+    await hashing.mock.results[1].value;
+  });
+  expect(screen.getByRole('alert')).toHaveTextContent(/در گزارش هم‌خوان نیست/);
+  expect(screen.queryByText(profileMatched)).toBeNull();
+});
+
 it('replaces independent target evidence without changing the build pins', async () => {
   const { input, container } = open();
   expect(screen.queryByLabelText(targetLabel)).toBeNull();
@@ -3237,6 +3314,46 @@ describe('local recovery review checklist', () => {
     await verifySet();
     expect(screen.getByLabelText(reviewPicker)).toBeVisible();
     expect(screen.queryByText(reviewMatch)).toBeNull();
+  });
+
+  it('matches the canonical local profile and withdraws a reviewed checklist on either profile change', async () => {
+    const { input, container } = open();
+    expect(screen.queryByLabelText(profileFileLabel)).toBeNull();
+    await load(input);
+    const picker = screen.getByLabelText(profileFileLabel);
+    expect(picker).toHaveAccessibleDescription(/فقط در همین مرورگر.*JSON تا ۴ کیلوبایت/);
+    change(expectedProfile, hash('other'));
+    select(picker, profileFile());
+    expect(screen.getByLabelText(expectedProfile)).toHaveValue('');
+    expect(await screen.findByText(profileMatched)).toBeVisible();
+    change(expectedPin, previous.pin);
+    change(rejectedPin, candidate.pin);
+    await verifySet();
+    expect(link()).toBeNull();
+    select(screen.getByLabelText(previousFileLabel), digestFile(previous.pin));
+    select(screen.getByLabelText(rejectedFileLabel), digestFile(candidate.pin));
+    await screen.findByRole('link', download);
+    const saved = contents();
+    for (const changed of [profile, { ...candidateProfile, provinceId: 'private-other' }]) {
+      select(screen.getByLabelText(reviewPicker), reviewFile(saved));
+      expect(await screen.findByText(reviewMatch)).toBeVisible();
+      select(picker, profileFile(changed));
+      expect(screen.queryByText(profileMatched)).toBeNull();
+      expect(screen.queryByText(reviewMatch)).toBeNull();
+      expect(link()).toBeNull();
+      expect(await screen.findByRole('alert')).toHaveTextContent(/در گزارش هم‌خوان نیست/);
+      expect(screen.getByText(pinMatched)).toBeVisible();
+      expect(screen.getByText(rejectedMatched)).toBeVisible();
+      expect(container.innerHTML).not.toContain('private-other');
+      select(picker, profileFile());
+      await screen.findByText(profileMatched);
+      expect(contents()).toBe(saved);
+      expect(screen.queryByText(reviewMatch)).toBeNull();
+    }
+    expect(saved).not.toContain(profile.provinceId);
+    for (const value of ['private-candidate', targetDigest]) {
+      expect(container.innerHTML + saved).not.toContain(value);
+    }
   });
 
   it('exports only checked coverage, fixed outcomes, blockers and the exact local bundle reference', async () => {

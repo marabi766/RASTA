@@ -1,34 +1,61 @@
 import { PROVINCE_MODULE_REGISTRY, type ProvinceModule, type ProvinceService } from '@rasta/config';
 import { z } from 'zod';
-import { databaseName, MAX_LIST_BYTES, type BackupTarget } from './province-backup';
+import {
+  databaseName,
+  MAX_LIST_BYTES,
+  readExactBytes,
+  sha256 as hashBytes,
+  type BackupTarget,
+} from './province-backup';
 
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
 const MAX_TARGET_BYTES = 4096;
+const targetModules = z
+  .array(z.enum(Object.keys(PROVINCE_MODULE_REGISTRY) as ProvinceModule[]))
+  .min(1)
+  .refine((modules) => {
+    const selected = new Set(modules);
+    return (
+      selected.size === modules.length &&
+      modules.every((id) => PROVINCE_MODULE_REGISTRY[id].every((dep) => selected.has(dep)))
+    );
+  });
+const candidateProfile = z.strictObject({
+  provinceId: z.string().regex(/^[^\s\p{Cc}\p{Cf}\p{Cs}]+$/u),
+  modules: targetModules,
+});
 const targetEvidence = z.strictObject({
   format: z.literal('province-change-evidence-v1'),
   targetDigest: sha256,
-  modules: z.array(z.enum(Object.keys(PROVINCE_MODULE_REGISTRY) as ProvinceModule[])).min(1),
+  modules: targetModules,
 });
 
-// Match the planner's canonical export. Never pass the file contents to the view.
-export async function compareTargetFile(file: File, check: DigestCheck): Promise<PinComparison> {
+export type TargetFileKind = 'profile' | 'evidence';
+
+// Keep the two inputs distinct. A planner export cannot attest to the contents of a profile.
+export async function compareTargetFile(
+  file: File,
+  check: DigestCheck,
+  kind: TargetFileKind,
+): Promise<PinComparison> {
   try {
     const { size } = file;
     if (!Number.isSafeInteger(size) || size < 1 || size > MAX_TARGET_BYTES) return 'invalid';
-    const part = file.slice(0, size + 1);
-    if (part.size !== size) return 'invalid';
-    const bytes = await new Promise<ArrayBuffer | null>((resolve) => {
-      const reader = new FileReader();
-      reader.onloadend = () => resolve(reader.result instanceof ArrayBuffer ? reader.result : null);
-      reader.readAsArrayBuffer(part);
-    });
-    if (bytes?.byteLength !== size) return 'invalid';
+    const bytes = await readExactBytes(file, size);
+    if (!bytes) return 'invalid';
     const raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    if (kind === 'profile') {
+      const profile = candidateProfile.parse(JSON.parse(raw));
+      // A valid profile is flat. Count fields outside strings to catch duplicate
+      // keys lost by JSON.parse, including escaped spellings, without changing IDs.
+      const fields = raw.replace(/"(?:[^"\\]|\\.)*"/g, '').match(/:/g);
+      if (fields?.length !== Object.keys(profile).length) return 'invalid';
+      // scripts/province-start.mjs profileDigest hashes this UTF-8 tuple for the drill.
+      const canonical = JSON.stringify([profile.provinceId, [...profile.modules].sort()]);
+      return check(await hashBytes(new TextEncoder().encode(canonical)));
+    }
     const { format, targetDigest, modules } = targetEvidence.parse(JSON.parse(raw));
-    const selected = new Set(modules);
-    if (raw.trim() !== JSON.stringify({ format, targetDigest, modules: [...selected].sort() }))
-      return 'invalid';
-    if (modules.some((id) => PROVINCE_MODULE_REGISTRY[id].some((dep) => !selected.has(dep))))
+    if (raw.trim() !== JSON.stringify({ format, targetDigest, modules: [...modules].sort() }))
       return 'invalid';
     return check(targetDigest);
   } catch {
