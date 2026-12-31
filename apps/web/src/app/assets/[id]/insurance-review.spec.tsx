@@ -2840,6 +2840,108 @@ const freshSecond = {
   recoveryReference: 'status-b',
 } as const;
 
+describe('resuming a new sale before confirmation', () => {
+  const slot = 'rasta:insurance:sale-scope';
+  const draft = `${slot}:selection`;
+  const selections = { sampleA: 'a'.repeat(43), sampleB: 'b'.repeat(43) };
+  const sale = { ...review, recoveryKey: 'sale-scope', renewalPolicyId: null, selections };
+  const radioB = { name: samples.sampleB };
+
+  it('restores a radio choice before review only within its scope and forgets a discarded choice', async () => {
+    const first = render(<InsuranceReview {...choiceProps} requireSelection review={sale} />);
+    fireEvent.click(screen.getByRole('radio', radioB));
+    expect(sessionStorage.getItem(draft)).toBe(selections.sampleB);
+    first.unmount();
+    const next = render(
+      <InsuranceReview
+        {...choiceProps}
+        requireSelection
+        review={{ ...sale, recoveryKey: 'another' }}
+      />,
+    );
+    expect(screen.getByRole('radio', radioB)).not.toBeChecked();
+    next.unmount();
+    render(<InsuranceReview {...choiceProps} requireSelection review={sale} />);
+    expect(screen.getByRole('radio', radioB)).toBeChecked();
+    expect(screen.getByText(/انتخاب قبلی این زبانه بازیابی شد/)).toBeVisible();
+    expect(action).not.toHaveBeenCalled();
+    action.mockResolvedValueOnce(freshSecond);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', reviewSecond));
+    });
+    fireEvent.click(screen.getByRole('button', discard));
+    expect(sessionStorage.getItem(draft)).toBeNull();
+    expect(screen.getByRole('radio', radioB)).not.toBeChecked();
+  });
+
+  it('keeps only an opaque choice after review and requires a new baseline and explicit confirmation', async () => {
+    const first = render(
+      <InsuranceReview {...choiceProps} requireSelection={false} review={sale} />,
+    );
+    action.mockResolvedValueOnce({ ...freshSecond, confirmation: 'prior-confirmation' });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', reviewSecond));
+    });
+    expect(screen.getByRole('button', confirm)).toBeEnabled();
+    expect(sessionStorage).toHaveLength(1);
+    expect(sessionStorage.getItem(draft)).toBe(selections.sampleB);
+    first.unmount();
+    const tokens = { ...sale.tokens, sampleB: 'new-baseline' };
+    render(
+      <InsuranceReview {...choiceProps} requireSelection={false} review={{ ...sale, tokens }} />,
+    );
+    expect(screen.getByRole('radio', radioB)).toBeChecked();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(1);
+
+    action.mockResolvedValueOnce(freshSecond);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', reviewSecond));
+    });
+    expect([...reviewCall(1)[3]]).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [BASELINE_FIELD, tokens.sampleB],
+    ]);
+    expect(action).toHaveBeenCalledTimes(2);
+    action.mockRejectedValueOnce(new Error('interrupted'));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', confirm));
+    });
+    expect([...reviewCall(2)[3]]).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [SUBMISSION_FIELD, freshSecond.confirmation],
+    ]);
+    expect(sessionStorage.getItem(draft)).toBeNull();
+    expect(sessionStorage.getItem(slot)).toBe(freshSecond.recoveryReference);
+  });
+
+  it.each(['c'.repeat(43), 'invalid!'])(
+    'does not silently substitute another offer for stale or corrupt data (%#)',
+    (value) => {
+      sessionStorage.setItem(draft, value);
+      render(<InsuranceReview {...choiceProps} requireSelection={false} review={sale} />);
+      expect(screen.getByText(/انتخاب قبلی این زبانه دیگر معتبر نیست/)).toBeVisible();
+      expect(screen.getByRole('radio', radioB)).not.toBeChecked();
+      expect(screen.getByRole('radio', { name: samples.sampleA })).not.toBeChecked();
+      expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(sessionStorage.getItem(draft)).toBeNull();
+      expect(action).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps a pending attempt ahead of a remembered choice', () => {
+    sessionStorage.setItem(draft, selections.sampleB);
+    sessionStorage.setItem(slot, freshSecond.recoveryReference);
+    render(<InsuranceReview {...choiceProps} requireSelection review={sale} />);
+    expect(screen.queryByRole('radio', radioB)).toBeNull();
+    expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(sessionStorage.getItem(slot)).toBe(freshSecond.recoveryReference);
+    expect(action).not.toHaveBeenCalled();
+  });
+});
+
 describe('coverage before confirmation', () => {
   const overlaps = { name: 'بیمه‌نامه‌های فعال دارای هم‌پوشانی با دورهٔ پیشنهاد انتخاب‌شده' };
   const incomplete = /اطلاعات برای بررسی کامل هم‌پوشانی این پیشنهاد/;
@@ -4257,6 +4359,42 @@ describe('same-offer repricing', () => {
       fresh: { premiumMinor: '510001', deductibleMinor: '35001' },
     },
   } as const;
+
+  it('only remembers revised terms after explicit review and never restores the confirmation', async () => {
+    const key = 'rasta:insurance:sale-scope:selection';
+    const sale = {
+      ...review,
+      recoveryKey: 'sale-scope',
+      renewalPolicyId: null,
+      selections: { sampleB: 'b'.repeat(43) },
+    };
+    const restartSelection = 'c'.repeat(43);
+    const revised = { ...freshSecond.offer, ...changed.repricing.fresh };
+    action
+      .mockResolvedValueOnce({ ...changed, restartSelection })
+      .mockResolvedValueOnce({ ...freshSecond, offer: revised });
+    const first = render(
+      <InsuranceReview {...choiceProps} requireSelection={false} review={sale} />,
+    );
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    const retry = await screen.findByRole('button', restart);
+    expect(sessionStorage.getItem(key)).toBeNull();
+    fireEvent.click(retry);
+    expect(await screen.findByRole('button', confirm)).toBeEnabled();
+    expect(sessionStorage.getItem(key)).toBe(restartSelection);
+    first.unmount();
+    render(
+      <InsuranceReview
+        {...choiceProps}
+        requireSelection
+        newSale={{ ...choiceProps.newSale, offers: { ...preview.offers, sampleB: revised } }}
+        review={{ ...sale, selections: { sampleB: restartSelection } }}
+      />,
+    );
+    expect(screen.getByRole('radio', { name: samples.sampleB })).toBeChecked();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(2);
+  });
 
   const requestFirst = { name: `دریافت شرایط تازهٔ پیشنهاد جایگزین ${samples.sampleA}` };
   describe('fresh alternative for a repriced offer', () => {

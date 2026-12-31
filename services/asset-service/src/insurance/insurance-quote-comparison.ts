@@ -149,15 +149,24 @@ async function readOffer(
   return performance.now() >= expiresAt ? { reason: 'timeout' } : outcome;
 }
 
+// A resumed sale must match the exact period shown to the buyer, including
+// both UTC boundaries. Never roll a selection forward to the next quote day.
+export function sameInsuranceWindow(
+  left: Readonly<InsuranceWindow>,
+  right: Readonly<InsuranceWindow>,
+): boolean {
+  return (
+    left.coverage === right.coverage &&
+    left.validFrom === right.validFrom &&
+    left.validTo === right.validTo
+  );
+}
+
 function validateOffer(reply: unknown, window: Readonly<InsuranceWindow>): QuoteOutcome {
   try {
     const { data } = responseSchema.safeParse(reply);
     if (!data) return { reason: 'malformed' };
-    if (
-      data.window.coverage !== window.coverage ||
-      data.window.validFrom !== window.validFrom ||
-      data.window.validTo !== window.validTo
-    ) {
+    if (!sameInsuranceWindow(data.window, window)) {
       return { reason: 'window_mismatch' };
     }
     return { reason: 'available', offer: data.offer };

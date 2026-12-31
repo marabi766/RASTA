@@ -882,6 +882,7 @@ function OfferSession({
     select(undefined);
     const existing = restore(slot);
     if (existing.kind !== 'IDLE' && existing.kind !== 'SAVED_RECEIPT') return;
+    rememberSaleSelection(slot, props.review, undefined);
     // The server already read the replacement under the active session.
     // Discard the whole previous form, even when just one offer remains.
     if (replacement && request.origin === 'REVIEW') {
@@ -976,6 +977,7 @@ function OfferSession({
         csrfToken: props.review.csrfToken,
         ...(props.review.recoveryKey && { recoveryKey: props.review.recoveryKey }),
         tokens: fresh?.tokens ?? {},
+        ...(fresh?.selections && { selections: fresh.selections }),
         ...(fresh?.current && { preview: { ...fresh.quote, current: fresh.current } }),
       }
     : props.review;
@@ -1011,6 +1013,40 @@ function recoverySlot(key: string): string {
 
 function receiptSlot(slot: string): string {
   return `${slot}:receipt`;
+}
+
+// This slot holds only a scoped equality hint. A pending attempt always wins,
+// and the next review must use a token from the freshly loaded comparison.
+const SALE_SELECTION = /^[\w-]{43}$/;
+
+function selectionSlot(slot: string): string {
+  return `${slot}:selection`;
+}
+
+function rememberSaleSelection(
+  slot: string | undefined,
+  review: InsuranceReviewForm,
+  hint: string | undefined,
+): void {
+  if (!slot || review.renewalPolicyId !== null) return;
+  const key = selectionSlot(slot);
+  try {
+    if (hint && SALE_SELECTION.test(hint)) sessionStorage.setItem(key, hint);
+    else sessionStorage.removeItem(key);
+  } catch {
+    // Saving a choice is optional. Persisting a status reference before dispatch is mandatory.
+  }
+}
+
+function readSaleSelection(slot: string | undefined): string | undefined {
+  if (!slot) return;
+  try {
+    const hint = sessionStorage.getItem(selectionSlot(slot));
+    if (hint !== null) return SALE_SELECTION.test(hint) ? hint : '';
+  } catch {
+    // Storage access for the pending request has its own fail-closed check.
+  }
+  return undefined;
 }
 
 const RECEIPT_LIMIT = 10;
@@ -4803,12 +4839,24 @@ async function submitWithRecovery(
       form.has(RENEWAL_STATUS_FIELD)
     )
       return { kind: 'UNAVAILABLE' };
+    // Repricing alone is not consent. Remember the new terms only once the
+    // buyer asks to review them using the replacement baseline.
+    if (isActive())
+      rememberSaleSelection(
+        slot,
+        review,
+        restart ? previous.restartSelection : review.selections?.[sample],
+      );
     try {
       const result = await submit();
+      if (isActive() && (result.kind === 'CHANGED' || result.kind === 'REFUSED'))
+        rememberSaleSelection(slot, review, undefined);
       if (result.kind === 'REVIEWED' && result.sample === sample) {
         // A refreshed selection must still match the amounts and period the buyer chose.
-        if (refreshedQuote && !matchesQuote(refreshedQuote, result))
+        if (refreshedQuote && !matchesQuote(refreshedQuote, result)) {
+          if (isActive()) rememberSaleSelection(slot, review, undefined);
           return { kind: 'CHANGED', failedSample: sample };
+        }
         return restart ? { ...result, restarted: true } : result;
       }
       if (result.kind === 'REFUSED') return result;
@@ -4864,6 +4912,7 @@ async function submitWithRecovery(
       // Persist before dispatch, including when navigation interrupts the action itself.
       sessionStorage.setItem(slot, reference);
       if (sessionStorage.getItem(slot) !== reference) return { kind: 'STORAGE_FAILED' };
+      rememberSaleSelection(slot, review, undefined);
       window.dispatchEvent(new Event(RECEIPT_CHANGE));
     } catch {
       return { kind: 'STORAGE_FAILED' };
@@ -4978,7 +5027,7 @@ function OfferReview({
   focus,
   returnedFromReceipt,
   recordedPremium,
-  select,
+  select: changeSelection,
 }: ReviewProps &
   Selection & {
     saleQuote: Quote | undefined;
@@ -4991,6 +5040,33 @@ function OfferReview({
   const references = useSavedReferences(slot);
   const saved = references ?? [];
   const [initial] = useState(() => restore(slot));
+  const [savedSelection] = useState(() =>
+    !revision &&
+    !refreshed &&
+    review.renewalPolicyId === null &&
+    (initial.kind === 'IDLE' || initial.kind === 'SAVED_RECEIPT')
+      ? readSaleSelection(slot)
+      : undefined,
+  );
+  useLayoutEffect(() => {
+    // A changed comparison invalidates the old choice, even if a price later
+    // reverts. Don't erase a newer choice written by another mounted view.
+    if (
+      savedSelection !== undefined &&
+      newSale &&
+      !SAMPLES.some((id) => review.selections?.[id] === savedSelection) &&
+      readSaleSelection(slot) === savedSelection
+    )
+      rememberSaleSelection(slot, review, undefined);
+  }, [newSale, review, savedSelection, slot]);
+  function select(change: SelectionChange): void {
+    rememberSaleSelection(
+      slot,
+      review,
+      change === 'sampleA' || change === 'sampleB' ? review.selections?.[change] : undefined,
+    );
+    changeSelection(change);
+  }
   const [recovering, setRecovering] = useState(false);
   const isActive = useReceiptScopeActive();
   const refreshedQuote =
@@ -5111,7 +5187,12 @@ function OfferReview({
     (id) => review.tokens[id] && quote?.saleCapabilities?.[id] !== 'COMPARISON_ONLY',
   );
   const choices = comparison.matches.filter((id) => eligible.includes(id));
-  const explicit = requireSelection || (renewal && (limits !== undefined || returnedFromReceipt));
+  const resuming = savedSelection !== undefined && !limits && !refreshed;
+  const resumed = resuming
+    ? choices.find((id) => savedSelection && review.selections?.[id] === savedSelection)
+    : undefined;
+  const explicit =
+    resuming || requireSelection || (renewal && (limits !== undefined || returnedFromReceipt));
   const reopened = state.kind === 'SIMULATED' && state.reopened;
   const chosenLabel = chosen
     ? 'رسید شبیه‌سازی تمدید شمارهٔ ' + toPersianDigits(String(saved.indexOf(chosen.reference) + 1))
@@ -5139,9 +5220,9 @@ function OfferReview({
       : undefined;
   const selected = reopened
     ? state.sample
-    : (picked ?? (state.kind === 'SIMULATED' ? state.sample : explicit ? undefined : choices[0]));
+    : (picked ?? (state.kind === 'SIMULATED' ? state.sample : explicit ? resumed : choices[0]));
   // A direct sale also uses the radio group once the buyer chooses from the comparison.
-  const chooseOffer = renewal || requireSelection || picked !== undefined;
+  const chooseOffer = renewal || explicit || picked !== undefined;
   const restart =
     state.kind === 'CHANGED' &&
     !refreshed &&
@@ -5572,6 +5653,13 @@ function OfferReview({
       )}
       {chooseOffer && choices.length > 0 && !message && !restored && !restarted ? (
         <>
+          {resuming && choosing && !pending && (
+            <Alert tone="info">
+              {resumed
+                ? 'انتخاب قبلی این زبانه بازیابی شد. برای شبیه‌سازی، شرایط را دوباره بررسی و تأیید کنید.'
+                : 'انتخاب قبلی این زبانه دیگر معتبر نیست. یکی از پیشنهادهای فعلی را انتخاب کنید.'}
+            </Alert>
+          )}
           {showRadios && (
             <fieldset disabled={pending} className="flex flex-wrap gap-3">
               <legend className="mb-2 text-sm">

@@ -10,6 +10,7 @@ import {
   InsuranceQuoteComparison,
   saleAdapterBinding,
   saleCapabilities,
+  sameInsuranceWindow,
   type LocalInsuranceQuoteAdapters,
   type SaleAdapters,
 } from './insurance-quote-comparison';
@@ -548,11 +549,7 @@ export class InsuranceService {
     });
     if (!current.ownershipBinding || !current.receiptBinding)
       throw RastaError.notFound('Asset', assetId);
-    if (
-      current.window.coverage !== window.coverage ||
-      current.window.validFrom !== window.validFrom ||
-      current.window.validTo !== window.validTo
-    ) {
+    if (!sameInsuranceWindow(current.window, window)) {
       throw RastaError.businessRule('Insurance comparison window changed.');
     }
     // Reject impossible legacy prices before an attempt read. Injected adapters
@@ -604,8 +601,8 @@ export class InsuranceService {
       throw RastaError.notFound('Asset', assetId);
     }
     if (
-      initial.window.validFrom !== current.window.validFrom ||
-      initial.window.validTo !== current.window.validTo
+      !sameInsuranceWindow(initial.window, current.window) ||
+      !sameInsuranceWindow(comparison.window, current.window)
     ) {
       throw RastaError.businessRule('Insurance comparison window changed.');
     }

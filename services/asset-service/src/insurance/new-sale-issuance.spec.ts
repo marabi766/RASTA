@@ -1773,6 +1773,20 @@ describe('isolated new-sale simulation', () => {
     await expect(issue()).resolves.toMatchObject({ status: 'SIMULATED' });
   });
 
+  it('requires the exact coverage end even if the comparison repeats a noncanonical date', async () => {
+    const { issue, simulate, insurance } = setup();
+    const shifted = { ...window, validTo: window.validTo.replace('.000Z', 'Z') };
+    const compareQuotes = insurance.compareQuotes.bind(insurance);
+    jest.spyOn(insurance, 'compareQuotes').mockImplementation(async (...args) => ({
+      ...(await compareQuotes(...args)),
+      window: shifted,
+    }));
+    await expect(
+      issue({ ...command, selection: { ...selection, window: shifted } }),
+    ).rejects.toMatchObject({ status: 422 });
+    expect(simulate).not.toHaveBeenCalled();
+  });
+
   it('refuses a stale selection across UTC midnight and an unavailable selected offer', async () => {
     const { issue, simulate, insurance } = setup();
     jest.setSystemTime(new Date(window.validFrom));

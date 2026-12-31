@@ -22,6 +22,7 @@ import {
   COMPARISON_ONLY,
   saleAdapterBinding,
   saleCapabilities,
+  sameInsuranceWindow,
   simulationProvider,
   type NewSaleProvider,
   type SaleAdapters,
@@ -384,7 +385,7 @@ function newSaleHash(
 }
 
 function matchesSaleWindow(selection: NewSaleSelection, createdAt: Date): boolean {
-  return hashRequest(fixtureSaleWindow(createdAt)) === hashRequest(selection.window);
+  return sameInsuranceWindow(fixtureSaleWindow(createdAt), selection.window);
 }
 
 // Only choice discovery permits price revisions. Receipt verification, explicit
@@ -792,7 +793,7 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
       beforeClaim: validateTerms,
       beforeDispatch: validateTerms,
       assertSaleWindow: (at) => {
-        if (fixtureSaleWindow(at).validFrom !== selection.window.validFrom) {
+        if (!matchesSaleWindow(selection, at)) {
           throw RastaError.businessRule('Insurance offer changed or unavailable');
         }
       },

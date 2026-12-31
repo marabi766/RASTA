@@ -1150,6 +1150,7 @@ describe('reading', () => {
       };
       const binding = 'A'.repeat(43);
       const saleBindings = { sampleA: binding, sampleB: 'B'.repeat(43) };
+      const opaqueSelection = expect.stringMatching(/^[\w-]{43}$/);
       const paired = { ...both, saleBindings };
       const repricedSale = { ...repriced, saleBindings };
       const renewing = {
@@ -1285,6 +1286,7 @@ describe('reading', () => {
             kind: 'COMPARISON',
             quote,
             tokens: { sampleA: expect.any(String) },
+            selections: { sampleA: opaqueSelection },
           });
           if (result.kind !== 'COMPARISON' || !result.tokens.sampleA)
             throw new Error('Missing offer');
@@ -4547,7 +4549,10 @@ describe('reading', () => {
             const result = await withFetch(read, () => submit(form, ASSET, policy));
             expect(methods).toEqual(policy ? ['GET', 'GET'] : ['GET']);
             if (result.kind !== 'CHANGED') throw new Error('Expected fresh review');
-            const { repricing, restartToken, ...recovery } = result;
+            const { repricing, restartToken, restartSelection, ...recovery } = result;
+            expect(restartSelection).toEqual(
+              policy ? undefined : expect.stringMatching(/^[\w-]{43}$/),
+            );
             expect(repricing).toEqual({ sample: 'sampleB', original, fresh });
             expectRecovery(recovery, 'CHANGED', policy ?? undefined);
             if (!restartToken) throw new Error('Missing restart selection');
@@ -4829,6 +4834,7 @@ describe('reading', () => {
                 kind: 'COMPARISON',
                 quote,
                 tokens: { sampleA: expect.any(String) },
+                selections: { sampleA: opaqueSelection },
               });
               if (!replacement?.tokens.sampleA) throw new Error('Missing alternative');
               const baseline = new FormData();
@@ -4941,11 +4947,55 @@ describe('reading', () => {
           },
         );
 
+        it('scopes an opaque selection to the actor, organization, session, asset and exact selected terms', async () => {
+          async function read(quote: unknown, actor = manager, asset = ASSET): Promise<string> {
+            const page = await withFetch(answering(quote).impl, () =>
+              fetchInsuranceQuotes(actor, asset),
+            );
+            const hint = page?.review?.selections?.sampleB;
+            if (!hint) throw new Error('Missing bound selection');
+            expect(hint).toEqual(opaqueSelection);
+            expect(hint).not.toBe(page?.review?.recoveryKey);
+            expect(hint).not.toBe(page?.review?.tokens.sampleB);
+            expect(hint).not.toBe(page?.review?.selections?.sampleA);
+            return hint;
+          }
+          const saved = await read(paired);
+          expect(await read(paired)).toBe(saved);
+          expect(
+            await read({ ...paired, saleBindings: { ...saleBindings, sampleA: 'C'.repeat(43) } }),
+          ).toBe(saved);
+          for (const actor of [
+            { ...manager, subject: 'USR_2' },
+            { ...manager, csrfToken: 'rotated-csrf' },
+            {
+              ...manager,
+              organizationId: 'ORG_2',
+              accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+            },
+          ])
+            expect(await read(paired, actor)).not.toBe(saved);
+          expect(await read(paired, manager, 'AST_01J00000000000000000000001')).not.toBe(saved);
+          for (const current of [
+            { ...paired, coverageOverlap: true },
+            { ...paired, saleBindings: { ...saleBindings, sampleB: 'C'.repeat(43) } },
+            ...[
+              { premiumMinor: fresh.premiumMinor },
+              { deductibleMinor: fresh.deductibleMinor },
+            ].map((change) => ({
+              ...paired,
+              offers: { ...paired.offers, sampleB: { ...selected, ...change } },
+            })),
+          ])
+            expect(await read(current)).not.toBe(saved);
+        });
+
         it('keeps an unbound sale comparable but requires a fresh review even if prices match', async () => {
           const page = await withFetch(answering(both).impl, () =>
             fetchInsuranceQuotes(manager, ASSET),
           );
           expect(page?.kind === 'OK' && page.data).toEqual(both);
+          expect(page?.review?.selections).toBeUndefined();
           const form = await selection(false, 'sampleB', both);
           form.set('adapterBinding', saleBindings.sampleB);
           for (const current of [both, repriced, paired]) {
@@ -5037,12 +5087,14 @@ describe('reading', () => {
           );
           expect(page?.kind === 'OK' && page.data).toEqual({ ...both, saleCapabilities });
           expect(page?.review?.tokens).toEqual({ sampleB: expect.any(String) });
+          expect(page?.review?.selections).toEqual({ sampleB: opaqueSelection });
           expect(JSON.stringify(page)).not.toContain(saleBindings.sampleB);
           const renewalPage = await withFetch(
             answering({ ...boundRenewal, saleCapabilities }).impl,
             () => fetchInsuranceQuotes(manager, ASSET, renewal),
           );
           expect(renewalPage?.review?.tokens).toEqual({ sampleB: expect.any(String) });
+          expect(renewalPage?.review?.selections).toBeUndefined();
           expect(renewalPage?.review?.preview?.saleCapabilities).toEqual(saleCapabilities);
           await confirmationForm('sampleB', mixed);
           for (const form of [
@@ -5515,6 +5567,7 @@ describe('reading', () => {
                 kind: 'COMPARISON',
                 quote: repriced,
                 tokens: { sampleA: expect.any(String), sampleB: expect.any(String) },
+                selections: { sampleA: opaqueSelection, sampleB: opaqueSelection },
               },
             });
             if (refused.kind !== 'CHANGED' || !refused.replacement?.tokens.sampleB)
@@ -5624,6 +5677,7 @@ describe('reading', () => {
               kind: 'COMPARISON',
               quote: tomorrow,
               tokens: { sampleA: expect.any(String) },
+              selections: { sampleA: opaqueSelection },
             },
           });
         });
@@ -5723,6 +5777,7 @@ describe('reading', () => {
             kind: 'CHANGED',
             repricing: { sample: 'sampleB', original, fresh: { ...original, ...change } },
             restartToken: expect.any(String),
+            restartSelection: expect.stringMatching(/^[\w-]{43}$/),
             comparisonHref: expect.any(String),
           });
           if (result.kind !== 'CHANGED' || !result.restartToken) throw new Error('Missing restart');
@@ -5779,8 +5834,9 @@ describe('reading', () => {
             const second = await replay();
             for (const result of [first, second]) {
               if (result.kind !== 'CHANGED') throw new Error('Expected fresh selection');
-              const { repricing, restartToken, ...recovery } = result;
+              const { repricing, restartToken, restartSelection, ...recovery } = result;
               expect(restartToken).toEqual(expect.any(String));
+              expect(restartSelection).toEqual(expect.stringMatching(/^[\w-]{43}$/));
               expect(repricing).toEqual({
                 sample: 'sampleB',
                 original,
@@ -5904,6 +5960,7 @@ describe('reading', () => {
           kind: 'CHANGED',
           repricing: { sample: 'sampleB', original: fresh, fresh: original },
           restartToken: expect.any(String),
+          restartSelection: expect.stringMatching(/^[\w-]{43}$/),
           comparisonHref: expect.any(String),
         });
         expect(methods).toEqual(['GET', 'GET', 'GET']);

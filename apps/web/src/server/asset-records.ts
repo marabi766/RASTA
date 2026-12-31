@@ -524,6 +524,7 @@ function insuranceDigest(
   purpose:
     | 'slot'
     | 'status'
+    | 'sale-selection'
     | 'sale-choice'
     | 'renewal-choice'
     | 'history'
@@ -1627,6 +1628,7 @@ export interface InsuranceReviewForm {
   readonly renewalPolicyId: string | null;
   readonly csrfToken: string;
   readonly tokens: Partial<Record<Sample, string>>;
+  readonly selections?: Partial<Record<Sample, string>>;
   readonly preview?: Pick<InsuranceQuoteView, 'window' | 'offers' | 'saleCapabilities'> & {
     current: ReturnType<typeof currentTerms>;
   };
@@ -1787,6 +1789,23 @@ function termsDigest(
     .digest('base64url');
 }
 
+// Keep readable review tokens out of tab storage. Only an owner- and
+// adapter-bound sale has enough information to recognize the same terms.
+function saleSelectionHint(
+  session: WebSession,
+  assetId: string,
+  data: InsuranceQuoteResponse,
+  sample: Sample,
+): string | undefined {
+  if (!selectedAdapter(data, sample)) return undefined;
+  return insuranceDigest(
+    'sale-selection',
+    session,
+    assetId,
+    JSON.stringify([sample, termsDigest(data, sample)]),
+  ).toString('base64url');
+}
+
 function matchesReview(
   session: WebSession,
   selection: z.infer<typeof reviewSelection>,
@@ -1903,10 +1922,15 @@ function presentInsuranceQuotes(
   };
   if (!review) return comparison;
 
+  const selections: NonNullable<InsuranceReviewForm['selections']> = {};
   for (const sample of reviewSelection.shape.sample.options) {
     const token = signReviewSelection(session, assetId, result.data, sample, renewal);
-    if (token) review.tokens[sample] = token;
+    if (!token) continue;
+    review.tokens[sample] = token;
+    const hint = !renewal && saleSelectionHint(session, assetId, result.data, sample);
+    if (hint) selections[sample] = hint;
   }
+  if (Object.keys(selections).length) return { ...comparison, review: { ...review, selections } };
   if (!renewal || !Object.keys(review.tokens).length) return { ...comparison, review };
   return {
     ...comparison,
@@ -1920,6 +1944,7 @@ type ReviewFailure =
       kind: 'CHANGED';
       replacement?: FreshComparison;
       restartToken?: string;
+      restartSelection?: string;
       repricing?: { sample: Sample; original: SampleAmounts; fresh: SampleAmounts };
     };
 
@@ -1938,9 +1963,11 @@ function changedQuote(
     matchesReview(session, selection, data, renewal, original)
   ) {
     // A restart authorizes another scoped read only. Confirmation requires that read.
+    const restartSelection = !renewal && saleSelectionHint(session, assetId, data, sample);
     return {
       kind: 'CHANGED',
       repricing: { sample, original, fresh: amountsOf(offer) },
+      ...(restartSelection && { restartSelection }),
       ...((!renewal || data.ownershipBinding) && {
         restartToken: signReviewSelection(session, assetId, data, sample, renewal),
       }),
@@ -2077,6 +2104,7 @@ type FreshComparison = {
   kind: 'COMPARISON';
   quote: InsuranceQuoteView;
   tokens: InsuranceReviewForm['tokens'];
+  selections?: InsuranceReviewForm['selections'];
   current?: ReturnType<typeof currentTerms>;
 };
 
@@ -2089,6 +2117,7 @@ function comparisonForReview(
     kind: 'COMPARISON',
     quote: result.data,
     tokens: result.review.tokens,
+    ...(result.review.selections && { selections: result.review.selections }),
     ...(renewal && { current: currentTerms(renewal) }),
   };
 }

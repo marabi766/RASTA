@@ -30,6 +30,7 @@ const session = portalSession('ORG_1');
 const assetId = 'AST_01J00000000000000000000000';
 const now = new Date('2028-02-28T23:59:30Z');
 const tomorrow = new Date('2028-02-29T00:00:01Z');
+const opaqueSelection = /^[\w-]{43}$/;
 const window = fixtureSaleWindow(now);
 const policyScope = { organizationId: session.organizationId, assetId, deletedAt: null };
 const saleAttemptScope = {
@@ -210,6 +211,14 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
           ...(offers.sampleA.status === 'AVAILABLE' && { sampleA: expect.any(String) }),
           ...(offers.sampleB.status === 'AVAILABLE' && { sampleB: expect.any(String) }),
         },
+        selections: {
+          ...(offers.sampleA.status === 'AVAILABLE' && {
+            sampleA: expect.stringMatching(opaqueSelection),
+          }),
+          ...(offers.sampleB.status === 'AVAILABLE' && {
+            sampleB: expect.stringMatching(opaqueSelection),
+          }),
+        },
       },
     });
     expectNotDisclosed(result, [
@@ -226,6 +235,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
         review: z.object({
           recoveryKey: z.string(),
           tokens: z.record(z.string(), z.string().min(1)),
+          selections: z.record(z.string(), z.string().regex(opaqueSelection)),
         }),
       })
       .parse(result).review;
@@ -389,6 +399,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
         csrfToken: session.csrfToken,
         recoveryKey: expect.any(String),
         tokens: { sampleB: expect.any(String) },
+        selections: { sampleB: expect.stringMatching(opaqueSelection) },
       },
     });
     expectNotDisclosed(fresh, [
@@ -431,6 +442,65 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     const first = { ...fixtureOffers.sampleA, premiumMinor: '9007199254740992' };
     const second = { ...highPremium, deductibleMinor: '1000001' };
     const disclosure = { coverageOverlap: true } as const;
+
+    it('resumes only a matching choice, then persists one attempt on fresh confirmation and replay', async () => {
+      policies.push(overlappingPolicy);
+      sampleA.quote.mockResolvedValue({ window, offer: first });
+      sampleB.quote.mockResolvedValue({ window, offer: second });
+      const offers = { sampleA: first, sampleB: second };
+      const saved = await comparison(offers, disclosure);
+      const original = await reviewToken(saved.tokens.sampleB, second);
+      const key = saved.selections.sampleB;
+      await expect(confirm(key)).resolves.toBeUndefined();
+      const loaded = await comparison(offers, disclosure);
+      expect(loaded.selections.sampleB).toBe(key);
+      expect(loaded.selections.sampleA).not.toBe(key);
+      expect(posts).toHaveLength(0);
+      noDispatch();
+      const { confirmation } = await reviewToken(loaded.tokens.sampleB, second);
+      expect(confirmation).not.toBe(original.confirmation);
+      await expectIdempotentSimulation(confirmation, disclosure, bindings[0], second);
+      expect(await attempts.findMany({ where: saleAttemptScope })).toMatchObject([
+        { state: 'COMPLETED', responseBody: { status: 'SIMULATED' } },
+      ]);
+    });
+
+    it.each(['price', 'expiry', 'ownership'])(
+      'retires the saved choice after a change in %s without recording an attempt',
+      async (change) => {
+        sampleA.quote.mockImplementation(async (window) => ({ window, offer: first }));
+        sampleB.quote.mockImplementation(async (window) => ({ window, offer: second }));
+        const saved = await comparison({ sampleA: first, sampleB: second });
+        const original = await reviewToken(saved.tokens.sampleB, second);
+        const current =
+          change === 'price' ? { ...second, premiumMinor: first.premiumMinor } : second;
+        if (change === 'expiry') jest.setSystemTime(tomorrow);
+        if (change === 'ownership') transferAwayAndBack();
+        sampleB.quote.mockImplementation(async (window) => ({ window, offer: current }));
+        const loaded = await comparison(
+          { sampleA: first, sampleB: current },
+          {},
+          change === 'expiry' ? fixtureSaleWindow(tomorrow) : window,
+        );
+        expect(loaded.selections.sampleB).not.toBe(saved.selections.sampleB);
+        const changed = await portal.reviewInsuranceQuote(
+          session,
+          assetId,
+          null,
+          saved.tokens.sampleB,
+        );
+        expect(changed).toMatchObject({ kind: 'CHANGED' });
+        if (change === 'price') {
+          expect(changed).toHaveProperty('restartSelection', loaded.selections.sampleB);
+        } else {
+          expect(changed).not.toHaveProperty('restartSelection');
+        }
+        await expect(confirm(original.confirmation)).resolves.toMatchObject({ kind: 'CHANGED' });
+        expect(posts).toHaveLength(0);
+        noDispatch();
+        expect(await attempts.findMany({ where: saleAttemptScope })).toEqual([]);
+      },
+    );
 
     async function reviewSecond() {
       policies.push(overlappingPolicy);
@@ -607,6 +677,10 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
               sampleA: expect.any(String),
               ...(!withdrawn && { sampleB: expect.any(String) }),
             },
+            selections: {
+              sampleA: expect.stringMatching(opaqueSelection),
+              ...(!withdrawn && { sampleB: expect.stringMatching(opaqueSelection) }),
+            },
           },
         });
         const proof = z
@@ -739,6 +813,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
                   fresh: { premiumMinor: first.premiumMinor, deductibleMinor },
                 },
                 restartToken: expect.any(String),
+                restartSelection: expect.stringMatching(opaqueSelection),
               },
         );
         expect(posts).toHaveLength(1);
@@ -935,6 +1010,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
             offers: { sampleA: { status: 'UNAVAILABLE' }, sampleB: highPremium },
           },
           tokens: { sampleB: expect.any(String) },
+          selections: { sampleB: expect.stringMatching(opaqueSelection) },
         },
       });
       expectNotDisclosed(changed, [
@@ -1067,6 +1143,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
           offers: { sampleA: highPremium, sampleB: { status: 'UNAVAILABLE' } },
         },
         tokens: { sampleA: expect.any(String) },
+        selections: { sampleA: expect.stringMatching(opaqueSelection) },
       },
     });
     expectNotDisclosed(changed, [
@@ -1208,6 +1285,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
         fresh: { premiumMinor: highPremium.premiumMinor, deductibleMinor: offer.deductibleMinor },
       },
       restartToken: expect.any(String),
+      restartSelection: expect.stringMatching(opaqueSelection),
     });
     const { restartToken } = z.object({ restartToken: z.string().min(1) }).parse(changed);
     await expect(confirm(restartToken)).resolves.toBeUndefined();
