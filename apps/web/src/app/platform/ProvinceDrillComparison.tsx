@@ -17,6 +17,7 @@ type Props = {
   drill: BoundDrill | null;
   services: readonly BackupTarget[];
   blocked: boolean;
+  buildFiles: ReactNode;
   children: ReactNode;
 };
 
@@ -25,6 +26,7 @@ export function ProvinceDrillComparison({
   drill,
   services,
   blocked,
+  buildFiles,
   children,
 }: Props): ReactElement {
   const comparison = drill?.compareRollback(rollback);
@@ -96,6 +98,17 @@ export function ProvinceDrillComparison({
   return (
     <>
       {status}
+      {buildFiles && (
+        <fieldset dir="rtl" className="min-w-0 space-y-2 rounded-md border border-border p-3">
+          <legend className="px-1 font-semibold">بررسی فایل‌های چکیده برای هر دو گزارش</legend>
+          <p className="text-content-muted">
+            فایل چکیدهٔ هر ساخت را یک‌بار از سوابق محافظت‌شدهٔ همان ساخت انتخاب کنید. فایل فقط در
+            همین مرورگر با هر گزارش جداگانه سنجیده می‌شود و جایگزین ورودی قبلی همان ساخت در هر دو
+            بخش می‌شود.
+          </p>
+          <div className="grid gap-3 md:grid-cols-2">{buildFiles}</div>
+        </fieldset>
+      )}
       {matches && children}
     </>
   );

@@ -955,6 +955,8 @@ describe('standalone province-rollback-drill.mjs output', () => {
     const mismatch = /گزارش قبلی تطبیق بازگشت با شواهد فعلی یکسان نیست/;
     const suffix = ' در تمرین مستقل';
     const original = writeReport(planned);
+    const sharedPrevious = previousFileLabel + ' برای هر دو گزارش';
+    const sharedCandidate = 'انتخاب فایل چکیدهٔ ساخت پیشنهادی برای هر دو گزارش';
     const retryPrevious = { name: 'تلاش دوباره برای خواندن فایل چکیدهٔ ساخت قبلی' + suffix };
     const retryReplaced = { name: 'تلاش دوباره برای خواندن فایل چکیدهٔ ساخت جایگزین‌شده' + suffix };
 
@@ -991,6 +993,18 @@ describe('standalone province-rollback-drill.mjs output', () => {
       }
     }
 
+    function checkSharedBuilds(): void {
+      for (const [field, pin] of [
+        [sharedPrevious, previous.pin],
+        [sharedCandidate, candidate.pin],
+      ] as const) {
+        const digest = digestFile(pin);
+        const read = jest.spyOn(digest, 'slice');
+        select(screen.getByLabelText(field), digest);
+        expect(read).toHaveBeenCalledTimes(1);
+      }
+    }
+
     async function save(): Promise<string> {
       const link = await screen.findByRole('link', download);
       expect(link).toHaveAttribute('download', 'rasta-province-rollback-comparison.txt');
@@ -1005,6 +1019,138 @@ describe('standalone province-rollback-drill.mjs output', () => {
       expect(screen.queryByLabelText(picker)).toBeNull();
       expect(screen.queryByText(confirmed)).toBeNull();
     }
+
+    it.each([
+      [reportLabel, original, previous.pin, expectedPin],
+      [label, plannedText, previous.pin, expectedPin],
+      [reportLabel, original, candidate.pin, replacedPin],
+      [label, plannedText, candidate.pin, replacedPin],
+    ])(
+      'checks a shared digest against each report when only one differs (case %#)',
+      async (report, text, pin, field) => {
+        const { input, container } = open();
+        await loadReports(input);
+        const other = hash('another build');
+        const name = pin === previous.pin ? 'ساخت قبلی' : 'ساخت پیشنهادی';
+        select(screen.getByLabelText(report), file(text.replace(pin, other)));
+        await screen.findByText(new RegExp('دو گزارش در شناسهٔ ' + name + ' تفاوت دارند'));
+        checkSharedBuilds();
+        await waitFor(() => {
+          expect(screen.getAllByText(pinMatched)).toHaveLength(pin === previous.pin ? 1 : 2);
+          expect(screen.getAllByText(replacedMatched)).toHaveLength(pin === candidate.pin ? 1 : 2);
+        });
+        const failed = field + (report === label ? suffix : '');
+        const matched = field + (report === label ? '' : suffix);
+        expect(screen.getByLabelText(failed)).toHaveAttribute('aria-invalid', 'true');
+        expect(screen.getByLabelText(matched)).not.toHaveAttribute('aria-invalid', 'true');
+        const status = screen.getByRole('status', { name });
+        expect(status).toHaveTextContent(
+          report === label ? /تمرین محلی — فایل هم‌خوان است/ : /بازگشت مستقل — فایل هم‌خوان است/,
+        );
+        expect(status).toHaveTextContent(/شناسه هم‌خوان نیست/);
+        expectUnavailable();
+        for (const value of [previous.pin, candidate.pin, other, 'private-build.sha256']) {
+          expect(container.innerHTML).not.toContain(value);
+        }
+      },
+    );
+
+    it.each([
+      [reportLabel, original, previousFileLabel],
+      [label, plannedText, previousFileLabel + suffix],
+    ])(
+      'ignores a pending shared read for a replaced report only (case %#)',
+      async (report, text, recheck) => {
+        const { input } = open();
+        await loadReports(input);
+        checkSharedBuilds();
+        const saved = await save();
+        select(screen.getByLabelText(picker), new File([saved], 'comparison.txt'));
+        await screen.findByText(confirmed);
+
+        const finish = selectPendingFile(
+          screen.getByLabelText(sharedPrevious),
+          digestFile(previous.pin),
+        );
+        expectUnavailable();
+        select(screen.getByLabelText(report), file(text));
+        expect(screen.queryByLabelText(sharedPrevious)).toBeNull();
+        select(await screen.findByLabelText(sharedCandidate), digestFile(candidate.pin));
+        await waitFor(() => expect(screen.getAllByText(replacedMatched)).toHaveLength(2));
+        await act(finish);
+        expect(screen.getAllByText(pinMatched)).toHaveLength(1);
+        expectUnavailable();
+        select(screen.getByLabelText(recheck), digestFile(previous.pin));
+        expect(await save()).toBe(saved);
+        expect(screen.queryByText(confirmed)).toBeNull();
+      },
+    );
+
+    it('keeps later manual input separate and requires valid shared files for both builds', async () => {
+      const { input } = open();
+      await loadReports(input);
+      const old = screen.getByLabelText(sharedPrevious);
+      const next = screen.getByLabelText(sharedCandidate);
+      select(next, digestFile(candidate.pin));
+      const finish = selectPendingFile(old, digestFile(previous.pin));
+      fireEvent.change(screen.getByLabelText(expectedPin), { target: { value: previous.pin } });
+      await act(finish);
+      await screen.findByText(sameRequirements);
+      expect(screen.getByLabelText(expectedPin)).toHaveValue(previous.pin);
+      expectUnavailable();
+
+      fireEvent.change(screen.getByLabelText(standalonePin), { target: { value: previous.pin } });
+      select(old, digestFile(previous.pin));
+      await save();
+      for (const field of [expectedPin, standalonePin])
+        expect(screen.getByLabelText(field)).toHaveValue('');
+      expect(screen.queryByText('دریافت چک‌لیست بازبینی بازیابی')).toBeNull();
+      select(next, new File([candidate.pin + '\r\n'], 'invalid.sha256'));
+      await waitFor(() =>
+        expect(screen.getAllByText(/فایل چکیدهٔ ساخت جایگزین‌شده معتبر نیست/)).toHaveLength(2),
+      );
+      expectUnavailable();
+      interruptRead();
+      select(next, digestFile(candidate.pin));
+      fireEvent.click(await screen.findByRole('button', retryReplaced));
+      await screen.findByText(replacedMatched);
+      expectUnavailable();
+      select(next, digestFile(candidate.pin));
+      await save();
+    });
+
+    it('withdraws both reviews on a shared candidate read and keeps the checklist gates separate', async () => {
+      const { input } = open();
+      await loadReports(input);
+      checkSharedBuilds();
+      const saved = await save();
+      const checklist = { name: 'دریافت چک‌لیست بازبینی بازیابی' };
+      const reviewed = /تمام محتوای چک‌لیست قبلی با چک‌لیست این بررسی یکسان است/;
+      const link = (): HTMLElement | null => screen.queryByRole('link', checklist);
+      expect(link()).toBeNull();
+      await verifySet();
+      expect(link()).toBeNull();
+      fireEvent.change(screen.getByLabelText(expectedProfile), { target: { value: targetDigest } });
+      const href = (await screen.findByRole('link', checklist)).getAttribute('href') ?? '';
+      const text = decodeURIComponent(href.slice('data:text/plain;charset=utf-8,'.length));
+      select(screen.getByLabelText('انتخاب چک‌لیست قبلی'), new File([text], 'checklist.txt'));
+      await screen.findByText(reviewed);
+      select(screen.getByLabelText(picker), new File([saved], 'comparison.txt'));
+      await screen.findByText(confirmed);
+
+      const finish = selectPendingFile(
+        screen.getByLabelText(sharedCandidate),
+        digestFile(candidate.pin),
+      );
+      expectUnavailable();
+      expect(link()).toBeNull();
+      expect(screen.queryByText(reviewed)).toBeNull();
+      await act(finish);
+      expect(await save()).toBe(saved);
+      expect(link()).toHaveAttribute('href', href);
+      expect(screen.queryByText(reviewed)).toBeNull();
+      expect(screen.queryByText(confirmed)).toBeNull();
+    });
 
     it('retries both interrupted standalone build files independently before allowing export again', async () => {
       const { input, container } = open();
@@ -1173,7 +1319,7 @@ describe('standalone province-rollback-drill.mjs output', () => {
         const second = open();
         await loadReports(second.input, local, standalone);
         expectUnavailable();
-        checkBuilds(next);
+        checkSharedBuilds();
         const upload = await screen.findByLabelText(picker);
         select(upload, new File([saved], 'comparison.txt'));
         expect(await screen.findByText(confirmed)).toHaveTextContent(

@@ -62,8 +62,12 @@ const replacements = [
   { keep: 'dumps', choose: 'انتخاب فهرست بازیابی', replace: 'جایگزینی فهرست بازیابی' },
   { keep: 'targets', choose: 'انتخاب فهرست پشتیبان', replace: 'جایگزینی فهرست پشتیبان' },
 ] as const;
-type ComparisonKey = 'comparePreviousPin' | 'compareCandidatePin' | 'compareCandidateProfileDigest';
+type BuildKey = 'comparePreviousPin' | 'compareCandidatePin';
+type ComparisonKey = BuildKey | 'compareCandidateProfileDigest';
 type DigestComparison = PinComparison | 'matches-other-build';
+type BuildRead = { digest: string } | 'invalid' | 'unreadable-file';
+type SharedBuildFile = { key: BuildKey; file: File | null; read: Promise<BuildRead> };
+type CompareShared = (selection: SharedBuildFile) => void;
 type BuildFileComparison =
   Exclude<DigestComparison, 'match'> | 'build-file-match' | 'unreadable-file';
 type Comparison =
@@ -90,6 +94,7 @@ type Selection = {
   reference: string | null;
   comparisons: Partial<Record<ComparisonKey, Comparison>>;
   retainedFiles: Partial<Record<ComparisonKey, File>>;
+  sharedAttempts?: Partial<Record<ComparisonKey, number>>;
 };
 type ReportResult<T> =
   | { kind: 'reading' | 'unverified' }
@@ -151,11 +156,8 @@ function candidateBuildLabel(kind: MatchedDrill['kind'] | StandaloneRollback['ki
   return kind === 'planned' || kind === 'offline-rollback' ? 'ساخت جایگزین‌شده' : 'ساخت ردشده';
 }
 
-function buildPinField(
-  build: MatchedDrill | StandaloneRollback,
-  key: 'comparePreviousPin' | 'compareCandidatePin',
-  label: string,
-): ComparisonField {
+function buildPinField(build: MatchedDrill | StandaloneRollback, key: BuildKey): ComparisonField {
+  const label = key === 'comparePreviousPin' ? 'ساخت قبلی' : candidateBuildLabel(build.kind);
   return {
     key,
     check: build[key],
@@ -1666,6 +1668,7 @@ function BackupView({ services, source }: Props): ReactElement {
       <StandaloneReview
         services={services}
         drill={evidence && 'requiredRestores' in evidence ? evidence : null}
+        compareDrill={report.compareShared}
       />
     </>
   );
@@ -1689,6 +1692,7 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
   evidence: ReportResult<T> | null;
   reportControl: RefObject<HTMLInputElement | null>;
   review: ReviewProps;
+  compareShared: CompareShared;
   selectReport: (event: ChangeEvent<HTMLInputElement>, retain?: ReportSelection) => Promise<void>;
   readReport: (file: File) => Promise<void>;
   resetReport: () => void;
@@ -1707,10 +1711,15 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
 
   const attempts = useRef<Partial<Record<ComparisonKey, number>>>({});
 
+  function compareShared({ key, file, read }: SharedBuildFile): void {
+    if (build) void compare(buildPinField(build, key), file, 'evidence', read);
+  }
+
   async function compare(
     field: ComparisonField,
     input: File | string | null,
     kind: TargetFileKind = 'evidence',
+    sharedRead?: Promise<BuildRead>,
   ): Promise<void> {
     if (!build || build.selection !== ticket.current) return;
     const { selection } = build;
@@ -1726,6 +1735,9 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
               ...current,
               comparisons: { ...current.comparisons, [key]: comparison },
               retainedFiles: { ...current.retainedFiles, [key]: retainedFile },
+              ...(sharedRead && {
+                sharedAttempts: { ...current.sharedAttempts, [key]: attempt },
+              }),
             }
           : current,
       );
@@ -1741,7 +1753,7 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
     }
     if (!input || kind === 'profile') return record('invalid-file');
     record('reading');
-    const result = await compareBuildFile(input, field);
+    const result = compareBuildFile(await (sharedRead ?? readBuildFile(input)), field);
     if (result === 'unreadable-file' && !('matchesRevision' in build))
       return record('invalid-file');
     record(
@@ -1817,6 +1829,7 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
     evidence,
     reportControl,
     selectReport,
+    compareShared,
     readReport,
     resetReport,
     review: {
@@ -1871,9 +1884,9 @@ function RollbackReview({
       'شناسهٔ گزارش مستقل محاسبه نشد. فایل اصلی را با کدگذاری UTF-8 دوباره انتخاب کنید.',
     );
   if (!checkedBuilds(drill))
-    pending.push('در بخش «بررسی پوشش پشتیبان» فایل‌های چکیدهٔ هر دو ساخت را تطبیق دهید.');
+    pending.push('تطبیق فایل‌های چکیدهٔ هر دو ساخت با گزارش تمرین محلی هنوز کامل نیست.');
   if (!checkedBuilds(rollback))
-    pending.push('در بخش «بررسی گزارش مستقل بازگشت» فایل‌های چکیدهٔ هر دو ساخت را تطبیق دهید.');
+    pending.push('تطبیق فایل‌های چکیدهٔ هر دو ساخت با گزارش مستقل بازگشت هنوز کامل نیست.');
   if (pending.length || !drill.reference || !rollback.reference)
     return (
       <div role="status" className="space-y-1">
@@ -1925,18 +1938,81 @@ function RollbackReview({
   );
 }
 
+function buildFileStatus(result: Comparison | undefined): string {
+  if (result == null) return 'بررسی نشده';
+  if (result === 'reading') return 'در حال بررسی…';
+  if (result === 'build-file-match') return 'فایل هم‌خوان است';
+  if (result === 'match') return 'فقط شناسهٔ دستی هم‌خوان است';
+  if (result === 'mismatch') return 'شناسه هم‌خوان نیست';
+  if (result === 'matches-other-build') return 'مربوط به ساخت دیگر است';
+  if (result === 'unreadable-file') return 'فایل خوانده نشد';
+  return 'ورودی نامعتبر است';
+}
+
+function SharedBuildFiles({
+  drill,
+  rollback,
+  onSelect,
+}: {
+  drill: Selection;
+  rollback: Selection;
+  onSelect: CompareShared;
+}): ReactElement {
+  const shared = useId();
+
+  function selectBuild(key: BuildKey, event: ChangeEvent<HTMLInputElement>): void {
+    const files = event.currentTarget.files;
+    const file = files?.length === 1 ? files[0] : null;
+    event.currentTarget.value = '';
+    // Share only the read. Each report checks its own pins, selection and latest attempt.
+    onSelect({ key, file, read: readBuildFile(file) });
+  }
+
+  return (
+    <>
+      {(['comparePreviousPin', 'compareCandidatePin'] as const).map((key) => {
+        const id = shared + key;
+        const name = key === 'comparePreviousPin' ? 'ساخت قبلی' : 'ساخت پیشنهادی';
+        return (
+          <div key={key} className="min-w-0 space-y-1">
+            <label htmlFor={id} className={pickerStyle}>
+              <Files size={17} aria-hidden />
+              <span id={id + '-label'}>انتخاب فایل چکیدهٔ {name} برای هر دو گزارش</span>
+              <input
+                id={id}
+                type="file"
+                aria-labelledby={id + '-label'}
+                aria-describedby={id + '-status'}
+                className="sr-only"
+                onChange={(event) => selectBuild(key, event)}
+              />
+            </label>
+            <div id={id + '-status'} role="status" aria-atomic="true" aria-label={name}>
+              <p>تمرین محلی — {buildFileStatus(drill.comparisons[key])}</p>
+              <p>بازگشت مستقل — {buildFileStatus(rollback.comparisons[key])}</p>
+            </div>
+          </div>
+        );
+      })}
+    </>
+  );
+}
+
 function StandaloneReview({
   drill,
+  compareDrill,
   services,
 }: {
   drill: (BoundDrill & Selection) | null;
+  compareDrill: CompareShared;
   services: readonly BackupTarget[];
 }): ReactElement {
   const hint = useId();
   const picker = useId();
   const label = useId();
-  const { evidence, reportControl, selectReport, resetReport, review } =
+  const { evidence, reportControl, selectReport, resetReport, review, compareShared } =
     useReport(inspectStandaloneRollback);
+
   return (
     <details
       dir="rtl"
@@ -2000,6 +2076,19 @@ function StandaloneReview({
             drill={drill}
             services={services}
             blocked={comparisonBlocked(evidence) || (!!drill && comparisonBlocked(drill))}
+            buildFiles={
+              drill &&
+              drill.kind !== 'incomplete' && (
+                <SharedBuildFiles
+                  drill={drill}
+                  rollback={evidence}
+                  onSelect={(selection) => {
+                    compareDrill(selection);
+                    compareShared(selection);
+                  }}
+                />
+              )
+            }
           >
             {drill && drill.kind !== 'incomplete' && (
               <RollbackReview drill={drill} rollback={evidence} />
@@ -2017,8 +2106,8 @@ function comparisonFields(
 ): ComparisonField[] {
   const candidateLabel = candidateBuildLabel(build.kind);
   const fields: ComparisonField[] = [
-    buildPinField(build, 'comparePreviousPin', 'ساخت قبلی'),
-    buildPinField(build, 'compareCandidatePin', candidateLabel),
+    buildPinField(build, 'comparePreviousPin'),
+    buildPinField(build, 'compareCandidatePin'),
   ];
   if ('compareCandidateProfileDigest' in build) {
     const profile = scope === 'destination' ? 'نمایهٔ پیشنهادی' : 'نمایهٔ مقصد';
@@ -2039,7 +2128,8 @@ function comparisonFields(
 // province-build-digest.mjs writes one SHA-256 hex digest and a final LF.
 const BUILD_DIGEST_FILE_BYTES = 64 + 1;
 
-async function compareBuildFile(file: File, field: ComparisonField): Promise<BuildFileComparison> {
+async function readBuildFile(file: File | null): Promise<BuildRead> {
+  if (!file) return 'invalid';
   let bytes: ArrayBuffer | null;
   try {
     bytes = await readExactBytes(file, BUILD_DIGEST_FILE_BYTES);
@@ -2050,7 +2140,16 @@ async function compareBuildFile(file: File, field: ComparisonField): Promise<Bui
   try {
     const raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
     if (!raw.endsWith('\n')) return 'invalid';
-    const result = compareDigest(field, raw.slice(0, -1));
+    return { digest: raw.slice(0, -1) };
+  } catch {
+    return 'invalid';
+  }
+}
+
+function compareBuildFile(read: BuildRead, field: ComparisonField): BuildFileComparison {
+  if (typeof read === 'string') return read;
+  try {
+    const result = compareDigest(field, read.digest);
     return result === 'match' ? 'build-file-match' : result;
   } catch {
     return 'invalid';
@@ -2185,9 +2284,10 @@ function ReportReview({
             {scope === 'active' &&
               ' ورود دستی فقط برای مقایسه است. برای دریافت یا تطبیق چک‌لیست، هر دو فایل چکیده را انتخاب کنید.'}
           </p>
+          {/* Remount only the manual input replaced by a shared file selection. */}
           {checks.map((check) => (
             <ComparisonInput
-              key={check.key}
+              key={check.key + (build.sharedAttempts?.[check.key] ?? 0)}
               field={check}
               suffix={reviewSuffix[scope]}
               buildHint={buildHint}
