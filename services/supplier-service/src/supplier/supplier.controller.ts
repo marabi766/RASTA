@@ -23,8 +23,9 @@ import { SuspensionService } from './suspension.service';
 import {
   approveQualificationSchema,
   listQualifiedForQuerySchema,
+  qualificationDecisionLookupSchema,
+  qualificationLookupIdSchema,
   qualificationLookupSchema,
-  qualificationLookupSupplierIdSchema,
   registerSupplierSchema,
   reinstateSupplierSchema,
   rejectQualificationSchema,
@@ -36,6 +37,8 @@ import {
   type ApproveQualificationDto,
   type ListQualifiedForQuery,
   type OrderEligibility,
+  type QualificationDecisionLookupDto,
+  type QualificationDecisionReceipt,
   type QualificationLookupDto,
   type QualificationReceipt,
   type RegisterSupplierDto,
@@ -278,10 +281,30 @@ export class SupplierController {
       'matches all answer 404. This does not establish that the submission failed.',
   })
   async lookupSubmission(
-    @Param('id', zodPipe(qualificationLookupSupplierIdSchema)) id: string,
+    @Param('id', zodPipe(qualificationLookupIdSchema)) id: string,
     @Body(zodPipe(qualificationLookupSchema)) dto: QualificationLookupDto,
   ): Promise<QualificationReceipt> {
     return this.qualifications.lookupSubmission(id, dto);
+  }
+
+  @Post(':id/qualifications/:qualificationId/decision/lookup')
+  @HttpCode(HttpStatus.OK)
+  @Roles(...PLATFORM_ROLES)
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'Recover a qualification decision without deciding again',
+    description:
+      'Only the original reviewer with current decision authority can recover a receipt. ' +
+      'Send the review queue’s supplierOrganizationId and the original decision correlationId ' +
+      '(UUID or ULID) in the body. The decision is historical and the supplier status is current. ' +
+      'A missing or mismatched receipt answers 404 and leaves the outcome unconfirmed.',
+  })
+  async lookupDecision(
+    @Param('id', zodPipe(qualificationLookupIdSchema)) id: string,
+    @Param('qualificationId', zodPipe(qualificationLookupIdSchema)) qualificationId: string,
+    @Body(zodPipe(qualificationDecisionLookupSchema)) dto: QualificationDecisionLookupDto,
+  ): Promise<QualificationDecisionReceipt> {
+    return this.qualifications.lookupDecision(id, qualificationId, dto);
   }
 
   @Post(':id/qualifications/:qualificationId/approve')

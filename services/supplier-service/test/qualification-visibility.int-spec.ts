@@ -46,6 +46,9 @@ describe('a decided qualification, as each reader sees it', () => {
 
   const http = () => request(api.app.getHttpServer());
   const reviewer = () => `Bearer ${platformAdmin(unionOrg)}`;
+  const decisionReviewer = reviewer();
+  // Correlation IDs are not unique, even for one reviewer and supplier.
+  const decisionCorrelationId = randomUUID();
   /** A union administrator who also belongs to the supplier organization. */
   const memberReviewer = () =>
     `Bearer ${multiMemberActor(unionOrg, [supplierOrg], ['UNION_ADMIN'])}`;
@@ -78,13 +81,15 @@ describe('a decided qualification, as each reader sees it', () => {
 
     const rejected = await http()
       .post(`/v1/suppliers/${supplierId}/qualifications/${rejectedId}/reject`)
-      .set('authorization', reviewer())
+      .set('authorization', decisionReviewer)
+      .set('x-correlation-id', decisionCorrelationId)
       .send({ reason: REJECT_REASON, note: REJECT_NOTE })
       .expect(200);
     rejectAnswer = rejected.body;
     await http()
       .post(`/v1/suppliers/${supplierId}/qualifications/${approvedId}/approve`)
-      .set('authorization', reviewer())
+      .set('authorization', decisionReviewer)
+      .set('x-correlation-id', decisionCorrelationId)
       .send({ note: APPROVE_NOTE })
       .expect(200);
 
@@ -235,6 +240,54 @@ describe('a decided qualification, as each reader sees it', () => {
   });
 
   describe('a platform reviewer', () => {
+    it('recovers only its own decision for the exact tenant, supplier and application', async () => {
+      const lookup = ({
+        id = rejectedId,
+        token = decisionReviewer,
+        supplierOrganizationId = supplierOrg,
+        supplier = supplierId,
+        correlationId = decisionCorrelationId,
+      }) =>
+        http()
+          .post(`/v1/suppliers/${supplier}/qualifications/${id}/decision/lookup`)
+          .set('authorization', token)
+          .send({ supplierOrganizationId, correlationId });
+
+      for (const [id, capability, state] of [
+        [approvedId, 'GOODS_SUPPLY', 'APPROVED'],
+        [rejectedId, 'WORKSHOP_SERVICE', 'REJECTED'],
+      ] as const) {
+        const { body } = await lookup({ id })
+          .expect(200)
+          .expect('Cache-Control', 'private, no-store');
+        expect(body).toEqual({
+          id,
+          supplierId,
+          capability,
+          state,
+          decidedAt: expect.any(String),
+          supplierStatus: 'ACTIVE',
+          current: state === 'APPROVED',
+        });
+      }
+
+      await lookup({ token: memberReviewer() }).expect(403);
+      await lookup({ token: `Bearer ${supplierActor(supplierOrg)}` }).expect(403);
+      for (const miss of [
+        { token: reviewer() },
+        { supplierOrganizationId: otherSupplierOrg },
+        { supplier: otherSupplierId },
+        { id: 'QLF_MISSING' },
+        { correlationId: randomUUID() },
+      ]) {
+        const { body, text } = await lookup(miss).expect(404);
+        expect(body.code).toBe('NOT_FOUND');
+        for (const value of [REJECT_NOTE, REJECT_REASON, 'DOC-VIS', decisionCorrelationId]) {
+          expect(text).not.toContain(value);
+        }
+      }
+    });
+
     it('reads both, from another organization', async () => {
       const body = await read(reviewer());
 

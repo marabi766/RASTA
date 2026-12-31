@@ -9,6 +9,7 @@ import {
   FakePrisma,
   FakeRepository,
   OTHER_ORG,
+  SUPPLIER_ORG,
 } from './service-fakes';
 
 const profile = (...modules: string[]): string => JSON.stringify({ provinceId: 'نمونه', modules });
@@ -114,6 +115,12 @@ describe('supplier deployment selection', () => {
       await denied(suppliers.search({ limit: 5 }));
       await denied(suppliers.listQualifiedFor({ capability: 'GOODS_SUPPLY', limit: 5 }));
       await denied(qualifications.reviewQueue({ state: 'SUBMITTED', limit: 5 }));
+      await denied(
+        qualifications.lookupDecision('SUP_1', 'QLF_1', {
+          supplierOrganizationId: SUPPLIER_ORG,
+          correlationId: '01ARZ3NDEKTSV4RRFFQ69G5FAV',
+        }),
+      );
       await denied(qualifications.approve('SUP_1', 'QLF_1', {}));
       await denied(qualifications.reject('SUP_1', 'QLF_1', { reason: 'Sample' }));
       await denied(suspensions.suspend('SUP_1', { reason: 'Sample', latestSuspensionId: null }));

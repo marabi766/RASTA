@@ -13,7 +13,7 @@ import type { QualificationRow } from './views';
  *
  * ## Where the tenant guard is crossed, and why
  *
- * Each crossing carries a written reason, and they fall into three kinds:
+ * Each crossing carries a written reason, and they fall into four kinds:
  *
  *   **id lookups.** A row has to be located *before* anybody can decide whether
  *   the caller may see it. A scoped read would return `null` for another
@@ -28,6 +28,10 @@ import type { QualificationRow } from './views';
  *   crosses them because a platform reviewer has no tenant of the supplier's.
  *   These are contained by the projection (`views.ts`) and by the role checks in
  *   `access.ts`, not by the query.
+ *
+ *   **decision receipts.** Only the original reviewer with current decision
+ *   authority can recover a receipt. The query binds the supplier tenant to
+ *   both rows and matches the exact decision before reading current standing.
  *
  *   **the three decision writes.** `recordDecision`, `openSuspension` and
  *   `closeSuspension` are the only writes in this service made by somebody from
@@ -123,6 +127,15 @@ type SubmissionReceiptRow = SubmissionKey &
   };
 // Correlation ids can be reused. A second row is enough to rule out a unique match.
 const SUBMISSION_MATCH_LIMIT = 2;
+
+type DecisionKey = Pick<Qualification, 'id' | 'supplierId' | 'organizationId'> & {
+  decidedBy: string;
+  decidedCorrelationId: string;
+};
+type DecisionReceiptRow = Pick<
+  Qualification,
+  keyof DecisionKey | 'submittedBy' | 'capability' | 'state' | 'decidedAt'
+> & { supplier: SubmissionSupplier };
 
 /**
  * What a suspension write did. Anything but `WRITTEN` has written something the
@@ -560,6 +573,34 @@ export class SupplierRepository {
       },
     });
     return matches.length === 1 ? (matches[0] ?? null) : null;
+  }
+
+  /** One terminal decision per application. The same correlation id can occur on other applications. */
+  async findDecisionReceipt(key: DecisionKey): Promise<DecisionReceiptRow | null> {
+    return runUnscoped(
+      'the reviewer acts outside the supplier tenant, explicitly bound on both application and supplier',
+      () =>
+        this.prisma.client.qualification.findUnique({
+          where: {
+            ...key,
+            state: { in: ['APPROVED', 'REJECTED'] },
+            decidedAt: { not: null },
+            supplier: { id: key.supplierId, organizationId: key.organizationId },
+          },
+          select: {
+            id: true,
+            supplierId: true,
+            organizationId: true,
+            submittedBy: true,
+            decidedBy: true,
+            decidedCorrelationId: true,
+            decidedAt: true,
+            capability: true,
+            state: true,
+            supplier: { select: { id: true, organizationId: true, status: true } },
+          },
+        }),
+    );
   }
 
   /**

@@ -134,6 +134,28 @@ describe('request bodies', () => {
     ]);
   });
 
+  it('documents the private decision lookup and only its terminal receipt fields', () => {
+    const path = '/v1/suppliers/{id}/qualifications/{qualificationId}/decision/lookup';
+    const document = enrichOpenApiDocument(withPaths({ [path]: { post: {} } }));
+    const lookup = op(document, path, 'post');
+    const body = lookup.requestBody.content['application/json'].schema;
+    expect(body.required.sort()).toEqual(['correlationId', 'supplierOrganizationId']);
+    expect(Object.keys(body.properties).sort()).toEqual(body.required);
+    const receipt = lookup.responses['200'];
+    expect(receipt.headers['Cache-Control'].schema.enum).toEqual(['private, no-store']);
+    const schema = receipt.content['application/json'].schema;
+    expect(schema.properties.state.enum).toEqual(['APPROVED', 'REJECTED']);
+    expect(Object.keys(schema.properties).sort()).toEqual([
+      'capability',
+      'current',
+      'decidedAt',
+      'id',
+      'state',
+      'supplierId',
+      'supplierStatus',
+    ]);
+  });
+
   it('publishes a required reason on rejection and an optional note', () => {
     const path = '/v1/suppliers/{id}/qualifications/{qualificationId}/reject';
     const document = enrichOpenApiDocument(withPaths({ [path]: { post: {} } }));
