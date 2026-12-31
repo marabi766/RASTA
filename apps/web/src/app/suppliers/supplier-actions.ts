@@ -42,11 +42,13 @@ import { readUnresolved } from '@/server/unresolved-request';
 import { settleRelease } from '@/server/release-feedback';
 import {
   approveQualification,
+  lookupQualificationSubmission,
   openSupplierBaseline,
   rejectQualification,
   reinstateSupplier,
   submitQualification,
   suspendSupplier,
+  type QualificationLookup,
 } from '@/server/supplier-commands';
 
 import type { SupplierFormState } from './supplier-form-state';
@@ -65,6 +67,29 @@ import { runOnSupplier, runRegister } from './supplier-runner';
  */
 
 type State<V, F extends string> = SupplierFormState<V, F>;
+
+/** Only the signed reference can identify the submission. A read never clears the hold. */
+export async function readQualificationSubmission(
+  supplierId: string,
+  recoveryToken: string,
+  proof: FormData,
+): Promise<QualificationLookup> {
+  try {
+    const session = await currentSession();
+    if (
+      !session ||
+      !(proof instanceof FormData) ||
+      !verifyCsrf(session, proof).ok ||
+      typeof supplierId !== 'string' ||
+      typeof recoveryToken !== 'string'
+    ) {
+      return { kind: 'UNAVAILABLE' };
+    }
+    return await lookupQualificationSubmission(session, supplierId, recoveryToken);
+  } catch {
+    return { kind: 'UNAVAILABLE' };
+  }
+}
 
 /** A read only. The reader rechecks the signed cursor, active owner and document role. */
 export async function readMoreSupplierCredentials(

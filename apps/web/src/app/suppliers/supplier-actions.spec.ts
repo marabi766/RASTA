@@ -611,7 +611,7 @@ describe.each(CASES)('$command', (testCase) => {
  * An unresolved write is not forgotten (Codex review of PR 366, rounds 3 and 4).
  * supplier-service has no idempotency ledger, so after a lost answer nothing new
  * may go out for that supplier until the person says they re-read the record.
- * The record is on the server before the send: nothing lives in the response.
+ * The hold is on the server before the send, independent of receipt recovery.
  */
 const tokenFor = async (supplierId: string | null, session: WebSession = SESSION) => {
   const held = await readUnresolved(session, supplierWriteScope(supplierId));
@@ -653,6 +653,123 @@ const said = (url: URL, supplierId: string | null = SUPPLIER_ID) =>
     true,
   );
 
+describe('applicant qualification receipt', () => {
+  const qualification = CASES.find(({ command }) => command === 'SUBMIT_QUALIFICATION')!;
+  const applicant = {
+    ...SESSION,
+    accessToken: actingAccessToken(SESSION.organizationId, ['SUPPLIER'], { sub: SESSION.subject }),
+  };
+  const receipt = {
+    id: QUALIFICATION_ID,
+    supplierId: SUPPLIER_ID,
+    capability: 'WORKSHOP_SERVICE',
+    state: 'SUBMITTED',
+    submittedAt: '2026-10-23T08:00:00.000Z',
+    supplierStatus: 'ACTIVE',
+    current: false,
+  };
+  const unavailable = { kind: 'UNAVAILABLE' };
+  const held = () => readUnresolved(applicant, supplierWriteScope(SUPPLIER_ID));
+  const pendingRequest = async () => {
+    const result = await held();
+    if (result.kind !== 'PENDING') throw new Error('missing hold');
+    return result.request;
+  };
+  const lookup = (token: string, supplierId = SUPPLIER_ID, csrf = applicant.csrfToken) => {
+    const proof = new FormData();
+    proof.set(CSRF_FIELD, csrf);
+    return actions.readQualificationSubmission(supplierId, token, proof);
+  };
+
+  // Exercise the real adapter and reservation. Only the gateway loses the response.
+  async function lostResponse() {
+    currentSession.mockResolvedValue(applicant);
+    const real = jest.requireActual<typeof import('@/server/supplier-commands')>(
+      '@/server/supplier-commands',
+    );
+    submitQualification.mockImplementationOnce(real.submitQualification);
+    const gateway = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('lost response'));
+    const reply = await actions.submitQualificationRequest(
+      SUPPLIER_ID,
+      IDLE_SUPPLIER_FORM,
+      formData(qualification),
+    );
+    if (reply.kind !== 'UNCONFIRMED' || !reply.recoveryToken) throw new Error('missing reference');
+    return { gateway, token: reply.recoveryToken, correlationId: reply.correlationId };
+  }
+
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
+  it('recovers only the receipt, never resends, and still requires separate manual release', async () => {
+    const { gateway, token, correlationId } = await lostResponse();
+    const before = await pendingRequest();
+    const release = await tokenFor(SUPPLIER_ID, applicant);
+    gateway.mockResolvedValueOnce(Response.json(receipt));
+    expect(await lookup(token)).toEqual({ kind: 'FOUND', receipt });
+    expect(String(gateway.mock.calls[1]![0])).toBe(
+      `http://gateway.test:3000/v1/suppliers/${SUPPLIER_ID}/qualifications/lookup`,
+    );
+    expect(gateway.mock.calls[1]![1]).toMatchObject({
+      method: 'POST',
+      cache: 'no-store',
+      body: JSON.stringify({ correlationId }),
+    });
+    await redirectedTo(actions.reconcileSupplierWrite(SUPPLIER_ID, reconcileForm(token)));
+    expect(await pendingRequest()).toEqual(before);
+    expect(await qualification.submit(SUPPLIER_ID, formData(qualification))).toMatchObject({
+      kind: 'UNCONFIRMED',
+    });
+    expect(submitQualification).toHaveBeenCalledTimes(1);
+    await redirectedTo(actions.reconcileSupplierWrite(SUPPLIER_ID, reconcileForm(release)));
+    expect(await held()).toEqual({ kind: 'NONE' });
+    expect(await lookup(token)).toEqual(unavailable);
+    expect(gateway).toHaveBeenCalledTimes(2);
+  });
+
+  it('makes a miss, foreign receipt, failed read and expired proof indistinguishable', async () => {
+    const { gateway, token } = await lostResponse();
+    const before = await pendingRequest();
+    gateway
+      .mockResolvedValueOnce(Response.json({ detail: 'private' }, { status: 404 }))
+      .mockResolvedValueOnce(Response.json({ ...receipt, supplierId: OTHER_SUPPLIER_ID }));
+    for (let attempt = 0; attempt < 3; attempt++) expect(await lookup(token)).toEqual(unavailable);
+    expect(await pendingRequest()).toEqual(before);
+    const later = Date.now() + 31 * 60_000;
+    currentSession.mockResolvedValueOnce({
+      ...applicant,
+      accessTokenExpiresAt: later / 1000 + 600,
+    });
+    jest.spyOn(Date, 'now').mockReturnValue(later);
+    expect(await lookup(token)).toEqual(unavailable);
+    expect(gateway).toHaveBeenCalledTimes(4);
+  });
+
+  it('refuses wrong CSRF, supplier, proof, session, role, subject or tenant before lookup', async () => {
+    const { gateway, token } = await lostResponse();
+    expect(await lookup(token, SUPPLIER_ID, 'wrong')).toEqual(unavailable);
+    expect(await lookup(token, OTHER_SUPPLIER_ID)).toEqual(unavailable);
+    expect(await lookup(withForgedMac(token))).toEqual(unavailable);
+    expect(await lookup(await tokenFor(SUPPLIER_ID, applicant))).toEqual(unavailable);
+    for (const caller of [
+      null,
+      SESSION,
+      { ...applicant, subject: 'user-2' },
+      {
+        ...applicant,
+        organizationId: 'ORG-B',
+        accessToken: actingAccessToken('ORG-B', ['SUPPLIER']),
+      },
+    ]) {
+      currentSession.mockResolvedValueOnce(caller);
+      expect(await lookup(token)).toEqual(unavailable);
+    }
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(await held()).toMatchObject({ kind: 'PENDING' });
+  });
+});
+
 describe.each(CASES)('$command — an unresolved write', (testCase) => {
   const run = (form: FormData = formData(testCase)) => testCase.submit(SUPPLIER_ID, form);
   /** The first press: sent, answer ambiguous. Returns the submission id it was sent under. */
@@ -668,6 +785,20 @@ describe.each(CASES)('$command — an unresolved write', (testCase) => {
   };
   const reconcile = (token: string | null, confirmed = true, supplierId = SUPPLIER_ID) =>
     redirectedTo(actions.reconcileSupplierWrite(supplierId, reconcileForm(token, confirmed)));
+
+  it('only forwards a receipt reference for a pending applicant submission', async () => {
+    testCase.send.mockResolvedValueOnce({
+      kind: 'IN_PROGRESS',
+      retryAfterSeconds: 1,
+      correlationId: 'corr-pending',
+      recoveryToken: 'signed-reference',
+    });
+    expect(await run()).toEqual({
+      kind: 'UNCONFIRMED',
+      correlationId: 'corr-pending',
+      ...(testCase.command === 'SUBMIT_QUALIFICATION' ? { recoveryToken: 'signed-reference' } : {}),
+    });
+  });
 
   it('is on the server before the answer comes back: a response that never reaches the browser loses nothing', async () => {
     // The action's own reply is discarded here (the browser never got it). The

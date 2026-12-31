@@ -3,8 +3,7 @@ import type { ReactElement } from 'react';
 import { Alert, Button, ButtonLink } from '@/ui';
 import { RELEASE_FIELD } from '@/lib/release-messages';
 import { CSRF_FIELD } from '@/lib/form-fields';
-import { UNCONFIRMED_WRITE_MESSAGE } from '@/lib/unconfirmed-write';
-import { HELD_IN_PROGRESS_MESSAGE, PENDING_UNCHECKED_MESSAGE } from '@/lib/supplier-commands';
+import { PENDING_UNCHECKED_MESSAGE } from '@/lib/supplier-commands';
 import {
   RECONCILED_FIELD,
   RECONCILED_VALUE,
@@ -21,6 +20,7 @@ import {
 import { ReleaseFeedback } from '@/app/ReleaseFeedback';
 
 import { reconcileSupplierWrite } from './supplier-actions';
+import { SupplierWriteWarning } from './SupplierWriteWarning';
 
 type RegistrationReview = {
   readonly recordHref: string | null;
@@ -60,14 +60,10 @@ export function UnresolvedSupplierNotice({
   return (
     <Alert tone="warning">
       <div className="flex flex-col gap-3" data-testid="unresolved-supplier-write">
-        <p>
-          {UNCONFIRMED_WRITE_MESSAGE} کد پیگیری: {request.ref ?? request.key}
-        </p>
-        {request.inFlight ? <p>{HELD_IN_PROGRESS_MESSAGE}</p> : null}
-        <p>
-          تا زمانی که این درخواست روشن نشود، درخواست تازه‌ای برای این پرونده فرستاده نمی‌شود، چون
-          این سرویس کلید تکرار ندارد و ارسال دوباره می‌تواند رکورد دوم بسازد.
-        </p>
+        <SupplierWriteWarning
+          correlationId={request.ref ?? request.key}
+          inFlight={request.inFlight}
+        />
         {supplierId === null && request.former ? (
           <p>سازمان این درخواست مشخص نیست. پیش از تأیید بررسی، نتیجه را با کد پیگیری دنبال کنید.</p>
         ) : supplierId === null && registrationReview ? (
