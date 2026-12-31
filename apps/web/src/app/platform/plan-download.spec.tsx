@@ -1,12 +1,14 @@
 import { createHash } from 'node:crypto';
+import { parseProvinceProfile, provinceServices } from '@rasta/config';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 
 import { prospectivePortalNavigation, visiblePortalNavigation } from '@/app/PortalSidebar';
 import { REVIEW_PATH, reviewsHref } from '@/app/suppliers/reviews/review-navigation';
+import { provinceApiAvailable } from '@/lib/province-api';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
-import { currentReviewProfile, provinceProfile } from '@/server/province';
+import { currentReviewProfile, provincePageEnabled, provinceProfile } from '@/server/province';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import { organizationProfile } from '@/test/tenant-identity';
@@ -26,6 +28,7 @@ jest.mock('@/server/province', () => {
   const actual = jest.requireActual<typeof import('@/server/province')>('@/server/province');
   return {
     ...actual,
+    provincePageEnabled: jest.fn(actual.provincePageEnabled),
     provinceProfile: jest.fn(actual.provinceProfile),
     currentReviewProfile: jest.fn(actual.currentReviewProfile),
   };
@@ -66,6 +69,12 @@ const refresh = { name: 'بازبینی با تنظیمات تازه' };
 const resume = { name: 'ادامهٔ ویرایش با این انتخاب‌ها' };
 const rfq = { name: 'استعلام محرمانهٔ قیمت' };
 const insurance = { name: 'بیمه', exact: true };
+const insuranceDestination = 'بیمهٔ ماشین‌آلات (انتخاب ماشین)';
+const ordersDestination = 'سفارش‌ها';
+const inventory = { name: 'مدیریت موجودی انبار', exact: true };
+const insuredModules = ['insurance', ...profile.modules];
+const assetsEntry = { label: 'ماشین‌آلات', href: '/assets' };
+const ordersEntry = { label: ordersDestination, href: '/orders' };
 const supplier = { name: 'باز کردن تأمین‌کنندگان در زبانهٔ جدید', exact: true };
 const destinationChoice = { name: 'مقصد ضروری استان' };
 const removeRequirement = { name: 'برداشتن الزام حفظ مقصد' };
@@ -113,13 +122,8 @@ function directory(provinceId = profile.provinceId, id = 'test-reader', status =
 
 beforeEach(() => {
   mockRefresh.mockReset();
-  const actual = jest.requireActual<typeof import('@/server/province')>('@/server/province');
-  jest.mocked(provinceProfile).mockImplementation(actual.provinceProfile);
-  jest.mocked(currentReviewProfile).mockImplementation(actual.currentReviewProfile);
-  jest.replaceProperty(process, 'env', {
-    NODE_ENV: 'test',
-    RASTA_PROVINCE_PROFILE: JSON.stringify(profile),
-  });
+  jest.replaceProperty(process, 'env', { NODE_ENV: 'test' });
+  loadBundle(profile.modules);
   current.mockResolvedValue(session());
   jest
     .mocked(prospectivePortalNavigation)
@@ -133,7 +137,7 @@ afterEach(() => {
   expect(callGatewayWrite).not.toHaveBeenCalled();
 });
 
-async function openDraft(): Promise<{
+async function openDraft(change = insurance): Promise<{
   files: HTMLAnchorElement[];
   rerender: ReturnType<typeof render>['rerender'];
 }> {
@@ -145,7 +149,7 @@ async function openDraft(): Promise<{
   });
   const { rerender } = render(await PlatformPage());
   fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
-  fireEvent.click(screen.getByRole('checkbox', insurance));
+  fireEvent.click(screen.getByRole('checkbox', change));
   expect(screen.queryByRole('link', download)).toBeNull();
   expect(screen.getByRole('button', download)).toBeEnabled();
   current.mockClear();
@@ -162,6 +166,7 @@ function loadBundle(modules: string[], provinceId = profile.provinceId): void {
   process.env.RASTA_PROVINCE_PROFILE = JSON.stringify({ provinceId, modules });
   jest.isolateModules(() => {
     const bundle = jest.requireActual<typeof import('@/server/province')>('@/server/province');
+    jest.mocked(provincePageEnabled).mockImplementation(bundle.provincePageEnabled);
     jest.mocked(provinceProfile).mockImplementation(bundle.provinceProfile);
     jest.mocked(currentReviewProfile).mockImplementation(bundle.currentReviewProfile);
   });
@@ -211,6 +216,295 @@ async function retainDestination(label = 'سفارش‌ها'): Promise<void> {
   await chooseDestination(label);
   expect(screen.getByText('مقصد ضروری شما «' + label + '» است.')).toBeVisible();
 }
+
+async function pairedDraft(): ReturnType<typeof openDraft> {
+  loadBundle(insuredModules);
+  jest.mocked(prospectivePortalNavigation).mockReturnValue([assetsEntry, ordersEntry]);
+  jest.mocked(visiblePortalNavigation).mockReturnValue([assetsEntry, ordersEntry]);
+  const draft = await openDraft(inventory);
+  await retainDestination(insuranceDestination);
+  await retainDestination(ordersDestination);
+  gateway.mockClear();
+  current.mockClear();
+  return draft;
+}
+
+it('checks insurance and orders together, opens only live routes and exports a private module-only plan', async () => {
+  loadBundle(insuredModules);
+  usePortalMenus();
+  const { files } = await openDraft(inventory);
+  await retainDestination(ordersDestination);
+  await retainDestination(insuranceDestination);
+  const choices = within(screen.getByRole('combobox', destinationChoice));
+  for (const label of [insuranceDestination, ordersDestination]) {
+    expect(choices.queryByRole('option', { name: label })).toBeNull();
+    expect(screen.getByRole('group', { name: label })).toBeVisible();
+  }
+  expect(choices.queryByRole('option', { name: 'استعلام‌های خرید' })).toBeNull();
+  gateway.mockClear();
+  current.mockClear();
+  await requestDownload();
+  expectReviewReads();
+  expect(current).toHaveBeenCalledTimes(1);
+  const keys = jest.mocked(checkProvincePlan).mock.lastCall?.[1];
+  expect(keys).toEqual([
+    expect.stringMatching(/^[a-f0-9]{64}$/),
+    expect.stringMatching(/^[a-f0-9]{64}$/),
+  ]);
+  expect(new Set(Array.isArray(keys) ? keys : []).size).toBe(2);
+  const source = createHash('sha256')
+    .update(JSON.stringify([profile.provinceId, insuredModules]))
+    .digest('hex');
+  const modules = ['insurance', 'parts', 'procurement', 'rfq'];
+  expect(files).toHaveLength(1);
+  const json = decodeURIComponent(files[0]!.href.split(',')[1]!);
+  expect(json).toBe(JSON.stringify({ format: 'province-change-v1', source, modules }));
+  const exported: { modules: unknown } = JSON.parse(json);
+  const target = parseProvinceProfile({
+    provinceId: profile.provinceId,
+    modules: exported.modules,
+  });
+  const services = provinceServices(target);
+  const available = (path: string): boolean =>
+    provinceApiAvailable(
+      path,
+      (id) => !id || target.modules.includes(id),
+      (service) => services.has(service),
+    );
+  expect(available('/v1/assets/asset-test/insurance-policies')).toBe(true);
+  expect(available('/v1/orders')).toBe(true);
+  expect(available('/v1/warehouses')).toBe(false);
+  for (const [label, href] of [
+    [insuranceDestination, '/assets'],
+    [ordersDestination, '/orders'],
+  ] as const) {
+    gateway.mockClear();
+    await requestDownload({ name: 'باز کردن ' + label + ' در زبانهٔ جدید', exact: true });
+    expectReviewReads();
+    expect(files.at(-1)).toHaveAttribute('href', href);
+    expect(files.at(-1)).toHaveAttribute('rel', 'noopener noreferrer');
+  }
+  expect(files).toHaveLength(3);
+  expect(provinceProfile().modules).toContain('inventory');
+  expect(document.body.innerHTML).not.toMatch(/ORG-TEST|ctx=|\/assets|\/orders/);
+  expect(document.body.textContent).not.toContain('test-csrf');
+});
+
+it('names both conflicting destinations in the file preview without changing either selection', async () => {
+  const { files } = await pairedDraft();
+  const plan = JSON.stringify({
+    format: 'province-change-v1',
+    source: createHash('sha256')
+      .update(JSON.stringify([profile.provinceId, insuredModules]))
+      .digest('hex'),
+    modules: ['procurement', 'rfq'],
+  });
+  fireEvent.change(screen.getByLabelText('انتخاب فایل طرح'), {
+    target: { files: [new File([plan], 'test.json', { type: 'application/json' })] },
+  });
+  expect(
+    await screen.findByText(
+      'برای حفظ «' + insuranceDestination + '» و «' + ordersDestination + '»،',
+      {
+        exact: false,
+      },
+    ),
+  ).toBeVisible();
+  for (const label of [insuranceDestination, ordersDestination])
+    expect(screen.getByRole('group', { name: label })).toBeVisible();
+  expect(screen.getByRole('checkbox', directOrders)).toBeChecked();
+  expect(screen.getByRole('checkbox', insurance)).toBeChecked();
+  expect(gateway).not.toHaveBeenCalled();
+  expect(files).toHaveLength(0);
+});
+
+it('keeps the other requirement when one is released and repairs only the remaining missing module', async () => {
+  const { files } = await pairedDraft();
+  fireEvent.click(screen.getByRole('checkbox', insurance));
+  fireEvent.click(screen.getByRole('checkbox', directOrders));
+  expect(screen.queryByRole('button', download)).toBeNull();
+  expect(
+    screen.getByText(insuranceDestination + '، ' + ordersDestination, { selector: 'p' }),
+  ).toBeVisible();
+  fireEvent.click(
+    screen.getByRole('button', { name: 'برداشتن الزام حفظ مقصد «' + ordersDestination + '»' }),
+  );
+  expect(screen.getByRole('option', { name: ordersDestination })).toBeVisible();
+  expect(screen.queryByRole('button', download)).toBeNull();
+  expect(
+    screen.queryByRole('button', { name: /بازگرداندن «سفارش مستقیم قطعات» برای مقصد/ }),
+  ).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'بازگرداندن «بیمه» برای مقصد ضروری' }));
+  expect(screen.getByRole('checkbox', insurance)).toBeChecked();
+  expect(screen.getByRole('checkbox', directOrders)).not.toBeChecked();
+  expect(gateway).not.toHaveBeenCalled();
+  await requestDownload();
+  expectReviewReads();
+  expect(decodeURIComponent(files[0]!.href)).toContain(
+    '"modules":["insurance","procurement","rfq"]',
+  );
+});
+
+it('blocks both destinations on partial revocation until an explicit review of what remains', async () => {
+  const { files, rerender } = await pairedDraft();
+  jest.mocked(visiblePortalNavigation).mockReturnValue([assetsEntry]);
+  await requestDownload();
+  expect(files).toHaveLength(0);
+  expect(screen.queryByRole('button', download)).toBeNull();
+  expect(screen.queryByRole('button', { name: /باز کردن/ })).toBeNull();
+  await refreshPlanner(rerender);
+  expectReviewReads();
+  expect(screen.getByText('تأیید همهٔ مقصدهای قبلی با دسترسی فعلی ممکن نیست.')).toBeVisible();
+  expect(screen.queryByText(/سفارش‌ها/)).toBeNull();
+  expect(screen.queryByRole('button', resume)).toBeNull();
+  expect(screen.getByText('مقصد ضروری شما «' + insuranceDestination + '» است.')).toBeVisible();
+  fireEvent.click(screen.getByRole('button', { name: 'ادامهٔ ویرایش بدون مقصدهای تأییدنشده' }));
+  expect(screen.getByRole('group', { name: insuranceDestination })).toBeVisible();
+  expect(screen.queryByRole('button', { name: /باز کردن سفارش‌ها/ })).toBeNull();
+  fireEvent.click(screen.getByRole('checkbox', insurance));
+  expect(screen.queryByRole('button', download)).toBeNull();
+  expect(files).toHaveLength(0);
+});
+
+function changedGrants(): WebSession {
+  return {
+    ...session(),
+    accessToken: actingAccessToken('ORG-TEST-A', ['OPERATOR'], {
+      sub: 'test-reader',
+      realm_access: { roles: ['SYSTEM_ADMIN'] },
+    }),
+  };
+}
+
+it('rechecks the first destination before adding another under changed grants', async () => {
+  loadBundle(insuredModules);
+  usePortalMenus();
+  const { files } = await openDraft(inventory);
+  await retainDestination(insuranceDestination);
+  gateway.mockClear();
+  current.mockResolvedValue(changedGrants());
+  await chooseDestination(ordersDestination);
+  expectReviewReads();
+  expect(screen.queryByText(/مقصد ضروری شما/)).toBeNull();
+  expect(screen.queryByRole('button', download)).toBeNull();
+  expect(screen.getByRole('button', refresh)).toBeVisible();
+  expect(files).toHaveLength(0);
+});
+
+it.each([download, { name: 'باز کردن سفارش‌ها در زبانهٔ جدید', exact: true }])(
+  'discards a pending $name approval when only the retained destinations change',
+  async (action) => {
+    const { files } = await pairedDraft();
+    let resolve!: (session: WebSession) => void;
+    current.mockReturnValueOnce(
+      new Promise((done) => {
+        resolve = done;
+      }),
+    );
+    fireEvent.click(screen.getByRole('button', action));
+    expect(current).toHaveBeenCalledTimes(1);
+    fireEvent.click(
+      screen.getByRole('button', {
+        name: 'برداشتن الزام حفظ مقصد «' + insuranceDestination + '»',
+      }),
+    );
+    await act(async () => {
+      resolve(session());
+    });
+    expect(files).toHaveLength(0);
+    expect(screen.getByRole('checkbox', insurance)).toBeChecked();
+    expect(screen.getByRole('group', { name: ordersDestination })).toBeVisible();
+    await requestDownload(action);
+    expect(files).toHaveLength(1);
+  },
+);
+
+it.each<[string, WebSession]>([
+  ['different acting organization', session('ORG-TEST-B')],
+  ['expired CSRF', { ...session(), csrfToken: 'new-test-csrf' }],
+  ['missing administrator grant', session(undefined, [])],
+  ['changed grants for the same menu', changedGrants()],
+])('refuses the complete pair with %s', async (_, next) => {
+  const { files } = await pairedDraft();
+  current.mockResolvedValue(next);
+  await requestDownload();
+  expect(files).toHaveLength(0);
+  expect(screen.queryByRole('button', download)).toBeNull();
+  expect(screen.getByRole('button', refresh)).toBeVisible();
+  expect(screen.queryByText(/مقصد ضروری شما/)).toBeNull();
+});
+
+it.each([insuranceDestination, ordersDestination])(
+  'does not open %s on stale grants, even with an unchanged menu',
+  async (label) => {
+    const { files } = await pairedDraft();
+    current.mockResolvedValue(changedGrants());
+    await requestDownload({ name: 'باز کردن ' + label + ' در زبانهٔ جدید', exact: true });
+    expect(files).toHaveLength(0);
+    expect(screen.getByRole('button', refresh)).toBeVisible();
+    expect(screen.queryByRole('button', download)).toBeNull();
+  },
+);
+
+it('rejects a reply for a different order of destinations', async () => {
+  const { files } = await pairedDraft();
+  const actual = jest.requireActual<typeof import('./actions')>('./actions');
+  jest.mocked(checkProvincePlan).mockImplementationOnce(async (input, keys) => {
+    const result = await actual.checkProvincePlan(input, keys);
+    if (typeof result === 'boolean') throw new Error('Expected destination review');
+    return { destinations: result.destinations.reverse() };
+  });
+  await requestDownload();
+  expectReviewReads();
+  expect(files).toHaveLength(0);
+  expect(screen.getByRole('button', refresh)).toBeVisible();
+});
+
+it('requires grouped demand dependencies for confidential RFQ alongside insurance and direct orders', async () => {
+  loadBundle(insuredModules);
+  const groups = { label: 'تجمیع نیازهای خرید', href: '/procurement/discovery' };
+  const buyer = {
+    label: 'استعلام‌های خرید',
+    destination: 'buyer-rfqs',
+    href: '/procurement/discovery?view=buyer&ctx=first',
+  };
+  const menu = [assetsEntry, ordersEntry, groups, buyer];
+  jest.mocked(prospectivePortalNavigation).mockReturnValue(menu);
+  jest.mocked(visiblePortalNavigation).mockReturnValue(menu);
+  const { files, rerender } = await openDraft(inventory);
+  const selected = [insuranceDestination, ordersDestination, groups.label, buyer.label];
+  for (const label of selected) await retainDestination(label);
+  loadBundle(['insurance', 'parts', 'inventory']);
+  jest.mocked(visiblePortalNavigation).mockReturnValue([assetsEntry, ordersEntry]);
+  await requestDownload();
+  expect(files).toHaveLength(0);
+  await refreshPlanner(rerender);
+  expectReviewReads();
+  fireEvent.click(screen.getByRole('button', resume));
+  for (const label of selected) expect(screen.getByRole('group', { name: label })).toBeVisible();
+  expect(screen.queryByRole('button', download)).toBeNull();
+  fireEvent.click(
+    screen.getByRole('button', {
+      name: 'پیش‌نمایش بازگرداندن «استعلام محرمانهٔ قیمت» برای مقصد ضروری',
+    }),
+  );
+  expect(screen.getByRole('checkbox', groupedDemands)).not.toBeChecked();
+  expect(screen.getByRole('checkbox', rfq)).not.toBeChecked();
+  fireEvent.click(screen.getByRole('button', { name: 'افزودن ماژول و پیش‌نیازها به پیش‌نویس' }));
+  for (const module of [directOrders, insurance, groupedDemands, rfq])
+    expect(screen.getByRole('checkbox', module)).toBeChecked();
+  expect(
+    screen.queryByRole('button', { name: /باز کردن استعلام‌های خرید|باز کردن تجمیع نیازهای خرید/ }),
+  ).toBeNull();
+  gateway.mockClear();
+  await requestDownload();
+  expectReviewReads();
+  expect(files).toHaveLength(1);
+  expect(decodeURIComponent(files[0]!.href)).toContain(
+    '"modules":["insurance","parts","procurement","rfq"]',
+  );
+  expect(provinceProfile().modules).not.toContain('rfq');
+});
 
 it('rejects a stale choice before retaining a destination', async () => {
   const { files } = await openDraft();
@@ -431,14 +725,7 @@ it('rebases an authorized RFQ destination and previews its grouped demand prereq
 it.each<[string, () => void]>([
   [
     'a role change with the same menu and acting organization',
-    () =>
-      current.mockResolvedValue({
-        ...session(),
-        accessToken: actingAccessToken('ORG-TEST-A', ['OPERATOR'], {
-          sub: 'test-reader',
-          realm_access: { roles: ['SYSTEM_ADMIN'] },
-        }),
-      }),
+    () => current.mockResolvedValue(changedGrants()),
   ],
   [
     'replacement with a different destination bearing the same label',
@@ -990,6 +1277,20 @@ it('rejects forged CSRF, unknown fields and malformed review keys before directo
   gateway.mockClear();
   const input = { reviewKey: 'a'.repeat(64), csrfToken: session().csrfToken };
   expect(await checkProvincePlan(input, { providers: ['parts'] })).toBe(false);
+  const excessive = Array.from({ length: 65 }, (_, index) => index.toString(16).padStart(64, '0'));
+  for (const keys of [
+    input.reviewKey,
+    [],
+    [input.reviewKey, input.reviewKey],
+    excessive,
+    [input.reviewKey, '/orders'],
+    [input.reviewKey, { providers: ['insurance'] }],
+  ]) {
+    expect(await checkProvincePlan(input, keys)).toBe(false);
+    expect(
+      await openProvinceDestination({ ...input, entryKey: input.reviewKey }, 'retain', keys),
+    ).toBeNull();
+  }
   expect(
     await openProvinceDestination({ ...input, entryKey: input.reviewKey }, 'other'),
   ).toBeNull();
