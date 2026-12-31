@@ -1147,6 +1147,39 @@ it('stops a stale first shipment and lets the seller resume the concurrent one',
   expect(review.queryByText('private-carrier')).toBeNull();
 });
 
+it('a newly visible shipment after a lost reply permits only receipt recovery under the held key', async () => {
+  let visible = false;
+  const { fields } = await prepare(() => page(visible ? [existing] : []));
+  const write = jest.mocked(callGatewayWrite);
+  write.mockResolvedValueOnce({ data: null, correlationId: 'lost' });
+  expectedWrites = 3;
+  const lost = await submitInventoryCommand(scope, IDLE_INVENTORY_FORM, fields);
+  if (lost.kind !== 'UNCONFIRMED') throw new Error('Missing unconfirmed state');
+  visible = true;
+  const wrong = await submitInventoryCommand(scope, { ...lost, submissionId: 'other' }, fields);
+  expect(wrong).toMatchObject({ kind: 'UNCONFIRMED', retryRefused: true });
+  expect(write).toHaveBeenCalledTimes(1);
+  write.mockRejectedValueOnce(
+    new GatewayRequestError(404, 'missing', { code: 'NOT_FOUND', message: 'No receipt' }),
+  );
+  const unresolved = await submitInventoryCommand(scope, lost, fields);
+  expect(unresolved).toMatchObject({ kind: 'UNCONFIRMED', submissionId: lost.submissionId });
+  write.mockResolvedValueOnce({
+    data: { id: existing.id, status: 'CREATED' },
+    correlationId: 'verified',
+  });
+  await expect(submitInventoryCommand(scope, unresolved, fields)).rejects.toThrow(
+    `NEXT_REDIRECT:/inventory/shipments/${existing.id}`,
+  );
+  const [{ body }] = write.mock.calls[0];
+  expect(body).not.toHaveProperty('replayOnly');
+  for (const [request] of write.mock.calls.slice(1)) {
+    expect(request.idempotencyKey).toBe(fields.get('submission'));
+    expect(request.replayDeadline).toBe(lost.replay?.until);
+    expect(request.body).toEqual({ ...(body as object), replayOnly: true });
+  }
+});
+
 it('allows a deliberate additional shipment for the same reviewed set in any order', async () => {
   let matches: object[] = [existing, delivered];
   const { selected } = await selectOrigin(() => page(matches));
@@ -1240,14 +1273,27 @@ it.each([
 it('keeps a lost reply unresolved when the outbound list changes before retry', async () => {
   let appeared = false;
   const { fields } = await prepare(() => page(appeared ? [existing] : []));
-  jest.mocked(callGatewayWrite).mockResolvedValueOnce({ data: null, correlationId: 'unknown' });
-  expectedWrites = 1;
+  const gatewayCalls = jest.mocked(callGatewayWrite);
+  gatewayCalls.mockResolvedValueOnce({ data: null, correlationId: 'unknown' });
+  gatewayCalls.mockRejectedValueOnce(
+    new GatewayRequestError(404, 'no-matching-receipt', {
+      code: 'NOT_FOUND',
+      message: 'Missing receipt',
+    }),
+  );
+  // A different seller's shipment may match the order. It cannot prove our send.
+  expectedWrites = 2;
   const first = await submitInventoryCommand(scope, IDLE_INVENTORY_FORM, fields);
   expect(first.kind).toBe('UNCONFIRMED');
   appeared = true;
   expect(await submitInventoryCommand(scope, first, fields)).toMatchObject({
     kind: 'UNCONFIRMED',
     retryRefused: true,
+  });
+  expect(gatewayCalls.mock.calls[0][0].body).not.toHaveProperty('replayOnly');
+  expect(gatewayCalls.mock.calls[1][0]).toMatchObject({
+    idempotencyKey: fields.get('submission'),
+    body: { replayOnly: true },
   });
   expect(redirect).not.toHaveBeenCalled();
 });

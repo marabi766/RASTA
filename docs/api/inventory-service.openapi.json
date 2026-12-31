@@ -3184,7 +3184,7 @@
         ]
       },
       "post": {
-        "description": "A CREATED shipment from `originWarehouseId` — a warehouse of the organization the request acts for (another’s is 404) — to `consigneeOrganizationId`, with 1 to 10 legs in carrying order. It moves no stock (Q-115): stock leaves through issuing a reservation. The shipment, its legs, its CREATED tracking event and SHIPMENT_CREATED (identifiers only — no carrier) commit in one transaction. Requires an `Idempotency-Key` (docs/06 § 6.8): without one, or with one outside 8 to 255 characters, 400 VALIDATION_FAILED and nothing is done. The same key with the same body from the same user answers the original response and does nothing again; the same key with another body or user is 409 IDEMPOTENCY_KEY_REUSED; a duplicate that arrives while the first is still being processed waits for its answer and past a few seconds is 409 CONFLICT with Retry-After. The caller must be a signed-in person with a platform user id and a role of INVENTORY_OPERATOR_ROLES (ORGANIZATION_ADMIN by default, Q-103) in the organization the request acts for; AUDITOR, SYSTEM_ADMIN and service tokens are refused (403). Anything of another organization is 404, never 403. Refusals carry their closed reason in `details[].code` (docs/06 § 6.7).",
+        "description": "A CREATED shipment from `originWarehouseId` — a warehouse of the organization the request acts for (another’s is 404) — to `consigneeOrganizationId`, with 1 to 10 legs in carrying order. It moves no stock (Q-115): stock leaves through issuing a reservation. The shipment, its legs, its CREATED tracking event and SHIPMENT_CREATED (identifiers only — no carrier) commit in one transaction. With replayOnly=true, only a matching completed receipt is returned. A missing receipt is 404 and no claim is taken. Requires an `Idempotency-Key` (docs/06 § 6.8): without one, or with one outside 8 to 255 characters, 400 VALIDATION_FAILED and nothing is done. The same key with the same body from the same user answers the original response and does nothing again; the same key with another body or user is 409 IDEMPOTENCY_KEY_REUSED; a duplicate that arrives while the first is still being processed waits for its answer and past a few seconds is 409 CONFLICT with Retry-After. The caller must be a signed-in person with a platform user id and a role of INVENTORY_OPERATOR_ROLES (ORGANIZATION_ADMIN by default, Q-103) in the organization the request acts for; AUDITOR, SYSTEM_ADMIN and service tokens are refused (403). Anything of another organization is 404, never 403. Refusals carry their closed reason in `details[].code` (docs/06 § 6.7).",
         "operationId": "ShipmentController_create_v1",
         "parameters": [
           {
@@ -3413,6 +3413,10 @@
                     "minItems": 1,
                     "maxItems": 10,
                     "description": "1 to 10 legs, in the order they are carried; numbered from 1. Fixed once created."
+                  },
+                  "replayOnly": {
+                    "const": true,
+                    "description": "Read the original completed receipt only. A missing receipt never creates a shipment."
                   }
                 },
                 "required": ["originWarehouseId", "consigneeOrganizationId", "legs"],

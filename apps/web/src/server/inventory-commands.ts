@@ -248,6 +248,8 @@ function unconfirmedUnlessDefinite(
 
 /** What a command posts: its path and its whole body, optional fields left out when empty. */
 export interface InventoryRequest {
+  /** Recovery of a prepared shipment cannot issue a new command on a miss. */
+  readonly receiptDeadline?: number;
   readonly path: string;
   readonly body: Record<string, unknown>;
 }
@@ -354,7 +356,11 @@ export async function issueInventoryCommand(
   return unconfirmedUnlessDefinite(
     await writeThroughGateway(session, {
       path: request.path,
-      body: request.body,
+      body:
+        request.receiptDeadline === undefined
+          ? request.body
+          : { ...request.body, replayOnly: true },
+      ...(request.receiptDeadline === undefined ? {} : { replayDeadline: request.receiptDeadline }),
       submissionId,
       schema: answerSchemaOf(command),
       mapping: inventoryFieldMapping(command, body),

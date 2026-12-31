@@ -219,12 +219,23 @@ function purchasingGateway() {
         return;
       }
       if (pathname !== '/v1/shipments') return missing();
+      const receipt = createShipment.extend({ replayOnly: z.literal(true) }).safeParse(body);
+      if (receipt.success) {
+        const previous = shipments.get(key);
+        const deadline = Number(req.headers['idempotency-replay-deadline']);
+        if (!previous || !Number.isSafeInteger(deadline) || deadline <= Date.now())
+          return missing();
+        replays.push(pathname);
+        return reply(res, 201, previous);
+      }
       const parsed = createShipment.safeParse(body);
       if (!parsed.success) return reply(res, 400, { code: 'VALIDATION_FAILED' });
       const previous = shipments.get(key);
+      // Once the list shows the committed shipment, another create is a bug
+      // even under the same key. Only a read-only reconciliation can pass.
       if (previous) {
-        replays.push(pathname);
-        return reply(res, 201, previous);
+        failures.push('Replayed a create against a changed shipment list');
+        return missing();
       }
       const shipment: ShipmentSummary = {
         ...parsed.data,

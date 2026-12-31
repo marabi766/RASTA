@@ -53,7 +53,7 @@ import {
 import { ShipmentController } from '../shipment/shipment.controller';
 import { ShipmentService } from '../shipment/shipment.service';
 import {
-  createShipmentSchema,
+  createShipmentInputSchema,
   listShipmentsQuerySchema,
   moveShipmentSchema,
   shipmentViewSchema,
@@ -239,7 +239,7 @@ const REQUEST_BODIES: Record<string, z.ZodTypeAny> = {
   'POST /v1/stock/reservations': reserveStockSchema,
   'POST /v1/stock/reservations/{id}/release': endReservationSchema,
   'POST /v1/stock/reservations/{id}/issue': endReservationSchema,
-  'POST /v1/shipments': createShipmentSchema,
+  'POST /v1/shipments': createShipmentInputSchema,
   'POST /v1/shipments/{id}/dispatch': moveShipmentSchema,
   'POST /v1/shipments/{id}/deliver': moveShipmentSchema,
   'POST /v1/return-shipments': createReturnShipmentSchema,

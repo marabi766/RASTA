@@ -88,11 +88,13 @@ type Attempt = (
   stamp: VerifiedInventoryStamp,
   submissionId: string,
   form: FormData,
+  receiptOnly?: boolean,
 ) => Promise<InventoryFormState>;
 
 async function gated(
   scope: InventoryScope,
   form: FormData,
+  previous: InventoryFormState,
   attempt: Attempt,
 ): Promise<InventoryFormState> {
   const session = await currentSession();
@@ -130,8 +132,19 @@ async function gated(
   if (Date.now() >= prepared.until) return refused;
   const current = await readShipmentPreparation(session, order, scope.warehouseId);
   if (Date.now() >= prepared.until) return refused;
-  if (!current || current.additional !== prepared.additional)
+  if (!current) return { kind: 'REFUSED', reason: 'SHIPMENTS' };
+  if (current.additional !== prepared.additional) {
+    // A missing response may be the very shipment just listed. The browser
+    // can request a receipt, never authorize a write against a changed set.
+    if (
+      current.items.length > 0 &&
+      previous.kind === 'UNCONFIRMED' &&
+      previous.command === 'CREATE_SHIPMENT' &&
+      previous.submissionId === submissionId
+    )
+      return attempt(session, prepared, submissionId, form, true);
     return { kind: 'REFUSED', reason: 'SHIPMENTS' };
+  }
   return attempt(session, prepared, submissionId, form);
 }
 
@@ -226,51 +239,62 @@ export async function submitInventoryCommand(
   previous: InventoryFormState,
   form: FormData,
 ): Promise<InventoryFormState> {
-  const state = await gated(scope, form, async (session, stamp, submissionId, sent) => {
-    const { command } = stamp;
-    let body: InventoryBody | null = null;
-    let typed: InventoryFormValues | null = null;
-    if (hasFields(command)) {
-      typed = inventoryFormValues(sent);
-      const parsed = parseInventoryForm(command, typed);
-      if (!parsed.ok) {
-        return {
-          kind: 'INVALID',
-          command,
-          submissionId,
-          values: typed,
-          fieldErrors: parsed.fieldErrors,
-          message: parsed.message,
-        };
+  const state = await gated(
+    scope,
+    form,
+    previous,
+    async (session, stamp, submissionId, sent, receiptOnly) => {
+      const { command } = stamp;
+      let body: InventoryBody | null = null;
+      let typed: InventoryFormValues | null = null;
+      if (hasFields(command)) {
+        typed = inventoryFormValues(sent);
+        const parsed = parseInventoryForm(command, typed);
+        if (!parsed.ok) {
+          return {
+            kind: 'INVALID',
+            command,
+            submissionId,
+            values: typed,
+            fieldErrors: parsed.fieldErrors,
+            message: parsed.message,
+          };
+        }
+        body = parsed.body;
       }
-      body = parsed.body;
-    }
 
-    const request = inventoryRequestOf(command, targetOf(scope), body, stamp.expectedVersion);
-    if (!request) return { kind: 'REFUSED', reason: 'COMMAND' };
+      const request = inventoryRequestOf(command, targetOf(scope), body, stamp.expectedVersion);
+      if (!request) return { kind: 'REFUSED', reason: 'COMMAND' };
 
-    const result = await issueInventoryCommand(session, command, request, body, submissionId);
-    return outcome(
-      result,
-      {
-        kind: 'UNCONFIRMED',
+      const result = await issueInventoryCommand(
+        session,
         command,
-        correlationId: null,
-        submissionId,
+        receiptOnly ? { ...request, receiptDeadline: stamp.until } : request,
         body,
-        replay: { token: stamp.token, until: stamp.until },
-      },
-      // A refusal names the field of the body as sent (legs renumbered from 0), so the
-      // form is drawn again from that body.
-      body ? valuesOfBody(command, body) : null,
-      (answeredId) => {
-        const { path, params, subject } = landing(scope, command, answeredId);
-        const flash = mintFlash(session, subject, command);
-        // Bound to the organization this session acts for, as every page's links are.
-        return redirect(pageHref(session, path, { ...params, [FLASH_PARAM]: flash }));
-      },
-    );
-  });
+        submissionId,
+      );
+      return outcome(
+        result,
+        {
+          kind: 'UNCONFIRMED',
+          command,
+          correlationId: null,
+          submissionId,
+          body,
+          replay: { token: stamp.token, until: stamp.until },
+        },
+        // A refusal names the field of the body as sent (legs renumbered from 0), so the
+        // form is drawn again from that body.
+        body ? valuesOfBody(command, body) : null,
+        (answeredId) => {
+          const { path, params, subject } = landing(scope, command, answeredId);
+          const flash = mintFlash(session, subject, command);
+          // Bound to the organization this session acts for, as every page's links are.
+          return redirect(pageHref(session, path, { ...params, [FLASH_PARAM]: flash }));
+        },
+      );
+    },
+  );
   return previous.kind === 'UNCONFIRMED' ? afterRetry(previous, state) : state;
 }
 

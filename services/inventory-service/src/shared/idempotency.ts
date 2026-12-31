@@ -490,6 +490,50 @@ export class IdempotencyStore {
     }
   }
 
+  /**
+   * Reconcile a lost response when a fresh command is no longer permissible.
+   * Never claim, take over, expire or run work. The caller must still prove
+   * the receipt against the original domain event and its permission today.
+   */
+  async readReceipt<T>(
+    endpoint: string,
+    request: IdempotentRequest,
+    body: unknown,
+    successStatus: number,
+    stillVisible: ReplayGuard<T>,
+  ): Promise<T> {
+    this.authorize();
+    const { key, replayDeadlineMs } = request;
+    const organizationId = getOrganizationId();
+    const requestHash = this.hash(body);
+    this.assertHorizon(endpoint, replayDeadlineMs, Date.now());
+    await this.assertStoredWindowOpen(endpoint, replayDeadlineMs);
+    const row = await this.prisma.client.idempotencyKey
+      .findFirst({
+        where: { organizationId, endpoint, key, requestHash, state: 'COMPLETED' },
+        select: { responseStatus: true, responseBody: true, expiresAt: true },
+      })
+      .catch((error: unknown) => {
+        if (isTransactionUnavailable(error)) throw inFlight(endpoint);
+        throw error;
+      });
+    // A changed body, actor or unfinished command must look like a missing receipt.
+    await this.assertStoredWindowOpen(endpoint, replayDeadlineMs, row?.expiresAt);
+    if (!row || row.responseStatus !== successStatus) throw RastaError.notFound('Receipt');
+    const stored = row.responseBody as T;
+    await stillVisible(stored);
+    await this.assertStoredWindowOpen(endpoint, replayDeadlineMs, row.expiresAt);
+    idempotentReplaysTotal.inc({ service: SERVICE_NAME, endpoint });
+    return stored;
+  }
+
+  private assertHorizon(endpoint: string, deadline: number | undefined, now: number): void {
+    if (deadline === undefined) return;
+    if (now > deadline) throw windowClosed(endpoint);
+    const retentionMs = this.env.INVENTORY_IDEMPOTENCY_TTL_HOURS * 60 * 60 * 1000;
+    if (deadline > now + retentionMs - this.budgetMs()) throw deadlineBeyondRetention(endpoint);
+  }
+
   /** B, the replay fence's budget ({@link replayFenceBudgetMs}). */
   private budgetMs(): number {
     return replayFenceBudgetMs(this.env.INVENTORY_CLOCK_SKEW_SECONDS);
@@ -498,16 +542,24 @@ export class IdempotencyStore {
   /**
    * The one deadline decision, for a new claim and a stored response alike: a fresh reading of the
    * database clock, on the connection given, past `H` is `REPLAY_WINDOW_CLOSED`. Called after every
-   * wait; no deadline, no reading. A reading that fails throws, and nothing is admitted or replayed.
+   * wait. A receipt lookup also checks its stored expiry even without a caller deadline.
+   * A failed clock reading never admits a command or reveals a stored response.
    */
   private async assertWindowOpen(
     db: ExtendedPrismaClient,
     endpoint: string,
     replayDeadlineMs: number | undefined,
+    receiptExpiresAt?: Date,
   ): Promise<void> {
-    if (replayDeadlineMs === undefined) return;
+    if (replayDeadlineMs === undefined && receiptExpiresAt === undefined) return;
     const databaseNow = await this.readDatabaseClock(db);
-    if (!(databaseNow.getTime() <= replayDeadlineMs)) throw windowClosed(endpoint);
+    if (replayDeadlineMs !== undefined && !(databaseNow.getTime() <= replayDeadlineMs))
+      throw windowClosed(endpoint);
+    if (
+      receiptExpiresAt !== undefined &&
+      (!(databaseNow < receiptExpiresAt) || !(Date.now() < receiptExpiresAt.getTime()))
+    )
+      throw RastaError.notFound('Receipt');
   }
 
   /**
@@ -517,9 +569,10 @@ export class IdempotencyStore {
   private async assertStoredWindowOpen(
     endpoint: string,
     replayDeadlineMs: number | undefined,
+    receiptExpiresAt?: Date,
   ): Promise<void> {
     try {
-      await this.assertWindowOpen(this.prisma.client, endpoint, replayDeadlineMs);
+      await this.assertWindowOpen(this.prisma.client, endpoint, replayDeadlineMs, receiptExpiresAt);
     } catch (error) {
       if (isTransactionUnavailable(error)) throw inFlight(endpoint);
       throw error;
@@ -599,13 +652,7 @@ export class IdempotencyStore {
 
     // The replay fence, before anything is read or written: it depends on nothing stored, so it
     // discloses nothing about the key. Every attempt re-reads the clock (a wait on a holder is one).
-    if (replayDeadlineMs !== undefined) {
-      if (now.getTime() > replayDeadlineMs) throw windowClosed(endpoint);
-      const retentionMs = this.env.INVENTORY_IDEMPOTENCY_TTL_HOURS * 60 * 60 * 1000;
-      if (replayDeadlineMs > now.getTime() + retentionMs - this.budgetMs()) {
-        throw deadlineBeyondRetention(endpoint);
-      }
-    }
+    this.assertHorizon(endpoint, replayDeadlineMs, now.getTime());
 
     const token = randomUUID();
     try {

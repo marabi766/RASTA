@@ -257,7 +257,20 @@ describe('the replay deadline after a wait (FU-171)', () => {
           visible,
         ),
       ).catch((error: unknown) => error);
-    return { prisma, state, clockReadings, work, visible, run };
+    const receipt = () =>
+      runWithContext(context, () =>
+        subject.readReceipt(
+          ENDPOINT,
+          idempotentRequest({
+            'idempotency-key': 'key-abcdefgh',
+            'idempotency-replay-deadline': String(deadlineMs),
+          }),
+          BODY,
+          201,
+          visible,
+        ),
+      );
+    return { prisma, state, clockReadings, work, visible, run, receipt };
   }
 
   const expectClosed = (outcome: unknown) =>
@@ -297,6 +310,34 @@ describe('the replay deadline after a wait (FU-171)', () => {
     expectClosed(await run());
     expect(work).not.toHaveBeenCalled();
     expect(visible).not.toHaveBeenCalled();
+  });
+
+  it('a receipt-only read rechecks visibility and never begins a claim', async () => {
+    const { prisma, receipt, visible } = harness(deadline());
+    expect(await receipt()).toEqual({ id: 'WHS_original' });
+    expect(prisma.client.idempotencyKey.findFirst).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          organizationId: 'ORG_1',
+          key: 'key-abcdefgh',
+          endpoint: ENDPOINT,
+          state: 'COMPLETED',
+          requestHash: hashRequest({ caller: 'USR_1', body: BODY }),
+        },
+      }),
+    );
+    expect(visible).toHaveBeenCalledTimes(1);
+    expect(prisma.transaction).not.toHaveBeenCalled();
+  });
+
+  it('a receipt cannot leave if its deadline passed during the visibility check', async () => {
+    const h = deadline();
+    const { prisma, receipt, visible, state } = harness(h);
+    visible.mockImplementation(async () => {
+      state.databaseNow = h + 1;
+    });
+    await expect(receipt()).rejects.toMatchObject({ code: 'REPLAY_WINDOW_CLOSED' });
+    expect(prisma.transaction).not.toHaveBeenCalled();
   });
 
   it('guard wait: the visibility guard finished past the deadline — the stored body does not leave', async () => {

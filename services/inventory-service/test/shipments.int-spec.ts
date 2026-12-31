@@ -436,6 +436,70 @@ describe('shipments', () => {
       expect(await outboxOf(a)).toHaveLength(3);
     });
 
+    it('recovers only the original actor’s completed shipment without claiming any key', async () => {
+      const a = org();
+      const other = org();
+      const token = orgAdmin(a);
+      const owner = client(api, token);
+      const warehouseId = (await owner.createWarehouse()).body.id as string;
+      const path = '/v1/shipments';
+      const k = key();
+      const body = {
+        originWarehouseId: warehouseId,
+        consigneeOrganizationId: other,
+        orderReference: newOrderReference(),
+        legs: [{ carrierName: 'Road freight', carrierReference: 'WB-2' }],
+      };
+      const lookup = { ...body, replayOnly: true };
+      const store = new Owner({ datasources: { db: { url: ownerDatabaseUrl() } } });
+      const claims = () => store.idempotencyKey.findMany({ where: { organizationId: a, key: k } });
+      try {
+        expect((await owner.post(path, lookup, k)).status).toBe(404);
+        expect((await owner.post(path, { ...body, replayOnly: false }, k)).status).toBe(400);
+        expect(await claims()).toHaveLength(0);
+        expect(await outboxOf(a)).toHaveLength(0);
+        const created = await owner.post(path, body, k);
+        expect(created.status).toBe(201);
+        const before = await claims();
+        expect(before).toHaveLength(1);
+        expect((await client(api, orgAdmin(other)).post(path, lookup, k)).status).toBe(404);
+        expect((await client(api, orgAdmin(a)).post(path, lookup, k)).status).toBe(404);
+        expect(
+          (await owner.post(path, { ...lookup, orderReference: newOrderReference() }, k)).status,
+        ).toBe(404);
+        expect(
+          (await owner.post(path, { ...lookup, legs: [{ carrierName: 'Rail' }] }, k)).status,
+        ).toBe(404);
+        const late = await request(api.app.getHttpServer())
+          .post(path)
+          .set('authorization', 'Bearer ' + token)
+          .set('idempotency-key', k)
+          .set('idempotency-replay-deadline', String(Date.now() - 1))
+          .send(lookup);
+        expect(late.body.code).toBe('REPLAY_WINDOW_CLOSED');
+        const recovered = await request(api.app.getHttpServer())
+          .post(path)
+          .set('authorization', 'Bearer ' + token)
+          .set('idempotency-key', k)
+          .set('idempotency-replay-deadline', String(Date.now() + 60_000))
+          .send(lookup);
+        expect(recovered.status).toBe(201);
+        expect(recovered.body).toEqual(created.body);
+        expect(await claims()).toEqual(before);
+        await store.idempotencyKey.updateMany({
+          where: { organizationId: a, key: k },
+          data: { expiresAt: new Date(1) },
+        });
+        expect((await owner.post(path, lookup, k)).status).toBe(404);
+        expect(await claims()).toHaveLength(1);
+        expect((await owner.get(path)).body.items).toHaveLength(1);
+        expect(await trackingRows(created.body.id)).toHaveLength(1);
+        expect(await outboxOf(a)).toHaveLength(1);
+      } finally {
+        await store.$disconnect();
+      }
+    });
+
     it('never applies a key twice, even after its record expired (the domain backstop)', async () => {
       const a = org();
       const owner = client(api, orgAdmin(a));

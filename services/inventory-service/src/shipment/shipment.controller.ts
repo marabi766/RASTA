@@ -10,10 +10,10 @@ import {
 } from '../shared/idempotency';
 import { COMMAND_NOTE, SHIPMENT_MOVE_NOTE, SHIPMENT_READ_NOTE } from '../shared/notes';
 import {
-  createShipmentSchema,
+  createShipmentInputSchema,
   listShipmentsQuerySchema,
   moveShipmentSchema,
-  type CreateShipmentDto,
+  type CreateShipmentInput,
   type ListShipmentsQuery,
   type MoveShipmentDto,
   type ShipmentView,
@@ -89,23 +89,36 @@ export class ShipmentController {
       'acts for (another’s is 404) — to `consigneeOrganizationId`, with 1 to 10 legs in carrying ' +
       'order. It moves no stock (Q-115): stock leaves through issuing a reservation. The ' +
       'shipment, its legs, its CREATED tracking event and SHIPMENT_CREATED (identifiers only — no ' +
-      'carrier) commit in one transaction. ' +
+      'carrier) commit in one transaction. With replayOnly=true, only a matching completed ' +
+      'receipt is returned. A missing receipt is 404 and no claim is taken. ' +
       COMMAND_NOTE,
   })
   async create(
-    @Body(zodPipe(createShipmentSchema)) dto: CreateShipmentDto,
+    @Body(zodPipe(createShipmentInputSchema)) input: CreateShipmentInput,
     @Headers() headers: IdempotencyHeaders,
   ): Promise<ShipmentView> {
     const request = idempotentRequest(headers);
+    const { replayOnly, ...dto } = input;
     await this.shipments.assertOrigin(dto.originWarehouseId);
     const keyHash = commandKeyHash(CREATE_SHIPMENT_ENDPOINT, request.key);
+    const verify = (stored: ShipmentView): Promise<void> =>
+      this.shipments.assertCreateReplay(dto, keyHash, stored);
+    if (replayOnly) {
+      return this.idempotency.readReceipt<ShipmentView>(
+        CREATE_SHIPMENT_ENDPOINT,
+        request,
+        dto,
+        201,
+        verify,
+      );
+    }
     const { result } = await this.idempotency.execute<ShipmentView>(
       CREATE_SHIPMENT_ENDPOINT,
       request,
       dto,
       201,
       (fence) => this.shipments.create(dto, { fence, keyHash }),
-      (stored) => this.shipments.assertCreateReplay(dto, keyHash, stored),
+      verify,
     );
     return result;
   }

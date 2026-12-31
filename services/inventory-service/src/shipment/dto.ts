@@ -75,6 +75,17 @@ export const createShipmentSchema = z
   .strict();
 export type CreateShipmentDto = z.infer<typeof createShipmentSchema>;
 
+// Transport control only. Exclude it from the original command's canonical request.
+export const createShipmentInputSchema = createShipmentSchema.extend({
+  replayOnly: z
+    .literal(true)
+    .optional()
+    .describe(
+      'Read the original completed receipt only. A missing receipt never creates a shipment.',
+    ),
+});
+export type CreateShipmentInput = z.infer<typeof createShipmentInputSchema>;
+
 /** `POST /v1/shipments/{id}/dispatch` and `…/deliver`. */
 export const moveShipmentSchema = z.object({ expectedVersion: expectedVersionSchema }).strict();
 export type MoveShipmentDto = z.infer<typeof moveShipmentSchema>;
