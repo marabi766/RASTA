@@ -14,6 +14,7 @@ import {
 } from '@/ui';
 import { formatJalaliDateLong, toPersianDigits } from '@/lib/format';
 import {
+  isSupplierCapability,
   qualificationStateLabel,
   supplierCapabilityLabel,
   supplierStatusLabel,
@@ -24,6 +25,7 @@ import type { SupplierComparison } from '../supplier-record-link';
 import {
   qualificationTarget,
   reviewProfileHref,
+  reviewsHref,
   type ReviewOrigin,
 } from '../reviews/review-navigation';
 import { NO_COMMANDS, OWN_CASE_NOTE, type SupplierCommandsView } from './SupplierCommands';
@@ -83,6 +85,25 @@ export interface SupplierDetailScreenProps {
   readonly ownReview?: boolean;
 }
 
+function matchesReview(application: QualificationRecord, review: ReviewOrigin): boolean {
+  if (
+    application.state !== review.state ||
+    !isSupplierCapability(application.capability) ||
+    (review.capability !== undefined && application.capability !== review.capability)
+  ) {
+    return false;
+  }
+  // Only an approved qualification can be current. A pending request must
+  // still be undecided, even if a stale profile describes it as submitted.
+  return (
+    application.state !== 'SUBMITTED' ||
+    (!application.current &&
+      application.decidedAt === null &&
+      application.decisionNote == null &&
+      application.rejectionReason === null)
+  );
+}
+
 export function SupplierDetailScreen({
   result,
   retry,
@@ -135,16 +156,34 @@ export function SupplierDetailScreen({
   }
 
   const supplier = result.data;
-  const selected = review
-    ? supplier.qualifications.find((application) => application.id === review.fromReview)
-    : undefined;
+  const matches = review
+    ? supplier.qualifications.filter((application) => application.id === review.fromReview)
+    : [];
+  const selected = matches.length === 1 ? matches[0] : undefined;
+  const changed = review && selected && !matchesReview(selected, review);
+  // Queue navigation can only narrow the commands already granted by the page.
+  const selectedDecision =
+    selected?.state === 'SUBMITTED' && !changed && !ownReview
+      ? ownValue(commands.decisions, selected.id)
+      : null;
+  const decisions = review ? { [review.fromReview]: selectedDecision } : commands.decisions;
+  const queueReturn =
+    review && !selectedDecision && retry?.id === supplier.id && retry.context ? (
+      <ButtonLink
+        href={reviewsHref(retry.context, review)}
+        tone="quiet"
+        referrerPolicy="no-referrer"
+      >
+        انتخاب درخواست دیگری از صف
+      </ButtonLink>
+    ) : null;
   const performanceRetryHref =
     supplier.organizationId && retry?.id === supplier.id ? retryHref : undefined;
 
   return (
     <div className="flex flex-col gap-6">
       {review && !selected ? (
-        <Alert tone="warning">
+        <Alert tone="warning" actions={queueReturn}>
           درخواست انتخاب‌شده در این پرونده پیدا نشد. برای بررسی دوباره به صف برگردید.
         </Alert>
       ) : null}
@@ -198,14 +237,16 @@ export function SupplierDetailScreen({
       <QualificationsSection
         supplierId={supplier.id}
         qualifications={supplier.qualifications}
-        decisions={commands.decisions}
+        decisions={decisions}
         submit={commands.submit}
         selected={selected}
         selectionNotice={
           <>
-            {review && selected && selected.state !== review.state ? (
+            {changed ? (
               <Alert tone="warning" className="mt-2">
-                وضعیت درخواست با آنچه در صف دیدید تفاوت دارد. وضعیت فعلی پرونده را بررسی کنید.
+                {selected.state !== review.state
+                  ? 'وضعیت درخواست با آنچه در صف دیدید تفاوت دارد. وضعیت فعلی پرونده را بررسی کنید.'
+                  : 'اطلاعات درخواست با صف بررسی مطابقت ندارد. درخواست را دوباره از صف انتخاب کنید.'}
               </Alert>
             ) : null}
             {ownReview ? (
@@ -213,6 +254,7 @@ export function SupplierDetailScreen({
                 {OWN_CASE_NOTE}
               </Alert>
             ) : null}
+            {queueReturn}
           </>
         }
       />

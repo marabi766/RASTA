@@ -1,13 +1,15 @@
 import { parse as parseQuery } from 'node:querystring';
 
-import { render, screen, within, type RenderResult } from '@testing-library/react';
+import { act, fireEvent, render, screen, within, type RenderResult } from '@testing-library/react';
 import { axe } from 'jest-axe';
 import type { ReactElement, ReactNode } from 'react';
 
+import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import { pageHref } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
+import { openSupplierBaseline } from '@/server/supplier-commands';
 import type { SupplierReviewQueueItem } from '@/server/supplier-review-queue';
 import type { QualificationRecord, SupplierDetail } from '@/server/suppliers';
 import { startDeployment } from '@/test/procurement/deployment';
@@ -17,6 +19,11 @@ import SupplierPage from '../[id]/page';
 import SuppliersPage from '../page';
 import SupplierReviewsPage from './page';
 
+const mockReplace = jest.fn();
+jest.mock('next/navigation', () => ({
+  ...jest.requireActual<typeof import('next/navigation')>('next/navigation'),
+  useRouter: () => ({ replace: mockReplace }),
+}));
 jest.mock('next/link', () => ({
   __esModule: true,
   default: ({ href, children, ...rest }: { href: string; children: ReactNode }) => (
@@ -102,6 +109,7 @@ const APPROVAL = {
   decisionNote: 'یادداشت خصوصی',
 };
 const PENDING: QualificationRecord = { ...SUBMISSION, evidenceCount: 1 };
+const OTHER_PENDING = { ...PENDING, id: SECOND, capability: 'WORKSHOP_SERVICE' };
 const PROFILE: SupplierDetail = {
   id: SUMMARY.supplierId,
   organizationId: OWNER,
@@ -145,17 +153,27 @@ async function openPage(href: URL | string = INBOX): Promise<RenderResult> {
   return render(<>{page.props.children}</>);
 }
 
-async function selectRequest(): Promise<URL> {
+async function selectRequest(queueUrl = INBOX): Promise<URL> {
   respondPage([SUBMISSION]);
-  const view = await openPage();
+  const view = await openPage(queueUrl);
   const href = link(/مشاهده‌ی درخواست/);
   view.unmount();
   return href;
 }
 
+function expectReadOnlyReview(): void {
+  expect(screen.queryAllByText(/تأیید صلاحیت…|رد صلاحیت…/)).toHaveLength(0);
+  expect(document.querySelector('li[id^="qualification-"] form')).toBeNull();
+  const back = screen.getByRole('link', { name: 'انتخاب درخواست دیگری از صف' });
+  expect(back).toBeVisible();
+  expect(back).toHaveAttribute('referrerpolicy', 'no-referrer');
+  expect(link('انتخاب درخواست دیگری از صف').href).toBe(link('بازگشت به صف بررسی صلاحیت‌ها').href);
+}
+
 beforeEach(() => {
   startDeployment(JSON.stringify({ provinceId: 'test', modules: ['parts'] }));
   session.mockResolvedValue(UNION_SESSION);
+  mockReplace.mockClear();
   gateway.mockReset().mockRejectedValue(new Error('unexpected gateway read'));
 });
 
@@ -348,14 +366,168 @@ describe('supplier review inbox', () => {
     expect(back.searchParams).toEqual(new URL(url, window.location.origin).searchParams);
   });
 
+  describe.each([
+    { device: 'desktop', width: 1280, reviewer: UNION_SESSION },
+    { device: 'mobile', width: 390, reviewer: SYSTEM_SESSION },
+  ])('$device supplier details', ({ device, width, reviewer }) => {
+    beforeEach(() => {
+      jest.replaceProperty(window, 'innerWidth', width);
+    });
+
+    function activate(control: HTMLElement): void {
+      if (device === 'mobile') {
+        fireEvent.touchStart(control);
+        fireEvent.touchEnd(control);
+      } else {
+        control.focus();
+        expect(control).toHaveFocus();
+      }
+      fireEvent.click(control);
+    }
+
+    it('offers the independent reviewer signed decisions only for the selected request', async () => {
+      session.mockResolvedValue(reviewer);
+      const href = await selectRequest();
+      respond({ ...PROFILE, qualifications: [OTHER_PENDING, PENDING] });
+      await openPage(href);
+      const sibling = document.getElementById('qualification-' + SECOND)!;
+      expect(within(sibling).getByText('خدمات تعمیرگاهی')).toBeVisible();
+      expect(sibling.querySelector('form')).toBeNull();
+      expect(screen.queryByText('نمایش اسناد من')).toBeNull();
+
+      const target = document.getElementById(href.hash.slice(1))!;
+      const submissions = new Set<FormDataEntryValue>();
+      for (const [label, command] of [
+        ['تأیید صلاحیت…', 'APPROVE_QUALIFICATION'],
+        ['رد صلاحیت…', 'REJECT_QUALIFICATION'],
+      ] as const) {
+        const summary = screen.getByText(label);
+        expect(target).toContainElement(summary);
+        activate(summary);
+        const form = summary.closest('details')!.querySelector('form')!;
+        expect(form).toBeVisible();
+        const fields = new FormData(form);
+        expect(openSupplierBaseline(reviewer, fields.get(BASELINE_FIELD), command)).toMatchObject({
+          supplierId: PROFILE.id,
+          qualificationId: FIRST,
+        });
+        expect(fields.get(CSRF_FIELD)).toBe(reviewer.csrfToken);
+        expect(fields.get(SUBMISSION_FIELD)).toBeTruthy();
+        submissions.add(fields.get(SUBMISSION_FIELD)!);
+      }
+      expect(submissions.size).toBe(2);
+    });
+
+    it('keeps the applicant’s private document picker on the ordinary profile', async () => {
+      session.mockResolvedValue(SUPPLIER_SESSION);
+      respond(PROFILE);
+      respond({
+        supplierId: PROFILE.id,
+        organizationId: OWNER,
+        status: 'UNAVAILABLE',
+        reason: 'INSUFFICIENT_DATA',
+      });
+      const profile = pageHref(SUPPLIER_SESSION, '/suppliers/' + PROFILE.id);
+      await openPage(profile);
+      expect(screen.queryAllByText(/تأیید صلاحیت…|رد صلاحیت…/)).toHaveLength(0);
+      const pick = screen.getByRole('button', { name: 'نمایش اسناد من' });
+      await act(async () => activate(pick));
+      expect(mockReplace).toHaveBeenCalledWith(
+        pageHref(SUPPLIER_SESSION, '/suppliers/' + PROFILE.id, { pickEvidence: '1' }),
+        { scroll: false },
+      );
+    });
+
+    it('never falls back to another pending request after the selection disappears', async () => {
+      session.mockResolvedValue(reviewer);
+      const href = await selectRequest();
+      respond({ ...PROFILE, qualifications: [{ ...PENDING, id: SECOND }] });
+      await openPage(href);
+      expect(screen.getByText(/درخواست انتخاب‌شده در این پرونده پیدا نشد/)).toBeVisible();
+      expectReadOnlyReview();
+    });
+
+    it('refuses own-case decisions after acquiring another membership, even as system admin', async () => {
+      session.mockResolvedValue(reviewer);
+      const href = await selectRequest();
+      session.mockResolvedValue({
+        ...SYSTEM_SESSION,
+        accessToken: actingAccessToken(REVIEWER, ['OPERATOR'], {
+          ...SYSTEM,
+          org_ids: [REVIEWER, OWNER],
+          org_roles: [`${REVIEWER}:OPERATOR`, `${OWNER}:SUPPLIER`],
+        }),
+      });
+      respond({ ...PROFILE, qualifications: [PENDING, OTHER_PENDING] });
+      await openPage(href);
+      const target = document.getElementById(href.hash.slice(1))!;
+      expect(within(target).getByText(/سازمان شما صاحب این پرونده است/)).toBeVisible();
+      expect(screen.queryByText(/تأیید صلاحیت…|رد صلاحیت…/)).toBeNull();
+      expectReadOnlyReview();
+    });
+  });
+
+  it('preserves independent decisions on direct visits outside the queue', async () => {
+    respond({ ...PROFILE, qualifications: [OTHER_PENDING, PENDING] });
+    await openPage(pageHref(UNION_SESSION, '/suppliers/' + PROFILE.id));
+    expect(screen.getAllByText('تأیید صلاحیت…')).toHaveLength(2);
+    expect(screen.getAllByText('رد صلاحیت…')).toHaveLength(2);
+    expect(screen.queryByRole('link', { name: 'انتخاب درخواست دیگری از صف' })).toBeNull();
+  });
+
   it('uses the live status after another reviewer has already decided', async () => {
     const href = await selectRequest();
-    respond({ ...PROFILE, qualifications: [APPROVAL] });
+    respond({ ...PROFILE, qualifications: [APPROVAL, OTHER_PENDING] });
     await openPage(href);
     const target = document.getElementById(href.hash.slice(1))!;
     expect(within(target).getByText(/وضعیت درخواست با آنچه در صف دیدید تفاوت دارد/)).toBeVisible();
     expect(within(target).queryByText(/تأیید صلاحیت…|رد صلاحیت…/)).toBeNull();
     expect(within(target).getByText('تأییدشده')).toBeVisible();
+    expectReadOnlyReview();
+  });
+
+  it('keeps a historical selection read-only even with another pending request', async () => {
+    const approved = { ...APPROVAL, id: SECOND };
+    respondPage([approved]);
+    const url = pageHref(UNION_SESSION, INBOX, { state: 'APPROVED', cursor: FIRST, limit: '1' });
+    const queue = await openPage(url);
+    const href = link(/مشاهده‌ی درخواست/);
+    queue.unmount();
+    respond({ ...PROFILE, qualifications: [approved, { ...OTHER_PENDING, id: FIRST }] });
+    await openPage(href);
+    expectReadOnlyReview();
+    expect(link('انتخاب درخواست دیگری از صف').searchParams).toEqual(
+      new URL(url, window.location.origin).searchParams,
+    );
+  });
+
+  it('never promotes a historical selection to a pending decision', async () => {
+    respondPage([APPROVAL]);
+    const queue = await openPage(pageHref(UNION_SESSION, INBOX, { state: 'APPROVED' }));
+    const href = link(/مشاهده‌ی درخواست/);
+    queue.unmount();
+    respond({ ...PROFILE, qualifications: [PENDING, OTHER_PENDING] });
+    await openPage(href);
+    expectReadOnlyReview();
+    expect(link('انتخاب درخواست دیگری از صف').searchParams.get('state')).toBe('APPROVED');
+  });
+
+  it.each([
+    ['changed capability', { capability: 'CONTRACTING' }],
+    ['already current', { current: true }],
+    ['decision date', { decidedAt: APPROVAL.decidedAt }],
+    ['decision note', { decisionNote: APPROVAL.decisionNote }],
+    ['rejection reason', { rejectionReason: 'علت رد' }],
+  ] as const)('refuses inconsistent submission data (%s)', async (_, change) => {
+    const href = await selectRequest(
+      pageHref(UNION_SESSION, INBOX, { capability: SUMMARY.capability }),
+    );
+    respond({ ...PROFILE, qualifications: [{ ...PENDING, ...change }, OTHER_PENDING] });
+    await openPage(href);
+    expectReadOnlyReview();
+    expect(link('انتخاب درخواست دیگری از صف').searchParams.get('capability')).toBe(
+      SUMMARY.capability,
+    );
   });
 
   it('retains the selected application on a retry of the profile read', async () => {
@@ -373,23 +545,14 @@ describe('supplier review inbox', () => {
     expect(screen.getByText(/درخواست انتخاب‌شده در این پرونده پیدا نشد/)).toBeVisible();
     expect(document.getElementById(href.hash.slice(1))).toBeNull();
     expect(screen.queryByText(/تأیید صلاحیت…|رد صلاحیت…/)).toBeNull();
+    expectReadOnlyReview();
   });
 
-  it('refuses own-case decisions after acquiring another membership, even as system admin', async () => {
+  it('refuses an unknown capability even when the queue has no category filter', async () => {
     const href = await selectRequest();
-    session.mockResolvedValue({
-      ...SYSTEM_SESSION,
-      accessToken: actingAccessToken(REVIEWER, ['OPERATOR'], {
-        ...SYSTEM,
-        org_ids: [REVIEWER, OWNER],
-        org_roles: [`${REVIEWER}:OPERATOR`, `${OWNER}:SUPPLIER`],
-      }),
-    });
-    respond(PROFILE);
+    respond({ ...PROFILE, qualifications: [{ ...PENDING, capability: 'UNKNOWN' }, OTHER_PENDING] });
     await openPage(href);
-    const target = document.getElementById(href.hash.slice(1))!;
-    expect(within(target).getByText(/سازمان شما صاحب این پرونده است/)).toBeVisible();
-    expect(screen.queryByText(/تأیید صلاحیت…|رد صلاحیت…/)).toBeNull();
+    expectReadOnlyReview();
   });
 
   it('distinguishes an empty filter from an exhausted page and keeps navigation available', async () => {
