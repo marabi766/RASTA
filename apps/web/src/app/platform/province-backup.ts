@@ -40,6 +40,24 @@ export function databaseName({ service }: BackupTarget): string {
   return 'rasta_' + service.replaceAll('-', '_');
 }
 
+// The drill selects databases. Only the validated local manifest supplies sizes,
+// digests and display labels. Never silently drop a missing or repeated request.
+export function restoreDumpEntries(
+  entries: readonly DumpEntry[],
+  requiredRestores: readonly { service: string; database: string }[],
+): readonly DumpEntry[] | null {
+  const available = new Map(entries.map((entry) => [entry.database, entry]));
+  if (!requiredRestores.length || available.size !== entries.length) return null;
+  const selected: DumpEntry[] = [];
+  for (const { service, database } of requiredRestores) {
+    const entry = available.get(database);
+    if (!entry || databaseName({ service, label: entry.label }) !== database) return null;
+    available.delete(database);
+    selected.push(entry);
+  }
+  return selected;
+}
+
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }

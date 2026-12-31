@@ -3,7 +3,7 @@ import { parseProvinceProfile, provinceServices } from '@rasta/config';
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import { axe } from 'jest-axe';
 import { ProvinceBackup } from './ProvinceBackup';
-import { MAX_LIST_BYTES } from './province-backup';
+import { MAX_LIST_BYTES, restoreDumpEntries, verifyDumpSet } from './province-backup';
 import { inspectDrill, inspectDrillDetails, inspectStandaloneRollback } from './province-drill';
 
 const hash = (value: string): string => createHash('sha256').update(value).digest('hex');
@@ -956,6 +956,7 @@ describe('standalone province-rollback-drill.mjs output', () => {
   const comparison = { name: 'تطبیق دو گزارش تمرین' };
   const needsDrill = /گزارش نهایی نسخهٔ ۵ مربوط به همان فهرست/;
   const sameRequirements = /نیازهای بازیابی هر ۱۰ سرویس در دو گزارش یکسان است/;
+  const restorePicker = 'انتخاب فایل‌های لازم برای بازیابی';
 
   describe('browser-local rollback comparison handoff', () => {
     const inventory = JSON.stringify({ profileDigest: source, targets: databases });
@@ -1042,6 +1043,148 @@ describe('standalone province-rollback-drill.mjs output', () => {
       expect(screen.queryByLabelText(picker)).toBeNull();
       expect(screen.queryByText(confirmed)).toBeNull();
     }
+
+    describe('manifest-backed verification of matched restore requirements', () => {
+      const result = 'نتیجهٔ بررسی پشتیبان‌های لازم برای بازیابی';
+      const verified =
+        /اندازه و اثر انگشت هر ۱۰ فایل لازم برای بازیابی با فهرست پشتیبان تمرین محلی هم‌خوان است/;
+      const selectDumps = (...selection: File[]): void =>
+        select(screen.getByLabelText(restorePicker), ...selection);
+
+      it('takes exactly the requested entries from the manifest and rejects ambiguous bindings', async () => {
+        const entries = dumps.map((entry, index) => ({ ...entry, label: services[index].label }));
+        const [first, second] = requiredRestores;
+        const subset = restoreDumpEntries(entries, [second, first]);
+        expect(subset).toEqual([entries[1], entries[0]]);
+        const verify = (selection: File[]): ReturnType<typeof verifyDumpSet> =>
+          verifyDumpSet(selection, subset ?? [], () => true, jest.fn());
+        await expect(verify(files.slice(0, 2))).resolves.toMatchObject({ kind: 'match' });
+        await expect(verify(files)).resolves.toMatchObject({ kind: 'count-mismatch' });
+        expect(restoreDumpEntries(entries, [])).toBeNull();
+        expect(restoreDumpEntries(entries, [first, first])).toBeNull();
+        expect(restoreDumpEntries(entries.slice(1), [first, second])).toBeNull();
+        expect(restoreDumpEntries([...entries, entries[0]], [first])).toBeNull();
+        expect(restoreDumpEntries(entries, [{ ...first, database: second.database }])).toBeNull();
+      });
+
+      it('checks unordered files against the local manifest without satisfying the full checklist', async () => {
+        const { input } = open();
+        await loadReports(
+          input,
+          original,
+          plannedText.replace(previous.dumpManifestSha256, hash('standalone')),
+        );
+        await verifySource();
+        checkSharedBuilds();
+        await screen.findByRole('link', download);
+        const group = screen.getByRole('group', { name: 'بررسی پشتیبان‌های لازم برای بازیابی' });
+        expect(group).toHaveAttribute('dir', 'rtl');
+        expect(group).toHaveTextContent(/مجوز بازیابی یا استقرار نمی‌دهد/);
+        selectDumps(...[...files].reverse());
+        await screen.findByText(verified);
+        expect(group).not.toHaveTextContent(/private|rasta_/);
+        expect(
+          screen.getByText(/یکپارچگی مجموعهٔ کامل فایل‌های پشتیبان را بررسی کنید/),
+        ).toBeVisible();
+        const checklist = { name: 'دریافت چک‌لیست بازبینی بازیابی' };
+        expect(screen.queryByRole('link', checklist)).toBeNull();
+        await verifySet();
+        expect(await screen.findByRole('link', checklist)).toBeVisible();
+      });
+
+      it('withdraws a match on missing, duplicate, foreign, truncated, altered or unreadable files', async () => {
+        const { input, container } = open();
+        await chooseReports(input, raw, rejectedText, null);
+        selectDumps(...files);
+        await screen.findByText(verified);
+        const [first, ...others] = files;
+        const feedback = screen.getByLabelText(result);
+        selectDumps(...others);
+        expect(feedback).not.toHaveTextContent(verified);
+        await waitFor(() => expect(feedback).toHaveTextContent(/دقیقاً ۱۰ فایل پشتیبان/));
+        selectDumps(others[0], ...others);
+        await waitFor(() => expect(feedback).toHaveTextContent(/نام فایل تکراری است/));
+        selectDumps(new File(['private'], 'private.dump'), ...others);
+        await waitFor(() =>
+          expect(feedback).toHaveTextContent(/نام فایل‌ها با فهرست پشتیبان هم‌خوان نیست/),
+        );
+        selectDumps(new File([], first.name), ...others);
+        await waitFor(() => expect(feedback).toHaveTextContent(/در مرورگر پشتیبانی نمی‌شود/));
+        selectDumps(new File([first.slice(0, -1)], first.name), ...others);
+        await waitFor(() => expect(feedback).toHaveTextContent(/اندازهٔ فایل با اندازهٔ ثبت‌شده/));
+        selectDumps(new File(['x'.repeat(first.size)], first.name), ...others);
+        await waitFor(() =>
+          expect(feedback).toHaveTextContent(/اندازهٔ فایل یکسان است، اما اثر انگشت/),
+        );
+        expect(feedback).toHaveTextContent(services[0].label);
+        interruptRead();
+        selectDumps(...files);
+        await waitFor(() =>
+          expect(feedback).toHaveTextContent(/خواندن فایل یا محاسبهٔ اثر انگشت ممکن نشد/),
+        );
+        expect(container).not.toHaveTextContent(/private|rasta_/);
+        selectDumps(...files);
+        await screen.findByText(verified);
+      });
+
+      it.each([
+        [reportLabel, original],
+        [label, plannedText],
+      ])(
+        'drops completed and pending evidence on identical replacement of %s',
+        async (field, text) => {
+          const { input } = open();
+          await chooseReports(input);
+          selectDumps(...files);
+          await screen.findByText(verified);
+          const replace = (): void => select(screen.getByLabelText(field), file(text));
+          replace();
+          expect(screen.queryByText(verified)).toBeNull();
+          expect(await screen.findByLabelText(result)).toBeEmptyDOMElement();
+          const nextRead = jest.spyOn(files[1], 'slice');
+          const finish = holdFileRead(() => selectDumps(...files));
+          expect(screen.getByLabelText(restorePicker)).toBeDisabled();
+          replace();
+          await screen.findByLabelText(restorePicker);
+          await act(finish);
+          expect(nextRead).not.toHaveBeenCalled();
+          expect(screen.getByLabelText(result)).toBeEmptyDOMElement();
+        },
+      );
+
+      it('requires a new local report and checks the new manifest after its hashes change', async () => {
+        const { input } = open();
+        await chooseReports(input);
+        selectDumps(...files);
+        await screen.findByText(verified);
+        const changed = manifest.replace(dumps[0].sha256, hash('replacement'));
+        select(input, file(changed), file(inventory));
+        expect(screen.queryByText(verified)).toBeNull();
+        expect(screen.queryByLabelText(restorePicker)).toBeNull();
+        const rebound = { ...planned.recovery, dumpManifestSha256: hash(changed) };
+        select(
+          await screen.findByLabelText(reportLabel),
+          file(writeReport({ ...planned, recovery: rebound })),
+        );
+        expect(await screen.findByLabelText(result)).toBeEmptyDOMElement();
+        selectDumps(...files);
+        await screen.findByText(/اندازهٔ فایل یکسان است، اما اثر انگشت/);
+        expect(screen.queryByText(verified)).toBeNull();
+      });
+
+      it('hides the check and forgets its result when the two reports no longer match', async () => {
+        const { input } = open();
+        await chooseReports(input);
+        selectDumps(...files);
+        await screen.findByText(verified);
+        select(screen.getByLabelText(label), file(rejectedText));
+        await screen.findByText(rejectedResult);
+        expect(screen.queryByLabelText(restorePicker)).toBeNull();
+        expect(screen.queryByText(verified)).toBeNull();
+        select(screen.getByLabelText(label), file(plannedText));
+        expect(await screen.findByLabelText(result)).toBeEmptyDOMElement();
+      });
+    });
 
     it('requires the candidate file itself even after a matching digest or planner export', async () => {
       const { input } = open();
@@ -1575,6 +1718,7 @@ describe('standalone province-rollback-drill.mjs output', () => {
       const status = await screen.findByRole('status', comparison);
       expect(status).toHaveTextContent(needsDrill);
       expect(status).not.toHaveTextContent(sameRequirements);
+      expect(screen.queryByLabelText(restorePicker)).toBeNull();
       select(input, file(manifest));
       const reordered = {
         ...restartRecommendation,
@@ -1586,6 +1730,7 @@ describe('standalone province-rollback-drill.mjs output', () => {
       );
       expect(await screen.findByText(sameRequirements)).toBeVisible();
       expect(status).toHaveTextContent(/اصالت فایل‌ها یا آمادگی بازیابی را تأیید نمی‌کند/);
+      expect(screen.getByLabelText(restorePicker)).toBeEnabled();
       expect(
         screen.getByText(/یکپارچگی مجموعهٔ کامل فایل‌های پشتیبان را بررسی کنید/),
       ).toBeVisible();
@@ -1606,6 +1751,7 @@ describe('standalone province-rollback-drill.mjs output', () => {
         fireEvent.change(screen.getByLabelText(field), { target: { value: candidate.pin } });
         expect(status).toHaveTextContent(/ابتدا بررسی شناسه‌ها و فایل‌های انتخابی/);
         expect(status).not.toHaveTextContent(sameRequirements);
+        expect(screen.queryByLabelText(restorePicker)).toBeNull();
         fireEvent.change(screen.getByLabelText(field), { target: { value: '' } });
         expect(status).toHaveTextContent(sameRequirements);
       }
@@ -1639,6 +1785,7 @@ describe('standalone province-rollback-drill.mjs output', () => {
       }
       expect(status).toHaveTextContent(/پوشش سرویس‌ها را در «بررسی پوشش پشتیبان» بازبینی کنید/);
       expect(status).not.toHaveTextContent(sameRequirements);
+      expect(screen.queryByLabelText(restorePicker)).toBeNull();
       expect(picker).toBeDisabled();
     },
   );
