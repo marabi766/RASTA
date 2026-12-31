@@ -1076,6 +1076,31 @@ describe('province recovery evidence', () => {
         return downloadText(await screen.findByRole('link', drillRecord));
       }
 
+      it('binds a destination drill to the local candidate profile without replacing build checks', async () => {
+        const label = 'انتخاب فایل نمایهٔ پیشنهادی در تمرین مقصد';
+        const profileDigest = hash(JSON.stringify([active.provinceId, ['parts']]));
+        const rejected = { ...recovery.rejected, profileDigest };
+        const text = reportText({ recovery: { ...reviewedRecovery, rejected } });
+        render(destination());
+        await matchDestinationRehearsal(file(text));
+        const localProfile = (provinceId: string): File =>
+          new File([JSON.stringify({ provinceId, modules: ['parts'] })], 'private-candidate.json');
+        replace(label, localProfile(active.provinceId));
+        expect(await screen.findByText(drillProfileMatched)).toBeVisible();
+        expectRecordPending();
+        replace(drillPrevious, digestFile(recovery.pin));
+        replace(drillCandidate, digestFile(recovery.rejected.pin));
+        const saved = downloadText(await screen.findByRole('link', drillRecord));
+        expect(saved).not.toContain(profileDigest);
+        expect(saved).not.toContain('private-candidate');
+        replace(recordPicker, reviewFile(saved));
+        expect(await screen.findByText(recordMatch)).toBeVisible();
+        replace(label, localProfile('private-other'));
+        expectRecordPending();
+        expect(await screen.findByText(/در گزارش هم‌خوان نیست/)).toBeVisible();
+        expectRecordPending();
+      });
+
       it('reopens a private destination drill record only after fresh local checks of both build files', async () => {
         const view = render(destination());
         await matchDestinationRehearsal();
