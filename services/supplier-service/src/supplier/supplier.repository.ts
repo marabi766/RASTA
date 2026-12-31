@@ -117,6 +117,12 @@ export type QualificationScope = Pick<
 >;
 type SubmissionSupplier = Pick<Supplier, 'id' | 'organizationId' | 'status'>;
 
+type RegistrationKey = Pick<
+  Supplier,
+  'organizationId' | 'registeredBy' | 'registeredCorrelationId'
+>;
+type RegistrationReceiptRow = RegistrationKey & Pick<Supplier, 'id' | 'registeredAt' | 'status'>;
+
 type SubmissionKey = Pick<
   Qualification,
   'supplierId' | 'organizationId' | 'submittedBy' | 'submittedCorrelationId'
@@ -556,6 +562,21 @@ export class SupplierRepository {
         include: SUPPLIER_INCLUDE,
       }),
     );
+  }
+
+  /** One registration per organization. Keep the actor and original correlation in the query. */
+  async findRegistration(key: RegistrationKey): Promise<RegistrationReceiptRow | null> {
+    return this.prisma.client.supplier.findUnique({
+      where: key,
+      select: {
+        id: true,
+        organizationId: true,
+        registeredBy: true,
+        registeredCorrelationId: true,
+        registeredAt: true,
+        status: true,
+      },
+    });
   }
 
   async findQualification(

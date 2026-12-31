@@ -27,6 +27,7 @@ import {
   qualificationLookupIdSchema,
   qualificationLookupSchema,
   registerSupplierSchema,
+  registrationLookupSchema,
   reinstateSupplierSchema,
   rejectQualificationSchema,
   reviewQueueQuerySchema,
@@ -44,6 +45,8 @@ import {
   type QualificationLookupDto,
   type QualificationReceipt,
   type RegisterSupplierDto,
+  type RegistrationLookupDto,
+  type RegistrationReceipt,
   type ReinstateSupplierDto,
   type RejectQualificationDto,
   type ReviewQueueQuery,
@@ -109,6 +112,24 @@ export class SupplierController {
   })
   async register(@Body(zodPipe(registerSupplierSchema)) dto: RegisterSupplierDto) {
     return this.suppliers.register(dto);
+  }
+
+  @Post('registrations/lookup')
+  @HttpCode(HttpStatus.OK)
+  @Roles(...SUPPLIER_SIDE_ROLES)
+  @Header('Cache-Control', 'private, no-store')
+  @ApiOperation({
+    summary: 'Recover a supplier registration receipt without registering again',
+    description:
+      'Only the registering user with current registration authority in the original organization ' +
+      'can recover a receipt. Send the original registration correlationId (UUID or ULID) in the body. ' +
+      'The receipt shows the registration time and current supplier status. It grants no qualification ' +
+      'or order eligibility. A missing or mismatched receipt returns 404 and leaves the outcome unknown.',
+  })
+  async lookupRegistration(
+    @Body(zodPipe(registrationLookupSchema)) dto: RegistrationLookupDto,
+  ): Promise<RegistrationReceipt> {
+    return this.suppliers.lookupRegistration(dto);
   }
 
   // -- directory (declared before `:id`) ------------------------------------

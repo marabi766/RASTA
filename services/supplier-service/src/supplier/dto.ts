@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { cursorPaginationSchema, plainText, referenceId } from '@rasta/contracts';
+import { cursorPaginationSchema, isoDateTime, plainText, referenceId } from '@rasta/contracts';
 import { CORRELATION_ID_MAX_LENGTH, isWellFormedCorrelationId } from '@rasta/nest-common';
 import { SUPPLIER_CAPABILITIES } from './capabilities';
 import { QUALIFICATION_STATES } from './qualification.state-machine';
@@ -80,6 +80,12 @@ export const registerSupplierSchema = z
 
 export type RegisterSupplierDto = z.infer<typeof registerSupplierSchema>;
 
+const receiptLookupSchema = z.strictObject({
+  correlationId: z.string().max(CORRELATION_ID_MAX_LENGTH).refine(isWellFormedCorrelationId),
+});
+export const registrationLookupSchema = receiptLookupSchema;
+export type RegistrationLookupDto = z.infer<typeof registrationLookupSchema>;
+
 // ---------------------------------------------------------------------------
 // SubmitQualification
 // ---------------------------------------------------------------------------
@@ -130,9 +136,7 @@ export const submitQualificationSchema = z
 export type SubmitQualificationDto = z.infer<typeof submitQualificationSchema>;
 
 export const qualificationLookupIdSchema = identifier;
-export const qualificationLookupSchema = z.strictObject({
-  correlationId: z.string().max(CORRELATION_ID_MAX_LENGTH).refine(isWellFormedCorrelationId),
-});
+export const qualificationLookupSchema = receiptLookupSchema;
 export type QualificationLookupDto = z.infer<typeof qualificationLookupSchema>;
 
 // ---------------------------------------------------------------------------
@@ -438,6 +442,14 @@ export const supplierDetailViewSchema = supplierDirectoryViewSchema
 
 export type SupplierDirectoryView = z.infer<typeof supplierDirectoryViewSchema>;
 export type QualificationView = z.infer<typeof qualificationViewSchema>;
+
+/** Registration confirms identity and time. Active status alone grants no qualification. */
+export const registrationReceiptSchema = z.strictObject({
+  supplierId: identifier,
+  registeredAt: z.string().check(isoDateTime()),
+  supplierStatus: z.enum(SUPPLIER_STATUSES),
+});
+export type RegistrationReceipt = z.infer<typeof registrationReceiptSchema>;
 
 /** A receipt for the submitting actor only, even after a reviewer decides. */
 export const qualificationReceiptSchema = qualificationViewSchema

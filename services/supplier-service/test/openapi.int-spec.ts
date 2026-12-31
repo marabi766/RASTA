@@ -88,6 +88,7 @@ describe('the OpenAPI document describes the application that is running', () =>
       'GET /v1/suppliers/{id}',
       'GET /v1/suppliers/{id}/performance',
       'POST /v1/suppliers',
+      'POST /v1/suppliers/registrations/lookup',
       'POST /v1/suppliers/{id}/qualifications',
       'POST /v1/suppliers/{id}/qualifications/lookup',
       'POST /v1/suppliers/{id}/qualifications/{qualificationId}/approve',

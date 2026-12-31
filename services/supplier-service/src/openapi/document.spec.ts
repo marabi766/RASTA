@@ -114,6 +114,27 @@ describe('request bodies', () => {
     expect(body).not.toContain('objectKey');
   });
 
+  it('documents the private registration lookup without profile or qualification data', () => {
+    const path = '/v1/suppliers/registrations/lookup';
+    const document = enrichOpenApiDocument(withPaths({ [path]: { post: {} } }));
+    const lookup = op(document, path, 'post');
+    const body = lookup.requestBody.content['application/json'].schema;
+    expect(body.required).toEqual(['correlationId']);
+    expect(Object.keys(body.properties)).toEqual(['correlationId']);
+    expect(body.additionalProperties).toBe(false);
+    const receipt = lookup.responses['200'];
+    expect(receipt.headers['Cache-Control'].schema.enum).toEqual(['private, no-store']);
+    const schema = receipt.content['application/json'].schema;
+    expect(Object.keys(schema.properties).sort()).toEqual([
+      'registeredAt',
+      'supplierId',
+      'supplierStatus',
+    ]);
+    expect(schema.required.sort()).toEqual(Object.keys(schema.properties).sort());
+    expect(schema.properties.registeredAt.format).toBe('date-time');
+    expect(schema.properties.supplierStatus.enum).toEqual(['ACTIVE', 'SUSPENDED']);
+  });
+
   it('documents the private submission lookup with only a correlation ID and a minimal receipt', () => {
     const path = '/v1/suppliers/{id}/qualifications/lookup';
     const document = enrichOpenApiDocument(withPaths({ [path]: { post: {} } }));

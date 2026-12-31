@@ -19,6 +19,8 @@ import { toDetailView, toDirectoryView, type SupplierRow } from './views';
 import type {
   ListQualifiedForQuery,
   RegisterSupplierDto,
+  RegistrationLookupDto,
+  RegistrationReceipt,
   SearchSuppliersQuery,
   OrderEligibility,
   StandingOf,
@@ -132,6 +134,34 @@ export class SupplierService {
     return toDetailView(created as unknown as SupplierRow, {
       reviewer: mayReadReviewerNote(created),
     });
+  }
+
+  /** Recover the original registration even if the supplier's standing has changed. */
+  async lookupRegistration({ correlationId }: RegistrationLookupDto): Promise<RegistrationReceipt> {
+    assertCanRegisterSupplier();
+    assertSuppliersEnabled(this.env.RASTA_PROVINCE_PROFILE);
+    const organizationId = getOrganizationId();
+    const actor = requireActor();
+    const row = await this.repository.findRegistration({
+      organizationId,
+      registeredBy: actor,
+      registeredCorrelationId: correlationId,
+    });
+    if (
+      !row ||
+      row.organizationId !== organizationId ||
+      row.registeredBy !== actor ||
+      row.registeredCorrelationId !== correlationId
+    ) {
+      throw RastaError.notFound('Supplier');
+    }
+
+    assertSupplierReadable(row);
+    return {
+      supplierId: row.id,
+      registeredAt: row.registeredAt.toISOString(),
+      supplierStatus: row.status,
+    };
   }
 
   /**
