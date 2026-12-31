@@ -1,3 +1,4 @@
+import { organizationIdSchema } from '@rasta/contracts';
 import { z } from 'zod';
 
 import {
@@ -33,7 +34,11 @@ import { tokenMemberships, tokenPerson } from './realm-roles';
 import type { WebSession } from './session';
 import { sessionAuthority, type SessionTokens } from './session-organization';
 import { signPayload, verifyPayload } from './signed-payload';
-import { SUPPLIER_WRITE_PURPOSE, supplierWriteScope } from './supplier-unresolved';
+import {
+  SUPPLIER_WRITE_PURPOSE,
+  supplierWriteScope,
+  suspensionWriteDigest,
+} from './supplier-unresolved';
 import { readUnresolved, requestDigest, type UnresolvedRequest } from './unresolved-request';
 import { isProvenRefusal, writeThroughGateway, type FieldMapping, type WriteResult } from './write';
 
@@ -443,10 +448,13 @@ const decisionReference = supplierReference.extend({
 
 // The service records rasta_uid. Bind it even if the login subject stays the
 // same on refresh, without putting the reviewer in the readable payload.
-function reviewerPurpose(session: WebSession): string | null {
+function reviewerPurpose(
+  session: WebSession,
+  decision: 'qualification-decision' | 'suspension' = 'qualification-decision',
+): string | null {
   const person = tokenPerson(session.accessToken);
   return person?.platformUser && person.actorId
-    ? `supplier-qualification-decision-lookup:${person.actorId}`
+    ? `supplier-${decision}-lookup:${person.actorId}`
     : null;
 }
 
@@ -624,38 +632,152 @@ function suspensionAnswer(
     .transform(({ id }) => ({ id }));
 }
 
-export const suspendSupplier = (
+const suspensionCommand = z.enum(['SUSPEND', 'REINSTATE']);
+const suspensionReference = supplierReference.extend({
+  command: suspensionCommand,
+  // The episode the original form was drawn on (SupplierBaseline).
+  suspensionId: lookupId.nullable(),
+});
+type SuspensionBody = { readonly reason: string; readonly latestSuspensionId: string | null };
+type ReinstatementBody = { readonly reason: string; readonly suspensionId: string };
+
+async function changeSuspension(
   session: WebSession,
   supplierId: string,
-  body: { readonly reason: string; readonly latestSuspensionId: string | null },
+  change:
+    | { command: 'SUSPEND'; body: SuspensionBody }
+    | { command: 'REINSTATE'; body: ReinstatementBody },
   fetchImpl?: typeof fetch,
-): Promise<WriteResult<WrittenSupplier, ReasonField>> =>
-  writeThroughGateway(session, {
-    path: `${supplierPath(supplierId)}/suspend`,
+): Promise<DecisionResult<ReasonField>> {
+  const { command, body } = change;
+  const purpose = reviewerPurpose(session, 'suspension');
+  const held = purpose ? await supplierHold(session, supplierId, PLATFORM_ROLES) : null;
+  const suspending = command === 'SUSPEND';
+  const suspensionId = suspending ? body.latestSuspensionId : body.suspensionId;
+  const reserved =
+    held?.inFlight &&
+    held.digest === suspensionWriteDigest(session, supplierId, command, body.reason);
+  const result = await writeThroughGateway(session, {
+    path: `${supplierPath(supplierId)}/${suspending ? 'suspend' : 'reinstate'}`,
     body,
     idempotency: 'NONE',
-    schema: suspensionAnswer(supplierId, {
-      status: 'SUSPENDED',
-      latestSuspensionId: body.latestSuspensionId,
-    }),
+    schema: suspensionAnswer(
+      supplierId,
+      suspending
+        ? { status: 'SUSPENDED', latestSuspensionId: body.latestSuspensionId }
+        : { status: 'ACTIVE', suspensionId: body.suspensionId },
+    ),
     mapping: REASON_FIELD_MAPPING,
     fetchImpl,
   });
+  if (
+    !purpose ||
+    !reserved ||
+    (result.kind !== 'UNKNOWN_OUTCOME' && result.kind !== 'IN_PROGRESS')
+  ) {
+    return result;
+  }
+  const reference = suspensionReference.safeParse({
+    holdId: held.id,
+    supplierId,
+    command,
+    suspensionId,
+    correlationId: result.correlationId,
+  });
+  if (!reference.success) return result;
+  return {
+    ...result,
+    recoveryToken: signPayload(session, purpose, reference.data, BASELINE_TTL_SECONDS),
+  };
+}
+
+export const suspendSupplier = (
+  session: WebSession,
+  supplierId: string,
+  body: SuspensionBody,
+  fetchImpl?: typeof fetch,
+): Promise<DecisionResult<ReasonField>> =>
+  changeSuspension(session, supplierId, { command: 'SUSPEND', body }, fetchImpl);
 
 export const reinstateSupplier = (
   session: WebSession,
   supplierId: string,
-  body: { readonly reason: string; readonly suspensionId: string },
+  body: ReinstatementBody,
   fetchImpl?: typeof fetch,
-): Promise<WriteResult<WrittenSupplier, ReasonField>> =>
-  writeThroughGateway(session, {
-    path: `${supplierPath(supplierId)}/reinstate`,
-    body,
+): Promise<DecisionResult<ReasonField>> =>
+  changeSuspension(session, supplierId, { command: 'REINSTATE', body }, fetchImpl);
+
+const suspensionTarget = z.strictObject({
+  supplierId: lookupId,
+  supplierOrganizationId: organizationIdSchema,
+  command: suspensionCommand,
+});
+const suspensionReceipt = z.strictObject({
+  supplierId: lookupId,
+  suspensionId: lookupId,
+  command: suspensionCommand,
+  occurredAt: utcInstant,
+  supplierStatus: z.enum(SUPPLIER_STATUSES),
+});
+
+export type SuspensionLookup =
+  | { readonly kind: 'FOUND'; readonly receipt: z.infer<typeof suspensionReceipt> }
+  | { readonly kind: 'UNAVAILABLE' };
+
+/**
+ * Use the authorized supplier's organization only as a filter. The service
+ * verifies the original operator and correlation. A newer decision may have
+ * changed standing. Neither the receipt nor standing proves order eligibility.
+ * This read never retries the write or releases the supplier's shared slot.
+ */
+export async function lookupSupplierSuspension(
+  session: WebSession,
+  target: z.input<typeof suspensionTarget>,
+  recoveryToken: unknown,
+  fetchImpl?: typeof fetch,
+): Promise<SuspensionLookup> {
+  const parsed = suspensionTarget.safeParse(target);
+  const actor = supplierActor(session);
+  const purpose = reviewerPurpose(session, 'suspension');
+  if (
+    !parsed.success ||
+    !purpose ||
+    !actor ||
+    !canDecideAbout(actor, parsed.data.supplierOrganizationId)
+  ) {
+    return { kind: 'UNAVAILABLE' };
+  }
+  const { supplierId, supplierOrganizationId, command } = parsed.data;
+  const pending = async () => {
+    const ref = verifyPayload(session, purpose, recoveryToken, suspensionReference);
+    if (!ref || ref.supplierId !== supplierId || ref.command !== command) return null;
+    const held = await supplierHold(session, supplierId, PLATFORM_ROLES);
+    return held?.id === ref.holdId && !held.inFlight ? ref : null;
+  };
+  const reference = await pending();
+  if (!reference) return { kind: 'UNAVAILABLE' };
+
+  const result = await writeThroughGateway(session, {
+    path: `${supplierPath(supplierId)}/suspensions/lookup`,
+    body: { supplierOrganizationId, command, correlationId: reference.correlationId },
     idempotency: 'NONE',
-    schema: suspensionAnswer(supplierId, { status: 'ACTIVE', suspensionId: body.suspensionId }),
-    mapping: REASON_FIELD_MAPPING,
+    schema: suspensionReceipt,
+    mapping: { paths: {} },
     fetchImpl,
   });
+  if (
+    result.kind !== 'CREATED' ||
+    result.data.supplierId !== supplierId ||
+    result.data.command !== command ||
+    (command === 'REINSTATE'
+      ? result.data.suspensionId !== reference.suspensionId
+      : result.data.suspensionId === reference.suspensionId) ||
+    !(await pending())
+  ) {
+    return { kind: 'UNAVAILABLE' };
+  }
+  return { kind: 'FOUND', receipt: result.data };
+}
 
 // ---------------------------------------------------------------------------
 // What a command was drawn from
