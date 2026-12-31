@@ -232,6 +232,8 @@ describe('deployment selection', () => {
     ['/v1/rewards', 'rewards'],
     ['/v1/insurance-policies/P1', 'insurance'],
     ['/v1/assets/A1//%69nsurance-Policies/', 'insurance'],
+    ['/v1/assets/A1/insurance-policies/issuance', 'insurance'],
+    ['/v1/assets/A1%2FB/insurance-policies/issuance', 'insurance'],
     ['/v1/assets/A1//%69nsurance-Claims/C1/decision', 'insurance'],
     ['/v1/assets/A1/insurance-quotes', 'insurance'],
     ['/v1/assets/A1%2FB//%69nsurance%2DQuo%74es/', 'insurance'],
