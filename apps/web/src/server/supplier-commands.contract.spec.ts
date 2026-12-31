@@ -51,8 +51,10 @@ import {
 } from '@/test/text-rules';
 
 import {
+  APPROVE_FIELD_MAPPING,
   PLATFORM_ROLES,
   REASON_FIELD_MAPPING,
+  REJECT_FIELD_MAPPING,
   SUPPLIER_SIDE_ROLES,
   approveQualification,
   provenUnwritten,
@@ -96,8 +98,14 @@ const behaviour = [
 
 const COMMANDS = [
   { method: 'register', verb: 'POST', path: '' },
+  { method: 'lookupRegistration', verb: 'POST', path: 'registrations/lookup' },
   { method: 'submitQualification', verb: 'POST', path: ':id/qualifications' },
   { method: 'lookupSubmission', verb: 'POST', path: ':id/qualifications/lookup' },
+  {
+    method: 'lookupDecision',
+    verb: 'POST',
+    path: ':id/qualifications/:qualificationId/decision/lookup',
+  },
   {
     method: 'approveQualification',
     verb: 'POST',
@@ -109,6 +117,7 @@ const COMMANDS = [
     path: ':id/qualifications/:qualificationId/reject',
   },
   { method: 'suspend', verb: 'POST', path: ':id/suspend' },
+  { method: 'lookupSuspension', verb: 'POST', path: ':id/suspensions/lookup' },
   { method: 'reinstate', verb: 'POST', path: ':id/reinstate' },
 ] as const;
 
@@ -135,15 +144,18 @@ describe('the supplier commands and private receipt lookup', () => {
     expect(posts).toEqual(COMMANDS.map((c) => c.method).sort());
   });
 
-  it('returns a private, non-cacheable receipt with HTTP 200', () => {
-    const status = decoratorOf(controller, 'lookupSubmission', 'HttpCode');
-    expect(status?.arguments.map((arg) => arg.getText())).toEqual(['HttpStatus.OK']);
-    const header = decoratorOf(controller, 'lookupSubmission', 'Header');
-    expect(header?.arguments.map((arg) => (ts.isStringLiteral(arg) ? arg.text : '?'))).toEqual([
-      'Cache-Control',
-      'private, no-store',
-    ]);
-  });
+  it.each(['lookupRegistration', 'lookupSubmission', 'lookupDecision', 'lookupSuspension'])(
+    '%s returns a private, non-cacheable receipt with HTTP 200',
+    (method) => {
+      const status = decoratorOf(controller, method, 'HttpCode');
+      expect(status?.arguments.map((arg) => arg.getText())).toEqual(['HttpStatus.OK']);
+      const header = decoratorOf(controller, method, 'Header');
+      expect(header?.arguments.map((arg) => (ts.isStringLiteral(arg) ? arg.text : '?'))).toEqual([
+        'Cache-Control',
+        'private, no-store',
+      ]);
+    },
+  );
 
   it('take no Idempotency-Key: not the controller, not the OpenAPI document, not the gateway route', () => {
     expect(controllerText.toLowerCase()).not.toContain('idempotency');
@@ -167,8 +179,11 @@ describe('who may do what', () => {
 
   it.each([
     ['register', '...SUPPLIER_SIDE_ROLES'],
+    ['lookupRegistration', '...SUPPLIER_SIDE_ROLES'],
     ['submitQualification', '...SUPPLIER_SIDE_ROLES'],
     ['lookupSubmission', '...SUPPLIER_SIDE_ROLES'],
+    ['lookupDecision', '...PLATFORM_ROLES'],
+    ['lookupSuspension', '...PLATFORM_ROLES'],
     ['approveQualification', '...PLATFORM_ROLES'],
     ['rejectQualification', '...PLATFORM_ROLES'],
     ['suspend', '...PLATFORM_ROLES'],
@@ -392,22 +407,25 @@ describe('the text rules the forms copy', () => {
 });
 
 describe('what the service refuses with a sentence, and how the portal says it', () => {
+  const priorDecision = 'was decided by somebody else first';
+  const currentDecision = 'is no longer available for this decision';
   const FRAGMENTS = [
     'is already awaiting a decision',
     'This supplier is already qualified for',
     'already exists for this supplier',
     'and cannot be decided again',
     'cannot move from',
-    'was decided by somebody else first',
+    priorDecision,
     'is already suspended',
     'is not suspended',
     'was suspended by somebody else first',
     'was reinstated by somebody else first',
   ];
 
-  it('every 422 sentence the portal matches is still one the service writes', () => {
+  it('pins each 422 rule to the current service sentence and its portal pattern', () => {
     expect(FRAGMENTS).toHaveLength(SUPPLIER_422_PATTERNS.length);
-    for (const fragment of FRAGMENTS) expect(behaviour).toContain(fragment);
+    const current = FRAGMENTS.map((text) => (text === priorDecision ? currentDecision : text));
+    for (const fragment of current) expect(behaviour).toContain(fragment);
     // And each pattern is made of the same words as its fragment.
     SUPPLIER_422_PATTERNS.forEach(([pattern], index) => {
       const words = FRAGMENTS[index]!.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -415,6 +433,15 @@ describe('what the service refuses with a sentence, and how the portal says it',
         words.replace(/\s+/g, '').slice(0, 12),
       );
     });
+  });
+
+  it.each([priorDecision, currentDecision])('treats the decision refusal “%s” as stale', (text) => {
+    for (const mapping of [APPROVE_FIELD_MAPPING, REJECT_FIELD_MAPPING]) {
+      const sentence = `Qualification QUA_1 ${text}`;
+      expect(mapping.patterns?.find(([pattern]) => pattern.test(sentence))?.[1]).toBe(
+        STALE_MESSAGE,
+      );
+    }
   });
 
   it('a second registration is the service’s ALREADY_EXISTS, a 409', () => {
