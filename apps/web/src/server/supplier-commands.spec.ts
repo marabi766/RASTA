@@ -7,6 +7,7 @@ import {
   BUSINESS_RULE_MESSAGE,
   INVALID_INPUT_MESSAGE,
   STALE_MESSAGE,
+  type RegisterBody,
 } from '@/lib/supplier-commands';
 
 import {
@@ -17,6 +18,7 @@ import {
   isOwnCase,
   latestSuspensionIdOf,
   lookupQualificationSubmission,
+  lookupSupplierRegistration,
   offerableCapabilities,
   openSupplierBaseline,
   openSuspensionIdOf,
@@ -353,6 +355,205 @@ const submitted = {
 
 beforeEach(() => useUnresolvedStore(memoryUnresolvedStore()));
 afterEach(() => useUnresolvedStore());
+
+describe('private recovery of an unresolved supplier registration', () => {
+  const scope = supplierWriteScope(null);
+  const body: RegisterBody = { displayName: 'تأمین‌کننده خصوصی', capabilities: ['GOODS_SUPPLY'] };
+  const receipt = {
+    supplierId: 'SUP_ORIGINAL',
+    registeredAt: '2026-10-23T08:00:00.000Z',
+    supplierStatus: 'ACTIVE',
+  };
+  const lookupUrl = 'http://gateway.test:3000/v1/suppliers/registrations/lookup';
+  const unavailable = { kind: 'UNAVAILABLE' };
+
+  function tryReserve(): Promise<ReserveOutcome> {
+    return reserveUnresolved(S, scope, {
+      key: 'registration-form',
+      digest: requestDigest(S, SUPPLIER_WRITE_PURPOSE, body),
+      ref: null,
+      issuedAt: Date.now(),
+      deadline: null,
+      windowMs: null,
+    });
+  }
+
+  async function reserve(): Promise<UnresolvedAttempt> {
+    const reservation = await tryReserve();
+    if (reservation.kind !== 'RESERVED') throw new Error(reservation.kind);
+    return reservation.attempt;
+  }
+
+  async function lostResponse(): Promise<{ token: string; correlationId: string }> {
+    const attempt = await reserve();
+    const write = gateway(201, { id: receipt.supplierId });
+    const result = await registerSupplier(S, body, async (url, init) => {
+      await write.impl(url, init);
+      throw new TypeError('connection lost after dispatch');
+    });
+    expect(write.seen).toHaveLength(1);
+    expect(write.seen[0]).toMatchObject({
+      method: 'POST',
+      url: 'http://gateway.test:3000/v1/suppliers',
+      body,
+    });
+    expect(result.kind).toBe('UNKNOWN_OUTCOME');
+    expect(result.correlationId).toBe(write.seen[0]!.headers.get('x-correlation-id'));
+    if (!result.recoveryToken) throw new Error('Missing registration recovery token');
+    expect(await settleUnresolved(attempt, 'UNRESOLVED')).toBe(true);
+    return { token: result.recoveryToken, correlationId: result.correlationId };
+  }
+
+  it('recovers the original registration and live status without retrying or granting eligibility', async () => {
+    const { token, correlationId } = await lostResponse();
+    const held = await readUnresolved(S, scope);
+    if (held.kind !== 'PENDING') throw new Error(held.kind);
+    expect(JSON.parse(Buffer.from(token.split('.')[0]!, 'base64url').toString())).toEqual({
+      holdId: held.request.id,
+      correlationId,
+      exp: expect.any(Number),
+    });
+    for (const supplierStatus of ['ACTIVE', 'SUSPENDED']) {
+      const current = { ...receipt, supplierStatus };
+      const { impl, seen } = gateway(200, current, { 'cache-control': 'private, no-store' });
+      expect(await lookupSupplierRegistration(S, token, impl)).toEqual({
+        kind: 'FOUND',
+        receipt: current,
+      });
+      expect(seen).toHaveLength(1);
+      expect(seen[0]).toMatchObject({
+        method: 'POST',
+        url: lookupUrl,
+        cache: 'no-store',
+        redirect: 'manual',
+      });
+      expect(seen[0]!.body).toEqual({ correlationId });
+      const { headers } = seen[0]!;
+      expect(headers.get('authorization')).toBe(`Bearer ${S.accessToken}`);
+      expect(headers.get('x-organization-id')).toBe(S.organizationId);
+      expect(headers.get('x-correlation-id')).toEqual(expect.any(String));
+      expect(headers.get('x-correlation-id')).not.toBe(correlationId);
+      expect(headers.has('idempotency-key')).toBe(false);
+    }
+    expect(await tryReserve()).toEqual({
+      kind: 'HELD',
+      reason: 'RECONCILE_ONLY',
+      request: held.request,
+    });
+  });
+
+  it('rejects altered correlations, other actors, logins, tenants and lost authority before dispatch', async () => {
+    const { token, correlationId } = await lostResponse();
+    const { impl, seen } = gateway(200, receipt);
+    const [payload, signature] = token.split('.');
+    const altered = Buffer.from(payload!, 'base64url')
+      .toString()
+      .replace(correlationId, 'ea564156-6d3e-446b-871b-65624f3d37cb');
+    const tampered = `${Buffer.from(altered).toString('base64url')}.${signature}`;
+    for (const bad of [tampered, correlationId, { correlationId }, 'registration-form', null]) {
+      expect(await lookupSupplierRegistration(S, bad, impl)).toEqual(unavailable);
+    }
+    for (const caller of [
+      { ...S, subject: 'user-2' },
+      { ...S, csrfToken: 'another-login' },
+      { ...session(tokenFor('ORG-B', ['SUPPLIER'])), organizationId: 'ORG-B' },
+      session(tokenFor('ORG-A', ['SUPPLIER'], undefined, { sub: S.subject, rasta_uid: 'USR_2' })),
+      session(tokenFor('ORG-A', ['SUPPLIER'], undefined, {})),
+      session(tokenFor('ORG-A', ['SUPPLIER'], ['ORG-B'])),
+      session(tokenFor('ORG-A', ['SUPPLIER', 'AUDITOR'])),
+      session(tokenFor('ORG-A', ['SYSTEM_ADMIN'])),
+      { ...S, accessTokenExpiresAt: Math.floor(Date.now() / 1000) },
+    ]) {
+      expect(await lookupSupplierRegistration(caller, token, impl)).toEqual(unavailable);
+    }
+    expect(seen).toEqual([]);
+  });
+
+  it.each([
+    [201, { id: receipt.supplierId }, 'CREATED'],
+    [409, problem('ALREADY_EXISTS', 'private'), 'INVALID'],
+  ] as const)('issues no recovery token after a definitive %i', async (status, answer, kind) => {
+    await reserve();
+    const result = await registerSupplier(S, body, gateway(status, answer).impl);
+    expect(result.kind).toBe(kind);
+    expect(result).not.toHaveProperty('recoveryToken');
+  });
+
+  it('requires a matching in-flight reservation to issue a token and a settled hold to use it', async () => {
+    const failed = gateway(504, {}).impl;
+    expect(await registerSupplier(S, body, failed)).not.toHaveProperty('recoveryToken');
+    const attempt = await reserve();
+    const changed = { ...body, displayName: 'نام دیگر' };
+    expect(await registerSupplier(S, changed, failed)).not.toHaveProperty('recoveryToken');
+    const { recoveryToken } = await registerSupplier(S, body, failed);
+    expect(recoveryToken).toEqual(expect.any(String));
+    const { impl, seen } = gateway(200, receipt);
+    expect(await lookupSupplierRegistration(S, recoveryToken, impl)).toEqual(unavailable);
+    await settleUnresolved(attempt, 'UNRESOLVED');
+    const later = Date.now() + 31 * 60_000;
+    const renewed = { ...S, accessTokenExpiresAt: Math.floor(later / 1000) + 600 };
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(later);
+    try {
+      expect(await lookupSupplierRegistration(renewed, recoveryToken, impl)).toEqual(unavailable);
+    } finally {
+      clock.mockRestore();
+    }
+    expect(seen).toEqual([]);
+  });
+
+  it.each([
+    [401, problem('TOKEN_EXPIRED', 'private')],
+    [403, problem('FORBIDDEN', 'private')],
+    [404, problem('NOT_FOUND', 'missing or foreign')],
+    [503, receipt],
+    [307, receipt],
+    [200, [receipt, receipt]],
+    [200, { ...receipt, supplierId: '../other' }],
+    [200, { ...receipt, registeredAt: '2026-02-31T12:00:00Z' }],
+    [200, { ...receipt, supplierStatus: 'UNKNOWN' }],
+    [200, { ...receipt, eligible: true }],
+    [200, { ...receipt, displayName: body.displayName }],
+  ] as const)('discloses nothing on a refusal or unsafe receipt #%#', async (status, answer) => {
+    const { token } = await lostResponse();
+    const { impl, seen } = gateway(status, answer);
+    expect(await lookupSupplierRegistration(S, token, impl)).toEqual(unavailable);
+    expect(seen.map((call) => call.url)).toEqual([lookupUrl]);
+    expect(await tryReserve()).toMatchObject({ kind: 'HELD', reason: 'RECONCILE_ONLY' });
+  });
+
+  it('discards a late registration receipt if authority expires during lookup', async () => {
+    const { token } = await lostResponse();
+    const { impl, seen } = gateway(200, receipt);
+    const clock = jest.spyOn(Date, 'now');
+    try {
+      const late: typeof fetch = async (url, init) => {
+        const reply = await impl(url, init);
+        clock.mockReturnValue(S.accessTokenExpiresAt * 1000);
+        return reply;
+      };
+      expect(await lookupSupplierRegistration(S, token, late)).toEqual(unavailable);
+      expect(seen).toHaveLength(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('discards a late reply if the registration hold has been replaced', async () => {
+    const { token } = await lostResponse();
+    const held = await readUnresolved(S, scope);
+    if (held.kind !== 'PENDING') throw new Error(held.kind);
+    const release = releaseToken(S, scope, held.request);
+    const { impl, seen } = gateway(200, receipt);
+    const late: typeof fetch = async (url, init) => {
+      await releaseUnresolved(S, scope, release);
+      await settleUnresolved(await reserve(), 'UNRESOLVED');
+      return impl(url, init);
+    };
+    expect(await lookupSupplierRegistration(S, token, late)).toEqual(unavailable);
+    expect(await lookupSupplierRegistration(S, token, impl)).toEqual(unavailable);
+    expect(seen).toHaveLength(1);
+  });
+});
 
 describe('private lookup of an unresolved qualification submission', () => {
   const supplierId = 'SUP_1';

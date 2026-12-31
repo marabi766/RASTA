@@ -259,20 +259,6 @@ const receiptId = z
   .min(1)
   .refine((id) => id === id.trim());
 
-export const registerSupplier = (
-  session: WebSession,
-  body: RegisterBody,
-  fetchImpl?: typeof fetch,
-): Promise<WriteResult<WrittenSupplier, RegisterField>> =>
-  writeThroughGateway(session, {
-    path: '/v1/suppliers',
-    body,
-    idempotency: 'NONE',
-    schema: answerSchema,
-    mapping: REGISTER_FIELD_MAPPING,
-    fetchImpl,
-  });
-
 const supplierPath = (supplierId: string): string =>
   `/v1/suppliers/${encodeURIComponent(supplierId)}`;
 
@@ -290,13 +276,96 @@ const lookupReference = supplierReference.extend({ capability: z.enum(SUPPLIER_C
 
 async function supplierHold(
   session: WebSession,
-  supplierId: string,
+  supplierId: string | null,
   roles: readonly string[] = SUPPLIER_SIDE_ROLES,
 ): Promise<UnresolvedRequest | null> {
   const actor = supplierActor(session);
   if (!actor?.organizationId || !holds(actor, roles)) return null;
   const held = await readUnresolved(session, supplierWriteScope(supplierId));
   return held.kind === 'PENDING' && !held.request.former ? held.request : null;
+}
+
+const registrationReference = supplierReference.omit({ supplierId: true });
+const registrationReceipt = z.strictObject({
+  supplierId: lookupId,
+  registeredAt: utcInstant,
+  supplierStatus: z.enum(SUPPLIER_STATUSES),
+});
+
+// The service records the platform actor (or subject). Bind that identity in
+// addition to the login and organization, without putting it in the readable token.
+function registrationPurpose(session: WebSession): string | null {
+  const actor = receiptId.safeParse(tokenPerson(session.accessToken)?.actorId);
+  return actor.success && session.accessTokenExpiresAt > Math.floor(Date.now() / 1000)
+    ? `supplier-registration-lookup:${actor.data}`
+    : null;
+}
+
+export async function registerSupplier(
+  session: WebSession,
+  body: RegisterBody,
+  fetchImpl?: typeof fetch,
+): Promise<WriteResult<WrittenSupplier, RegisterField> & { readonly recoveryToken?: string }> {
+  // runRegister reserves the form body itself before the gateway assigns a correlation.
+  const purpose = registrationPurpose(session);
+  const held = purpose ? await supplierHold(session, null) : null;
+  const holdId =
+    held?.inFlight && held.digest === requestDigest(session, SUPPLIER_WRITE_PURPOSE, body)
+      ? held.id
+      : null;
+  const result = await writeThroughGateway(session, {
+    path: '/v1/suppliers',
+    body,
+    idempotency: 'NONE',
+    schema: answerSchema,
+    mapping: REGISTER_FIELD_MAPPING,
+    fetchImpl,
+  });
+  if (!purpose || !holdId || (result.kind !== 'UNKNOWN_OUTCOME' && result.kind !== 'IN_PROGRESS')) {
+    return result;
+  }
+  const reference = registrationReference.safeParse({
+    holdId,
+    correlationId: result.correlationId,
+  });
+  if (!reference.success) return result;
+  return {
+    ...result,
+    recoveryToken: signPayload(session, purpose, reference.data, BASELINE_TTL_SECONDS),
+  };
+}
+
+export type RegistrationLookup =
+  | { readonly kind: 'FOUND'; readonly receipt: z.infer<typeof registrationReceipt> }
+  | { readonly kind: 'UNAVAILABLE' };
+
+/** Recover only the service's registration receipt. Status alone grants no qualification. */
+export async function lookupSupplierRegistration(
+  session: WebSession,
+  recoveryToken: unknown,
+  fetchImpl?: typeof fetch,
+): Promise<RegistrationLookup> {
+  const authorize = () => {
+    const purpose = registrationPurpose(session);
+    return purpose ? verifyPayload(session, purpose, recoveryToken, registrationReference) : null;
+  };
+  const reference = authorize();
+  if (!reference) return { kind: 'UNAVAILABLE' };
+  const stillPending = async (): Promise<boolean> => {
+    const held = await supplierHold(session, null);
+    return held?.id === reference.holdId && !held.inFlight && authorize() !== null;
+  };
+  if (!(await stillPending())) return { kind: 'UNAVAILABLE' };
+  const result = await writeThroughGateway(session, {
+    path: '/v1/suppliers/registrations/lookup',
+    body: { correlationId: reference.correlationId },
+    idempotency: 'NONE',
+    schema: registrationReceipt,
+    mapping: { paths: {} },
+    fetchImpl,
+  });
+  if (result.kind !== 'CREATED' || !(await stillPending())) return { kind: 'UNAVAILABLE' };
+  return { kind: 'FOUND', receipt: result.data };
 }
 
 // Submission returns the applicant's private QualificationView. The supplier is
