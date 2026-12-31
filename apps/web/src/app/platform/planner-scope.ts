@@ -35,6 +35,12 @@ interface PlannerScope {
   plannerKey: string;
 }
 
+// Insurance is on an individual machine's page. Start at the authorized list
+// without picking an asset for the operator or granting access to any record.
+const ASSET_LIST = '/assets';
+const INSURANCE_GATE = '/insurance-policies';
+const INSURANCE_DESTINATION = 'بیمهٔ ماشین‌آلات (انتخاب ماشین)';
+
 // Keep different discovery views distinct, but resolve the current context only at open time.
 function navigationKey(item: PortalItem): string {
   return createHash('sha256')
@@ -92,12 +98,17 @@ export function plannerScope(
   // Keep the wider prospective menu for the change preview, including disabled modules.
   const scoped: PlannerScope['scoped'] = [];
   for (const item of navigation) {
-    const gate = provincePageProviders(provinceNavigationHref(item), dependencies);
-    if (!gate) continue;
     const entryKey = navigationKey(item);
+    const insurance =
+      item.href === ASSET_LIST && !item.destination && live.get(entryKey) === ASSET_LIST;
+    const gate = provincePageProviders(
+      insurance ? INSURANCE_GATE : provinceNavigationHref(item),
+      dependencies,
+    );
+    if (!gate) continue;
     const active = gate.providers.some((id) => enabled.has(id));
     scoped.push({
-      label: item.label,
+      label: insurance ? INSURANCE_DESTINATION : item.label,
       ...gate,
       entryKey,
       liveHref: active ? currentLiveHref(item, live.get(entryKey)) : null,
