@@ -365,12 +365,15 @@ export async function readExactBytes(file: File, expected: number): Promise<Arra
   if (file.size !== expected) return null;
   const part = file.slice(0, expected + 1);
   if (part.size !== expected) return null;
-  const bytes = await new Promise<ArrayBuffer | null>((resolve) => {
+  const bytes = await new Promise<ArrayBuffer>((resolve, reject) => {
     const reader = new FileReader();
-    reader.onloadend = () => resolve(reader.result instanceof ArrayBuffer ? reader.result : null);
+    reader.onloadend = () => {
+      if (reader.result instanceof ArrayBuffer) resolve(reader.result);
+      else reject(new Error('File read interrupted'));
+    };
     reader.readAsArrayBuffer(part);
   });
-  return bytes?.byteLength === expected ? bytes : null;
+  return bytes.byteLength === expected ? bytes : null;
 }
 
 function dumpSizeIssue(file: File, entry: DumpEntry): 'unsupported' | 'size-mismatch' | null {

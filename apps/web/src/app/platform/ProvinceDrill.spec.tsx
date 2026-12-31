@@ -948,6 +948,17 @@ describe('standalone province-rollback-drill.mjs output', () => {
     const mismatch = /گزارش قبلی تطبیق بازگشت با شواهد فعلی یکسان نیست/;
     const suffix = ' در تمرین مستقل';
     const original = writeReport(planned);
+    const retryPrevious = { name: 'تلاش دوباره برای خواندن فایل چکیدهٔ ساخت قبلی' + suffix };
+    const retryReplaced = { name: 'تلاش دوباره برای خواندن فایل چکیدهٔ ساخت جایگزین‌شده' + suffix };
+
+    function interruptRead(): void {
+      jest.spyOn(FileReader.prototype, 'readAsArrayBuffer').mockImplementationOnce(function (
+        this: FileReader,
+      ) {
+        this.dispatchEvent(new ProgressEvent('abort'));
+        this.dispatchEvent(new ProgressEvent('loadend'));
+      });
+    }
 
     async function loadReports(
       input: HTMLElement,
@@ -987,6 +998,128 @@ describe('standalone province-rollback-drill.mjs output', () => {
       expect(screen.queryByLabelText(picker)).toBeNull();
       expect(screen.queryByText(confirmed)).toBeNull();
     }
+
+    it('retries both interrupted standalone build files independently before allowing export again', async () => {
+      const { input, container } = open();
+      await loadReports(input);
+      checkBuilds();
+      const saved = await save();
+      select(screen.getByLabelText(picker), new File([saved], 'comparison.txt'));
+      await screen.findByText(confirmed);
+
+      const old = screen.getByLabelText(previousFileLabel + suffix);
+      const next = screen.getByLabelText(replacedFileLabel + suffix);
+      const previousFile = digestFile(previous.pin);
+      const candidateFile = digestFile(candidate.pin);
+      const previousReads = jest.spyOn(previousFile, 'slice');
+      const candidateReads = jest.spyOn(candidateFile, 'slice');
+      interruptRead();
+      select(old, previousFile);
+      expectUnavailable();
+      jest.spyOn(FileReader.prototype, 'readAsArrayBuffer').mockImplementationOnce(() => {
+        throw new Error('private-read-error');
+      });
+      select(next, candidateFile);
+      const retry = await screen.findByRole('button', retryPrevious);
+      expect(await screen.findByRole('button', retryReplaced)).toBeVisible();
+      expect(old).toHaveAccessibleDescription(/فقط در حافظهٔ این صفحه/);
+      expect(next).toHaveAttribute('aria-invalid', 'true');
+      expect(screen.queryByText(plannedResult)).toBeNull();
+      expectUnavailable();
+      for (const secret of [previousFile.name, previous.pin, candidate.pin, 'private-read-error'])
+        expect(container.innerHTML).not.toContain(secret);
+
+      fireEvent.click(retry);
+      expect(old).toHaveFocus();
+      await waitFor(() => expect(screen.getAllByText(pinMatched)).toHaveLength(2));
+      expect(screen.queryByRole('button', retryPrevious)).toBeNull();
+      expect(previousReads).toHaveBeenCalledTimes(2);
+      expect(candidateReads).toHaveBeenCalledTimes(1);
+      expectUnavailable();
+
+      fireEvent.click(screen.getByRole('button', retryReplaced));
+      expect(next).toHaveFocus();
+      expect(await save()).toBe(saved);
+      expect(candidateReads).toHaveBeenCalledTimes(2);
+      expect(screen.queryByRole('button', retryReplaced)).toBeNull();
+      expect(screen.getAllByText(replacedMatched)).toHaveLength(2);
+      expect(screen.getByText(plannedResult)).toBeVisible();
+      expect(screen.queryByText(confirmed)).toBeNull();
+    });
+
+    it('rejects mismatched and malformed standalone build bytes after an interrupted read', async () => {
+      const { input, container } = open();
+      await loadReports(input, writeReport(province), rejectedText);
+      checkBuilds(rejectedFileLabel);
+      await save();
+      const next = screen.getByLabelText(rejectedFileLabel + suffix);
+      const retry = { name: 'تلاش دوباره برای خواندن فایل چکیدهٔ ساخت ردشده' + suffix };
+      const wrong = hash('unexpected build');
+      interruptRead();
+      select(next, digestFile(wrong));
+      fireEvent.click(await screen.findByRole('button', retry));
+      expect(await screen.findByText(/با شناسهٔ ساخت ردشده در گزارش هم‌خوان نیست/)).toBeVisible();
+      expect(screen.queryByRole('button', retry)).toBeNull();
+      expect(screen.queryByText(rejectedResult)).toBeNull();
+      expect(container.innerHTML).not.toContain(wrong);
+      expectUnavailable();
+
+      const malformed = new File([wrong.slice(1), new Uint8Array([0xff]), '\n'], 'invalid.sha256');
+      interruptRead();
+      select(next, malformed);
+      fireEvent.click(await screen.findByRole('button', retry));
+      const invalidDigest = /فایل چکیدهٔ ساخت ردشده معتبر نیست/;
+      expect(await screen.findByText(invalidDigest)).toBeVisible();
+      expect(screen.queryByRole('button', retry)).toBeNull();
+      const disguised = new File([rejectedText], 'private-build.sha256');
+      Object.defineProperty(disguised, 'size', { value: malformed.size });
+      select(next, disguised);
+      expect(await screen.findByText(invalidDigest)).toBeVisible();
+      expect(screen.queryByRole('button', retry)).toBeNull();
+      expectUnavailable();
+      select(next, digestFile(candidate.pin));
+      expect(await screen.findByRole('link', download)).toBeVisible();
+    });
+
+    it('discards a late build retry when a replacement standalone report has the same pins', async () => {
+      const { input } = open();
+      await loadReports(input);
+      checkBuilds();
+      const saved = await save();
+      interruptRead();
+      select(screen.getByLabelText(previousFileLabel + suffix), digestFile(previous.pin));
+      const retry = await screen.findByRole('button', retryPrevious);
+      const finish = holdFileRead(() => fireEvent.click(retry));
+      expect(screen.queryByRole('button', retryPrevious)).toBeNull();
+      expectUnavailable();
+
+      const replacement = plannedText.replace(previous.dumpManifestSha256, hash('new fixture'));
+      select(screen.getByLabelText(label), file(replacement));
+      await screen.findByText(sameRequirements);
+      select(screen.getByLabelText(replacedFileLabel + suffix), digestFile(candidate.pin));
+      await waitFor(() => expect(screen.getAllByText(replacedMatched)).toHaveLength(2));
+      await act(finish);
+      expect(screen.getAllByText(pinMatched)).toHaveLength(1);
+      expectUnavailable();
+      select(screen.getByLabelText(previousFileLabel + suffix), digestFile(previous.pin));
+      expect(await save()).not.toBe(saved);
+    });
+
+    it('keeps a later manual check in place of a pending standalone file retry', async () => {
+      const { input } = open();
+      await loadReports(input);
+      checkBuilds();
+      await save();
+      interruptRead();
+      select(screen.getByLabelText(previousFileLabel + suffix), digestFile(previous.pin));
+      const retry = await screen.findByRole('button', retryPrevious);
+      const finish = holdFileRead(() => fireEvent.click(retry));
+      fireEvent.change(screen.getByLabelText(standalonePin), { target: { value: previous.pin } });
+      await act(finish);
+      expect(screen.getAllByText(pinMatched)).toHaveLength(2);
+      expect(screen.queryByRole('button', retryPrevious)).toBeNull();
+      expectUnavailable();
+    });
 
     it.each([
       [planned, plannedText, replacedFileLabel, /برنامه‌ریزی‌شده بود/],
@@ -2397,6 +2530,10 @@ it('rejects report-derived, malformed and unreadable digest files without disclo
 });
 
 function selectPendingFile(picker: HTMLElement, evidence: File): () => Promise<void> {
+  return holdFileRead(() => select(picker, evidence));
+}
+
+function holdFileRead(start: () => void): () => Promise<void> {
   let finish!: () => Promise<void>;
   jest.spyOn(FileReader.prototype, 'readAsArrayBuffer').mockImplementationOnce(function (
     this: FileReader,
@@ -2408,7 +2545,7 @@ function selectPendingFile(picker: HTMLElement, evidence: File): () => Promise<v
         this.readAsArrayBuffer(part);
       });
   });
-  select(picker, evidence);
+  start();
   return finish;
 }
 

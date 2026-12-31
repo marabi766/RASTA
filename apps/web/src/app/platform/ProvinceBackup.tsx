@@ -62,7 +62,8 @@ const replacements = [
 ] as const;
 type ComparisonKey = 'comparePreviousPin' | 'compareCandidatePin' | 'compareCandidateProfileDigest';
 type DigestComparison = PinComparison | 'matches-other-build';
-type BuildFileComparison = Exclude<DigestComparison, 'match'> | 'build-file-match';
+type BuildFileComparison =
+  Exclude<DigestComparison, 'match'> | 'build-file-match' | 'unreadable-file';
 type Comparison = DigestComparison | BuildFileComparison | 'reading' | 'invalid-file' | null;
 type ComparisonField = {
   key: ComparisonKey;
@@ -79,7 +80,7 @@ type Selection = {
   selection: number;
   reference: string | null;
   comparisons: Partial<Record<ComparisonKey, Comparison>>;
-  oppositeFiles: Partial<Record<ComparisonKey, File>>;
+  retainedFiles: Partial<Record<ComparisonKey, File>>;
 };
 type ReportResult<T> =
   | { kind: 'reading' | 'unverified' }
@@ -163,6 +164,8 @@ function compareDigest(field: ComparisonField, value: string): DigestComparison 
 }
 
 function comparisonError(field: ComparisonField, comparison: Comparison): string | undefined {
+  if (comparison === 'unreadable-file')
+    return `خواندن ${field.fileSubject} ممکن نشد. فایل انتخاب‌شده فقط در حافظهٔ این صفحه نگه داشته می‌شود.`;
   if (comparison === 'invalid-file')
     return field.key === 'compareCandidateProfileDigest'
       ? 'فایل تطبیق مقصد معتبر نیست. فایل اصلی طرح تأییدشده را انتخاب کنید.'
@@ -1609,14 +1612,14 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
     const attempt = (attempts.current[key] ?? 0) + 1;
     attempts.current[key] = attempt;
 
-    function record(comparison: Comparison, oppositeFile?: File): void {
+    function record(comparison: Comparison, retainedFile?: File): void {
       if (selection !== ticket.current || attempt !== attempts.current[key]) return;
       setEvidence((current) =>
         current && 'selection' in current && current.selection === selection
           ? {
               ...current,
               comparisons: { ...current.comparisons, [key]: comparison },
-              oppositeFiles: { ...current.oppositeFiles, [key]: oppositeFile },
+              retainedFiles: { ...current.retainedFiles, [key]: retainedFile },
             }
           : current,
       );
@@ -1629,9 +1632,11 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
       key === 'compareCandidateProfileDigest'
         ? await compareTargetFile(input, field.check)
         : await compareBuildFile(input, field);
+    if (result === 'unreadable-file' && !('matchesRevision' in build))
+      return record('invalid-file');
     record(
       result === 'invalid' ? 'invalid-file' : result,
-      result === 'matches-other-build' ? input : undefined,
+      result === 'matches-other-build' || result === 'unreadable-file' ? input : undefined,
     );
   }
 
@@ -1690,7 +1695,7 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
           selection: current,
           reference,
           comparisons: {},
-          oppositeFiles: {},
+          retainedFiles: {},
         });
       }
     } catch {
@@ -1925,9 +1930,14 @@ function comparisonFields(
 const BUILD_DIGEST_FILE_BYTES = 64 + 1;
 
 async function compareBuildFile(file: File, field: ComparisonField): Promise<BuildFileComparison> {
+  let bytes: ArrayBuffer | null;
   try {
-    const bytes = await readExactBytes(file, BUILD_DIGEST_FILE_BYTES);
-    if (!bytes) return 'invalid';
+    bytes = await readExactBytes(file, BUILD_DIGEST_FILE_BYTES);
+  } catch {
+    return 'unreadable-file';
+  }
+  if (!bytes) return 'invalid';
+  try {
     const raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
     if (!raw.endsWith('\n')) return 'invalid';
     const result = compareDigest(field, raw.slice(0, -1));
@@ -1942,15 +1952,18 @@ function ComparisonInput({
   suffix,
   buildHint,
   error,
+  retryFile,
   compare,
 }: {
   field: ComparisonField;
   suffix: string;
   buildHint: string;
   error: string | undefined;
+  retryFile: File | undefined;
   compare: ReviewProps['compare'];
 }): ReactElement {
   const manual = useRef<HTMLInputElement>(null);
+  const fileControl = useRef<HTMLInputElement>(null);
   const target = field.key === 'compareCandidateProfileDigest';
 
   function selectFile(event: ChangeEvent<HTMLInputElement>): void {
@@ -1984,6 +1997,7 @@ function ComparisonInput({
             </span>
             <input
               id={control.id + '-file'}
+              ref={fileControl}
               aria-labelledby={control.id + '-file-label'}
               aria-describedby={[!target && buildHint, control['aria-describedby']]
                 .filter(Boolean)
@@ -1995,6 +2009,21 @@ function ComparisonInput({
               onChange={selectFile}
             />
           </label>
+          {retryFile && (
+            <Button
+              type="button"
+              tone="secondary"
+              className="self-start"
+              onClick={() => {
+                fileControl.current?.focus();
+                void compare(field, retryFile);
+              }}
+            >
+              <RotateCcw size={16} aria-hidden />
+              تلاش دوباره برای خواندن {field.fileSubject}
+              {suffix}
+            </Button>
+          )}
         </>
       )}
     </Field>
@@ -2024,8 +2053,8 @@ function ReportReview({
     build.comparisons.compareCandidatePin === 'matches-other-build';
   const previous = checks.find(({ key }) => key === 'comparePreviousPin');
   const candidate = checks.find(({ key }) => key === 'compareCandidatePin');
-  const previousFile = build?.oppositeFiles.compareCandidatePin;
-  const candidateFile = build?.oppositeFiles.comparePreviousPin;
+  const previousFile = build?.retainedFiles.compareCandidatePin;
+  const candidateFile = build?.retainedFiles.comparePreviousPin;
   return (
     <>
       {build && (
@@ -2046,6 +2075,9 @@ function ReportReview({
               suffix={reviewSuffix[scope]}
               buildHint={buildHint}
               error={check.error}
+              retryFile={
+                check.comparison === 'unreadable-file' ? build.retainedFiles[check.key] : undefined
+              }
               compare={compare}
             />
           ))}
