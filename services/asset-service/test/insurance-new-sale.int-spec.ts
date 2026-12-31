@@ -169,7 +169,27 @@ describe('durable fixture issuance', () => {
         await expect(restarted.client.outboxMessage.count({ where })).resolves.toBe(0);
       });
     };
-    return { org, actor, where, assetId, expectNoPolicyEffects };
+    const transferAndReturn = async ({
+      repository,
+      assets,
+    }: Pick<ReturnType<typeof saleServices>, 'repository' | 'assets'>): Promise<void> => {
+      for (const [from, to] of [
+        [org.a, org.b],
+        [org.b, org.a],
+      ] as const) {
+        await repository.upsertOrganizationRef({
+          id: to,
+          name: 'سازمان آزمون',
+          type: 'DEHYARI',
+          status: 'ACTIVE',
+          sourceEvent: 'itest',
+        });
+        await asActor({ ...actor, organizationId: from, roles: ['ORGANIZATION_ADMIN'] }, () =>
+          assets.transfer(assetId, { toOrganizationId: to, reason: 'آزمون انتقال' }),
+        );
+      }
+    };
+    return { org, actor, where, assetId, expectNoPolicyEffects, transferAndReturn };
   }
 
   // Keep review and first dispatch on the same UTC day without freezing database I/O.
@@ -192,7 +212,8 @@ describe('durable fixture issuance', () => {
   }
 
   it('binds the authorized second quote to one durable simulation without issuing a policy', async () => {
-    const { org, actor, where, assetId, expectNoPolicyEffects } = await seedSale();
+    const { org, actor, where, assetId, expectNoPolicyEffects, transferAndReturn } =
+      await seedSale();
     const live = saleReplica(first);
     freezeReviewDate();
     try {
@@ -276,22 +297,7 @@ describe('durable fixture issuance', () => {
         ]);
       });
       await expectNoPolicyEffects();
-      const { repository, assets } = live;
-      for (const [from, to] of [
-        [org.a, org.b],
-        [org.b, org.a],
-      ] as const) {
-        await repository.upsertOrganizationRef({
-          id: to,
-          name: 'سازمان آزمون',
-          type: 'DEHYARI',
-          status: 'ACTIVE',
-          sourceEvent: 'itest',
-        });
-        await asActor({ ...actor, organizationId: from, roles: ['ORGANIZATION_ADMIN'] }, () =>
-          assets.transfer(assetId, { toOrganizationId: to, reason: 'آزمون انتقال' }),
-        );
-      }
+      await transferAndReturn(live);
       for (const operation of ['issue', 'status'] as const) {
         await expect(asActor(actor, () => cold.adapter[operation](command))).rejects.toMatchObject({
           code: 'IDEMPOTENCY_KEY_REUSED',
@@ -353,7 +359,16 @@ describe('durable fixture issuance', () => {
       offer: offers.sampleA,
       adapterBinding: saleBindings.sampleA,
     } as const;
-    return { seed, live, quotes, accepted, reviewed, alternative, ownershipBinding };
+    return {
+      seed,
+      live,
+      quotes,
+      accepted,
+      acknowledgements,
+      reviewed,
+      alternative,
+      ownershipBinding,
+    };
   }
 
   it('persists only the still-authorized selection after one adapter switches to comparison only', async () => {
@@ -546,6 +561,81 @@ describe('durable fixture issuance', () => {
       reviewed.adapterBinding,
     ]);
     await expectNoPolicyEffects();
+  });
+
+  it('recovers only the owner’s sealed sale after rollover beside a different unresolved deductible', async () => {
+    const { seed, live, quotes, acknowledgements, reviewed, ownershipBinding } =
+      await reviewLocalSale('ACKNOWLEDGE');
+    const { actor, org, where, assetId, expectNoPolicyEffects, transferAndReturn } = seed;
+    const { sampleA, sampleB } = quotes;
+    const sealed = await asActor(actor, () =>
+      live.simulateNewSale(assetId, randomUUID(), reviewed),
+    );
+    expect(sealed).toMatchObject({ status: 'SIMULATED' });
+
+    // Same UTC day, adapter and premium. Only the original deductible differs.
+    const offer = { ...reviewed.offer, deductibleMinor: '3456790' };
+    sampleB.quote.mockResolvedValue({ window: reviewed.window, offer });
+    const lost = new FixtureNewSaleProvider(acknowledgements, 'LOSE_REPLY_AFTER_ACCEPTANCE');
+    sampleB.simulate.mockImplementationOnce(lost.simulate.bind(lost));
+    const cold = saleServices(second, undefined, quotes).service;
+    const key = randomUUID();
+    const refused = { status: 'UNVERIFIED' };
+    await expect(
+      asActor(actor, () => cold.simulateNewSale(assetId, key, { ...reviewed, offer })),
+    ).resolves.toEqual(refused);
+    const attempts = () =>
+      asActor(actor, () =>
+        restarted.client.idempotencyKey.findMany({
+          where: { ...where, endpoint: 'insurance:new-sale:fixture:v1' },
+          orderBy: { key: 'asc' },
+        }),
+      );
+    const before = await attempts();
+    expect(before).toHaveLength(2);
+    const pendingKey = hashRequest({ ...where, key });
+    expect(before.find((row) => row.key === pendingKey)?.responseBody).toEqual({
+      status: 'TIMED_OUT',
+    });
+
+    jest.setSystemTime(new Date(reviewed.window.validFrom));
+    sampleA.quote.mockClear();
+    sampleB.quote.mockClear();
+    const replica = saleServices(restarted, undefined, quotes).service;
+    const recover = () => replica.recoverNewSale(assetId, { selection: reviewed });
+    await expect(asActor({ ...actor, roles: ['DRIVER'] }, recover)).rejects.toMatchObject({
+      status: 403,
+    });
+    await expect(asActor({ ...actor, organizationId: org.b }, recover)).rejects.toMatchObject({
+      status: 404,
+    });
+    await expect(asActor({ ...actor, userId: id('USR') }, recover)).resolves.toEqual(refused);
+    await expect(asActor(actor, () => replica.recoverNewSale(assetId))).resolves.toEqual(refused);
+    await expect(
+      asActor(actor, () => replica.recoverNewSale(assetId, undefined, undefined, true)),
+    ).resolves.toEqual(refused);
+    await expect(
+      asActor(actor, () =>
+        replica.recoverNewSale(assetId, { selection: reviewed, attemptReference: pendingKey }),
+      ),
+    ).resolves.toEqual(refused);
+    await expect(asActor(actor, recover)).resolves.toEqual({
+      ...sealed,
+      status: 'RECOVERED',
+      selection: reviewed,
+      ownershipBinding,
+    });
+    await expect(attempts()).resolves.toEqual(before);
+    await expectNoPolicyEffects();
+    await transferAndReturn(saleServices(first));
+    await expect(asActor(actor, recover)).resolves.toEqual(refused);
+    await expect(attempts()).resolves.toEqual(before);
+    expect(sampleA.simulate).not.toHaveBeenCalled();
+    expect(sampleB.simulate).toHaveBeenCalledTimes(2);
+    expect(sampleA.lookup).not.toHaveBeenCalled();
+    expect(sampleB.lookup).not.toHaveBeenCalled();
+    expect(sampleA.quote).not.toHaveBeenCalled();
+    expect(sampleB.quote).not.toHaveBeenCalled();
   });
 
   it('blocks changed selected terms on either side of the claim while the other quote is offline', async () => {

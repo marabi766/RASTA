@@ -1340,6 +1340,99 @@ describe('isolated new-sale simulation', () => {
     expect(adapters.sampleB.lookup).not.toHaveBeenCalled();
   });
 
+  it('recovers a sealed sale despite a stale status read and a different pending price', async () => {
+    const { issue, input, adapters, idempotencyKey: attempts, insurance } = await pairedSale();
+    const { sampleA, sampleB } = adapters;
+    const { ownershipBinding } = await runWithContext(actor, () =>
+      insurance.newSaleStatusAccess(command.assetId),
+    );
+    const review = { ownershipBinding, selection: input.selection };
+    const replica = setup(undefined, undefined, adapters, attempts);
+    // The local status read missed the row before the other replica committed.
+    const stale = gate();
+    delayRead(replica.store, stale.wait);
+    const status = replica.status(input);
+    await jest.advanceTimersByTimeAsync(0);
+    const sealed = await issue(input);
+    expect(sealed).toMatchObject({ status: 'SIMULATED' });
+    const offer = { ...input.selection.offer, premiumMinor: '9007199254740993' };
+    sampleA.quote.mockResolvedValue({ window, offer });
+    const dropped = new FixtureNewSaleProvider(undefined, 'LOSE_REPLY_AFTER_ACCEPTANCE');
+    sampleA.simulate.mockImplementationOnce(dropped.simulate.bind(dropped));
+    const pending = { ...input.selection, offer };
+    const refused = { status: 'UNVERIFIED' };
+    await expect(
+      issue({ ...input, idempotencyKey: 'repriced-sale', selection: pending }),
+    ).resolves.toEqual(refused);
+    const history = () =>
+      attempts.findMany({
+        where: {
+          organizationId: originalAsset.organizationId,
+          endpoint: 'insurance:new-sale:fixture:v1',
+        },
+        orderBy: { key: 'asc' },
+        take: 3,
+      });
+    const before = await history();
+    expect(before).toHaveLength(2);
+    expect(before.map((row) => row.responseBody)).toContainEqual({ status: 'TIMED_OUT' });
+    const writes = jest.spyOn(attempts, 'updateMany');
+    sampleA.quote.mockClear();
+    sampleB.quote.mockClear();
+    await expect(replica.recover()).resolves.toEqual(refused);
+    await expect(replica.recover(undefined, {}, undefined, true)).resolves.toEqual(refused);
+    const selected = replica.recover(review);
+    await jest.advanceTimersByTimeAsync(0);
+    stale.release();
+    await expect(status).resolves.toEqual(refused);
+    await expect(selected).resolves.toEqual({ ...sealed, status: 'RECOVERED', ...review });
+    replica.findFirst.mockResolvedValue(returnedAsset);
+    await expect(replica.recover(review)).resolves.toEqual(refused);
+    await expect(history()).resolves.toEqual(before);
+    expect(writes).not.toHaveBeenCalled();
+    expect(sampleA.simulate).toHaveBeenCalledTimes(2);
+    expect(sampleB.simulate).not.toHaveBeenCalled();
+    expect(sampleA.lookup).not.toHaveBeenCalled();
+    expect(sampleB.lookup).not.toHaveBeenCalled();
+    expect(sampleA.quote).not.toHaveBeenCalled();
+    expect(sampleB.quote).not.toHaveBeenCalled();
+  });
+
+  it('withholds a sealed sale if its claim or ownership changes during recovery', async () => {
+    const { restart, history, other, sampleA } = await twoPricedSales();
+    const { recover, store, findFirst } = restart();
+    const before = await history();
+    const read = store.readReceiptAttempt.bind(store);
+    const inspect = jest.spyOn(store, 'readReceiptAttempt');
+    inspect.mockImplementationOnce(async (request) => {
+      const saved = await read(request);
+      return saved && { ...saved, token: 'different-claim' };
+    });
+    await expect(recover(other)).resolves.toEqual({ status: 'UNVERIFIED' });
+    inspect.mockImplementationOnce(async (request) => {
+      const saved = await read(request);
+      jest.spyOn(store, 'recoveryCandidates').mockResolvedValueOnce([
+        {
+          key: request.key,
+          requestHash: request.requestHash,
+          claimToken: 'changed',
+          review: other.selection,
+        },
+      ]);
+      return saved;
+    });
+    await expect(recover(other)).resolves.toEqual({ status: 'UNVERIFIED' });
+    inspect.mockImplementationOnce(async (request) => {
+      const saved = await read(request);
+      findFirst.mockResolvedValue(returnedAsset);
+      return saved;
+    });
+    await expect(recover(other)).rejects.toMatchObject({ status: 404 });
+    await expect(history()).resolves.toEqual(before);
+    expect(sampleA.simulate).toHaveBeenCalledTimes(2);
+    expect(sampleA.lookup).not.toHaveBeenCalled();
+  });
+
   it('recovers only the explicitly reviewed sale across two persisted price windows', async () => {
     const { restart, history, sampleA, sampleB, accepted, lost, other, sealed } =
       await twoPricedSales();
