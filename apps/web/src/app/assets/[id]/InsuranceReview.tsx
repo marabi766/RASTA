@@ -252,7 +252,8 @@ type AlternativeRequest = { sample: keyof Labels; current: Preview['current'] | 
 // Pre-review reads and a changed receipt both lack a reviewed selection,
 // but only the receipt needs its own recovery controls when the read fails.
 type RefreshRequest =
-  | { origin: 'SALE' | 'RENEWAL' | 'PARTIAL' | 'RECEIPT'; previous?: never }
+  | { origin: 'SALE'; originalWindow: Quote['window']; previous?: never }
+  | { origin: 'RENEWAL' | 'PARTIAL' | 'RECEIPT'; previous?: never }
   | {
       origin: 'REVIEW';
       previous: ComparisonSnapshot;
@@ -5605,10 +5606,22 @@ function OfferReview({
     (!refreshed || refreshed.origin === 'PARTIAL') &&
     canComparePair &&
     SAMPLES.every((id) => quote?.offers[id].status === 'AVAILABLE');
-  const saleWindow =
-    beforeReview && ((canRefreshSale && completeComparison) || refreshed?.origin === 'SALE')
-      ? saleQuote?.window
+  // An outage still has a validated period. Keep just the dates across reads,
+  // leaving signed offers as the only source for review and receipt comparisons.
+  const unavailableWindow =
+    !refreshed &&
+    !renewal &&
+    newSale &&
+    SAMPLES.every((id) => newSale.offers[id].status === 'UNAVAILABLE')
+      ? newSale.window
       : undefined;
+  const initialSaleWindow = completeComparison ? saleQuote?.window : unavailableWindow;
+  const saleWindow =
+    beforeReview && refreshed?.origin === 'SALE'
+      ? refreshed.originalWindow
+      : beforeReview && canRefreshSale
+        ? initialSaleWindow
+        : undefined;
   const completeWindow =
     saleWindow ??
     (beforeReview && (completeComparison || refreshed?.origin === 'RENEWAL')
@@ -5627,9 +5640,11 @@ function OfferReview({
           saleWindow && !canRefreshSale
             ? undefined
             : () =>
-                refreshOffers({
-                  origin: saleWindow ? 'SALE' : completeWindow ? 'RENEWAL' : 'PARTIAL',
-                })
+                refreshOffers(
+                  saleWindow
+                    ? { origin: 'SALE', originalWindow: saleWindow }
+                    : { origin: completeWindow ? 'RENEWAL' : 'PARTIAL' },
+                )
         }
       />
     ) : retryHref && !refreshed ? (

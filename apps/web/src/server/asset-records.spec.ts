@@ -1270,6 +1270,52 @@ describe('reading', () => {
         return { key, form };
       }
 
+      it('keeps only a retry scope through a total sale outage and rejects a stale recovered token', async () => {
+        const unavailable = { status: 'UNAVAILABLE' };
+        const offline = answering({
+          ...paired,
+          offers: { sampleA: unavailable, sampleB: unavailable },
+        });
+        const page = await withFetch(offline.impl, () => fetchInsuranceQuotes(manager, ASSET));
+        if (page?.kind !== 'OK' || !page.review?.recoveryKey)
+          throw new Error('Missing retry scope');
+        expect(page.data.window).toEqual(comparison.window);
+        expect(page.data).not.toHaveProperty('saleBindings');
+        expect(page.review.tokens).toEqual({});
+        expect(page.review).not.toHaveProperty('selections');
+        const key = page.review.recoveryKey;
+        const form = new FormData();
+        const refresh = () => refreshInsuranceComparison(ASSET, null, key, form);
+        const quote = { ...both, offers: { sampleA: unavailable, sampleB: selected } };
+        const gateway = answering({ ...quote, saleBindings });
+        const recovered = await withFetch(gateway.impl, async () => {
+          expect(await refresh()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+          form.set(CSRF_FIELD, manager.csrfToken);
+          jest.mocked(currentSession).mockResolvedValueOnce(SESSION);
+          expect(await refresh()).toEqual({ kind: 'UNAVAILABLE' });
+          expect(gateway.urls).toEqual([]);
+          return refresh();
+        });
+        expect(recovered).toEqual({
+          kind: 'COMPARISON',
+          quote,
+          tokens: { sampleB: expect.any(String) },
+          selections: { sampleB: opaqueSelection },
+        });
+        if (recovered.kind !== 'COMPARISON' || !recovered.tokens.sampleB)
+          throw new Error('Missing recovered offer');
+        form.set(BASELINE_FIELD, recovered.tokens.sampleB);
+        const changed = await withFetch(answering(repricedSale).impl, () => submit(form));
+        expect(changed).toMatchObject({
+          kind: 'CHANGED',
+          repricing: { sample: 'sampleB', original, fresh },
+        });
+        expect(changed).not.toHaveProperty('confirmation');
+        jest.setSystemTime(new Date('2027-01-11T12:00:00Z'));
+        expect(await withFetch(gateway.impl, () => submit(form))).toEqual({ kind: 'UNAVAILABLE' });
+        expect(gateway.urls).toHaveLength(1);
+      });
+
       it('reads fresh partial terms after expiry and signs only the remaining offer for a new review', async () => {
         const { key, form } = await comparisonRequest();
         const old = await selection();
