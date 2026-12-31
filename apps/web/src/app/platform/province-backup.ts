@@ -45,17 +45,21 @@ function record(value: unknown): value is Record<string, unknown> {
 }
 
 type Role = 'targets' | 'dumps';
-type Picker = 'individual' | 'combined';
+// An initial pick has no trusted order. Once a partner is identified, a retry
+// must preserve both roles, even when the previously unreadable file parses.
+type Picker = 'individual' | 'combined' | Readonly<Record<Role, File>>;
 export interface Inventory {
   readonly raw: string;
   readonly size: number;
 }
-export type InventoryPair = Partial<Record<Role, Inventory>>;
+type ListInventory = Inventory & { readonly file?: File };
+export type InventoryPair = Partial<Record<Role, ListInventory>>;
 type Failure = { error: 'invalid' | 'mismatch' | 'unreadable' };
 type Inspection = {
   result: (Coverage | { kind: 'waiting' | 'unreadable' }) & { manifestHash?: string };
   pair: InventoryPair;
   entries?: readonly DumpEntry[];
+  retry?: () => Promise<Inspection>;
 };
 
 function inspectList(
@@ -129,10 +133,10 @@ function dumpBytes(entries: readonly DumpEntry[]): bigint {
 // Classify each list independently so that a bad first file cannot hide a valid
 // second one. A replacement must pass the same checks as a fresh two-file import.
 function inspectSelection(
-  contents: readonly (Inventory | Failure)[],
+  contents: readonly (ListInventory | Failure)[],
   source: string,
   services: readonly BackupTarget[],
-  retained?: Inventory,
+  retained?: ListInventory,
   picker?: Picker,
 ): Inspection {
   const invalid = { kind: 'invalid' } as const;
@@ -143,15 +147,21 @@ function inspectSelection(
   const pair: InventoryPair = {};
   const missing = { targets: [] as string[], dumps: [] as string[] };
   let failure: Failure | undefined;
+  let unreadable = false;
   let entries: DumpEntry[] | undefined;
   for (const input of inputs) {
     if ('error' in input) {
-      failure ??= input;
+      if (input.error === 'unreadable') unreadable = true;
+      else failure ??= input;
       continue;
     }
     const list = inspectList(input.raw, source, expected);
     if ('error' in list) {
       failure ??= list;
+      continue;
+    }
+    if (typeof picker === 'object' && picker[list.key] !== input.file) {
+      failure ??= { error: 'invalid' };
       continue;
     }
     // Two files in one batch must be unambiguous. A role-specific repair
@@ -163,6 +173,7 @@ function inspectSelection(
     if (list.key === 'dumps') entries = list.entries;
   }
   if (failure) return { result: { kind: failure.error }, pair };
+  if (unreadable) return { result: { kind: 'unreadable' }, pair };
   // The one-shot parser requires a backup. Only the file flow can wait for one.
   if (!picker && !pair.dumps) return { result: invalid, pair };
   if (missing.targets.length || missing.dumps.length) {
@@ -281,12 +292,12 @@ export async function inspectDestinationLists(
   }
 }
 
-async function readInventory(file: File): Promise<Inventory | Failure> {
+async function readInventory(file: File): Promise<ListInventory | Failure> {
   const { size } = file;
   if (!Number.isSafeInteger(size) || size <= 0 || size > MAX_LIST_BYTES)
     return { error: 'invalid' };
   try {
-    return { raw: await file.text(), size };
+    return { raw: await file.text(), size, file };
   } catch {
     return { error: 'unreadable' };
   }
@@ -296,7 +307,7 @@ export async function inspectFiles(
   files: readonly File[],
   source: string,
   services: readonly BackupTarget[],
-  retained?: Inventory,
+  retained?: ListInventory,
   picker: Picker = retained ? 'individual' : 'combined',
 ): Promise<Inspection> {
   const contents =
@@ -305,6 +316,17 @@ export async function inspectFiles(
       : [{ error: 'invalid' } as const];
   const { result, pair, entries } = inspectSelection(contents, source, services, retained, picker);
   const selection = { result, pair };
+  if (result.kind === 'unreadable' && (!retained || retained.file)) {
+    // Retry from the original files, never a cached partner or digest. A lone
+    // individual pick must still wait for its counterpart after recovery.
+    const selected = retained?.file ? [retained.file, ...files] : files;
+    const partner = pair.dumps?.file ?? pair.targets?.file;
+    const other = selected.find((file) => file !== partner);
+    let mode = picker;
+    if (partner && other)
+      mode = pair.dumps ? { dumps: partner, targets: other } : { dumps: other, targets: partner };
+    return { ...selection, retry: () => inspectFiles(selected, source, services, undefined, mode) };
+  }
   if (!entries || !pair.dumps) return selection;
 
   // File.text() strips a BOM. Never bind a report unless the original, validated

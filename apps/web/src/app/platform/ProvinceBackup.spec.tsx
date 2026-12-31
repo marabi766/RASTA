@@ -398,6 +398,174 @@ describe('province recovery evidence', () => {
       fireEvent.change(select, { target: { value: option.value } });
     }
 
+    describe('initial inventory retries', () => {
+      const retry = { name: 'تلاش دوباره برای خواندن فهرست‌ها' };
+      const mismatch = /با پیکربندی فعلی این استان هم‌خوانی ندارد/;
+      const { manifest: list, databases, recovery, importReport } = drillFiles();
+      const inventory = JSON.stringify({
+        profileDigest: recovery.profileDigest,
+        targets: databases,
+      });
+      const foreign = inventory.replace(recovery.profileDigest, hash('another profile'));
+
+      function transient(raw: string) {
+        return {
+          ...file(raw),
+          text: jest.fn().mockRejectedValueOnce(new Error('private-path')).mockResolvedValue(raw),
+        };
+      }
+
+      it.each(['dumps', 'targets'])('rereads both lists when %s becomes readable', async (role) => {
+        const { container, select, input } = open(active);
+        const request = jest.spyOn(XMLHttpRequest.prototype, 'send').mockImplementation(() => {});
+        const store = jest.spyOn(Storage.prototype, 'setItem');
+        const failed = transient(role === 'dumps' ? list : inventory);
+        const partner = role === 'dumps' ? inventory : list;
+        const read = jest.fn().mockResolvedValue(partner);
+        const good = { ...file(partner), text: read };
+        if (role === 'dumps') {
+          replace(singlePicker, good);
+          await screen.findByLabelText(chooseBackup);
+          replace(chooseBackup, failed);
+        } else {
+          select(failed, good);
+        }
+        await screen.findByText(/خواندن فایل‌ها ممکن نشد/);
+        expect(
+          screen.getByLabelText(role === 'dumps' ? replaceBackup : replaceRestore),
+        ).toBeVisible();
+        expect(screen.queryByLabelText(reportPicker)).toBeNull();
+        expect(container.innerHTML).not.toMatch(/private-path|never-render|rasta_|profileDigest/);
+        fireEvent.click(screen.getByRole('button', retry));
+        expect(input).toHaveFocus();
+        await screen.findByText(/سرویس موردنیاز را پوشش/);
+        expect(failed.text).toHaveBeenCalledTimes(2);
+        expect(read).toHaveBeenCalledTimes(2);
+        expect(screen.queryByRole('button', retry)).toBeNull();
+        expect(screen.queryByText(matched)).toBeNull();
+        importReport();
+        expect(await screen.findByText(matched)).toBeVisible();
+        expect(screen.getByText(/این بررسی داده‌ای را بازیابی نمی‌کند/)).toBeVisible();
+        expect(request).not.toHaveBeenCalled();
+        expect(fetchRequest).not.toHaveBeenCalled();
+        expect(store).not.toHaveBeenCalled();
+      });
+
+      it('keeps individual picks in pairing mode and retries only transient failures', async () => {
+        const { select } = open(active);
+        replace(singlePicker, transient(list));
+        fireEvent.click(await screen.findByRole('button', retry));
+        await screen.findByLabelText(chooseRestore);
+        expect(screen.queryByLabelText(reportPicker)).toBeNull();
+        const oversized = { size: MAX_LIST_BYTES + 1, text: jest.fn() };
+        select(transient(list), oversized);
+        await screen.findByText(/دو فهرست معتبر/);
+        expect(oversized.text).not.toHaveBeenCalled();
+        expect(screen.queryByRole('button', retry)).toBeNull();
+      });
+
+      it('rejects a changed profile digest on the retained side and allows manual repair', async () => {
+        const read = jest.fn().mockResolvedValueOnce(inventory).mockResolvedValue(foreign);
+        open(active);
+        replace(singlePicker, { ...file(inventory), text: read });
+        await screen.findByLabelText(chooseBackup);
+        replace(chooseBackup, transient(list));
+        fireEvent.click(await screen.findByRole('button', retry));
+        await screen.findByText(mismatch);
+        expect(screen.queryByRole('button', retry)).toBeNull();
+        expect(screen.queryByLabelText(reportPicker)).toBeNull();
+        replace(replaceRestore, file(inventory));
+        await screen.findByLabelText(reportPicker);
+        importReport();
+        expect(await screen.findByText(matched)).toBeVisible();
+      });
+
+      it('keeps the original validated dump when the retried file duplicates its role', async () => {
+        const { select } = open(active);
+        const duplicate = list.replace(hash(databases[0]!), hash('wrong dump'));
+        select(transient(duplicate), file(list));
+        fireEvent.click(await screen.findByRole('button', retry));
+        await screen.findByText(/دو فهرست معتبر/);
+        expect(screen.queryByRole('button', retry)).toBeNull();
+        expect(screen.queryByLabelText(reportPicker)).toBeNull();
+        replace(replaceRestore, file(inventory));
+        await screen.findByLabelText(reportPicker);
+        importReport();
+        expect(await screen.findByText(matched)).toBeVisible();
+      });
+
+      it('binds the report to the newly read dump digest after repeated read errors', async () => {
+        const { select } = open(active);
+        const changed = list.replace(hash(databases[0]!), hash('different dump'));
+        const read = jest.fn().mockResolvedValueOnce(list).mockResolvedValue(changed);
+        const failed = transient(inventory);
+        failed.text.mockRejectedValueOnce(new Error('still unavailable'));
+        select({ ...file(list), text: read }, failed);
+        fireEvent.click(await screen.findByRole('button', retry));
+        fireEvent.click(await screen.findByRole('button', retry));
+        await screen.findByLabelText(reportPicker);
+        importReport();
+        await screen.findByText(/شواهد با فهرست، نمایه یا مشخصات ساخت‌ها/);
+        expect(screen.queryByText(matched)).toBeNull();
+        expect(screen.queryByLabelText(expectedPin)).toBeNull();
+      });
+
+      it('keeps new evidence when a retry of two unreadable lists finishes late', async () => {
+        const { select } = open(active);
+        const late = delayedFile(foreign);
+        const targets = transient(foreign);
+        targets.text.mockImplementationOnce(late.input.text);
+        select(transient(list), targets);
+        fireEvent.click(await screen.findByRole('button', retry));
+        expect(targets.text).toHaveBeenCalledTimes(2);
+        expect(screen.queryByLabelText(reportPicker)).toBeNull();
+        select(file(list), file(inventory));
+        await screen.findByLabelText(reportPicker);
+        importReport();
+        await screen.findByText(matched);
+        await late.finish();
+        expect(screen.getByText(matched)).toBeVisible();
+        expect(screen.queryByText(mismatch)).toBeNull();
+      });
+
+      it.each(['replacement', 'reset'])(
+        'discards a delayed retry digest after %s',
+        async (action) => {
+          const { select } = open(active);
+          select(file(inventory), file(list));
+          await screen.findByLabelText(reportPicker);
+          importReport();
+          await screen.findByText(matched);
+          replace(replaceRestore, transient(inventory));
+          const button = await screen.findByRole('button', retry);
+          expect(screen.queryByText(matched)).toBeNull();
+          let finish!: (value: ArrayBuffer) => void;
+          const pending = new Promise<ArrayBuffer>((resolve) => {
+            finish = resolve;
+          });
+          const hashing = jest.spyOn(crypto.subtle, 'digest').mockReturnValueOnce(pending);
+          fireEvent.click(button);
+          await waitFor(() => expect(hashing).toHaveBeenCalledTimes(1));
+          expect(screen.queryByRole('button', retry)).toBeNull();
+          expect(screen.queryByLabelText(reportPicker)).toBeNull();
+          if (action === 'replacement') {
+            replace(replaceRestore, file(foreign));
+            await screen.findByText(mismatch);
+          } else {
+            fireEvent.click(screen.getByRole('button', { name: 'پاک کردن نتیجه' }));
+          }
+          await act(async () =>
+            finish(Uint8Array.from(createHash('sha256').update(list).digest()).buffer),
+          );
+          if (action === 'replacement') expect(screen.getByText(mismatch)).toBeVisible();
+          else expect(screen.getByLabelText(singlePicker)).toBeInTheDocument();
+          expect(screen.queryByLabelText(reportPicker)).toBeNull();
+          expect(screen.queryByText(matched)).toBeNull();
+          expect(screen.queryByRole('button', retry)).toBeNull();
+        },
+      );
+    });
+
     it('checks binary bytes only against the chosen service, without uploading or asserting a restore', async () => {
       const { container } = open();
       const request = jest.spyOn(XMLHttpRequest.prototype, 'send').mockImplementation(() => {});

@@ -56,6 +56,7 @@ import { ProvinceDrillComparison } from './ProvinceDrillComparison';
 
 const fa = new Intl.NumberFormat('fa-IR');
 type Result = Awaited<ReturnType<typeof inspectFiles>>['result'] | { kind: 'reading' } | null;
+type InventoryRead = () => ReturnType<typeof inspectFiles>;
 const replacements = [
   { keep: 'dumps', choose: 'انتخاب فهرست بازیابی', replace: 'جایگزینی فهرست بازیابی' },
   { keep: 'targets', choose: 'انتخاب فهرست پشتیبان', replace: 'جایگزینی فهرست پشتیبان' },
@@ -221,7 +222,7 @@ function Findings({ result }: { result: Result }): ReactElement | null {
     case 'waiting':
       return <p>برای مقایسه، فهرست دیگر را هم انتخاب کنید.</p>;
     case 'unreadable':
-      return <p>خواندن فایل‌ها ممکن نشد. دوباره انتخاب کنید.</p>;
+      return <p>خواندن فایل‌ها ممکن نشد. می‌توانید فایل‌ها را دوباره انتخاب کنید.</p>;
     case 'invalid':
       return (
         <p>
@@ -1221,10 +1222,11 @@ function BackupView({ services, source }: Props): ReactElement {
   const [retained, setRetained] = useState<{ file: File; compareManifest: DigestCheck } | null>(
     null,
   );
-  const [{ result, pair, entries, batch, recheck, rechecked, generation }, setSelection] =
+  const [{ result, pair, entries, batch, recheck, rechecked, generation, retry }, setSelection] =
     useState<{
       result: Result;
       pair: InventoryPair;
+      retry?: { read: InventoryRead; attempt: number };
       entries?: readonly DumpEntry[];
       batch?: DumpSetStatus | null;
       recheck?: DrillRecheck;
@@ -1299,32 +1301,37 @@ function BackupView({ services, source }: Props): ReactElement {
     setRetained(null);
     resetReport();
   }
-  async function select(
-    event: ChangeEvent<HTMLInputElement>,
-    keep?: keyof InventoryPair,
-  ): Promise<void> {
-    const current = ++ticket.current;
+  function select(event: ChangeEvent<HTMLInputElement>, keep?: keyof InventoryPair): void {
     const files = Array.from(event.currentTarget.files ?? []);
     const mode = event.currentTarget.multiple ? 'combined' : 'individual';
     event.currentTarget.value = '';
     let pending: InventoryPair = {};
     if (keep) pending = { [keep]: pair[keep] };
     else if (files.length === 1 && (!pair.dumps || !pair.targets)) pending = pair;
+    void inspectLists(pending, () =>
+      inspectFiles(files, source, services, pending.dumps ?? pending.targets, mode),
+    );
+  }
+  async function inspectLists(pending: InventoryPair, read: InventoryRead): Promise<void> {
+    const current = ++ticket.current;
     resetReport();
     setSelection({ result: { kind: 'reading' }, pair: pending });
     try {
-      const next = await inspectFiles(
-        files,
-        source,
-        services,
-        pending.dumps ?? pending.targets,
-        mode,
-      );
-      if (current === ticket.current) setSelection(next);
+      const next = await read();
+      if (current === ticket.current)
+        setSelection({
+          ...next,
+          retry: next.retry ? { read: next.retry, attempt: current } : undefined,
+        });
     } catch {
       if (current === ticket.current)
         setSelection({ result: { kind: 'unreadable' }, pair: pending });
     }
+  }
+  function retryLists(): void {
+    if (!retry || retry.attempt !== ticket.current) return;
+    control.current?.focus();
+    void inspectLists(pair, retry.read);
   }
 
   const backup = (
@@ -1385,6 +1392,16 @@ function BackupView({ services, source }: Props): ReactElement {
               onChange={select}
             />
           </label>
+          {retry && (
+            <Button
+              tone="secondary"
+              type="button"
+              onClick={retryLists}
+              aria-describedby={`${picker}-retry`}
+            >
+              <RotateCcw size={16} aria-hidden /> تلاش دوباره برای خواندن فهرست‌ها
+            </Button>
+          )}
           {result && (
             <Button
               tone="secondary"
@@ -1437,6 +1454,12 @@ function BackupView({ services, source }: Props): ReactElement {
         )}
         <div role="status" aria-atomic="true" className="break-words">
           <Findings result={result} />
+          {retry && (
+            <p id={`${picker}-retry`}>
+              با تلاش دوباره، همهٔ فهرست‌های انتخاب‌شده از روی فایل‌ها خوانده و با نمایهٔ فعال
+              سنجیده می‌شوند.
+            </p>
+          )}
           {retained && (
             <p id={retainedHint}>
               گزارش تمرین فقط در حافظهٔ این صفحه نگه داشته شده است.{' '}
