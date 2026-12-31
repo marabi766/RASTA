@@ -93,6 +93,7 @@ jest.mock('@/server/gateway', () => ({
 }));
 jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }));
 jest.mock('next/navigation', () => ({
+  useRouter: () => ({ replace: jest.fn(), refresh: jest.fn() }),
   notFound: () => {
     throw new Error('not found');
   },

@@ -28,6 +28,13 @@ import SellerOffersPage from './page';
 import { sellerForm } from './SellerOffersView';
 import { mintReviewFocus, readReviewFocus } from './stock-focus';
 
+// The supplier panel includes a client-side credential picker. This test
+// renders the real page as server markup with no mounted Next navigation tree.
+jest.mock('next/navigation', () => ({
+  ...jest.requireActual<typeof import('next/navigation')>('next/navigation'),
+  useRouter: () => ({ replace: jest.fn(), refresh: jest.fn() }),
+}));
+
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/server/unresolved-request', () => ({
   ...jest.requireActual<typeof import('@/server/unresolved-request')>(

@@ -55,6 +55,7 @@ jest.mock('next/headers', () => ({
   headers: async () => ({ get: (name: string) => (name === 'referer' ? mockReferrer : null) }),
 }));
 jest.mock('next/navigation', () => ({
+  useRouter: () => ({ replace: jest.fn(), refresh: jest.fn() }),
   redirect: jest.fn(() => {
     throw new Error('NEXT_REDIRECT');
   }),

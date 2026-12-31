@@ -25,6 +25,10 @@ import { actingAccessToken } from '@/test/session-token';
 
 jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 // SupplierPage also imports inventory actions. Keep the Next server cache out of jsdom.
+jest.mock('next/navigation', () => ({
+  ...jest.requireActual<typeof import('next/navigation')>('next/navigation'),
+  useRouter: () => ({ replace: jest.fn(), refresh: jest.fn() }),
+}));
 jest.mock('next/cache', () => ({ revalidatePath: jest.fn() }));
 jest.mock('@/server/unresolved-request', () => ({
   readUnresolved: jest.fn().mockResolvedValue({ kind: 'NONE' }),
