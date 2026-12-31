@@ -5,7 +5,7 @@ import {
   parseProvinceProfile,
   PROVINCE_MODULE_REGISTRY,
 } from '@rasta/config';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 
 import { prospectivePortalNavigation } from '@/app/PortalSidebar';
 import { currentSession } from '@/server/current-session';
@@ -238,6 +238,33 @@ describe('planner scope within the same province and modules', () => {
     draftWithoutRfq();
     rerender(<ProvinceConfiguration navigation={[discovery]} />);
     expectFreshPlanner();
+  });
+
+  it('previews new insurance operations without granting access or changing the active profile', () => {
+    jest.mocked(provinceProfile).mockReturnValue(parseProvinceProfile(profile));
+    jest.mocked(callGateway).mockClear();
+    const running = provinceProfile();
+    render(<ProvinceConfiguration navigation={[buyer]} />);
+    const activeInsurance = screen.getByText('بیمه').closest('li');
+    openPlanner();
+    fireEvent.click(screen.getByRole('checkbox', { name: 'بیمه' }));
+    const review = screen.getByRole('group', { name: 'اثر طرح بر عملیات استان' });
+    expect(review).toHaveAttribute('dir', 'rtl');
+    expect(review).toHaveTextContent('مجوز هر کاربر همچنان به نقش و سازمان او بستگی دارد.');
+    const added = within(review).getByText('عملیاتی که فعال می‌شوند').nextElementSibling;
+    const required = within(screen.getByRole('group', { name: 'عملیات ضروری استان' }));
+    for (const name of [
+      'مقایسهٔ پیشنهادهای بیمه',
+      'شبیه‌سازی خرید و تمدید بیمه‌نامه',
+      'بررسی وضعیت صدور بیمه‌نامه',
+    ]) {
+      expect(added).toHaveTextContent(name);
+      expect(required.queryByRole('checkbox', { name })).toBeNull();
+    }
+    expect(activeInsurance).toHaveTextContent('غیرفعال');
+    expect(provinceProfile()).toBe(running);
+    expect(running.modules).toEqual(profile.modules);
+    expect(callGateway).not.toHaveBeenCalled();
   });
 
   it('resets on companion removal without changing the canonical plan fingerprint', () => {

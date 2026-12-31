@@ -151,6 +151,7 @@ it('evaluates a reviewed selection without replacing the live profile or its sha
   const policies = [
     '/v1/insurance-policies',
     '/v1/assets/A1/insurance-policies',
+    '/v1/assets/A1/insurance-policies/issuance',
     '/v1/assets/A1%2Finsurance-policies',
     '/v1/assets/A1/insurance-claims',
     '/v1/assets/A1/insurance-quotes',
@@ -797,6 +798,7 @@ it.each([
   ['parts', '/v1/assets/A1/insurance-policies', '/v1/assets/A1/insurance-policies'],
   ['parts', '/v1/assets/A1/insurance-claims', '/v1/assets/A1/insurance-claims'],
   ['parts', '/v1/assets/A1/insurance-quotes?limit=1', '/v1/assets/A1/insurance-simulations'],
+  ['parts', '/v1/assets/A1/insurance-policies/issuance', '/v1/assets/A1/insurance-simulations'],
   ['parts', '/v1/assets/A1%2F%69nsurance-quotes', '/v1/assets/A1%2FB/insurance%2Dquotes'],
   ['parts', '/v1/aggregations', '/v1/demand-requests'],
   ['parts', '/v1/aggregation-settings', '/v1/aggregation-settings'],

@@ -541,6 +541,9 @@ const apiOperations = [
   ['/v1/insurance-policies', 'asset', 'فهرست بیمه‌نامه‌ها'],
   ['/v1/assets/sample/insurance-policies', 'asset', 'بیمه‌نامه‌های دارایی'],
   ['/v1/assets/sample/insurance-claims', 'asset', 'پیگیری خسارت بیمه'],
+  ['/v1/assets/sample/insurance-quotes', 'asset', 'مقایسهٔ پیشنهادهای بیمه'],
+  ['/v1/assets/sample/insurance-simulations', 'asset', 'شبیه‌سازی خرید و تمدید بیمه‌نامه'],
+  ['/v1/assets/sample/insurance-policies/issuance', 'asset', 'بررسی وضعیت صدور بیمه‌نامه'],
   ['/v1/assets/sample', 'asset', 'مشاهدهٔ مشخصات دارایی'],
 ] as const satisfies readonly [string, ProvinceService, string][];
 
