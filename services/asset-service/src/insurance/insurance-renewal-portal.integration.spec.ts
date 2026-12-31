@@ -989,6 +989,247 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
     choices: z.tuple([z.string(), z.string()]),
   });
 
+  async function lostRepricedReview() {
+    const saved = await saveRepricedRenewals();
+    // Keep an authentic choice for the same owner, policy and sealed receipts
+    // from just before the unresolved attempt joined the set.
+    await portal.recoverInsuranceRenewal(session, assetId, selected.id, 'SAVED_CHOICES');
+    const priorList = z
+      .object({ choices: twoChoices.shape.choices, unresolved: z.literal(false) })
+      .parse(replies.at(-1));
+    jest.setSystemTime(now.getTime() + saved.length);
+    const original = {
+      ...offer,
+      premiumMinor: '9223372036854775805',
+      deductibleMinor: '9007199254740991',
+    };
+    const store = new FixtureNewSaleProvider(undefined, 'LOSE_REPLY_AFTER_ACCEPTANCE');
+    sampleB.quote.mockResolvedValue({ window, offer: original });
+    sampleB.simulate.mockImplementation(store.simulate.bind(store));
+    const lost = await review(selected.id, original);
+    await expect(confirm(lost.confirmation)).resolves.toEqual({
+      kind: 'UNVERIFIED',
+      confirmation: lost.confirmation,
+    });
+    expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+    const binding = z.string().parse(sampleB.simulate.mock.calls[0]?.[0]);
+    const { reference } = z.object({ reference: z.string() }).parse(await store.lookup(binding));
+    // Only the claim store and the original local simulator survive the restart.
+    await app.close();
+    sampleB = adapter(sampleB.adapterId, offer);
+    sampleB.lookup.mockImplementation(store.lookup.bind(store));
+    sampleA.quote.mockClear();
+    await startApp();
+    const writes = jest.spyOn(attempts, 'updateMany');
+    const list = await portal.recoverInsuranceRenewal(
+      session,
+      assetId,
+      selected.id,
+      'SAVED_CHOICES',
+    );
+    const { choices } = twoChoices.extend({ unresolved: z.literal(true) }).parse(list);
+    const raw = z.object({ choices: twoChoices.shape.choices }).parse(replies.at(-1));
+    expectNotDisclosed(
+      [list, replies.at(-1)],
+      [
+        original.premiumMinor,
+        original.deductibleMinor,
+        binding,
+        reference,
+        lost.binding,
+        ...saved.map(({ reference }) => reference),
+      ],
+    );
+    const inspect = () =>
+      portal.recoverInsuranceRenewal(session, assetId, selected.id, { inspectPending: choices[0] });
+    const inspected = await inspect();
+    expect(inspected).toEqual({
+      kind: 'PENDING_REVIEW',
+      ...terms,
+      offer: original,
+      reference: expect.any(String),
+    });
+    const { reference: token } = z.object({ reference: z.string() }).parse(inspected);
+    expectNotDisclosed(inspected, [
+      ...raw.choices,
+      ...saved.flatMap(({ reference, original }) => [
+        reference,
+        original.premiumMinor,
+        original.deductibleMinor,
+      ]),
+      lost.binding,
+      binding,
+      reference,
+      lost.confirmation,
+      lost.recoveryReference,
+    ]);
+    const base = {
+      operation: 'RENEWAL_RECOVERY',
+      renewalPolicyId: selected.id,
+      includePriceChoices: true,
+      receipt: 'BOUND_V1',
+    };
+    expect(posts.at(-1)?.body).toEqual({
+      ...base,
+      pendingReview: { action: 'INSPECT', choice: raw.choices[0] },
+    });
+    expect(writes).not.toHaveBeenCalled();
+    expect(sampleB.lookup).not.toHaveBeenCalled();
+    const body = {
+      ...base,
+      pendingReview: {
+        action: 'RECONCILE',
+        choice: raw.choices[0],
+        ownershipBinding: lost.binding,
+        selection: { kind: 'REVIEWED', ...terms, offer: original },
+      },
+    };
+    const reconcile = () =>
+      portal.recoverInsuranceRenewal(session, assetId, selected.id, { reconcilePending: token });
+    return {
+      inspect,
+      reconcile,
+      choices,
+      token,
+      body,
+      original,
+      binding,
+      reference,
+      writes,
+      staleChoice: priorList.choices[0],
+    };
+  }
+
+  it('recovers the stored timeout review after repricing and links the confirmed receipt across rollover', async () => {
+    const { inspect, reconcile, token, choices, body, original, binding, reference, writes } =
+      await lostRepricedReview();
+    const unknown = { kind: 'UNVERIFIED' };
+    const before = posts.length;
+    await expect(chooseRenewal(token)).resolves.toEqual(unknown);
+    await expect(
+      portal.recoverInsuranceRenewal(session, assetId, selected.id, {
+        reconcilePending: choices[0],
+      }),
+    ).resolves.toEqual(unknown);
+    await expect(
+      portal.recoverInsuranceRenewal(session, assetId, sibling.id, {
+        reconcilePending: token,
+      }),
+    ).resolves.toEqual(unknown);
+    for (const actor of [
+      { ...session, subject: 'USR_2' },
+      { ...portalSession('ORG_2'), csrfToken: session.csrfToken },
+      { ...session, csrfToken: randomUUID() },
+    ]) {
+      await expect(
+        portal.recoverInsuranceRenewal(actor, assetId, selected.id, {
+          reconcilePending: token,
+        }),
+      ).resolves.toEqual(unknown);
+    }
+    policies = [sibling, { ...selected, premiumMinor: selected.premiumMinor + 1n }];
+    await expect(reconcile()).resolves.toEqual({ kind: 'TERMS_CHANGED' });
+    expect(posts).toHaveLength(before);
+    policies = [sibling, selected];
+    const receipt = await reconcile();
+    expect(posts.at(-1)).toMatchObject({ body, status: 200 });
+    expect(replies.at(-1)).toMatchObject({
+      status: 'RECOVERED',
+      reference: `SIM-${reference}`,
+      selection: body.pendingReview.selection,
+    });
+    expect(receipt).toEqual({ ...simulated, offer: original });
+    await expect(reconcile()).resolves.toEqual(unknown);
+    await expect(inspect()).resolves.toEqual(unknown);
+    await expect(chooseRenewal(choices[1])).resolves.toEqual(unknown);
+    jest.setSystemTime(new Date(window.validFrom));
+    await expectScopedSuccessor(receipt, original.premiumMinor);
+    expect(sampleB.lookup).toHaveBeenCalledTimes(1);
+    expect(sampleB.lookup).toHaveBeenCalledWith(binding);
+    expect(writes).toHaveBeenCalledTimes(1);
+    expect(attempts.createMany).toHaveBeenCalledTimes(3);
+    expect(sampleA.lookup).not.toHaveBeenCalled();
+    for (const current of [sampleA, sampleB]) {
+      expect(current.quote).not.toHaveBeenCalled();
+      expect(current.simulate).not.toHaveBeenCalled();
+    }
+  });
+
+  it('keeps the original timeout review usable after an inconclusive status check', async () => {
+    const { reconcile, inspect, original, binding, writes } = await lostRepricedReview();
+    sampleB.lookup.mockRejectedValueOnce(new Error('Lookup unavailable'));
+    await expect(reconcile()).resolves.toEqual({ kind: 'UNVERIFIED' });
+    await expect(inspect()).resolves.toMatchObject({ kind: 'PENDING_REVIEW', offer: original });
+    expect(writes).not.toHaveBeenCalled();
+    expect(sampleB.lookup).toHaveBeenCalledTimes(1);
+    await expect(reconcile()).resolves.toEqual({ ...simulated, offer: original });
+    expect(sampleB.lookup.mock.calls).toEqual([[binding], [binding]]);
+    expect(writes).toHaveBeenCalledTimes(1);
+    expect(attempts.createMany).toHaveBeenCalledTimes(3);
+    expect(sampleB.simulate).not.toHaveBeenCalled();
+    expect(sampleB.quote).not.toHaveBeenCalled();
+  });
+
+  it('retains the saved receipts but blocks timeout reconciliation in a closed renewal window', async () => {
+    const { inspect, reconcile, choices, writes } = await lostRepricedReview();
+    jest.setSystemTime(new Date(window.validFrom));
+    await expect(inspect()).resolves.toMatchObject({ kind: 'PENDING_REVIEW' });
+    await expect(reconcile()).resolves.toEqual({ kind: 'UNAVAILABLE' });
+    expect(posts.at(-1)?.status).toBe(422);
+    await expect(chooseRenewal(choices[0])).resolves.toMatchObject({
+      kind: 'SIMULATED',
+      unresolved: true,
+    });
+    expect(sampleB.lookup).not.toHaveBeenCalled();
+    expect(sampleB.simulate).not.toHaveBeenCalled();
+    expect(writes).not.toHaveBeenCalled();
+  });
+
+  it('refuses substituted timeout terms, a different actor and returned ownership before lookup', async () => {
+    const { inspect, reconcile, body, staleChoice, writes } = await lostRepricedReview();
+    const { pendingReview } = body;
+    const { selection } = pendingReview;
+    const raw = (pending: unknown, subject = session.subject, role = session.role) =>
+      request(app.getHttpServer())
+        .post(`/v1/assets/${assetId}/insurance-simulations`)
+        .set('authorization', `Bearer ${session.accessToken}`)
+        .set('test-org', session.organizationId)
+        .set('test-user', subject)
+        .set('test-role', role)
+        .set('idempotency-key', randomUUID())
+        .send({ ...body, pendingReview: pending });
+    const unknown = { status: 'UNVERIFIED' };
+    const inspection = { action: 'INSPECT', choice: pendingReview.choice };
+    await raw({ ...inspection, selection }).expect(400);
+    await raw({ ...inspection, action: 'RECONCILE' }).expect(400);
+    await raw(inspection, session.subject, 'DRIVER').expect(403);
+    await raw(pendingReview, session.subject, 'DRIVER').expect(403);
+    await raw({ ...inspection, choice: staleChoice }).expect(200, unknown);
+    await raw({ ...pendingReview, choice: staleChoice }).expect(200, unknown);
+    await raw({ ...pendingReview, choice: `rc1_${'0'.repeat(64)}` }).expect(200, unknown);
+    await raw({ ...pendingReview, ownershipBinding: 'X'.repeat(43) }).expect(200, unknown);
+    for (const changed of [
+      { ...selection, offer: { ...selection.offer, premiumMinor: '9223372036854775806' } },
+      { ...selection, offer: { ...selection.offer, deductibleMinor: '9007199254740992' } },
+      { ...selection, window: fixtureSaleWindow(new Date(window.validFrom)) },
+      { ...selection, sample: 'sampleA' },
+    ]) {
+      await raw({ ...pendingReview, selection: changed }).expect(200, unknown);
+    }
+    await raw(pendingReview, 'USR_2').expect(200, unknown);
+    await raw(inspection, 'USR_2').expect(200, unknown);
+    transferAwayAndBack();
+    await expect(inspect()).resolves.toEqual({ kind: 'UNVERIFIED' });
+    await expect(reconcile()).resolves.toEqual({ kind: 'UNVERIFIED' });
+    expect(writes).not.toHaveBeenCalled();
+    expect(attempts.createMany).toHaveBeenCalledTimes(3);
+    for (const current of [sampleA, sampleB]) {
+      expect(current.lookup).not.toHaveBeenCalled();
+      expect(current.quote).not.toHaveBeenCalled();
+      expect(current.simulate).not.toHaveBeenCalled();
+    }
+  });
+
   it('keeps a timeout separate from the saved prices and their successor policies after restart', async () => {
     const saved = await saveRepricedRenewals();
     const first = saved[0]!;

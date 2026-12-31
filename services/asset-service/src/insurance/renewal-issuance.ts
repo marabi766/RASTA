@@ -69,13 +69,45 @@ const reviewedLookup = reviewedRenewal
       (!savedOnly || (!reconcileUnresolved && (includeChoices === true || choice !== undefined))) &&
       [attemptReference, includeChoices, choice].filter(Boolean).length <= 1,
   );
-const renewalPriceLookup = z.strictObject({
-  includePriceChoices: z.literal(true),
-  savedOnly: z.literal(true).optional(),
-  choice: renewalChoiceSchema.optional(),
+// Publish the same UTC string constraints as the asset DTOs. Keep the full
+// comparison contract for exact midnight and coverage duration validation.
+const reviewed = insuranceSimulationBodySchema.shape.selection;
+const windowSchema = reviewed.shape.window;
+const selection = reviewed.extend({
+  window: z
+    .strictObject({
+      ...windowSchema.shape,
+      validFrom: z.string().check(isoDateTime()),
+      validTo: z.string().check(isoDateTime()),
+    })
+    .pipe(windowSchema),
 });
+const renewalBody = renewalSchema.omit({ assetId: true, idempotencyKey: true }).extend({
+  selection: selection.omit({ adapterBinding: true, coverageOverlap: true }),
+  operation: z.enum(['RENEWAL_SIMULATION', 'RENEWAL_STATUS']),
+});
+const pendingReview = z.discriminatedUnion('action', [
+  z.strictObject({ action: z.literal('INSPECT'), choice: renewalChoiceSchema }),
+  z.strictObject({
+    action: z.literal('RECONCILE'),
+    choice: renewalChoiceSchema,
+    selection: renewalBody.shape.selection,
+    ownershipBinding: ownershipBindingSchema,
+  }),
+]);
+const renewalPriceLookup = z
+  .strictObject({
+    includePriceChoices: z.literal(true),
+    savedOnly: z.literal(true).optional(),
+    choice: renewalChoiceSchema.optional(),
+    pendingReview: pendingReview.optional(),
+  })
+  .refine(({ savedOnly, choice, pendingReview }) => !pendingReview || (!savedOnly && !choice));
 const renewalLookup = z.union([reviewedLookup, renewalPriceLookup]);
-type RenewalRecovery = Recovery | { status: 'CHOICES'; choices: string[]; unresolved?: boolean };
+type RenewalRecovery =
+  | Recovery
+  | { status: 'CHOICES'; choices: string[]; unresolved?: boolean }
+  | ({ status: 'PENDING_REVIEW' } & Pick<BoundReview, 'selection' | 'ownershipBinding'>);
 type ReceiptContext = Awaited<ReturnType<InsuranceService['renewalReceiptContext']>>;
 type BoundReview = Omit<z.infer<typeof boundRenewalSchema>, 'idempotencyKey'>;
 type Review = BoundReview | Omit<z.infer<typeof renewalSchema>, 'idempotencyKey'>;
@@ -148,6 +180,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     const { data } = target;
     const priceChoices = data !== undefined && 'includePriceChoices' in data;
     const reviewed = priceChoices ? undefined : data;
+    const requested = priceChoices ? data.pendingReview : undefined;
     const choice = data?.choice;
     const allowChoices = priceChoices || reviewed?.includeChoices || choice !== undefined;
     const recheckRenewal = async (): Promise<void> => {
@@ -278,7 +311,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
         // A bare claim or a damaged seal is not proof of a timeout. Only
         // explicit reconciliation may look up a claim without an outcome.
         const timedOut = attempt.outcome?.status === unresolvedDispatch.status;
-        const savedTimeout = data?.savedOnly && timedOut;
+        const savedTimeout = (data?.savedOnly || requested) && timedOut;
         const mayReconcile =
           reviewed?.reconcileUnresolved && !retiredAdapter && (!attempt.outcome || timedOut);
         if (pending || (!savedTimeout && !mayReconcile)) return { status: 'UNVERIFIED' };
@@ -286,7 +319,43 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
       }
       const references = new Set(sealed.map(({ reference }) => reference));
       if (!sealed.length || references.size !== sealed.length) return { status: 'UNVERIFIED' };
-      if (pending && reviewed?.reconcileUnresolved) {
+      const choiceFor = (snapshot: string): ((reference: string) => string) => {
+        const scope = hashRequest({
+          purpose: priceChoices
+            ? 'rasta:insurance-renewal-price-choice:v1'
+            : 'rasta:insurance-renewal-choice:v1',
+          organizationId,
+          userId,
+          assetId,
+          renewalPolicyId,
+          ownershipBinding,
+          receiptBinding: context.receiptBinding,
+          currentBinding: context.ownershipBinding,
+          ...((data?.savedOnly || requested) && { savedOnly: true }),
+          selected,
+          snapshot,
+        });
+        return (reference) => `rc1_${hashRequest({ scope, reference })}`;
+      };
+      if (requested) {
+        // A saved choice binds the entire set, including the unresolved claim.
+        // It never supplies that claim's terms or selects a sibling receipt.
+        const savedChoice = choiceFor(hashRequest(candidates));
+        if (
+          !pending ||
+          !sealed.some(({ reference }) => savedChoice(reference) === requested.choice)
+        )
+          return { status: 'UNVERIFIED' };
+        const { review } = pending.row;
+        if (
+          requested.action === 'RECONCILE' &&
+          (requested.ownershipBinding !== review.ownershipBinding ||
+            hashRequest(requested.selection) !== hashRequest(review.selection))
+        )
+          return { status: 'UNVERIFIED' };
+      }
+      let reconciled: Receipt['reference'] | undefined;
+      if (pending && (reviewed?.reconcileUnresolved || requested?.action === 'RECONCILE')) {
         const { row, index, createdAtMs } = pending;
         const before = await match();
         if (!before || hashRequest(before) !== hashRequest(candidates))
@@ -309,6 +378,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
           return { status: 'UNVERIFIED' };
         // Only this claim may have acquired a new seal. Preserve key order
         // for tied timestamps and bind every selection to the final set.
+        reconciled = result.reference;
         candidates[index] = { ...row, claimToken: confirmed.token };
         sealed.splice(index, 0, {
           createdAtMs,
@@ -320,24 +390,17 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
       const current = await match();
       if (!current || hashRequest(current) !== snapshot) return { status: 'UNVERIFIED' };
       await recheckRenewal();
-      const scope = hashRequest({
-        purpose: priceChoices
-          ? 'rasta:insurance-renewal-price-choice:v1'
-          : 'rasta:insurance-renewal-choice:v1',
-        organizationId,
-        userId,
-        assetId,
-        renewalPolicyId,
-        ownershipBinding,
-        receiptBinding: context.receiptBinding,
-        currentBinding: context.ownershipBinding,
-        ...(data?.savedOnly && { savedOnly: true }),
-        selected,
-        snapshot,
-      });
+      if (requested && pending) {
+        const { selection } = pending.row.review;
+        if (requested.action === 'INSPECT')
+          return { status: 'PENDING_REVIEW', selection, ownershipBinding };
+        if (!reconciled) return { status: 'UNVERIFIED' };
+        return { status: 'RECOVERED', reference: reconciled, selection, ownershipBinding };
+      }
+      const savedChoice = choiceFor(snapshot);
       // The key-ordered scan breaks ties for attempts in the same millisecond.
       sealed.sort((left, right) => left.createdAtMs - right.createdAtMs);
-      const choices = sealed.map(({ reference }) => `rc1_${hashRequest({ scope, reference })}`);
+      const choices = sealed.map(({ reference }) => savedChoice(reference));
       if (choice === undefined)
         return {
           status: 'CHOICES',
@@ -507,24 +570,6 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
   }
 }
 
-// Publish the same UTC string constraints as the asset DTOs. Keep the full
-// comparison contract for exact midnight and coverage duration validation.
-const reviewed = insuranceSimulationBodySchema.shape.selection;
-const windowSchema = reviewed.shape.window;
-const selection = reviewed.extend({
-  window: z
-    .strictObject({
-      ...windowSchema.shape,
-      validFrom: z.string().check(isoDateTime()),
-      validTo: z.string().check(isoDateTime()),
-    })
-    .pipe(windowSchema),
-});
-const renewalBody = renewalSchema.omit({ assetId: true, idempotencyKey: true }).extend({
-  selection: selection.omit({ adapterBinding: true, coverageOverlap: true }),
-  operation: z.enum(['RENEWAL_SIMULATION', 'RENEWAL_STATUS']),
-});
-
 // The original strict new-sale body remains valid. Partial renewal commands
 // must never fall through to a new sale.
 export const simulationRequestSchema = z.union([
@@ -551,7 +596,7 @@ export const simulationRequestSchema = z.union([
     renewalPolicyId: renewalSchema.shape.renewalPolicyId,
     receipt: z.literal('BOUND_V1'),
   }),
-  renewalPriceLookup.extend({
+  renewalPriceLookup.safeExtend({
     operation: z.literal('RENEWAL_RECOVERY'),
     renewalPolicyId: renewalSchema.shape.renewalPolicyId,
     receipt: z.literal('BOUND_V1'),
@@ -600,6 +645,12 @@ export const simulationResponseSchema = z.union([
   z.strictObject({
     status: z.literal('PRE_DISPATCH_REFUSED'),
     refusalProof: receiptProofSchema,
+  }),
+  z.strictObject({
+    status: z.literal('PENDING_REVIEW'),
+    selection: renewalBody.shape.selection,
+    ownershipBinding: ownershipBindingSchema,
+    reviewProof: receiptProofSchema,
   }),
   z
     .strictObject({
@@ -685,9 +736,38 @@ export class InsuranceSimulations {
               body.selection,
               'operation' in body ? body.operation : undefined,
             );
+    const pending = 'pendingReview' in body ? body.pendingReview : undefined;
+    if (result.status === 'PENDING_REVIEW') {
+      if (!token || !('renewalPolicyId' in body) || pending?.action !== 'INSPECT')
+        throw RastaError.forbidden();
+      const { sample, window, offer } = result.selection;
+      const reviewProof = createHmac('sha256', token)
+        .update(
+          JSON.stringify([
+            'rasta:insurance-renewal-pending-review:v1',
+            getOrganizationId(),
+            getContext().userId,
+            assetId,
+            body.renewalPolicyId,
+            idempotencyKey,
+            pending.choice,
+            result.ownershipBinding,
+            sample,
+            window.coverage,
+            window.validFrom,
+            window.validTo,
+            offer.currency,
+            offer.premiumMinor,
+            offer.deductibleMinor,
+          ]),
+        )
+        .digest('base64url');
+      return { ...result, reviewProof };
+    }
     if (result.status === 'CHOICES') {
       if (
         !token ||
+        pending ||
         'selection' in body ||
         (body.operation === 'RENEWAL_RECOVERY' && !('includePriceChoices' in body)) ||
         (body.operation === 'RENEWAL_REVIEW_RECOVERY' && !body.includeChoices) ||
@@ -731,7 +811,12 @@ export class InsuranceSimulations {
       return { ...result, choicesProof };
     }
     if (result.status === 'RECOVERED') {
-      if (!token || 'selection' in body || ('savedOnly' in body && body.savedOnly && !body.choice))
+      if (
+        !token ||
+        pending?.action === 'INSPECT' ||
+        'selection' in body ||
+        ('savedOnly' in body && body.savedOnly && !body.choice)
+      )
         throw RastaError.forbidden();
       const { adapterBinding, coverageOverlap, ...reviewed } = result.selection;
       const { sample, window, offer } = reviewed;
@@ -779,6 +864,7 @@ export class InsuranceSimulations {
               ? [body.review.attemptReference]
               : []),
             ...('choice' in body && body.choice ? [body.choice] : []),
+            ...(pending ? [pending.action, pending.choice] : []),
           ]),
         )
         .digest('base64url');
@@ -851,7 +937,12 @@ export class InsuranceSimulations {
           assetId,
           renewalPolicyId,
           'includePriceChoices' in body
-            ? { includePriceChoices: true, savedOnly: body.savedOnly, choice: body.choice }
+            ? {
+                includePriceChoices: true,
+                savedOnly: body.savedOnly,
+                choice: body.choice,
+                pendingReview: body.pendingReview,
+              }
             : undefined,
         );
         return result;
