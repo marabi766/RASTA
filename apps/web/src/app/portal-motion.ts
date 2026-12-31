@@ -4,7 +4,16 @@ import { startRain } from './matrix-rain';
 const INTRO_CLEANUP_MS = 5400;
 const DEPARTURE_KEY = 'rasta.portal.departure';
 const HANDOFF_MS = 10_000;
-const CANCEL_EVENTS = ['auxclick', 'keydown', 'submit', 'hashchange', 'popstate'] as const;
+// A new press cancels a stale departure before a middle click or context menu.
+// Only the set-aside link owns the non-primary activation of a fenced form.
+const CANCEL_EVENTS = [
+  'mousedown',
+  'contextmenu',
+  'keydown',
+  'submit',
+  'hashchange',
+  'popstate',
+] as const;
 
 function consumeDeparture(): boolean {
   try {

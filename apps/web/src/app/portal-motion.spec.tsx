@@ -202,7 +202,20 @@ it('respects a base target even when a separate base supplies the href', () => {
   }
 });
 
-it.each(['auxclick', 'submit', 'hashchange', 'popstate', 'keydown'])(
+it.each([0, 1, 2])(
+  'discards a stale departure on mouse button %i without consuming the event',
+  (button) => {
+    const view = openPage();
+    clickPrivateLink();
+    const press = new MouseEvent('mousedown', { button, bubbles: true, cancelable: true });
+    window.dispatchEvent(press);
+    expect(press.defaultPrevented).toBe(false);
+    leavePage(view);
+    expect(sessionStorage.length).toBe(0);
+  },
+);
+
+it.each(['contextmenu', 'submit', 'hashchange', 'popstate', 'keydown'])(
   'discards a pending click after %s',
   (type) => {
     const view = openPage();
