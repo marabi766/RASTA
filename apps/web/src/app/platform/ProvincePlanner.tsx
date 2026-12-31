@@ -124,11 +124,16 @@ interface RemovalPreview {
   readonly remaining: ReadonlySet<ProvinceModule>;
 }
 
+type ComparisonRemovalMode = 'cascade' | 'selectedOnly' | 'combined';
+
 type ModulePreview =
   | { readonly kind: 'addition'; readonly id: ProvinceModule; readonly fromComparison?: boolean }
   | { readonly kind: 'bulkAddition' }
-  | { readonly kind: 'comparisonRemoval'; readonly ids: readonly ProvinceModule[] }
-  | { readonly kind: 'combined'; readonly ids: readonly ProvinceModule[] }
+  | {
+      readonly kind: 'comparisonRemoval';
+      readonly mode: ComparisonRemovalMode;
+      readonly ids: readonly ProvinceModule[];
+    }
   | RemovalPreview;
 
 function count(value: number): string {
@@ -978,8 +983,14 @@ function previewRemoval(
   options: readonly ModuleOption[],
   { selected, automatic }: DraftSelection,
   targets: readonly ModuleOption[],
+  mode: ComparisonRemovalMode = 'cascade',
 ): RemovalPreview {
   const ids = new Set(targets.map((item) => item.id));
+  // Keep unchecked dependents in the proposal so validation reports any broken prerequisites.
+  if (mode === 'selectedOnly') {
+    const remaining = new Set([...selected].filter((id) => !ids.has(id)));
+    return { kind: 'removal', targets, remaining, dependents: [], optional: [] };
+  }
   const dependents = options.filter(
     (item) =>
       !ids.has(item.id) &&
@@ -1620,6 +1631,61 @@ function FileChoices({
   );
 }
 
+function ComparisonRemovalChoices({
+  removable,
+  choices,
+  onChange,
+  onPreview,
+}: {
+  removable: readonly ModuleOption[];
+  choices: ReadonlySet<ProvinceModule>;
+  onChange: (next: ReadonlySet<ProvinceModule>) => void;
+  onPreview: (targets: readonly ModuleOption[]) => void;
+}): ReactElement {
+  const group = useId();
+  const targets = removable.filter(({ id }) => choices.has(id));
+  return (
+    <fieldset className="min-w-0" dir="rtl">
+      <legend className="font-semibold">انتخاب ماژول‌های اضافی برای حذف</legend>
+      <p>
+        فقط موارد انتخاب‌شده از پیش‌نویس حذف می‌شوند. اگر ماژولی که باقی می‌ماند به یکی از این موارد
+        نیاز داشته باشد، تأیید حذف ممکن نیست.
+      </p>
+      {removable.map((item) => {
+        const id = group + '-' + item.id;
+        const label = 'حذف «' + item.label + '»';
+        return (
+          <label key={item.id} htmlFor={id} className="flex min-h-11 items-center gap-2">
+            <input
+              id={id}
+              type="checkbox"
+              className="size-5 shrink-0 accent-accent"
+              aria-label={label}
+              checked={choices.has(item.id)}
+              onChange={(event) => {
+                const next = new Set(choices);
+                if (event.currentTarget.checked) next.add(item.id);
+                else next.delete(item.id);
+                onChange(next);
+              }}
+            />
+            {label}
+          </label>
+        );
+      })}
+      <Button
+        type="button"
+        tone="secondary"
+        className="min-h-11 max-w-full"
+        disabled={!targets.length}
+        onClick={() => onPreview(targets)}
+      >
+        پیش‌نمایش حذف موارد انتخاب‌شده
+      </Button>
+    </fieldset>
+  );
+}
+
 function CleanupChoices({
   removal,
   onChange,
@@ -1957,6 +2023,9 @@ function PlannerEditor({
   const [draft, setDraft] = useState<Draft>(() => ({ selected: active, automatic: new Set() }));
   const { selected, automatic, previous } = draft;
   const [request, setPending] = useState<ModulePreview | null>(null);
+  const [removalChoices, setRemovalChoices] = useState<ReadonlySet<ProvinceModule>>(
+    () => new Set(),
+  );
   const trigger = useRef<HTMLInputElement>(null);
   const [review, setReview] = useState<Review | null>(null);
   const checkedFile = typeof review === 'string' ? null : review;
@@ -2017,15 +2086,18 @@ function PlannerEditor({
       }))
     : [];
   const verified = comparison?.verified;
+  if (removalChoices.size && !staleComparison?.verified) setRemovalChoices(new Set());
+
   function requestRemoval(
     targets: readonly ModuleOption[],
-    kind: 'comparisonRemoval' | 'combined' = 'comparisonRemoval',
+    mode: ComparisonRemovalMode = 'cascade',
   ): void {
-    setPending({ kind, ids: targets.map((item) => item.id) });
+    setPending({ kind: 'comparisonRemoval', mode, ids: targets.map((item) => item.id) });
   }
 
-  const combined = request?.kind === 'combined';
-  const comparisonRemoval = request?.kind === 'comparisonRemoval' || combined;
+  const comparisonRemoval = request?.kind === 'comparisonRemoval';
+  const combined = comparisonRemoval && request.mode === 'combined';
+  const selectedRemoval = comparisonRemoval && request.mode === 'selectedOnly';
   const bulkPending = request?.kind === 'bulkAddition';
   const bulk = (bulkPending || combined) && verified && comparison?.canAddAll ? comparison : null;
   const targets =
@@ -2034,7 +2106,7 @@ function PlannerEditor({
       : [];
   const pending = comparisonRemoval
     ? targets.length > 0 && targets.length === request.ids.length
-      ? previewRemoval(options, draft, targets)
+      ? previewRemoval(options, draft, targets, request.mode)
       : null
     : bulkPending && !bulk
       ? null
@@ -2042,7 +2114,7 @@ function PlannerEditor({
   // A discarded confirmation must not reappear if the previous catalog returns.
   if (request && !pending) setPending(null);
   const removal = pending?.kind === 'removal' ? pending : null;
-  const bulkRemoval = combined || targets.length > 1;
+  const bulkRemoval = combined || selectedRemoval || targets.length > 1;
   const pendingId =
     pending?.kind === 'addition' ? pending.id : bulkRemoval ? undefined : removal?.targets[0]?.id;
   const fromComparison =
@@ -2266,6 +2338,7 @@ function PlannerEditor({
     }: { added?: readonly ModuleOption[]; retained?: ReadonlySet<ProvinceModule> } = {},
   ): void {
     setPending(null);
+    setRemovalChoices(new Set());
     const nextAutomatic = new Set([...retained].filter((id) => next.has(id)));
     for (const item of added) {
       if (!item.selected && !selected.has(item.id)) nextAutomatic.add(item.id);
@@ -2514,6 +2587,14 @@ function PlannerEditor({
             </Button>
           ))}
         </div>
+        {comparison.removable.length > 1 && (
+          <ComparisonRemovalChoices
+            removable={comparison.removable}
+            choices={removalChoices}
+            onChange={setRemovalChoices}
+            onPreview={(items) => requestRemoval(items, 'selectedOnly')}
+          />
+        )}
       </div>
     ) : (
       <ProfilePicker
@@ -3087,12 +3168,16 @@ function PlannerEditor({
                       ? 'افزودن و حذف هم‌زمان در پیش‌نویس؟'
                       : bulk
                         ? 'افزودن یکجای موارد جاافتاده به پیش‌نویس؟'
-                        : bulkRemoval
-                          ? 'حذف یکجای ماژول‌های اضافی از پیش‌نویس؟'
-                          : pendingRow &&
-                            (removal
-                              ? 'حذف «' + pendingRow.item.label + '» از پیش‌نویس؟'
-                              : 'افزودن «' + pendingRow.item.label + '» با پیش‌نیازها به پیش‌نویس؟')
+                        : selectedRemoval
+                          ? 'حذف ماژول‌های انتخاب‌شده از پیش‌نویس؟'
+                          : bulkRemoval
+                            ? 'حذف یکجای ماژول‌های اضافی از پیش‌نویس؟'
+                            : pendingRow &&
+                              (removal
+                                ? 'حذف «' + pendingRow.item.label + '» از پیش‌نویس؟'
+                                : 'افزودن «' +
+                                  pendingRow.item.label +
+                                  '» با پیش‌نیازها به پیش‌نویس؟')
                   }
                   actions={
                     <>

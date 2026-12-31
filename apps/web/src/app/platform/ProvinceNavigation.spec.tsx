@@ -173,6 +173,44 @@ it('projects an older plan only after source verification and keeps its removal 
   expect(screen.queryByRole('button', download)).toBeNull();
 });
 
+it('projects buyer access for only the selected extra modules and retains direct parts orders', async () => {
+  jest.spyOn(globalThis, 'crypto', 'get').mockReturnValue(webcrypto as unknown as Crypto);
+  openPlanner();
+  const origin = { provinceId: profile.provinceId, modules: ['insurance'] };
+  choosePlan(['inventory'], digest(origin));
+  const picker = await screen.findByLabelText('انتخاب نمایهٔ مبدأ طرح');
+  const selection = { name: 'انتخاب ماژول‌های اضافی برای حذف' };
+  expect(screen.queryByRole('group', selection)).toBeNull();
+  fireEvent.change(picker, {
+    target: { files: [new File([JSON.stringify(origin)], 'origin.json')] },
+  });
+  const choices = within(await screen.findByRole('group', selection));
+  expect(choices.getAllByRole('checkbox')).toHaveLength(3);
+  const previewSelected = choices.getByRole('button', { name: 'پیش‌نمایش حذف موارد انتخاب‌شده' });
+  expect(previewSelected).toBeDisabled();
+  fireEvent.click(choices.getByRole('checkbox', { name: 'حذف «تجمیع تقاضاها»' }));
+  fireEvent.click(choices.getByRole('checkbox', { name: 'حذف «استعلام محرمانهٔ قیمت»' }));
+  fireEvent.click(previewSelected);
+
+  const group = screen.getByRole('group', impact);
+  const removed = within(group).getByText(
+    'گزینه‌هایی که با اجرای طرح حذف می‌شوند',
+  ).nextElementSibling;
+  expect(removed).toHaveTextContent('تجمیع نیازهای خرید');
+  expect(removed).toHaveTextContent('استعلام‌های خرید');
+  expect(removed).not.toHaveTextContent(/سفارش‌ها|بازار|کیف پول/);
+  expect(group).toHaveTextContent('کیف پول (سرویس مالی با سفارش مستقیم قطعات)');
+  expect(group).not.toHaveTextContent(/دعوت‌نامه‌های استعلام قیمت|انبار/);
+  expect(screen.getByRole('checkbox', rfq)).toBeChecked();
+  expect(screen.queryByRole('button', download)).toBeNull();
+  fireEvent.click(screen.getByRole('button', { name: 'تأیید حذف از پیش‌نویس' }));
+  expect(screen.getByRole('button', download)).toBeInTheDocument();
+  expect(jest.mocked(ReviewedPlanDownload).mock.lastCall?.[0].contents).toEqual(
+    JSON.stringify({ format: 'province-change-v1', source, modules: ['parts'] }),
+  );
+  expect(provincePageEnabled('/rfqs')).toBe(true);
+});
+
 it('checks removal-only evidence against the current province and revalidates the edited export', async () => {
   openPlanner(navigation(['ORGANIZATION_ADMIN'], ['SYSTEM_ADMIN']));
   await compareDestination(profile.provinceId);
