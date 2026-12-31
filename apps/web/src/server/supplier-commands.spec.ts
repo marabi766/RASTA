@@ -364,6 +364,18 @@ describe('private recovery of an unresolved supplier registration', () => {
     registeredAt: '2026-10-23T08:00:00.000Z',
     supplierStatus: 'ACTIVE',
   };
+  const profile = {
+    id: receipt.supplierId,
+    organizationId: S.organizationId,
+    displayName: body.displayName,
+    status: receipt.supplierStatus,
+    capabilities: body.capabilities,
+    qualifiedFor: [],
+    registeredAt: receipt.registeredAt,
+    registeredBy: APPLICANT_ID,
+    qualifications: [],
+    suspensions: [],
+  };
   const lookupUrl = 'http://gateway.test:3000/v1/suppliers/registrations/lookup';
   const unavailable = { kind: 'UNAVAILABLE' };
 
@@ -386,7 +398,7 @@ describe('private recovery of an unresolved supplier registration', () => {
 
   async function lostResponse(): Promise<{ token: string; correlationId: string }> {
     const attempt = await reserve();
-    const write = gateway(201, { id: receipt.supplierId });
+    const write = gateway(201, profile);
     const result = await registerSupplier(S, body, async (url, init) => {
       await write.impl(url, init);
       throw new TypeError('connection lost after dispatch');
@@ -470,7 +482,70 @@ describe('private recovery of an unresolved supplier registration', () => {
   });
 
   it.each([
-    [201, { id: receipt.supplierId }, 'CREATED'],
+    ['ORG-A', { kind: 'CREATED', data: { id: profile.id } }],
+    ['ORG-B', { kind: 'UNKNOWN_OUTCOME' }],
+  ] as const)(
+    'confirms only the pinned owner when a multi-organization supplier receives a profile for %s',
+    async (organizationId, expected) => {
+      const owner = session(
+        tokenOf({
+          sub: S.subject,
+          rasta_uid: APPLICANT_ID,
+          org_id: 'ORG-B',
+          org_ids: ['ORG-A', 'ORG-B'],
+          org_roles: ['ORG-A:SUPPLIER', 'ORG-B:SUPPLIER'],
+        }),
+      );
+      const { impl, seen } = gateway(201, { ...profile, organizationId });
+      const result = await registerSupplier(owner, body, impl);
+      expect(seen).toHaveLength(1);
+      expect(seen[0]!.headers.get('x-organization-id')).toBe(owner.organizationId);
+      expect(result).toEqual({
+        ...expected,
+        correlationId: seen[0]!.headers.get('x-correlation-id'),
+      });
+    },
+  );
+
+  it.each([
+    ['foreign organization', { ...profile, organizationId: 'ORG-B', id: 'SUP_FOREIGN' }],
+    ['missing organization', { id: profile.id }],
+    ['padded organization', { ...profile, organizationId: ' ORG-A ' }],
+    ['empty ID', { ...profile, id: '' }],
+    ['blank ID', { ...profile, id: '   ' }],
+    ['padded ID', { ...profile, id: ' SUP_ORIGINAL ' }],
+    ['relative path', { ...profile, id: '..' }],
+    ['path separator', { ...profile, id: 'SUP/OTHER' }],
+    ['encoded separator', { ...profile, id: 'SUP%2FOTHER' }],
+    ['query', { ...profile, id: 'SUP_1?org=other' }],
+    ['overlong ID', { ...profile, id: 'S'.repeat(65) }],
+  ] as const)(
+    'keeps an untrusted registration recoverable without retry for %s',
+    async (_, answer) => {
+      const attempt = await reserve();
+      const write = gateway(201, answer);
+      const result = await registerSupplier(S, body, write.impl);
+      expect(write.seen).toHaveLength(1);
+      const correlationId = write.seen[0]!.headers.get('x-correlation-id');
+      expect(result).toEqual({
+        kind: 'UNKNOWN_OUTCOME',
+        correlationId,
+        recoveryToken: expect.any(String),
+      });
+      expect(await settleUnresolved(attempt, 'UNRESOLVED')).toBe(true);
+      expect(await tryReserve()).toMatchObject({ kind: 'HELD', reason: 'RECONCILE_ONLY' });
+      const lookup = gateway(200, receipt);
+      expect(await lookupSupplierRegistration(S, result.recoveryToken, lookup.impl)).toEqual({
+        kind: 'FOUND',
+        receipt,
+      });
+      expect(lookup.seen).toMatchObject([{ method: 'POST', url: lookupUrl }]);
+      expect(lookup.seen[0]!.body).toEqual({ correlationId });
+    },
+  );
+
+  it.each([
+    [201, profile, 'CREATED'],
     [409, problem('ALREADY_EXISTS', 'private'), 'INVALID'],
   ] as const)('issues no recovery token after a definitive %i', async (status, answer, kind) => {
     await reserve();
@@ -929,7 +1004,7 @@ describe('what is sent to the gateway', () => {
     async (call) => {
       const answer = call.decision
         ? { id: 'QUA_1', state: call.decision, decisionNote: 'private' }
-        : (call.receipt ?? OK);
+        : (call.receipt ?? { ...OK, organizationId: S.organizationId });
       const { impl, seen } = gateway(200, answer);
       const result = await call.run(impl);
       expect(result).toEqual({
