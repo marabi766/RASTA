@@ -79,12 +79,18 @@ export interface PolicyHistoryFixture {
 }
 
 interface InsuranceScenario {
+  unavailableSaleSibling?: boolean;
   confirmation?: 'DELIVER' | 'LOST';
   verified?: VerifiedIssuanceFixture;
   history?: PolicyHistoryFixture;
 }
 
-function contract({ verified, confirmation = 'LOST', history }: InsuranceScenario) {
+function contract({
+  verified,
+  confirmation = 'LOST',
+  history,
+  unavailableSaleSibling,
+}: InsuranceScenario) {
   const today = new Date();
   function midnight(offset: number): string {
     const date = new Date(today);
@@ -205,6 +211,7 @@ function contract({ verified, confirmation = 'LOST', history }: InsuranceScenari
     denied: [] as string[],
     historyReads: 0,
     quoteReads: 0,
+    refusalLookups: 0,
     issued: [] as string[],
     originals: [] as string[],
     resolved: [] as string[],
@@ -238,6 +245,15 @@ function contract({ verified, confirmation = 'LOST', history }: InsuranceScenari
         const operation = renew ? 'RENEWAL_SIMULATION' : 'NEW_SALE';
         const status = renew ? 'RENEWAL_STATUS' : 'NEW_SALE_STATUS';
         let saved = receipts.get(key);
+        // Only the bound status check for a new sale may request a terminal refusal.
+        // A receipt replay does not need this field. Never accept it on a dispatch.
+        const refusalLookup =
+          !renew &&
+          isDeepStrictEqual(body, {
+            ...terms,
+            operation: status,
+            includeRefusal: true,
+          });
         if (isDeepStrictEqual(body, { ...terms, ...(renew && { operation }) })) {
           evidence.calls.push(operation);
           if (saved) return respond(res, 409);
@@ -253,9 +269,10 @@ function contract({ verified, confirmation = 'LOST', history }: InsuranceScenari
           }
         } else if (
           saved?.operation === operation &&
-          isDeepStrictEqual(body, { ...terms, operation: status })
+          (refusalLookup || isDeepStrictEqual(body, { ...terms, operation: status }))
         ) {
           evidence.calls.push(status);
+          if (refusalLookup) evidence.refusalLookups++;
           evidence.resolved.push(saved.reference);
           lookups.set(status, { key, body });
         } else {
@@ -356,6 +373,12 @@ function contract({ verified, confirmation = 'LOST', history }: InsuranceScenari
       }
       const data = reads.get(resource);
       if (data === sale || data === renewal) evidence.quoteReads++;
+      if (data === sale && unavailableSaleSibling) {
+        return respond(res, 200, {
+          ...sale,
+          offers: { sampleA: { status: 'UNAVAILABLE' }, sampleB: sale.offers.sampleB },
+        });
+      }
       return respond(res, data === undefined ? 404 : 200, data);
     }
     let raw = '';

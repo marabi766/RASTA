@@ -105,6 +105,61 @@ async function checkHistory(page: Page): Promise<void> {
   await expect(row.getByText('معتبر', { exact: true })).toBeVisible();
 }
 
+for (const width of [360, 1366]) {
+  test(`provincial insurance | lone offer at ${width}px requires consent and recovers one pending receipt`, async ({
+    page,
+  }) => {
+    test.setTimeout(90_000);
+    await page.setViewportSize({ width, height: 850 });
+    await withInsurancePortal(
+      page.context(),
+      async ({ url, evidence }) => {
+        const button = (name: string) => page.getByRole('button', { name, exact: true });
+        const choice = page.getByRole('radio', { name: sale.sample });
+        const review = button('بررسی پیشنهاد ' + sale.sample);
+        const confirm = button('تأیید شبیه‌سازی پیشنهاد');
+        const status = button('بررسی وضعیت شبیه‌سازی');
+        await page.goto(url);
+        await expect(page.getByText(/پیشنهاد موجود را برای بررسی جداگانه/)).toBeVisible();
+        await expect(choice).not.toBeChecked();
+        await expect(review).toHaveCount(0);
+        await expect(confirm).toHaveCount(0);
+        await choice.check();
+        await expect(review).toBeVisible();
+        await page.reload();
+        await expect(choice).not.toBeChecked();
+        await expect(review).toHaveCount(0);
+        expect(evidence.calls).toEqual([]);
+        await choice.check();
+        await review.click();
+        await expect(
+          page.getByText('حق بیمهٔ نمونه ' + sale.premium + ' ریال', { exact: true }),
+        ).toBeVisible();
+        await expect(
+          page.getByText('فرانشیز نمونه ' + sale.deductible + ' ریال', { exact: true }),
+        ).toBeVisible();
+        expect(evidence.calls).toEqual([]);
+        await confirm.click();
+        await expect(status).toBeVisible();
+        expect(evidence.issued).toEqual(['NEW_SALE']);
+        await page.reload();
+        await status.click();
+        await expect(
+          page.getByRole('heading', { name: 'رسید شبیه‌سازی ' + sale.sample, exact: true }),
+        ).toBeVisible();
+        expect(evidence.refusalLookups).toBe(1);
+        expect(evidence.calls).toEqual(['NEW_SALE', 'NEW_SALE_STATUS']);
+        expect(evidence.resolved).toEqual(evidence.originals);
+        expect(evidence.issued).toEqual(['NEW_SALE']);
+        expect(
+          await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth + 1),
+        ).toBe(true);
+      },
+      { unavailableSaleSibling: true, confirmation: 'LOST' },
+    );
+  });
+}
+
 test('provincial insurance | contract fixture | sale and renewal recover once without rewards or cross-tenant access', async ({
   page,
 }, info) => {

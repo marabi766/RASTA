@@ -622,11 +622,13 @@ for (const width of [390, 1280]) {
             'حذف از پیش‌نویس',
             'افزودن به پیش‌نویس',
             'غیرفعال‌سازی',
+            'گزینه‌هایی که با اجرای طرح حذف می‌شوند',
           ]);
           await expect(replacement.locator('dd')).toHaveText([
             'بیمه',
             'مدیریت موجودی انبار، حمل مرجوعی قطعات',
             'بیمه',
+            'بیمهٔ ماشین‌آلات (انتخاب ماشین)',
           ]);
           await expect(apply).toHaveCount(0);
           await expect(confirm).toBeEnabled();
