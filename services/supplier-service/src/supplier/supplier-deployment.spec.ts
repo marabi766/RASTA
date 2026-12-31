@@ -24,6 +24,7 @@ function harness(raw?: string) {
   const read = jest.fn().mockResolvedValue(false);
   const repository = Object.assign(new FakeRepository(), {
     isEligibleForOrder: read,
+    findRegistration: read,
     listForReview: read,
     findStandingOf: jest.fn().mockResolvedValue({
       asOf: instant,
@@ -103,6 +104,7 @@ describe('supplier deployment selection', () => {
     await denied(eligibility());
     await asOwner(async () => {
       await denied(suppliers.register({ displayName: 'Sample', capabilities: ['GOODS_SUPPLY'] }));
+      await denied(suppliers.lookupRegistration({ correlationId: '01ARZ3NDEKTSV4RRFFQ69G5FAV' }));
       await denied(suppliers.get('SUP_1'));
       await denied(qualifications.submit('SUP_1', { capability: 'GOODS_SUPPLY', evidence: [] }));
       await denied(

@@ -1,9 +1,11 @@
+import { randomUUID } from 'node:crypto';
 import request from 'supertest';
 import {
   actor,
   apiTenant,
   auditorActor,
   internalToken,
+  multiMemberActor,
   platformAdmin,
   procurementUser,
   startApi,
@@ -11,7 +13,7 @@ import {
   systemAdminWithoutTenant,
   type ApiHarness,
 } from './api-helpers';
-import { cleanup } from './helpers';
+import { asSupplier, cleanup, outboxFor } from './helpers';
 
 /**
  * Every public endpoint, over HTTP, through the real application.
@@ -116,6 +118,7 @@ describe('supplier HTTP API', () => {
   describe('every route is closed by default', () => {
     const routes: ['get' | 'post', string][] = [
       ['post', '/v1/suppliers'],
+      ['post', '/v1/suppliers/registrations/lookup'],
       ['get', '/v1/suppliers'],
       ['get', '/v1/suppliers/qualified?capability=WORKSHOP_SERVICE'],
       ['get', '/v1/suppliers/qualifications'],
@@ -131,8 +134,8 @@ describe('supplier HTTP API', () => {
       ['get', '/v1/suppliers/standing-snapshot/ORG_X'],
     ];
 
-    it('answers 401 without a token on all fourteen endpoints', async () => {
-      expect(routes).toHaveLength(14);
+    it('answers 401 without a token on all fifteen endpoints in the table', async () => {
+      expect(routes).toHaveLength(15);
       for (const [method, path] of routes) {
         const response = await http()[method](path);
         expect({ path, status: response.status }).toEqual({
@@ -203,6 +206,68 @@ describe('supplier HTTP API', () => {
       // nothing: registration grants no standing.
       expect(response.body.organizationId).toBe(org);
       expect(response.body.qualifiedFor).toEqual([]);
+    });
+
+    it('recovers only the original actor’s registration after approval without any writes', async () => {
+      const organizationId = apiTenant('API-RECEIPT');
+      organizations.push(organizationId);
+      const applicant = `Bearer ${multiMemberActor(organizationId, [otherSupplierOrg], ['SUPPLIER'])}`;
+      const correlationId = randomUUID();
+      const capability = 'GOODS_SUPPLY';
+      const registered = await http()
+        .post('/v1/suppliers')
+        .set('authorization', applicant)
+        .set('x-correlation-id', correlationId)
+        .send({ displayName: 'تأمین‌کننده آزمایشی قطعات', capabilities: [capability] })
+        .expect(201);
+      const qualifications = `/v1/suppliers/${registered.body.id}/qualifications`;
+      const submitted = await http()
+        .post(qualifications)
+        .set('authorization', applicant)
+        .send({ capability, evidence: [{ documentId: 'DOC-PRIVATE-TEST' }] })
+        .expect(201);
+      await http()
+        .post(`${qualifications}/${submitted.body.id}/approve`)
+        .set('authorization', `Bearer ${platformAdmin(platformOrg)}`)
+        .send({ note: 'Private review note' })
+        .expect(200);
+
+      const snapshot = () =>
+        asSupplier(organizationId, async () => ({
+          suppliers: await api.prisma.client.supplier.findMany({ where: { organizationId } }),
+          qualifications: await api.prisma.client.qualification.findMany({
+            where: { organizationId },
+          }),
+          outbox: await outboxFor(api.prisma, organizationId),
+        }));
+      const before = await snapshot();
+      expect(before.suppliers).toMatchObject([
+        { id: registered.body.id, registeredCorrelationId: correlationId },
+      ]);
+      expect(before.qualifications).toMatchObject([{ id: submitted.body.id, state: 'APPROVED' }]);
+      expect(before.outbox.map((event) => event.eventName)).toEqual([
+        'SUPPLIER_REGISTERED',
+        'SUPPLIER_QUALIFIED',
+      ]);
+
+      const lookup = (token: string, originalId = correlationId) =>
+        http()
+          .post('/v1/suppliers/registrations/lookup')
+          .set('authorization', token)
+          .set('x-correlation-id', randomUUID())
+          .send({ correlationId: originalId });
+      const receipt = {
+        supplierId: registered.body.id,
+        registeredAt: registered.body.registeredAt,
+        supplierStatus: 'ACTIVE',
+      };
+      await lookup(applicant).expect(200, receipt).expect('Cache-Control', 'private, no-store');
+      await lookup(applicant).expect(200, receipt);
+      await lookup(applicant, randomUUID()).expect(404);
+      await lookup(applicant).set('x-organization-id', otherSupplierOrg).expect(404);
+      await lookup(`Bearer ${supplierActor(organizationId)}`).expect(404);
+      await lookup(`Bearer ${platformAdmin(platformOrg)}`).expect(403);
+      expect(await snapshot()).toEqual(before);
     });
 
     it('refuses a second profile for one organization with 409', async () => {

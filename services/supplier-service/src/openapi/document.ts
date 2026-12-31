@@ -21,6 +21,8 @@ import {
   qualificationReceiptSchema,
   qualificationViewSchema,
   registerSupplierSchema,
+  registrationLookupSchema,
+  registrationReceiptSchema,
   reinstateSupplierSchema,
   rejectQualificationSchema,
   reviewQueueQuerySchema,
@@ -76,18 +78,21 @@ const reviewQueueEntrySchema = qualificationViewSchema.extend({
  * create something and answer `201`. The others answer `200`.
  */
 const PERFORMANCE_ROUTE = 'GET /v1/suppliers/{id}/performance';
+const REGISTRATION_LOOKUP_ROUTE = 'POST /v1/suppliers/registrations/lookup';
 const QUALIFICATION_LOOKUP_ROUTE = 'POST /v1/suppliers/{id}/qualifications/lookup';
 const DECISION_LOOKUP_ROUTE =
   'POST /v1/suppliers/{id}/qualifications/{qualificationId}/decision/lookup';
 const SUSPENSION_LOOKUP_ROUTE = 'POST /v1/suppliers/{id}/suspensions/lookup';
 const PRIVATE_ROUTES = new Set([
   PERFORMANCE_ROUTE,
+  REGISTRATION_LOOKUP_ROUTE,
   QUALIFICATION_LOOKUP_ROUTE,
   DECISION_LOOKUP_ROUTE,
   SUSPENSION_LOOKUP_ROUTE,
 ]);
 const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.ZodTypeAny }> = {
   'POST /v1/suppliers': { status: '201', schema: supplierDetailViewSchema },
+  [REGISTRATION_LOOKUP_ROUTE]: { status: '200', schema: registrationReceiptSchema },
   'GET /v1/suppliers/{id}': { status: '200', schema: supplierDetailViewSchema },
   [PERFORMANCE_ROUTE]: { status: '200', schema: performanceSummarySchema },
   'POST /v1/suppliers/{id}/suspend': { status: '200', schema: supplierDetailViewSchema },
@@ -128,6 +133,7 @@ const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.ZodType
 
 const REQUEST_BODIES: Record<string, z.ZodTypeAny> = {
   'POST /v1/suppliers': registerSupplierSchema,
+  [REGISTRATION_LOOKUP_ROUTE]: registrationLookupSchema,
   'POST /v1/suppliers/{id}/qualifications': submitQualificationSchema,
   [QUALIFICATION_LOOKUP_ROUTE]: qualificationLookupSchema,
   [DECISION_LOOKUP_ROUTE]: qualificationDecisionLookupSchema,
