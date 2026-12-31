@@ -87,6 +87,21 @@ it('projects only the supplier providers for an acting union reviewer without ex
   expect(JSON.stringify(projected)).not.toMatch(/ctx=|ORG-A|UNION_ADMIN|\/suppliers/);
 });
 
+it('shows province-wide receipt availability without granting supplier access to an auditor', () => {
+  const session = actor(['SUPPLIER', 'UNION_ADMIN', 'AUDITOR']);
+  openPlanner(session);
+  fireEvent.click(screen.getByRole('checkbox', procurement));
+  const operations = screen.getByRole('group', { name: 'اثر طرح بر عملیات استان' });
+  const added = within(operations).getByText('عملیاتی که فعال می‌شوند').nextElementSibling;
+  expect(added).toHaveTextContent('پیگیری رسید ثبت تأمین‌کننده');
+  expect(added).toHaveTextContent('پیگیری رسید تعلیق یا رفع تعلیق تأمین‌کننده');
+  expect(within(operations).queryByRole('link')).toBeNull();
+  expect(screen.getByRole('group', impact)).not.toHaveTextContent(/تأمین‌کنندگان/);
+  expect(provinceApiEnabled('/v1/suppliers/registrations/lookup')).toBe(false);
+  expect(provinceApiEnabled('/v1/suppliers/sample/suspensions/lookup')).toBe(false);
+  expect(provinceProfile()).toEqual(profile);
+});
+
 it('only previews buyer views after confirming the RFQ dependency and drops them on undo', () => {
   const session = actor(['PROCUREMENT_USER']);
   openPlanner(session);
@@ -170,5 +185,6 @@ it('rejects tenant candidates for auditors and for a session acting for no organ
       .join(' ');
     expect(labels).not.toMatch(procurementLabels);
     expect(labels).not.toMatch(/سفارش‌ها|بازار|کیف پول|ثبت کالا/);
+    expect(labels).not.toMatch(/تأمین‌کنندگان/);
   }
 });

@@ -1,7 +1,7 @@
 import { testGatewayBase, testGatewaySource, testProfile } from '../../test/province';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { EnvValidationError, envEnumProbes, envRefusalOf } from '@rasta/config';
+import { EnvValidationError, envEnumProbes, envRefusalOf, provinceApiModule } from '@rasta/config';
 import {
   gatewayEnvSchema,
   loadGatewayEnv,
@@ -9,6 +9,7 @@ import {
   TENDER_OPEN_DEADLINE_MAX_MS,
   TENDER_OPEN_DEADLINE_MIN_MS,
 } from './env';
+import { resolveRoute, serviceUrl } from './routes';
 
 /**
  * `GATEWAY_RATE_LIMIT_FAIL_OPEN` — the flag that decides what happens to
@@ -73,6 +74,30 @@ describe('provincial gateway upstreams', () => {
       }).upstreams,
     ).toEqual({ ...grouped, ECONOMIC_SERVICE_URL: parts.ECONOMIC_SERVICE_URL });
   });
+
+  it.each(['suppliers/registrations/lookup', 'suppliers/SUP_1/suspensions/lookup'])(
+    'keeps %s authenticated and available through either supplier provider',
+    (path) => {
+      const route = resolveRoute(path);
+      expect(route?.service).toBe('supplier');
+      expect(route?.publicReason).toBeUndefined();
+      expect(route?.getOnly).toBeUndefined();
+      expect(route?.roles).toBeUndefined();
+      expect(provinceApiModule(`/v1/${path}`)).toBeUndefined();
+
+      const upstream = (...modules: string[]): string | undefined => {
+        const { upstreams } = loadGatewayEnv({
+          ...BASE,
+          RASTA_PROVINCE_PROFILE: profile(...modules),
+        });
+        return serviceUrl(upstreams, route!.service);
+      };
+      expect(upstream('insurance')).toBeUndefined();
+      expect(upstream('insurance', 'parts')).toBe(parts.SUPPLIER_SERVICE_URL);
+      expect(upstream('insurance', 'procurement')).toBe(parts.SUPPLIER_SERVICE_URL);
+      expect(upstream('procurement', 'rfq')).toBe(parts.SUPPLIER_SERVICE_URL);
+    },
+  );
 
   it.each([
     ['parts', 'MARKETPLACE_SERVICE_URL'],
