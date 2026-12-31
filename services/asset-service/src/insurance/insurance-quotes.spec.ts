@@ -32,6 +32,7 @@ import {
 } from './ownership';
 import {
   FixtureInsuranceComparison,
+  fixtureOffers,
   type InsuranceQuoteResponse,
   insuranceQuoteResponseSchema,
 } from './insurance-quotes';
@@ -701,6 +702,16 @@ describe('asynchronous local comparisons', () => {
     const pending = compare(new FixtureInsuranceComparison({ quote: delayed }), undefined, true);
     await jest.advanceTimersByTimeAsync(replyMs);
     await expect(pending).resolves.toMatchObject({ coverageOverlap: true });
+  });
+
+  it('rejects a comparison that returned a different coverage end before disclosure', async () => {
+    const quotes = new FixtureInsuranceComparison();
+    jest.spyOn(quotes, 'compareWindow').mockImplementationOnce(async (window) => ({
+      source: 'FIXTURE' as const,
+      window: { ...window, validTo: '2029-03-01T00:00:00.000Z' },
+      offers: fixtureOffers,
+    }));
+    await expect(compare(quotes, undefined, true)).rejects.toMatchObject({ status: 422 });
   });
 
   it('refuses a stale sale window across UTC midnight', async () => {
