@@ -1593,6 +1593,71 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     expect(await attempts.findMany({ where: saleAttemptScope })).toEqual(original);
   });
 
+  it('recovers a lost reply beside a sealed sale and opens the stored choices after rollover', async () => {
+    sampleB.quote.mockImplementation(async (window) => ({ window, offer: highPremium }));
+    const first = await review(highPremium);
+    const expected = { ...simulated, offer: highPremium };
+    await expect(confirm(first.confirmation)).resolves.toEqual(expected);
+    jest.setSystemTime(new Date(now.getTime() + 1000));
+    const second = await review(highPremium);
+    const dropped = new FixtureNewSaleProvider(undefined, 'LOSE_REPLY_AFTER_ACCEPTANCE');
+    sampleB.simulate.mockImplementationOnce(dropped.simulate.bind(dropped));
+    sampleB.lookup.mockImplementation(dropped.lookup.bind(dropped));
+    await expect(confirm(second.confirmation)).resolves.toEqual({
+      kind: 'UNVERIFIED',
+      confirmation: second.confirmation,
+    });
+    const binding = z.string().parse(sampleB.simulate.mock.calls[1]?.[0]);
+    const accepted = z.object({ reference: z.uuid() }).parse(await dropped.lookup(binding));
+    const reference = `SIM-${accepted.reference}`;
+    const earlier = z.object({ reference: z.string().min(1) }).parse(replies[0]);
+    const update = jest.spyOn(attempts, 'updateMany');
+    const reads = bindings.length;
+    sampleB.quote.mockClear();
+    jest.setSystemTime(tomorrow);
+    await replace(sampleB);
+
+    const list = await portal.recoverInsuranceNewSale(session, assetId, first.recoveryKey);
+    const { choices } = z
+      .strictObject({
+        kind: z.literal('CHOICES'),
+        choices: z.tuple([z.string(), z.string()]),
+      })
+      .parse(list);
+    expectNotDisclosed(list, [
+      earlier.reference,
+      reference,
+      binding,
+      highPremium.premiumMinor,
+      highPremium.deductibleMinor,
+      session.accessToken,
+    ]);
+    expect(await attempts.findMany({ where: saleAttemptScope })).toContainEqual(
+      expect.objectContaining({
+        requestHash: binding,
+        responseBody: { status: 'SIMULATED', reference },
+      }),
+    );
+    await replace(sampleB);
+    const choose = (choice: string) =>
+      portal.recoverInsuranceSaleChoice(session, assetId, first.recoveryKey, choice, null);
+    await expect(choose(choices[1])).resolves.toEqual(expected);
+    expect(replies.at(-1)).toMatchObject({ reference });
+    await expect(choose(choices[0])).resolves.toEqual(expected);
+    expect(replies.at(-1)).toMatchObject(earlier);
+    await expect(status(second.recoveryReference)).resolves.toEqual(expected);
+    expect(replies.at(-1)).toMatchObject({ reference });
+    expect(sampleB.lookup.mock.calls).toEqual([[binding]]);
+    expect(sampleB.simulate).toHaveBeenCalledTimes(2);
+    expect(sampleB.quote).not.toHaveBeenCalled();
+    expect(sampleA.simulate).not.toHaveBeenCalled();
+    expect(sampleA.lookup).not.toHaveBeenCalled();
+    expect(attempts.createMany).toHaveBeenCalledTimes(2);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(bindings).toHaveLength(reads);
+    expect(policies).toEqual([]);
+  });
+
   it('reconciles only the signed attempt after identical purchases lose both replies', async () => {
     const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
     sampleB = adapter(
