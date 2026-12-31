@@ -178,11 +178,14 @@ function evidencePaths(): Record<string, 'evidence'> {
   return paths;
 }
 
-function mappingOf<F extends string>(paths: Record<string, F>): FieldMapping<F> {
+function mappingOf<F extends string>(
+  paths: Record<string, F>,
+  patterns = SUPPLIER_422_PATTERNS,
+): FieldMapping<F> {
   return {
     paths,
     messages: SUPPLIER_VALIDATION_MESSAGES,
-    patterns: SUPPLIER_422_PATTERNS,
+    patterns,
     byCode: {
       ALREADY_EXISTS: ALREADY_REGISTERED_MESSAGE,
       BUSINESS_RULE_VIOLATION: BUSINESS_RULE_MESSAGE,
@@ -206,8 +209,17 @@ export const SUBMIT_FIELD_MAPPING = mappingOf<SubmitField>({
   statement: 'statement',
   ...evidencePaths(),
 });
-export const APPROVE_FIELD_MAPPING = mappingOf<ApproveField>({ note: 'note' });
-export const REJECT_FIELD_MAPPING = mappingOf<RejectField>({ reason: 'reason', note: 'note' });
+// A changed authorization predicate and a lost race now share a neutral 422.
+// Keep recognizing the previous refusal without disclosing either sentence.
+const decisionPatterns = [
+  ...SUPPLIER_422_PATTERNS,
+  [/^Qualification \S+ is no longer available for this decision$/, STALE_MESSAGE],
+] as const;
+export const APPROVE_FIELD_MAPPING = mappingOf<ApproveField>({ note: 'note' }, decisionPatterns);
+export const REJECT_FIELD_MAPPING = mappingOf<RejectField>(
+  { reason: 'reason', note: 'note' },
+  decisionPatterns,
+);
 export const REASON_FIELD_MAPPING = mappingOf<ReasonField>({ reason: 'reason' });
 
 /**
