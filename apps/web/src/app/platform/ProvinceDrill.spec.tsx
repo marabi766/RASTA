@@ -3039,7 +3039,15 @@ describe('local recovery review checklist', () => {
     select(single, new File(['x'.repeat(files[1].size)], files[1].name));
     expect(await screen.findByText(/اندازهٔ فایل یکسان است/)).toBeVisible();
     expect(replacement).toBeDisabled();
-    select(single, files[1]);
+    const interruptedDump = new File([files[1]], files[1].name);
+    jest.spyOn(interruptedDump, 'slice').mockReturnValueOnce(interruptedDump.slice(1));
+    select(single, interruptedDump);
+    const retry = await screen.findByRole('button', {
+      name: 'تلاش دوباره برای خواندن فایل پشتیبان',
+    });
+    expect(replacement).toBeDisabled();
+    expect(link()).toBeNull();
+    fireEvent.click(retry);
     await screen.findByText(/اندازه و اثر انگشت فایل با فهرست پشتیبان این سرویس/);
     expect(replacement).toBeEnabled();
     expect(link()).toBeNull();
