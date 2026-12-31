@@ -10,8 +10,11 @@ import { SubmitQualificationForm } from './SupplierForms';
 
 const mockRouter = { replace: jest.fn(), refresh: jest.fn() };
 const mockWrite = jest.fn();
+const mockReadMore = jest.fn();
 jest.mock('next/navigation', () => ({ useRouter: () => mockRouter }));
 jest.mock('./supplier-actions', () => ({
+  readMoreSupplierCredentials: (id: string, cursor: string, proof: FormData) =>
+    mockReadMore(id, cursor, proof),
   submitQualificationRequest: (id: string, previous: unknown, sent: FormData) =>
     mockWrite(id, previous, sent),
 }));
@@ -35,6 +38,14 @@ const ITEMS = Array.from({ length: 6 }, (_, index) => ({
   createdAt: `2026-08-0${index + 1}T08:00:00.000Z`,
 }));
 const OPTIONS = { kind: 'OK', data: { items: ITEMS, truncated: true } } as const;
+const FIRST_WINDOW = {
+  kind: 'OK',
+  data: { items: ITEMS.slice(0, 5), truncated: true, nextCursor: 'opaque-fourth-page' },
+} as const;
+const FIFTH_PAGE = {
+  kind: 'OK',
+  data: { items: [ITEMS[1]!, ITEMS[5]!], truncated: false },
+} as const;
 const CORRECTIONS = [
   { id: 'QUA_A', capability: 'GOODS_SUPPLY', reason: 'تاریخ گذشته', previousDocuments: ['DOC_1'] },
 ] as const;
@@ -43,6 +54,7 @@ const CONFIRM = 'ارسال درخواست صلاحیت';
 const EDIT = 'ویرایش درخواست';
 const REQUEST = 'نمایش اسناد من';
 const REFRESH = 'به‌روزرسانی فهرست اسناد';
+const MORE = 'دریافت اسناد بیشتر';
 
 function field(name: string): HTMLInputElement {
   const input = document.querySelector<HTMLInputElement>(`[name="${name}"]`);
@@ -90,9 +102,200 @@ beforeEach(() => {
   mockRouter.replace.mockReset();
   mockRouter.refresh.mockReset();
   mockWrite.mockReset();
+  mockReadMore.mockReset();
 });
 
 describe('private supplier credentials', () => {
+  it.each([
+    { device: 'desktop', width: 1280 },
+    { device: 'mobile', width: 390 },
+  ])(
+    'selects fifth-page correction evidence once on $device through review and edit',
+    async ({ device, width }) => {
+      const viewport = jest.replaceProperty(window, 'innerWidth', width);
+      async function activate(name: string): Promise<void> {
+        const control = screen.getByRole('button', { name });
+        expect(control).toBeEnabled();
+        await act(async () => {
+          if (device === 'mobile') {
+            fireEvent.touchStart(control);
+            fireEvent.touchEnd(control);
+          } else {
+            control.focus();
+            expect(control).toHaveFocus();
+          }
+          fireEvent.click(control);
+        });
+      }
+
+      try {
+        mockReadMore.mockResolvedValueOnce(FIFTH_PAGE);
+        const { container } = render(<ReadPage result={FIRST_WINDOW} corrections={CORRECTIONS} />);
+        await act(async () => change('capability', 'GOODS_SUPPLY'));
+        await activate(REQUEST);
+        expect(screen.queryByRole('button', { name: choice(1) })).toBeNull();
+        await activate(choice(2));
+        change('evidenceLabel_0', 'برچسب خصوصی');
+        change('statement', 'توضیح اصلاح');
+        await activate(MORE);
+        expect(mockReadMore).toHaveBeenCalledTimes(1);
+        const [supplier, cursor, proof] = mockReadMore.mock.calls[0] as [string, string, FormData];
+        expect([supplier, cursor]).toEqual([BOUND.supplierId, FIRST_WINDOW.data.nextCursor]);
+        expect([...proof.entries()]).toEqual([
+          [CSRF_FIELD, BOUND.csrfToken],
+          [BASELINE_FIELD, 'proof-fresh'],
+        ]);
+        expect(mockRouter.replace).toHaveBeenCalledTimes(1);
+        expect(mockRouter.replace).toHaveBeenCalledWith(PICKER.href, { scroll: false });
+        expect(mockRouter.refresh).not.toHaveBeenCalled();
+        expect(container.innerHTML).not.toContain(cursor);
+        expect(screen.queryByRole('button', { name: MORE })).toBeNull();
+        expect(screen.getByRole('status')).toHaveTextContent('۶ سند');
+        await activate(choice(6));
+        await activate('اسناد قبلی');
+        const chosen = screen.getByRole('button', { name: /انتخاب شده گواهی 2/ });
+        expect(chosen).toHaveAttribute('aria-disabled', 'true');
+        fireEvent.click(chosen);
+        expect(field('evidenceDocumentId_0')).toHaveValue('DOC_2');
+        expect(field('evidenceLabel_0')).toHaveValue('برچسب خصوصی');
+        expect(field('evidenceDocumentId_1')).toHaveValue('DOC_6');
+        expect(field('evidenceDocumentId_2')).toHaveValue('');
+        await activate(REVIEW);
+        expect(screen.getByText('گواهی 2.pdf')).toBeInTheDocument();
+        expect(screen.getByText('گواهی 6.pdf')).toBeInTheDocument();
+        expect(screen.getByText('توضیح اصلاح')).toBeInTheDocument();
+        await activate(EDIT);
+        expect(field('evidenceDocumentId_1')).toHaveValue('DOC_6');
+        await activate(REVIEW);
+        expect(mockWrite).not.toHaveBeenCalled();
+        mockWrite.mockResolvedValueOnce({ kind: 'FORBIDDEN', correlationId: 'refusal' });
+        await activate(CONFIRM);
+        expect(mockWrite).toHaveBeenCalledTimes(1);
+        const sent = mockWrite.mock.calls[0]![2] as FormData;
+        expect([...sent.entries()]).toEqual([
+          [CSRF_FIELD, BOUND.csrfToken],
+          [SUBMISSION_FIELD, 'sub_fresh'],
+          [BASELINE_FIELD, 'proof-fresh'],
+          ['capability', 'GOODS_SUPPLY'],
+          ['statement', 'توضیح اصلاح'],
+          ['evidenceDocumentId_0', 'DOC_2'],
+          ['evidenceLabel_0', 'برچسب خصوصی'],
+          ['evidenceDocumentId_1', 'DOC_6'],
+        ]);
+      } finally {
+        viewport.restore();
+      }
+    },
+  );
+
+  it('can continue across entirely filtered windows, always using the latest cursor', async () => {
+    const empty = { ...FIRST_WINDOW.data, items: [] };
+    mockReadMore
+      .mockResolvedValueOnce({ kind: 'OK', data: { ...empty, nextCursor: 'next-window' } })
+      .mockResolvedValueOnce(FIFTH_PAGE);
+    render(<ReadPage result={{ kind: 'OK', data: empty }} corrections={CORRECTIONS} />);
+    await act(async () => change('capability', 'GOODS_SUPPLY'));
+    await press(REQUEST);
+    await press(MORE);
+    expect(screen.queryByRole('list')).toBeNull();
+    await press(MORE);
+    expect(mockReadMore.mock.calls.map(([, cursor]) => cursor)).toEqual([
+      FIRST_WINDOW.data.nextCursor,
+      'next-window',
+    ]);
+    await press(choice(6));
+    await press(REVIEW);
+    expect(screen.getByText('گواهی 6.pdf')).toBeInTheDocument();
+    expect(mockWrite).not.toHaveBeenCalled();
+  });
+
+  it('hides private names on a failed continuation but retains manual entries for a refresh', async () => {
+    mockReadMore.mockRejectedValueOnce(new Error('private transport detail'));
+    const { container } = render(<ReadPage result={FIRST_WINDOW} corrections={CORRECTIONS} />);
+    await act(async () => change('capability', 'GOODS_SUPPLY'));
+    await press(REQUEST);
+    await press(choice(2));
+    change('evidenceLabel_0', 'گواهی تازه');
+    change('evidenceDocumentId_1', 'DOC_Manual');
+    await press(MORE);
+    expect(screen.getByRole('status')).toHaveTextContent('دریافت فهرست اسناد ممکن نشد');
+    expect(container.innerHTML).not.toMatch(
+      /گواهی 2\.pdf|private transport detail|opaque-fourth-page/,
+    );
+    expect(screen.queryByRole('button', { name: MORE })).toBeNull();
+    expect(field('evidenceDocumentId_0')).toHaveValue('DOC_2');
+    expect(field('evidenceLabel_0')).toHaveValue('گواهی تازه');
+    expect(field('evidenceDocumentId_1')).toHaveValue('DOC_Manual');
+    await press(REFRESH);
+    expect(mockRouter.refresh).toHaveBeenCalledTimes(1);
+    expect(mockWrite).not.toHaveBeenCalled();
+  });
+
+  it('starts fresh when a refused cursor is replaced for the same supplier', async () => {
+    mockReadMore.mockResolvedValueOnce({ kind: 'INVALID_QUERY' });
+    const picker = { ...PICKER, result: FIRST_WINDOW };
+    const { rerender } = render(<SubmitQualificationForm {...BOUND} picker={picker} />);
+    await press(choice(2));
+    await press(MORE);
+    await press('دریافت دوباره پرونده');
+    const result = { ...FIRST_WINDOW, data: { ...FIRST_WINDOW.data, nextCursor: 'fresh-window' } };
+    rerender(<SubmitQualificationForm {...BOUND} picker={{ ...picker, result }} />);
+    expect(field('evidenceDocumentId_0')).toHaveValue('');
+    mockReadMore.mockResolvedValueOnce(FIFTH_PAGE);
+    await press(MORE);
+    expect(mockReadMore.mock.calls[1]?.[1]).toBe('fresh-window');
+    await press(choice(6));
+    expect(field('evidenceDocumentId_0')).toHaveValue('DOC_6');
+    expect(mockWrite).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ kind: 'INVALID_QUERY' }, 'دیگر معتبر نیست'],
+    [FIRST_WINDOW, 'دیگر معتبر نیست'],
+    [{ kind: 'FORBIDDEN' }, 'دیگر مجاز نیست'],
+    [{ kind: 'SUSPENDED' }, 'تعلیق شده است'],
+  ] as const)(
+    'closes the draft without submitting on continuation refusal %j',
+    async (reply, message) => {
+      mockReadMore.mockResolvedValueOnce(reply);
+      const { container } = render(<ReadPage result={FIRST_WINDOW} corrections={CORRECTIONS} />);
+      await act(async () => change('capability', 'GOODS_SUPPLY'));
+      await press(REQUEST);
+      await press(choice(2));
+      change('statement', 'پیش‌نویس خصوصی');
+      await press(MORE);
+      expect(screen.getByRole('alert')).toHaveTextContent(message);
+      expect(container.innerHTML).not.toMatch(/گواهی 2|DOC_2|پیش‌نویس خصوصی|opaque-fourth-page/);
+      expect(container.querySelector('form')).toBeNull();
+      await press('دریافت دوباره پرونده');
+      expect(mockRouter.refresh).toHaveBeenCalledTimes(1);
+      expect(mockWrite).not.toHaveBeenCalled();
+    },
+  );
+
+  it('blocks editing during continuation and discards a late page after the scope changes', async () => {
+    let finish!: (value: SupplierCredentialOptionsResult) => void;
+    mockReadMore.mockReturnValueOnce(
+      new Promise((resolve) => {
+        finish = resolve;
+      }),
+    );
+    const picker = { ...PICKER, result: FIRST_WINDOW };
+    const { rerender } = render(<SubmitQualificationForm {...BOUND} picker={picker} />);
+    await press(choice(2));
+    await press(MORE);
+    expect(screen.getByRole('status')).toHaveTextContent('در حال دریافت');
+    expect(screen.getByRole('button', { name: REVIEW })).toBeDisabled();
+    expect(screen.getByRole('button', { name: MORE })).toBeDisabled();
+    expect(field('evidenceDocumentId_0')).toBeDisabled();
+    expect(screen.queryAllByText('گواهی 2.pdf')).toHaveLength(0);
+    rerender(<SubmitQualificationForm {...BOUND} csrfToken="rotated" picker={PICKER} />);
+    await act(async () => finish(FIFTH_PAGE));
+    expect(field('evidenceDocumentId_0')).toHaveValue('');
+    expect(screen.queryByText('گواهی 6.pdf')).toBeNull();
+    expect(mockWrite).not.toHaveBeenCalled();
+  });
+
   it('keeps sparse manual rows on read, pages by name and date, and sends only reviewed references after confirmation', async () => {
     const { container } = render(<ReadPage result={OPTIONS} />);
     change('capability', 'GOODS_SUPPLY');
