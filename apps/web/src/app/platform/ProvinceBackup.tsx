@@ -290,11 +290,12 @@ const reviewOnly =
 const reviewCopy = {
   rollback: {
     label: 'انتخاب گزارش قبلی تطبیق بازگشت',
+    retryLabel: 'تلاش دوباره برای خواندن گزارش تطبیق بازگشت',
     hint: 'برای ادامهٔ بازبینی، فایل متنی تطبیق بازگشت را بدون ویرایش انتخاب کنید.',
     messages: {
       reading: 'در حال تطبیق گزارش قبلی بازگشت…',
       'choose-one': 'فقط یک فایل گزارش تطبیق بازگشت انتخاب کنید.',
-      unreadable: 'خواندن گزارش تطبیق بازگشت ممکن نشد. فایل اصلی را دوباره انتخاب کنید.',
+      unreadable: 'خواندن گزارش تطبیق بازگشت ممکن نشد.',
       mismatch:
         'گزارش قبلی تطبیق بازگشت با شواهد فعلی یکسان نیست. هر دو فهرست، گزارش‌های اصلی و فایل‌های چکیدهٔ همان دو ساخت را بررسی کنید.',
       match:
@@ -303,11 +304,12 @@ const reviewCopy = {
   },
   checklist: {
     label: 'انتخاب چک‌لیست قبلی',
+    retryLabel: 'تلاش دوباره برای خواندن چک‌لیست قبلی',
     hint: 'پس از بررسی دوبارهٔ شواهد، فایل متنی چک‌لیست قبلی را بدون ویرایش انتخاب کنید.',
     messages: {
       reading: 'در حال تطبیق چک‌لیست قبلی…',
       'choose-one': 'فقط یک فایل چک‌لیست انتخاب کنید.',
-      unreadable: 'خواندن چک‌لیست ممکن نشد. فایل اصلی را دوباره انتخاب کنید.',
+      unreadable: 'خواندن چک‌لیست ممکن نشد.',
       mismatch:
         'چک‌لیست قبلی با چک‌لیست این بررسی یکسان نیست. ادامه ندهید و فایل اصلی و شواهد همان تمرین را بررسی کنید.',
       match:
@@ -316,11 +318,12 @@ const reviewCopy = {
   },
   destination: {
     label: 'انتخاب گزارش قبلی تطبیق پشتیبان مقصد',
+    retryLabel: 'تلاش دوباره برای خواندن گزارش تطبیق پشتیبان مقصد',
     hint: 'برای مقایسه با طرح بازگشت، فهرست و فایل‌های پشتیبان بررسی‌شدهٔ مقصد، گزارش متنی قبلی را بدون ویرایش انتخاب کنید.',
     messages: {
       reading: 'در حال تطبیق گزارش قبلی پشتیبان مقصد…',
       'choose-one': 'فقط یک فایل گزارش تطبیق پشتیبان مقصد انتخاب کنید.',
-      unreadable: 'خواندن گزارش تطبیق پشتیبان مقصد ممکن نشد. فایل اصلی را دوباره انتخاب کنید.',
+      unreadable: 'خواندن گزارش تطبیق پشتیبان مقصد ممکن نشد.',
       mismatch:
         'گزارش قبلی با گزارش تطبیق فعلی پشتیبان مقصد یکسان نیست. طرح بازگشت، فهرست و فایل‌های پشتیبان مقصد را دوباره بررسی کنید.',
       match:
@@ -329,11 +332,12 @@ const reviewCopy = {
   },
   destinationDrill: {
     label: 'انتخاب سابقهٔ قبلی تمرین بازیابی مقصد',
+    retryLabel: 'تلاش دوباره برای خواندن سابقهٔ تمرین مقصد',
     hint: 'برای مقایسه با بررسی فعلی، فایل متنی سابقهٔ تمرین مقصد را بدون ویرایش انتخاب کنید.',
     messages: {
       reading: 'در حال تطبیق سابقهٔ تمرین مقصد…',
       'choose-one': 'فقط یک فایل سابقهٔ تمرین مقصد انتخاب کنید.',
-      unreadable: 'خواندن سابقهٔ تمرین مقصد ممکن نشد. فایل اصلی را دوباره انتخاب کنید.',
+      unreadable: 'خواندن سابقهٔ تمرین مقصد ممکن نشد.',
       mismatch:
         'سابقهٔ قبلی تمرین مقصد با بررسی فعلی یکسان نیست. طرح، فهرست‌ها، پشتیبان‌ها، گزارش تمرین و شناسه‌های هر دو ساخت را دوباره بررسی کنید.',
       match:
@@ -358,6 +362,10 @@ async function compareReview(
   }
 }
 
+type ReviewRead =
+  | { kind: 'reading' | 'choose-one' | 'match' | 'mismatch' }
+  | { kind: 'unreadable'; file: File; attempt: number };
+
 function ReviewImport({
   contents,
   scope,
@@ -365,18 +373,33 @@ function ReviewImport({
   contents: string;
   scope: keyof typeof reviewCopy;
 }): ReactElement {
-  const { label, hint, messages } = reviewCopy[scope];
+  const { label, hint, messages, retryLabel } = reviewCopy[scope];
   const picker = useId();
+  const control = useRef<HTMLInputElement>(null);
   const ticket = useRef(0);
-  const [status, setStatus] = useState<keyof typeof messages | null>(null);
+  const [review, setReview] = useState<ReviewRead | null>(null);
+  const status = review?.kind;
 
-  async function selectReview(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+  useEffect(
+    () => () => {
+      ticket.current++;
+    },
+    [],
+  );
+
+  async function readReview(file: File | undefined): Promise<void> {
     const current = ++ticket.current;
-    const [file] = takeFiles(event.currentTarget, 1);
-    if (!file) return setStatus('choose-one');
-    setStatus('reading');
-    const result = await compareReview(file, contents);
-    if (current === ticket.current) setStatus(result);
+    if (!file) return setReview({ kind: 'choose-one' });
+    setReview({ kind: 'reading' });
+    const kind = await compareReview(file, contents);
+    if (current !== ticket.current) return;
+    setReview(kind === 'unreadable' ? { kind, file, attempt: current } : { kind });
+  }
+
+  function retryReview(): void {
+    if (review?.kind !== 'unreadable' || review.attempt !== ticket.current) return;
+    control.current?.focus();
+    void readReview(review.file);
   }
 
   return (
@@ -388,6 +411,7 @@ function ReviewImport({
         <Files size={17} aria-hidden />
         <span id={picker + '-label'}>{label}</span>
         <input
+          ref={control}
           id={picker}
           type="file"
           accept=".txt,text/plain"
@@ -395,12 +419,24 @@ function ReviewImport({
           aria-describedby={`${picker}-hint ${picker}-status`}
           aria-invalid={status === 'mismatch' || status === 'unreadable' || status === 'choose-one'}
           className="sr-only"
-          onChange={selectReview}
+          onChange={(event) => void readReview(takeFiles(event.currentTarget, 1)[0])}
         />
       </label>
       <p role="status" id={picker + '-status'} aria-atomic="true">
         {status && messages[status]}
+        {status === 'unreadable' &&
+          ' برای خواندن همین فایل دوباره تلاش کنید یا فایل دیگری انتخاب کنید.'}
       </p>
+      {status === 'unreadable' && (
+        <Button
+          type="button"
+          tone="secondary"
+          onClick={retryReview}
+          aria-describedby={picker + '-status'}
+        >
+          <RotateCcw size={16} aria-hidden /> {retryLabel}
+        </Button>
+      )}
     </div>
   );
 }

@@ -1173,8 +1173,13 @@ describe('standalone province-rollback-drill.mjs output', () => {
           /آمادگی بازیابی را ثابت نمی‌کند/,
         );
         expect(await axe(second.container)).toHaveNoViolations();
-        select(upload, new File([saved.replace('۱۰', '۲۰')], 'comparison.txt'));
+        const edited = new File([saved.replace('۱۰', '۲۰')], 'comparison.txt');
+        jest.spyOn(edited, 'slice').mockReturnValueOnce(new Blob());
+        select(upload, edited);
+        const retry = { name: 'تلاش دوباره برای خواندن گزارش تطبیق بازگشت' };
+        fireEvent.click(await screen.findByRole('button', retry));
         expect(await screen.findByText(mismatch)).toBeVisible();
+        expect(screen.queryByRole('button', retry)).toBeNull();
         expect(screen.queryByText(confirmed)).toBeNull();
       },
     );
@@ -2559,6 +2564,7 @@ describe('local recovery review checklist', () => {
   const repairPicker = 'جایگزینی فایل پشتیبان مبدأ';
   const download = { name: 'دریافت چک‌لیست بازبینی بازیابی' };
   const reviewPicker = 'انتخاب چک‌لیست قبلی';
+  const retryReview = { name: 'تلاش دوباره برای خواندن چک‌لیست قبلی' };
   const reviewMatch = /تمام محتوای چک‌لیست قبلی با چک‌لیست این بررسی یکسان است/;
   const reviewMismatch = /چک‌لیست قبلی با چک‌لیست این بررسی یکسان نیست/;
   const reviewFile = (text: string): File => new File([text], 'private-review.txt');
@@ -3332,24 +3338,68 @@ describe('local recovery review checklist', () => {
     expect(slice).not.toHaveBeenCalled();
   });
 
-  it('fails closed on ambiguous or unreadable reviews without displaying local details', async () => {
+  it('retries the same unreadable checklist privately and never retries ambiguous selections', async () => {
     const { input, container } = open();
     await load(input);
     await verifyBuildsAndProfile();
     await verifySet();
     const picker = screen.getByLabelText(reviewPicker);
     const saved = reviewFile(contents());
+    const read = jest.spyOn(saved, 'slice').mockReturnValueOnce(new Blob());
+    select(picker, saved);
+    await screen.findByRole('button', retryReview);
     select(picker, saved, saved);
     expect(screen.getByText('فقط یک فایل چک‌لیست انتخاب کنید.')).toBeVisible();
-    jest.spyOn(saved, 'slice').mockImplementationOnce(() => {
+    expect(screen.queryByRole('button', retryReview)).toBeNull();
+    expect(read).toHaveBeenCalledTimes(1);
+    read.mockClear().mockImplementationOnce(() => {
       throw new Error('private-error');
     });
     select(picker, saved);
     expect(await screen.findByText(/خواندن چک‌لیست ممکن نشد/)).toBeVisible();
     expect(container).not.toHaveTextContent(/private-review|private-error/);
     expect(screen.queryByText(reviewMatch)).toBeNull();
+    fireEvent.click(screen.getByRole('button', retryReview));
+    expect(picker).toHaveFocus();
+    expect(await screen.findByText(reviewMatch)).toHaveTextContent(
+      'آمادگی برای بازیابی را ثابت نمی‌کند',
+    );
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(picker).toHaveAttribute('aria-invalid', 'false');
+    expect(screen.queryByRole('button', retryReview)).toBeNull();
+    expect(container).not.toHaveTextContent(/private-review|private-error/);
+  });
+
+  it('rechecks every checklist byte on retry and drops the failed file when evidence is revoked', async () => {
+    const { input } = open();
+    await load(input);
+    await verifyBuildsAndProfile();
+    await verifySet();
+    const picker = screen.getByLabelText(reviewPicker);
+    const text = contents();
+    const saved = reviewFile(text);
+    const edited = reviewFile(text.replace('□', '☑'));
+    expect(edited.size).toBe(saved.size);
+    const read = jest
+      .spyOn(saved, 'slice')
+      .mockReturnValueOnce(new Blob())
+      .mockReturnValueOnce(edited);
     select(picker, saved);
-    expect(await screen.findByText(reviewMatch)).toBeVisible();
+    fireEvent.click(await screen.findByRole('button', retryReview));
+    expect(await screen.findByText(reviewMismatch)).toHaveTextContent('ادامه ندهید');
+    expect(screen.queryByText(reviewMatch)).toBeNull();
+    expect(screen.queryByRole('button', retryReview)).toBeNull();
+    expect(contents()).toBe(text);
+
+    read.mockReturnValueOnce(new Blob());
+    select(picker, saved);
+    await screen.findByRole('button', retryReview);
+    change(expectedProfile, source);
+    expect(screen.queryByLabelText(reviewPicker)).toBeNull();
+    change(expectedProfile, targetDigest);
+    expect(screen.getByLabelText(reviewPicker)).toBeVisible();
+    expect(screen.queryByRole('button', retryReview)).toBeNull();
+    expect(screen.queryByText(reviewMatch)).toBeNull();
   });
 
   it('revokes the checklist on mismatches and ignores a late build read after manual correction', async () => {

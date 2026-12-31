@@ -712,6 +712,7 @@ describe('province recovery evidence', () => {
       const reverse = { name: 'دریافت فایل طرح بازگشت' };
       const report = { name: 'دریافت گزارش تطبیق پشتیبان مقصد' };
       const reviewPicker = 'انتخاب گزارش قبلی تطبیق پشتیبان مقصد';
+      const retryReview = { name: 'تلاش دوباره برای خواندن گزارش تطبیق پشتیبان مقصد' };
       const reviewMatched = /تمام محتوای گزارش قبلی با گزارش تطبیق فعلی پشتیبان مقصد یکسان است/;
       const reviewMismatch = /گزارش قبلی با گزارش تطبیق فعلی پشتیبان مقصد یکسان نیست/;
       const reset = { name: 'پاک کردن بررسی پشتیبان مقصد' };
@@ -841,8 +842,26 @@ describe('province recovery evidence', () => {
         expectRecordPending();
         replace(drillPrevious, digestFile(recovery.pin));
         expect(downloadText(await screen.findByRole('link', drillRecord))).toBe(saved);
-        replace(recordPicker, reviewFile(saved));
-        await screen.findByText(recordMatch);
+        const record = reviewFile(saved);
+        const read = jest.spyOn(record, 'slice');
+        jest.spyOn(FileReader.prototype, 'readAsArrayBuffer').mockImplementationOnce(function (
+          this: FileReader,
+        ) {
+          this.dispatchEvent(new ProgressEvent('abort'));
+          this.dispatchEvent(new ProgressEvent('loadend'));
+        });
+        const retry = { name: 'تلاش دوباره برای خواندن سابقهٔ تمرین مقصد' };
+        replace(recordPicker, record);
+        const button = await screen.findByRole('button', retry);
+        expect(button).toHaveAccessibleDescription(/خواندن سابقهٔ تمرین مقصد ممکن نشد/);
+        expect(screen.queryByText(recordMatch)).toBeNull();
+        expect(await axe(container)).toHaveNoViolations();
+        fireEvent.click(button);
+        expect(await screen.findByText(recordMatch)).toHaveTextContent(
+          'اصالت یا تازگی شواهد را ثابت نمی‌کند',
+        );
+        expect(read).toHaveBeenCalledTimes(2);
+        expect(screen.queryByRole('button', retry)).toBeNull();
         expect(container.textContent).not.toMatch(
           /never-render|private-example|rasta_|[a-f0-9]{64}/,
         );
@@ -943,7 +962,7 @@ describe('province recovery evidence', () => {
         expectRecordPending();
       });
 
-      it('clears verification and rejects the saved report for a stale plan at the same destination', async () => {
+      it('clears a failed read on plan change and retries against the current destination report', async () => {
         const source = recovery.profileDigest;
         const selection = (modules: string[]) =>
           JSON.stringify({ format: 'province-change-v1', source, modules });
@@ -959,8 +978,13 @@ describe('province recovery evidence', () => {
         const saved = reviewFile(body);
         replace(reviewPicker, saved);
         await screen.findByText(reviewMatched);
+        const read = jest.spyOn(saved, 'slice').mockReturnValueOnce(new Blob());
+        replace(reviewPicker, saved);
+        await screen.findByRole('button', retryReview);
+        expect(screen.queryByText(reviewMatched)).toBeNull();
 
         view.rerender(destination(source, next));
+        expect(screen.queryByRole('button', retryReview)).toBeNull();
         expect(screen.queryByText(reviewMatched)).toBeNull();
         expect(screen.queryByLabelText(reviewPicker)).toBeNull();
         expect(screen.queryByRole('link', report)).toBeNull();
@@ -970,10 +994,17 @@ describe('province recovery evidence', () => {
         chooseLists();
         await screen.findByLabelText(destinationPicker);
         replace(destinationPicker, ...files);
-        await screen.findByLabelText(reviewPicker);
+        const current = downloadText(await screen.findByRole('link', report));
+        expect(current).toContain(hash(next));
+        expect(reviewFile(current).size).toBe(saved.size);
+        expect(screen.queryByRole('button', retryReview)).toBeNull();
+        read.mockReturnValueOnce(new Blob());
         replace(reviewPicker, saved);
+        fireEvent.click(await screen.findByRole('button', retryReview));
         await screen.findByText(reviewMismatch);
+        expect(screen.queryByRole('button', retryReview)).toBeNull();
         expect(screen.queryByText(reviewMatched)).toBeNull();
+        expect(downloadText(screen.getByRole('link', report))).toBe(current);
         expect(downloadText(screen.getByRole('link', reverse))).toBe(next);
         view.rerender(destination(source, first));
         expect(screen.queryByText(reviewMismatch)).toBeNull();
@@ -1001,7 +1032,7 @@ describe('province recovery evidence', () => {
         return { container, request, store, toggle, href };
       }
 
-      it('rejects ambiguous or unreadable reviews privately and ignores a late match after replacement', async () => {
+      it('retries a destination report privately and ignores a late match after replacement', async () => {
         const { container, request, store } = await openReverse();
         chooseLists();
         await screen.findByLabelText(destinationPicker);
@@ -1011,6 +1042,7 @@ describe('province recovery evidence', () => {
         const slice = jest.spyOn(saved, 'slice');
         replace(reviewPicker, saved, saved);
         expect(screen.getByText(/فقط یک فایل گزارش تطبیق پشتیبان مقصد/)).toBeVisible();
+        expect(screen.queryByRole('button', retryReview)).toBeNull();
         expect(slice).not.toHaveBeenCalled();
         slice.mockImplementationOnce(() => {
           throw new Error('never-render-read-error');
@@ -1030,8 +1062,9 @@ describe('province recovery evidence', () => {
               this.readAsArrayBuffer(part);
             });
         });
-        replace(reviewPicker, saved);
+        fireEvent.click(screen.getByRole('button', retryReview));
         expect(screen.getByText(/در حال تطبیق گزارش قبلی پشتیبان مقصد/)).toBeVisible();
+        expect(screen.queryByRole('button', retryReview)).toBeNull();
         const extra = reviewFile(body + '\n');
         const readExtra = jest.spyOn(extra, 'slice');
         replace(reviewPicker, extra);
@@ -1039,7 +1072,15 @@ describe('province recovery evidence', () => {
         expect(readExtra).not.toHaveBeenCalled();
         await act(finish);
         expect(screen.queryByText(reviewMatched)).toBeNull();
+        expect(screen.queryByRole('button', retryReview)).toBeNull();
         expect(screen.getByLabelText(reviewPicker)).toHaveAccessibleDescription(reviewMismatch);
+        slice.mockReturnValueOnce(new Blob());
+        replace(reviewPicker, saved);
+        fireEvent.click(await screen.findByRole('button', retryReview));
+        expect(await screen.findByText(reviewMatched)).toHaveTextContent(
+          'آمادگی برای بازیابی را ثابت نمی‌کند',
+        );
+        expect(screen.queryByRole('button', retryReview)).toBeNull();
         expect(downloadText(screen.getByRole('link', report))).toBe(body);
         expect(container.textContent).not.toMatch(
           /never-render|private-example|rasta_|[a-f0-9]{64}/,
