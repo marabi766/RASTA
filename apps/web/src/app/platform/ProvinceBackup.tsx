@@ -22,6 +22,7 @@ import {
   MAX_LIST_BYTES,
   readExactBytes,
   recoveryReference,
+  restoreDumpEntries,
   standaloneReference,
   verifyDestinationSet,
   verifyDump,
@@ -670,6 +671,69 @@ function DumpPicker({
           }
         />
       </label>
+    </>
+  );
+}
+
+function restoreDumpMessage(result: DumpSetCheck, count: number): string {
+  if (result.kind === 'match')
+    return `اندازه و اثر انگشت هر ${fa.format(count)} فایل لازم برای بازیابی با فهرست پشتیبان تمرین محلی هم‌خوان است.`;
+  if (result.kind === 'repair') {
+    const { index, issue } = result.failed;
+    return `${result.entries[index].label} — ${dumpMessages[issue]}`;
+  }
+  return dumpSetMessage(result, count);
+}
+
+function RestoreDumpVerification({
+  entries,
+  requiredRestores,
+}: {
+  entries: readonly DumpEntry[];
+  requiredRestores: MatchedDrill['requiredRestores'];
+}): ReactElement {
+  const targets = restoreDumpEntries(entries, requiredRestores);
+  const ticket = useRef(0);
+  const [status, setStatus] = useState<
+    { kind: 'reading'; current?: number } | { kind: 'result'; message: string } | null
+  >(null);
+  useEffect(
+    () => () => {
+      ticket.current++;
+    },
+    [],
+  );
+
+  if (!targets)
+    return <p role="status">نیازهای بازیابی با فهرست پشتیبان تمرین محلی هم‌خوان نیست.</p>;
+
+  const check = async (files: readonly File[]): Promise<void> => {
+    if (status?.kind === 'reading') return;
+    const run = ++ticket.current;
+    const isCurrent = (): boolean => run === ticket.current;
+    setStatus({ kind: 'reading' });
+    const result = await verifyDumpSet(files, targets, isCurrent, (current) =>
+      setStatus({ kind: 'reading', current }),
+    );
+    // Keep only local feedback, never repair files or a full-set checklist result.
+    if (result && isCurrent())
+      setStatus({ kind: 'result', message: restoreDumpMessage(result, targets.length) });
+  };
+
+  return (
+    <>
+      <p className="break-words">
+        فایل‌های سرویس‌های <bdi>{targets.map(({ label }) => label).join('، ')}</bdi> را انتخاب کنید.
+      </p>
+      <DumpPicker
+        label="انتخاب فایل‌های لازم برای بازیابی"
+        count={targets.length}
+        disabled={status?.kind === 'reading'}
+        onSelect={check}
+      />
+      <p role="status" aria-label="نتیجهٔ بررسی پشتیبان‌های لازم برای بازیابی" aria-atomic="true">
+        {status?.kind === 'reading' ? dumpSetMessage(status, targets.length) : status?.message}
+      </p>
     </>
   );
 }
@@ -1745,6 +1809,7 @@ function BackupView({ services, source }: Props): ReactElement {
       <StandaloneReview
         report={standalone}
         services={services}
+        entries={reportSource?.manifestHash ? entries : undefined}
         drill={evidence && 'requiredRestores' in evidence ? evidence : null}
         compareDrill={report.compareShared}
       />
@@ -2117,11 +2182,13 @@ function StandaloneReview({
   drill,
   compareDrill,
   services,
+  entries,
 }: {
   report: ReportController<ReturnType<typeof inspectStandaloneRollback>>;
   drill: (BoundDrill & Selection) | null;
   compareDrill: CompareShared;
   services: readonly BackupTarget[];
+  entries: readonly DumpEntry[] | undefined;
 }): ReactElement {
   const hint = useId();
   const picker = useId();
@@ -2191,6 +2258,17 @@ function StandaloneReview({
             drill={drill}
             services={services}
             blocked={comparisonBlocked(evidence) || (!!drill && comparisonBlocked(drill))}
+            restoreFiles={
+              drill &&
+              drill.kind !== 'incomplete' &&
+              entries && (
+                <RestoreDumpVerification
+                  key={`${drill.selection}-${evidence.selection}`}
+                  entries={entries}
+                  requiredRestores={drill.requiredRestores}
+                />
+              )
+            }
             buildFiles={
               drill &&
               drill.kind !== 'incomplete' && (

@@ -18,6 +18,7 @@ type Props = {
   services: readonly BackupTarget[];
   blocked: boolean;
   buildFiles: ReactNode;
+  restoreFiles: ReactNode;
   children: ReactNode;
 };
 
@@ -27,6 +28,7 @@ export function ProvinceDrillComparison({
   services,
   blocked,
   buildFiles,
+  restoreFiles,
   children,
 }: Props): ReactElement {
   const comparison = drill?.compareRollback(rollback);
@@ -107,6 +109,17 @@ export function ProvinceDrillComparison({
             بخش می‌شود.
           </p>
           <div className="grid gap-3 md:grid-cols-2">{buildFiles}</div>
+        </fieldset>
+      )}
+      {matches && restoreFiles && (
+        <fieldset dir="rtl" className="min-w-0 space-y-2 rounded-md border border-border p-3">
+          <legend className="px-1 font-semibold">بررسی پشتیبان‌های لازم برای بازیابی</legend>
+          <p className="text-content-muted">
+            فقط فایل‌های لازم برای بازیابی در این دو گزارش با فهرست پشتیبان تمرین محلی سنجیده
+            می‌شوند. این تطبیق جایگزین بررسی کل مجموعهٔ پشتیبان نیست و مجوز بازیابی یا استقرار
+            نمی‌دهد.
+          </p>
+          {restoreFiles}
         </fieldset>
       )}
       {matches && children}
