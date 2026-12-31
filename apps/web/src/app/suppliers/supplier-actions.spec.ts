@@ -28,6 +28,7 @@ import { actingAccessToken } from '@/test/session-token';
  */
 
 const currentSession = jest.fn();
+const readOptions = jest.fn();
 const registerSupplier = jest.fn();
 const submitQualification = jest.fn();
 const approveQualification = jest.fn();
@@ -43,6 +44,9 @@ jest.mock('@/server/current-session', () => ({
   missingSessionReason: async () => 'NO_SESSION',
 }));
 jest.mock('next/navigation', () => ({ redirect: (url: string) => redirect(url) }));
+jest.mock('@/server/supplier-credential-options', () => ({
+  fetchSupplierCredentialOptions: (...args: unknown[]) => readOptions(...args),
+}));
 jest.mock('@/server/supplier-commands', () => {
   const actual = jest.requireActual('@/server/supplier-commands');
   return {
@@ -254,6 +258,74 @@ beforeEach(() => {
 });
 
 afterEach(() => useUnresolvedStore(undefined));
+
+describe('credential continuation', () => {
+  const qualification = CASES.find(({ command }) => command === 'SUBMIT_QUALIFICATION')!;
+  const cursor = 'opaque-continuation';
+  const proof = (): FormData => formData(qualification, {}, { submission: null });
+  const resume = (form = proof(), token = cursor, id = SUPPLIER_ID) =>
+    actions.readMoreSupplierCredentials(id, token, form);
+
+  beforeEach(() => {
+    readOptions.mockReset();
+  });
+  afterEach(() => {
+    expect(sent()).toHaveLength(0);
+    expect(redirect).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { kind: 'OK', data: { items: [], truncated: true, nextCursor: 'another-window' } },
+    { kind: 'INVALID_QUERY' },
+    { kind: 'FORBIDDEN' },
+    { kind: 'SUSPENDED' },
+    { kind: 'UNAVAILABLE' },
+  ])('returns $kind without restarting or reserving a write', async (result) => {
+    readOptions.mockResolvedValueOnce(result);
+    expect(await resume()).toEqual(result);
+    expect(readOptions.mock.calls).toEqual([[SUPPLIER_ID, { cursor }]]);
+    expect(await readUnresolved(SESSION, supplierWriteScope(SUPPLIER_ID))).toEqual({
+      kind: 'NONE',
+    });
+  });
+
+  it('requires the current login and CSRF proof before reading', async () => {
+    currentSession.mockResolvedValueOnce(null);
+    expect(await resume()).toEqual({ kind: 'FORBIDDEN' });
+    for (const csrf of [null, 'other-session']) {
+      expect(await resume(formData(qualification, {}, { csrf }))).toEqual({ kind: 'FORBIDDEN' });
+    }
+    expect(readOptions).not.toHaveBeenCalled();
+  });
+
+  it('requires a nonempty cursor and this supplier’s signed qualification offer', async () => {
+    expect(await resume(proof(), '')).toEqual({ kind: 'INVALID_QUERY' });
+    expect(await resume(proof(), cursor, OTHER_SUPPLIER_ID)).toEqual({ kind: 'INVALID_QUERY' });
+    for (const baseline of [
+      null,
+      withForgedMac(baselineFor(qualification)),
+      baselineFor(qualification, { command: 'SUSPEND' }),
+      baselineFor(qualification, { qualificationId: QUALIFICATION_ID }),
+      baselineFor(qualification, { suspensionId: OPEN_EPISODE_ID }),
+      baselineFor(qualification, {}, { ...SESSION, subject: 'another-user' }),
+    ]) {
+      expect(await resume(formData(qualification, {}, { baseline }))).toEqual({
+        kind: 'INVALID_QUERY',
+      });
+    }
+    expect(readOptions).not.toHaveBeenCalled();
+  });
+
+  it('does not read through an unresolved submission or a failed hold check', async () => {
+    qualification.send.mockResolvedValueOnce({ kind: 'UNKNOWN_OUTCOME', correlationId: 'lost' });
+    await qualification.submit(SUPPLIER_ID, formData(qualification));
+    qualification.send.mockClear();
+    expect(await resume()).toEqual({ kind: 'INVALID_QUERY' });
+    useUnresolvedStore(unreachable());
+    expect(await resume()).toEqual({ kind: 'UNAVAILABLE' });
+    expect(readOptions).not.toHaveBeenCalled();
+  });
+});
 
 describe.each(CASES.filter(({ command }) => command === 'SUSPEND' || command === 'REINSTATE'))(
   '$command — ambiguous supplier detail',

@@ -41,7 +41,7 @@ const mockDetail = {
 };
 
 jest.mock('@/server/supplier-credential-options', () => ({
-  fetchSupplierCredentialOptions: (id: string) => mockCredentialRead(id),
+  fetchSupplierCredentialOptions: (id: string, query: unknown) => mockCredentialRead(id, query),
 }));
 jest.mock('@/server/current-session', () => ({
   currentSession: async () => mockSession.current,
@@ -218,7 +218,10 @@ describe('owner requests for qualification documents', () => {
         }),
       ]);
     }
-    expect(mockCredentialRead.mock.calls).toEqual([[SUPPLIER_ID], [SUPPLIER_ID]]);
+    expect(mockCredentialRead.mock.calls).toEqual([
+      [SUPPLIER_ID, {}],
+      [SUPPLIER_ID, {}],
+    ]);
   });
 
   it('does not read for a reviewer or a stale organization, another supplier, or another owner', async () => {

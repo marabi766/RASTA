@@ -2,6 +2,7 @@
 
 import { redirect } from 'next/navigation';
 
+import { BASELINE_FIELD } from '@/lib/form-fields';
 import {
   approveFormValues,
   parseApproveForm,
@@ -25,15 +26,23 @@ import {
   type SubmitField,
   type SubmitFormValues,
 } from '@/lib/supplier-commands';
+import { verifyCsrf } from '@/server/csrf';
 import { currentSession } from '@/server/current-session';
+import {
+  fetchSupplierCredentialOptions,
+  type SupplierCredentialOptionsResult,
+} from '@/server/supplier-credential-options';
 import {
   RECONCILED_FIELD,
   RECONCILED_VALUE,
   supplierReleaseScope,
+  supplierWriteScope,
 } from '@/server/supplier-unresolved';
+import { readUnresolved } from '@/server/unresolved-request';
 import { settleRelease } from '@/server/release-feedback';
 import {
   approveQualification,
+  openSupplierBaseline,
   rejectQualification,
   reinstateSupplier,
   submitQualification,
@@ -56,6 +65,34 @@ import { runOnSupplier, runRegister } from './supplier-runner';
  */
 
 type State<V, F extends string> = SupplierFormState<V, F>;
+
+/** A read only. The reader rechecks the signed cursor, active owner and document role. */
+export async function readMoreSupplierCredentials(
+  supplierId: string,
+  cursor: string,
+  proof: FormData,
+): Promise<SupplierCredentialOptionsResult> {
+  const session = await currentSession();
+  if (!session || !(proof instanceof FormData) || !verifyCsrf(session, proof).ok) {
+    return { kind: 'FORBIDDEN' };
+  }
+  const baseline = openSupplierBaseline(session, proof.get(BASELINE_FIELD), 'SUBMIT_QUALIFICATION');
+  // An absent cursor would start the reader over. Only the detail page can start a list.
+  if (
+    !baseline ||
+    baseline.supplierId !== supplierId ||
+    baseline.qualificationId !== null ||
+    baseline.suspensionId !== null ||
+    typeof cursor !== 'string' ||
+    !cursor
+  ) {
+    return { kind: 'INVALID_QUERY' };
+  }
+  const hold = await readUnresolved(session, supplierWriteScope(supplierId));
+  if (hold.kind === 'UNAVAILABLE') return { kind: 'UNAVAILABLE' };
+  if (hold.kind !== 'NONE') return { kind: 'INVALID_QUERY' };
+  return fetchSupplierCredentialOptions(supplierId, { cursor });
+}
 
 export async function submitRegisterSupplier(
   _previous: State<RegisterFormValues, RegisterField>,

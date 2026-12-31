@@ -62,7 +62,13 @@ import {
   type SupplierCapability,
 } from '@/lib/supplier-fields';
 
-import { CredentialName, EvidenceFields, type CredentialPicker } from './CredentialPicker';
+import {
+  CredentialName,
+  CredentialRefusal,
+  EvidenceFields,
+  useCredentialPages,
+  type CredentialPicker,
+} from './CredentialPicker';
 import {
   submitApproveQualification,
   submitQualificationRequest,
@@ -513,13 +519,14 @@ export function SubmitQualificationForm(props: QualificationProps): ReactNode {
   ]);
   // A fresh server render mints new proofs. Only carry unreviewed fields across
   // an explicit list read for the same authority and unchanged offer.
+  const result = picker?.result;
   const scope = JSON.stringify([
     audience,
     props.baseline,
     props.submissionId,
-    picker?.result?.kind,
+    result?.kind,
+    result?.kind === 'OK' ? result.data.nextCursor : undefined,
   ]);
-  const result = picker?.result;
   const initialDraft =
     transfer?.audience === audience && (result?.kind === 'OK' || result?.kind === 'UNAVAILABLE')
       ? transfer.draft
@@ -551,7 +558,7 @@ function QualificationSteps({
   picker,
   initialDraft,
   focusResult,
-  reading,
+  reading: refreshing,
   onRead,
   ...identity
 }: QualificationProps & {
@@ -565,6 +572,8 @@ function QualificationSteps({
   );
   const [retired, setRetired] = useState(false);
   const editorRef = useRef<HTMLFormElement>(null);
+  const pages = useCredentialPages(retired ? undefined : picker, identity);
+  const reading = refreshing || pages.reading;
 
   function correctionFor(capability: string): QualificationCorrection | undefined {
     return corrections.find((item) => item.capability === capability);
@@ -584,7 +593,8 @@ function QualificationSteps({
       | { kind: 'DISCARD'; from: QualificationStep },
   ): QualificationStep | Promise<QualificationStep> {
     // A queued second press cannot confirm a new review or repeat a completed attempt.
-    if (reading || intent.from !== current || blocked(identity, current.reply)) return current;
+    if (reading || pages.refusal || intent.from !== current || blocked(identity, current.reply))
+      return current;
     if (intent.kind === 'CANCEL_SWITCH' || intent.kind === 'DISCARD') {
       if (current.switchTo === null) return current;
       return intent.kind === 'CANCEL_SWITCH'
@@ -687,7 +697,7 @@ function QualificationSteps({
   );
   const { reply, values, errors, review, switchTo } = step;
   const disabled = reading || pending || blocked(identity, reply);
-  const available = retired ? undefined : picker;
+  const available = pages.picker;
   const documents = !reading && available?.result?.kind === 'OK' ? available.result.data.items : [];
   const correction = correctionFor(values.capability);
   const correctionNotice = correction ? (
@@ -741,6 +751,8 @@ function QualificationSteps({
   function submit(form: FormData): void {
     dispatch({ from: step, kind: 'SUBMIT', form });
   }
+
+  if (pages.refusal) return <CredentialRefusal reason={pages.refusal} />;
 
   if (switchTo !== null) {
     return withHistory(
@@ -899,7 +911,8 @@ function QualificationSteps({
         error={errors.evidence}
         disabled={disabled}
         reading={reading}
-        focusResult={focusResult ? focusStep : undefined}
+        resume={pages.resume}
+        focusResult={focusResult || pages.reading ? focusStep : undefined}
         request={request}
       />
 

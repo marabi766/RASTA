@@ -232,7 +232,7 @@ export default async function SupplierPage({
           result.data.status !== 'ACTIVE'
             ? { kind: 'SUSPENDED' }
             : requested
-              ? await fetchSupplierCredentialOptions(id)
+              ? await fetchSupplierCredentialOptions(id, {})
               : null,
       },
     });

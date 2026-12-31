@@ -1,6 +1,7 @@
 import { useRouter } from 'next/navigation';
-import { useState, type ReactNode } from 'react';
+import { useState, useTransition, type ReactNode } from 'react';
 
+import { BASELINE_FIELD, CSRF_FIELD } from '@/lib/form-fields';
 import { formatJalaliDateLong, toPersianDigits } from '@/lib/format';
 import {
   EVIDENCE_ID_PREFIX,
@@ -14,7 +15,9 @@ import type {
   SupplierCredentialOption,
   SupplierCredentialOptionsResult,
 } from '@/server/supplier-credential-options';
-import { Button, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
+import { Alert, Button, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
+
+import { readMoreSupplierCredentials } from './supplier-actions';
 
 export interface CredentialPicker {
   readonly supplierId: string;
@@ -25,6 +28,85 @@ export interface CredentialPicker {
 
 const PAGE_SIZE = 5;
 const EMPTY_ROW: EvidenceRowValues = { documentId: '', label: '' };
+
+type Refusal = 'INVALID_QUERY' | 'FORBIDDEN' | 'SUSPENDED';
+type Resume = (showPage: (page: number) => void) => void;
+
+interface CredentialPages {
+  readonly picker?: CredentialPicker;
+  readonly reading: boolean;
+  readonly resume?: Resume;
+  readonly refusal?: Refusal;
+}
+
+// Keep the list in the scoped qualification editor, including during review.
+// Only an explicit refresh starts from the beginning with new write proofs.
+export function useCredentialPages(
+  picker: CredentialPicker | undefined,
+  identity: { csrfToken: string; baseline: string },
+): CredentialPages {
+  const [continued, setContinued] = useState<SupplierCredentialOptionsResult>();
+  const [reading, startRead] = useTransition();
+  if (!picker) return { reading };
+  if (continued && continued.kind !== 'OK' && continued.kind !== 'UNAVAILABLE') {
+    return { reading, refusal: continued.kind };
+  }
+  const result = continued ?? picker.result;
+  const current = { reading, picker: { ...picker, result } };
+  if (result?.kind !== 'OK' || !result.data.truncated || !result.data.nextCursor) return current;
+  const { items, nextCursor } = result.data;
+  const { supplierId } = picker;
+
+  function resume(showPage: (page: number) => void): void {
+    if (reading) return;
+    startRead(async () => {
+      const proof = new FormData();
+      proof.set(CSRF_FIELD, identity.csrfToken);
+      proof.set(BASELINE_FIELD, identity.baseline);
+      let next: SupplierCredentialOptionsResult;
+      try {
+        next = await readMoreSupplierCredentials(supplierId, nextCursor, proof);
+      } catch {
+        next = { kind: 'UNAVAILABLE' };
+      }
+      if (next.kind !== 'OK') {
+        setContinued(next);
+        return;
+      }
+      if (next.data.nextCursor === nextCursor) {
+        setContinued({ kind: 'INVALID_QUERY' });
+        return;
+      }
+      const merged = new Map(items.map((item) => [item.documentId, item]));
+      for (const item of next.data.items) {
+        if (!merged.has(item.documentId)) merged.set(item.documentId, item);
+      }
+      setContinued({ kind: 'OK', data: { ...next.data, items: [...merged.values()] } });
+      if (merged.size > items.length) showPage(Math.floor(items.length / PAGE_SIZE));
+    });
+  }
+
+  return { ...current, resume };
+}
+
+export function CredentialRefusal({ reason }: { reason: Refusal }): ReactNode {
+  const router = useRouter();
+  return (
+    <div dir="rtl" className="flex flex-col items-start gap-3">
+      <Alert tone="warning">
+        {reason === 'INVALID_QUERY'
+          ? 'ادامه فهرست اسناد دیگر معتبر نیست.'
+          : reason === 'SUSPENDED'
+            ? 'تأمین‌کننده تعلیق شده است.'
+            : 'دسترسی به اسناد این تأمین‌کننده دیگر مجاز نیست.'}{' '}
+        درخواستی ارسال نشد. پرونده را دوباره دریافت کنید.
+      </Alert>
+      <Button type="button" tone="secondary" onClick={() => router.refresh()}>
+        دریافت دوباره پرونده
+      </Button>
+    </div>
+  );
+}
 
 export function CredentialName({ option }: { option?: SupplierCredentialOption }): ReactNode {
   if (!option) return null;
@@ -41,6 +123,7 @@ export function CredentialName({ option }: { option?: SupplierCredentialOption }
 interface ReadControls {
   readonly disabled: boolean;
   readonly reading: boolean;
+  readonly resume?: Resume;
   readonly focusResult?: (node: HTMLDivElement | null) => void;
   readonly request: (navigate: () => void) => void;
 }
@@ -53,6 +136,7 @@ function CredentialList({
   choose,
   disabled,
   reading,
+  resume,
   focusResult,
   request,
 }: ReadControls & {
@@ -108,7 +192,12 @@ function CredentialList({
               </p>
             )}
             {result.data.truncated ? (
-              <p>فهرست کامل نیست. اگر سند خود را نمی‌بینید، شناسه را دستی وارد کنید.</p>
+              <p>
+                فهرست کامل نیست.{' '}
+                {resume
+                  ? 'برای دیدن ادامه فهرست، «دریافت اسناد بیشتر» را بزنید.'
+                  : 'اگر سند خود را نمی‌بینید، شناسه را دستی وارد کنید.'}
+              </p>
             ) : null}
             {full ? <p>برای انتخاب سند دیگر، ابتدا یک ردیف را خالی کنید.</p> : null}
           </>
@@ -169,6 +258,18 @@ function CredentialList({
             onClick={() => setPage(page + 1)}
           >
             اسناد بعدی
+          </Button>
+        </div>
+      ) : null}
+      {resume ? (
+        <div>
+          <Button
+            type="button"
+            tone="secondary"
+            disabled={disabled}
+            onClick={() => resume(setPage)}
+          >
+            دریافت اسناد بیشتر
           </Button>
         </div>
       ) : null}
