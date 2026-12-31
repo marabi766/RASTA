@@ -273,6 +273,7 @@ function Findings({ result }: { result: Result }): ReactElement | null {
   }
 }
 
+const dumpReadFailure = 'خواندن فایل یا محاسبهٔ اثر انگشت ممکن نشد.';
 const dumpMessages: Record<DumpCheck | 'reading' | 'choose-one' | 'name-mismatch', string> = {
   reading: 'در حال بررسی فایل پشتیبان…',
   'choose-one': 'فقط یک فایل پشتیبان انتخاب کنید.',
@@ -282,7 +283,7 @@ const dumpMessages: Record<DumpCheck | 'reading' | 'choose-one' | 'name-mismatch
   'hash-mismatch': 'اندازهٔ فایل یکسان است، اما اثر انگشت آن با فهرست پشتیبان هم‌خوان نیست.',
   unsupported:
     'اندازهٔ فایل برای بررسی در مرورگر پشتیبانی نمی‌شود. فایل را در محیط جداگانه بررسی کنید.',
-  unreadable: 'خواندن فایل یا محاسبهٔ اثر انگشت ممکن نشد. فایل را دوباره انتخاب کنید.',
+  unreadable: `${dumpReadFailure} فایل را دوباره انتخاب کنید.`,
 };
 
 const reviewOnly =
@@ -608,6 +609,10 @@ function DumpPicker({
   );
 }
 
+type SingleDumpRead =
+  | { kind: Exclude<keyof typeof dumpMessages, 'unreadable'> }
+  | { kind: 'unreadable'; file: File; entry: DumpEntry; attempt: number };
+
 function DumpVerification({
   entries,
   batch,
@@ -623,14 +628,17 @@ function DumpVerification({
 }): ReactElement {
   const picker = useId();
   const hint = useId();
+  const feedback = useRef<HTMLParagraphElement>(null);
   const ticket = useRef(0);
   const [choice, setSelected] = useState('');
   const selected = target
     ? String(entries.findIndex(({ database }) => database === databaseName(target)))
     : choice;
-  const [status, setStatus] = useState<keyof typeof dumpMessages | null>(null);
+  const [single, setSingle] = useState<SingleDumpRead | null>(null);
   const entry = selected ? entries[Number(selected)] : undefined;
   const oversized = entry && entry.bytes > MAX_DUMP_BYTES;
+  const status = oversized ? 'unsupported' : single?.kind;
+  const retry = single?.kind === 'unreadable' && single.entry === entry ? single : null;
   const reading = locked || status === 'reading' || batch?.kind === 'reading';
 
   // Replacing either inventory unmounts this verifier, even for an identical manifest.
@@ -644,7 +652,7 @@ function DumpVerification({
   async function checkSet(files: readonly File[], repair?: DumpRepair): Promise<void> {
     if (reading) return;
     setSelected('');
-    setStatus(null);
+    setSingle(null);
     setBatch({ kind: 'reading' });
     const run = ++ticket.current;
     const isCurrent = (): boolean => run === ticket.current;
@@ -658,21 +666,27 @@ function DumpVerification({
     if (isCurrent()) setBatch(result);
   }
 
-  async function check(event: ChangeEvent<HTMLInputElement>): Promise<void> {
-    const files = event.currentTarget.files;
-    const file = files?.length === 1 ? files[0] : undefined;
-    event.currentTarget.value = '';
+  async function check(file: File | undefined): Promise<void> {
     if (!entry || reading) return;
-    setBatch(null);
-    if (!file) return setStatus('choose-one');
-    if (target && file.name !== entry.database + '.dump') return setStatus('name-mismatch');
-    setStatus('reading');
     const run = ++ticket.current;
+    setBatch(null);
+    if (!file) return setSingle({ kind: 'choose-one' });
+    if (target && file.name !== entry.database + '.dump')
+      return setSingle({ kind: 'name-mismatch' });
+    setSingle({ kind: 'reading' });
     const isCurrent = (): boolean => run === ticket.current;
     const result = await verifyDump(file, entry, isCurrent);
     if (!isCurrent()) return;
-    setStatus(result);
+    setSingle(
+      result === 'unreadable' ? { kind: result, file, entry, attempt: run } : { kind: result },
+    );
     if (target) setBatch(null, result === 'match');
+  }
+
+  function retryCheck(): void {
+    if (!retry || reading || retry.attempt !== ticket.current) return;
+    feedback.current?.focus();
+    void check(retry.file);
   }
 
   return (
@@ -721,8 +735,9 @@ function DumpVerification({
                 disabled={reading || !!target}
                 onChange={(event) => {
                   if (reading || target) return;
+                  ticket.current++;
                   setSelected(event.currentTarget.value);
-                  setStatus(null);
+                  setSingle(null);
                   setBatch(null);
                 }}
               >
@@ -744,16 +759,29 @@ function DumpVerification({
                 type="file"
                 accept=".dump"
                 aria-labelledby={`${picker}-label`}
-                aria-describedby={hint}
+                aria-describedby={`${hint} ${picker}-status`}
                 disabled={reading}
                 className="sr-only"
-                onChange={check}
+                onChange={(event) => void check(takeFiles(event.currentTarget, 1)[0])}
               />
             </label>
           )}
-          <p role="status" aria-atomic="true">
-            {oversized ? dumpMessages.unsupported : status && dumpMessages[status]}
+          <p ref={feedback} tabIndex={-1} role="status" id={`${picker}-status`} aria-atomic="true">
+            {retry
+              ? `${dumpReadFailure} برای خواندن همین فایل دوباره تلاش کنید یا فایل دیگری انتخاب کنید.`
+              : status && dumpMessages[status]}
           </p>
+          {retry && (
+            <Button
+              type="button"
+              tone="secondary"
+              disabled={reading}
+              onClick={retryCheck}
+              aria-describedby={`${picker}-status`}
+            >
+              <RotateCcw size={16} aria-hidden /> تلاش دوباره برای خواندن فایل پشتیبان
+            </Button>
+          )}
         </>
       )}
     </div>

@@ -650,6 +650,117 @@ describe('province recovery evidence', () => {
       await screen.findByText(verified);
     });
 
+    describe('single-service dump retry', () => {
+      const retry = { name: 'تلاش دوباره برای خواندن فایل پشتیبان' };
+
+      async function interruptRead(): Promise<HTMLElement> {
+        jest.spyOn(FileReader.prototype, 'readAsArrayBuffer').mockImplementationOnce(function (
+          this: FileReader,
+        ) {
+          this.dispatchEvent(new ProgressEvent('loadend'));
+        });
+        replace(dumpPicker, original);
+        return screen.findByRole('button', retry);
+      }
+
+      it('rereads the same file locally after an interruption without verifying the set', async () => {
+        const { container, select } = open();
+        select(file(manifest));
+        await chooseService();
+        const slice = jest.spyOn(original, 'slice');
+        const hashFile = jest.spyOn(crypto.subtle, 'digest');
+        const request = jest.spyOn(XMLHttpRequest.prototype, 'send').mockImplementation(() => {});
+        const store = jest.spyOn(Storage.prototype, 'setItem');
+        const button = await interruptRead();
+        expect(button).toHaveAccessibleDescription(unreadable);
+        expect(hashFile).not.toHaveBeenCalled();
+        expect(await axe(container)).toHaveNoViolations();
+
+        hashFile.mockRejectedValueOnce(new Error('private-path'));
+        fireEvent.click(button);
+        expect(screen.getByLabelText(dumpPicker)).toBeDisabled();
+        expect(screen.queryByRole('button', retry)).toBeNull();
+        const again = await screen.findByRole('button', retry);
+        expect(container.innerHTML).not.toMatch(/private-path|never-render|[a-f0-9]{64}/);
+        fireEvent.click(again);
+        expect(await screen.findByText(verified)).toBeVisible();
+        expect(slice).toHaveBeenCalledTimes(3);
+        expect(hashFile).toHaveBeenCalledTimes(2);
+        expect(screen.queryByRole('button', retry)).toBeNull();
+        expect(screen.queryByText(setVerified)).toBeNull();
+        expect(screen.queryByText(matched)).toBeNull();
+        expect(fetchRequest).not.toHaveBeenCalled();
+        expect(request).not.toHaveBeenCalled();
+        expect(store).not.toHaveBeenCalled();
+      });
+
+      it('rejects different bytes of the same size on a fresh read after hashing failed', async () => {
+        const { select } = open();
+        select(file(manifest));
+        await chooseService();
+        jest.spyOn(crypto.subtle, 'digest').mockRejectedValueOnce(new Error('interrupted'));
+        replace(dumpPicker, original);
+        const button = await screen.findByRole('button', retry);
+        jest.spyOn(original, 'slice').mockReturnValueOnce(altered.slice());
+        fireEvent.click(button);
+        expect(await screen.findByText(changed)).toBeVisible();
+        expect(screen.queryByRole('button', retry)).toBeNull();
+        expect(screen.queryByText(verified)).toBeNull();
+        expect(screen.queryByText(setVerified)).toBeNull();
+      });
+
+      it('drops the interrupted file on a new selection, service change or set check', async () => {
+        const { select } = open();
+        select(file(manifest));
+        await chooseService();
+        await interruptRead();
+        replace(dumpPicker, altered);
+        await screen.findByText(changed);
+        expect(screen.queryByRole('button', retry)).toBeNull();
+
+        await interruptRead();
+        await chooseService('بازارگاه');
+        await chooseService();
+        expect(screen.queryByRole('button', retry)).toBeNull();
+        expect(screen.queryByText(unreadable)).toBeNull();
+
+        await interruptRead();
+        replace(dumpSetPicker, original);
+        await waitFor(() => expect(screen.getByLabelText(dumpService)).toBeEnabled());
+        await chooseService();
+        expect(screen.queryByRole('button', retry)).toBeNull();
+      });
+
+      it('forgets a failed read even on identical manifest replacement and ignores late retries', async () => {
+        const { select } = open();
+        select(file(restore), file(manifest));
+        await chooseService();
+        await interruptRead();
+        replace(replaceBackup, file(manifest));
+        await chooseService();
+        expect(screen.queryByRole('button', retry)).toBeNull();
+
+        const button = await interruptRead();
+        let finish!: (value: ArrayBuffer) => void;
+        const pending = new Promise<ArrayBuffer>((resolve) => {
+          finish = resolve;
+        });
+        const hashing = jest.spyOn(crypto.subtle, 'digest').mockReturnValueOnce(pending);
+        fireEvent.click(button);
+        await waitFor(() => expect(hashing).toHaveBeenCalledTimes(1));
+        replace(replaceBackup, file(manifest.replace(digest, hash('different'))));
+        await chooseService();
+        replace(dumpPicker, original);
+        await screen.findByText(changed);
+        await act(async () =>
+          finish(Uint8Array.from(createHash('sha256').update(bytes).digest()).buffer),
+        );
+        expect(screen.getByText(changed)).toBeVisible();
+        expect(screen.queryByText(verified)).toBeNull();
+        expect(screen.queryByRole('button', retry)).toBeNull();
+      });
+    });
+
     it('clears the selection on manifest replacement and ignores an earlier pending digest', async () => {
       const { select } = open();
       select(file(restore), file(manifest));
