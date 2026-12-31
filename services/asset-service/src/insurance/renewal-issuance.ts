@@ -57,22 +57,25 @@ const maxRenewalChoices = 20;
 const renewalChoiceSchema = z.string().regex(/^rc1_[a-f0-9]{64}$/);
 const renewalChoiceFields = {
   includeChoices: z.literal(true).optional(),
+  savedOnly: z.literal(true).optional(),
   reconcileUnresolved: z.literal(true).optional(),
   choice: renewalChoiceSchema.optional(),
 };
 const reviewedLookup = reviewedRenewal
   .extend(renewalChoiceFields)
   .refine(
-    ({ attemptReference, includeChoices, reconcileUnresolved, choice }) =>
+    ({ attemptReference, includeChoices, savedOnly, reconcileUnresolved, choice }) =>
       (!reconcileUnresolved || includeChoices === true) &&
+      (!savedOnly || (!reconcileUnresolved && (includeChoices === true || choice !== undefined))) &&
       [attemptReference, includeChoices, choice].filter(Boolean).length <= 1,
   );
 const renewalPriceLookup = z.strictObject({
   includePriceChoices: z.literal(true),
+  savedOnly: z.literal(true).optional(),
   choice: renewalChoiceSchema.optional(),
 });
 const renewalLookup = z.union([reviewedLookup, renewalPriceLookup]);
-type RenewalRecovery = Recovery | { status: 'CHOICES'; choices: string[] };
+type RenewalRecovery = Recovery | { status: 'CHOICES'; choices: string[]; unresolved?: boolean };
 type ReceiptContext = Awaited<ReturnType<InsuranceService['renewalReceiptContext']>>;
 type BoundReview = Omit<z.infer<typeof boundRenewalSchema>, 'idempotencyKey'>;
 type Review = BoundReview | Omit<z.infer<typeof renewalSchema>, 'idempotencyKey'>;
@@ -183,9 +186,9 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
       return { status: 'UNVERIFIED' };
     // Retirement changes the adapter binding. Only a paired claim that also
     // proves today's ownership history can be read under the original review.
-    const savedOnly = ownershipBinding !== context.ownershipBinding;
+    const retiredAdapter = ownershipBinding !== context.ownershipBinding;
     if (
-      savedOnly &&
+      retiredAdapter &&
       (!reviewed ||
         ownershipBinding === context.receiptBinding ||
         this.insurance.renewalAdapters?.[reviewed.selection.sample]?.capability !== COMPARISON_ONLY)
@@ -211,7 +214,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
             return (['sampleA', 'sampleB'] as const)
               .filter(
                 (sample) =>
-                  savedOnly ||
+                  retiredAdapter ||
                   this.insurance.renewalAdapters?.[sample]?.capability !== COMPARISON_ONLY,
               )
               .map((sample): BoundReview => ({
@@ -234,7 +237,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     if (!candidates?.[0]) return { status: 'UNVERIFIED' };
     const candidate = candidates[0];
     const { key, review: matched } = candidate;
-    if (candidates.length > 1) {
+    if (candidates.length > 1 || data?.savedOnly) {
       // The request hash already proves the exact current policy window. Only
       // the two stored rial amounts may differ within a price-choice set.
       if (
@@ -272,18 +275,18 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
           });
           continue;
         }
-        if (
-          !reviewed?.reconcileUnresolved ||
-          savedOnly ||
-          pending ||
-          (attempt.outcome && attempt.outcome.status !== unresolvedDispatch.status)
-        )
-          return { status: 'UNVERIFIED' };
+        // A bare claim or a damaged seal is not proof of a timeout. Only
+        // explicit reconciliation may look up a claim without an outcome.
+        const timedOut = attempt.outcome?.status === unresolvedDispatch.status;
+        const savedTimeout = data?.savedOnly && timedOut;
+        const mayReconcile =
+          reviewed?.reconcileUnresolved && !retiredAdapter && (!attempt.outcome || timedOut);
+        if (pending || (!savedTimeout && !mayReconcile)) return { status: 'UNVERIFIED' };
         pending = { row, index: sealed.length, createdAtMs: row.createdAtMs };
       }
       const references = new Set(sealed.map(({ reference }) => reference));
-      if (references.size !== sealed.length) return { status: 'UNVERIFIED' };
-      if (pending) {
+      if (!sealed.length || references.size !== sealed.length) return { status: 'UNVERIFIED' };
+      if (pending && reviewed?.reconcileUnresolved) {
         const { row, index, createdAtMs } = pending;
         const before = await match();
         if (!before || hashRequest(before) !== hashRequest(candidates))
@@ -328,13 +331,19 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
         ownershipBinding,
         receiptBinding: context.receiptBinding,
         currentBinding: context.ownershipBinding,
+        ...(data?.savedOnly && { savedOnly: true }),
         selected,
         snapshot,
       });
       // The key-ordered scan breaks ties for attempts in the same millisecond.
       sealed.sort((left, right) => left.createdAtMs - right.createdAtMs);
       const choices = sealed.map(({ reference }) => `rc1_${hashRequest({ scope, reference })}`);
-      if (choice === undefined) return { status: 'CHOICES', choices };
+      if (choice === undefined)
+        return {
+          status: 'CHOICES',
+          choices,
+          ...(data?.savedOnly && { unresolved: pending !== undefined }),
+        };
       const receipt = sealed[choices.indexOf(choice)];
       if (!receipt) return { status: 'UNVERIFIED' };
       return {
@@ -355,7 +364,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
         current[0].requestHash === candidate.requestHash
       );
     };
-    if (savedOnly) return recoverSaved(key, matched, stillUnique);
+    if (retiredAdapter) return recoverSaved(key, matched, stillUnique);
     const prepared = await this.prepareReview(key, userId, matched, 'lookup');
     const result = await this.runPrepared(prepared, 'lookup');
     if (result.status !== 'SIMULATED') return result;
@@ -556,9 +565,14 @@ export const simulationRequestSchema = z.union([
       receipt: z.literal('BOUND_V1'),
     })
     .refine(
-      ({ review, includeChoices, reconcileUnresolved, choice }) =>
-        reviewedLookup.safeParse({ ...review, includeChoices, reconcileUnresolved, choice })
-          .success,
+      ({ review, includeChoices, savedOnly, reconcileUnresolved, choice }) =>
+        reviewedLookup.safeParse({
+          ...review,
+          includeChoices,
+          savedOnly,
+          reconcileUnresolved,
+          choice,
+        }).success,
     ),
   z
     .strictObject({
@@ -587,6 +601,18 @@ export const simulationResponseSchema = z.union([
     status: z.literal('PRE_DISPATCH_REFUSED'),
     refusalProof: receiptProofSchema,
   }),
+  z
+    .strictObject({
+      status: z.literal('CHOICES'),
+      choices: z.array(renewalChoiceSchema).min(1).max(maxRenewalChoices),
+      unresolved: z.boolean(),
+      choicesProof: receiptProofSchema,
+    })
+    .refine(
+      ({ choices, unresolved }) =>
+        new Set(choices).size === choices.length &&
+        (!unresolved || choices.length < maxRenewalChoices),
+    ),
   z.strictObject({
     status: z.literal('CHOICES'),
     choices: z.union([
@@ -665,6 +691,7 @@ export class InsuranceSimulations {
         'selection' in body ||
         (body.operation === 'RENEWAL_RECOVERY' && !('includePriceChoices' in body)) ||
         (body.operation === 'RENEWAL_REVIEW_RECOVERY' && !body.includeChoices) ||
+        'unresolved' in result !== ('savedOnly' in body && body.savedOnly === true) ||
         body.choice ||
         ('review' in body && body.review.attemptReference)
       )
@@ -696,6 +723,7 @@ export class InsuranceSimulations {
                   ...(sale ? [sale.adapterBinding, sale.coverageOverlap === true] : []),
                 ]
               : []),
+            ...('unresolved' in result ? [result.unresolved] : []),
             result.choices,
           ]),
         )
@@ -703,7 +731,8 @@ export class InsuranceSimulations {
       return { ...result, choicesProof };
     }
     if (result.status === 'RECOVERED') {
-      if (!token || 'selection' in body) throw RastaError.forbidden();
+      if (!token || 'selection' in body || ('savedOnly' in body && body.savedOnly && !body.choice))
+        throw RastaError.forbidden();
       const { adapterBinding, coverageOverlap, ...reviewed } = result.selection;
       const { sample, window, offer } = reviewed;
       const renewal = 'renewalPolicyId' in body;
@@ -822,7 +851,7 @@ export class InsuranceSimulations {
           assetId,
           renewalPolicyId,
           'includePriceChoices' in body
-            ? { includePriceChoices: true, choice: body.choice }
+            ? { includePriceChoices: true, savedOnly: body.savedOnly, choice: body.choice }
             : undefined,
         );
         return result;
@@ -832,6 +861,7 @@ export class InsuranceSimulations {
         result = await this.renewals.recover(assetId, renewalPolicyId, {
           ...body.review,
           includeChoices: body.includeChoices,
+          savedOnly: body.savedOnly,
           reconcileUnresolved: body.reconcileUnresolved,
           choice: body.choice,
         });

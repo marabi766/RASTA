@@ -1573,15 +1573,23 @@ const simulationStatus = z.union([
 ]);
 const saleChoice = z.string().regex(/^sc1_[a-f0-9]{64}$/);
 const renewalChoice = z.string().regex(/^rc1_[a-f0-9]{64}$/);
-const receiptChoices = z.strictObject({
-  status: z.literal('CHOICES'),
-  choices: z
-    .array(z.union([saleChoice, renewalChoice]))
-    .min(2)
-    .max(20)
-    .refine((items) => new Set(items).size === items.length),
-  choicesProof: opaqueBinding,
-});
+const MAX_RECEIPT_CHOICES = 20;
+const receiptChoices = z
+  .strictObject({
+    status: z.literal('CHOICES'),
+    choices: z
+      .array(z.union([saleChoice, renewalChoice]))
+      .min(1)
+      .max(MAX_RECEIPT_CHOICES)
+      .refine((items) => new Set(items).size === items.length),
+    unresolved: z.boolean().optional(),
+    choicesProof: opaqueBinding,
+  })
+  .refine(({ choices, unresolved }) =>
+    unresolved === undefined
+      ? choices.length >= 2
+      : !unresolved || choices.length < MAX_RECEIPT_CHOICES,
+  );
 const recoveredReceipt = z.union([
   receiptChoices,
   simulationReceipt.options[0].extend({
@@ -2230,8 +2238,8 @@ export async function reviewInsuranceQuote(
 }
 
 export type InsuranceRecoveryResult =
-  | VerifiedReceipt
-  | { kind: 'CHOICES'; choices: string[] }
+  | (VerifiedReceipt & { unresolved?: true })
+  | { kind: 'CHOICES'; choices: string[]; unresolved?: boolean }
   | { kind: 'UNVERIFIED' }
   | { kind: 'EXPIRED' }
   | { kind: 'TERMS_CHANGED' }
@@ -2257,7 +2265,10 @@ async function openInsuranceReference(
 }
 
 const receiptChoiceMode = z.strictObject({ choice: z.string().min(1).max(RECOVERY_MAX_LENGTH) });
-const renewalReceiptMode = z.union([z.enum(['UNIQUE', 'PRICE_CHOICES']), receiptChoiceMode]);
+const renewalReceiptMode = z.union([
+  z.enum(['UNIQUE', 'PRICE_CHOICES', 'SAVED_CHOICES']),
+  receiptChoiceMode,
+]);
 export type RenewalReceiptMode = z.infer<typeof renewalReceiptMode>;
 
 export async function recoverInsuranceRenewal(
@@ -2272,12 +2283,13 @@ export async function recoverInsuranceRenewal(
     operation: 'RENEWAL_RECOVERY',
     renewalPolicyId,
     ...(parsed.data !== 'UNIQUE' && { includePriceChoices: true }),
+    ...(parsed.data === 'SAVED_CHOICES' && { savedOnly: true }),
     ...(typeof parsed.data === 'object' && { choice: parsed.data.choice }),
   });
 }
 
 const renewalRecoveryMode = z.union([
-  z.enum(['REVIEW', 'SAVED', 'REVIEW_WITH_CHOICES', 'RECONCILE_WITH_CHOICES']),
+  z.enum(['REVIEW', 'SAVED', 'REVIEW_WITH_CHOICES', 'SAVED_CHOICES', 'RECONCILE_WITH_CHOICES']),
   receiptChoiceMode,
 ]);
 export type RenewalRecoveryMode = z.infer<typeof renewalRecoveryMode>;
@@ -2298,6 +2310,7 @@ export async function recoverReviewedInsuranceRenewal(
       reference,
       mode: parsed.data === 'SAVED' ? 'SAVED' : 'REVIEW',
       ...(parsed.data === 'REVIEW_WITH_CHOICES' && { includeChoices: true }),
+      ...(parsed.data === 'SAVED_CHOICES' && { includeChoices: true, savedOnly: true }),
       ...(parsed.data === 'RECONCILE_WITH_CHOICES' && {
         includeChoices: true,
         reconcileUnresolved: true,
@@ -2366,6 +2379,7 @@ async function recoverInsuranceReceipt(
         operation: 'RENEWAL_RECOVERY';
         renewalPolicyId: string;
         includePriceChoices?: true;
+        savedOnly?: true;
         choice?: unknown;
       }
     | {
@@ -2375,6 +2389,7 @@ async function recoverInsuranceReceipt(
         mode: 'REVIEW' | 'SAVED';
         choice?: unknown;
         includeChoices?: true;
+        savedOnly?: true;
         reconcileUnresolved?: true;
       }
     | { operation: 'NEW_SALE_RECOVERY'; recoveryKey: string; choice?: unknown }
@@ -2430,7 +2445,7 @@ async function recoverInsuranceReceipt(
           JSON.stringify([renewalPolicyId, review?.submissionId]),
         )
       : insuranceDigest('sale-choice', session, assetId, review?.submissionId ?? null);
-  let selected: { choice: string; exp: number; source?: string } | undefined;
+  let selected: { choice: string; exp: number; source?: string; unresolved?: boolean } | undefined;
   if ('choice' in target) {
     const { choice } = target;
     if (
@@ -2451,6 +2466,7 @@ async function recoverInsuranceReceipt(
           choice: choiceSchema,
           exp: z.int().positive(),
           source: priceChoices ? opaqueBinding : z.never().optional(),
+          unresolved: renewal ? z.boolean().optional() : z.never().optional(),
         })
         .parse(payload);
     } catch (error) {
@@ -2524,11 +2540,14 @@ async function recoverInsuranceReceipt(
           .update(JSON.stringify({ key: review.submissionId, organizationId }))
           .digest('hex')
       : undefined;
+  // Only an authenticated choice may carry the saved-only scope into a selection.
+  const savedOnly = renewal && (target.savedOnly || selected?.unresolved !== undefined);
   const submissionId = randomUUID();
   const result = await writeThroughGateway(session, {
     path: `/v1/assets/${encodeURIComponent(assetId)}/insurance-simulations`,
     body: {
       operation: target.operation,
+      ...(savedOnly && { savedOnly: true }),
       ...((target.operation === 'NEW_SALE_RECOVERY' || priceChoices) && {
         includePriceChoices: true,
       }),
@@ -2567,7 +2586,7 @@ async function recoverInsuranceReceipt(
   if (result.kind !== 'CREATED') return { kind: 'UNAVAILABLE' };
   if (result.data.status === 'UNVERIFIED') return { kind: 'UNVERIFIED' };
   if (
-    ((priceChoices && !selected) ||
+    (((priceChoices || savedOnly) && !selected) ||
       ('reconcileUnresolved' in target && target.reconcileUnresolved)) &&
     result.data.status !== 'CHOICES'
   )
@@ -2581,7 +2600,8 @@ async function recoverInsuranceReceipt(
         (!('includeChoices' in target && target.includeChoices) || !review?.renewalTerms))
     )
       return { kind: 'UNAVAILABLE' };
-    const { choices, choicesProof } = result.data;
+    const { choices, choicesProof, unresolved } = result.data;
+    if (savedOnly !== (unresolved !== undefined)) return { kind: 'UNAVAILABLE' };
     if (!choices.every((choice) => choiceSchema.safeParse(choice).success))
       return { kind: 'UNAVAILABLE' };
     const proof = createHmac('sha256', session.accessToken)
@@ -2612,6 +2632,7 @@ async function recoverInsuranceReceipt(
                   : []),
               ]
             : []),
+          ...(unresolved !== undefined ? [unresolved] : []),
           choices,
         ]),
       )
@@ -2623,13 +2644,19 @@ async function recoverInsuranceReceipt(
       Math.floor(Date.now() / MILLISECONDS_PER_SECOND) + webServerEnv().WEB_SESSION_MAX_AGE_SECONDS;
     const sealed = await Promise.all(
       choices.map((choice) =>
-        new EncryptJWT({ choice, ...(source && { source }) })
+        new EncryptJWT({
+          choice,
+          ...(source && { source }),
+          ...(unresolved !== undefined && { unresolved }),
+        })
           .setProtectedHeader(RECOVERY_HEADER)
           .setExpirationTime(Math.min(review?.exp ?? expiry, expiry))
           .encrypt(key),
       ),
     );
-    return expired() ? { kind: 'EXPIRED' } : { kind: 'CHOICES', choices: sealed };
+    return expired()
+      ? { kind: 'EXPIRED' }
+      : { kind: 'CHOICES', choices: sealed, ...(unresolved !== undefined && { unresolved }) };
   }
   // Only bound sales carry adapter evidence. Verify it in the receipt tuple
   // without retrying the legacy tuple if verification fails.
@@ -2696,7 +2723,10 @@ async function recoverInsuranceReceipt(
     .digest('base64url');
   if (!timingSafeEqual(Buffer.from(expected), Buffer.from(result.data.receiptProof)))
     return { kind: 'UNAVAILABLE' };
-  return verifiedReceipt(session, assetId, fresh.renewal, { sample, window, offer });
+  return {
+    ...verifiedReceipt(session, assetId, fresh.renewal, { sample, window, offer }),
+    ...(selected?.unresolved && { unresolved: true }),
+  };
 }
 
 function changedSaleComparison(

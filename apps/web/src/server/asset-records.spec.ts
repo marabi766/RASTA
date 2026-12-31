@@ -3123,6 +3123,100 @@ describe('reading', () => {
           };
           const read = () => recoverInsuranceRenewal(manager, ASSET, renewal.id);
 
+          it('authenticates the saved-only warning and preserves it when choosing one receipt', async () => {
+            const form = new FormData();
+            const list = () => submitRenewalRecovery(ASSET, renewal.id, form, 'SAVED_CHOICES');
+            const request = {
+              operation: 'RENEWAL_RECOVERY',
+              renewalPolicyId: renewal.id,
+              includePriceChoices: true,
+              savedOnly: true,
+              receipt: 'BOUND_V1',
+            };
+            const choice = 'rc1_' + '1'.repeat(64);
+            const denied = answering([]);
+            await withFetch(denied.impl, async () => {
+              expect(await list()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+            });
+            expect(denied.urls).toEqual([]);
+            form.set(CSRF_FIELD, manager.csrfToken);
+            const load = (unresolved: boolean | undefined, signed: boolean, choices = [choice]) =>
+              withFetch(async (url, init) => {
+                if (String(url) === endpoint + '/insurance-policies')
+                  return answering([renewal]).impl(url, init);
+                expect(String(url)).toBe(endpoint + '/insurance-simulations');
+                expect(JSON.parse(String(init?.body))).toEqual(request);
+                const headers = new Headers(init?.headers);
+                const choicesProof = createHmac('sha256', manager.accessToken)
+                  .update(
+                    JSON.stringify([
+                      'rasta:insurance-renewal-choices:v1',
+                      request.operation,
+                      manager.organizationId,
+                      manager.subject,
+                      ASSET,
+                      renewal.id,
+                      headers.get('Idempotency-Key'),
+                      signed,
+                      choices,
+                    ]),
+                  )
+                  .digest('base64url');
+                return answering({ status: 'CHOICES', choices, unresolved, choicesProof }).impl(
+                  url,
+                  init,
+                );
+              }, list);
+            expect(await load(false, true)).toEqual({ kind: 'UNAVAILABLE' });
+            expect(await load(true, false)).toEqual({ kind: 'UNAVAILABLE' });
+            expect(await load(undefined, true, [choice, 'rc1_' + '2'.repeat(64)])).toEqual({
+              kind: 'UNAVAILABLE',
+            });
+            expect(await load(true, true, [choice, choice])).toEqual({ kind: 'UNAVAILABLE' });
+            expect(await load(true, true, ['sc1_' + '1'.repeat(64)])).toEqual({
+              kind: 'UNAVAILABLE',
+            });
+            expect(
+              await load(
+                true,
+                true,
+                Array.from({ length: 20 }, (_, i) => 'rc1_' + i.toString(16).padStart(64, '0')),
+              ),
+            ).toEqual({ kind: 'UNAVAILABLE' });
+            for (const unresolved of [true, false]) {
+              const result = await load(unresolved, unresolved);
+              if (result.kind !== 'CHOICES') throw new Error('Missing saved renewal choices');
+              expect(result).toEqual({
+                kind: 'CHOICES',
+                unresolved,
+                choices: [expect.any(String)],
+              });
+              const token = result.choices[0]!;
+              expect(token).not.toContain(choice);
+              const selectedResult = await withFetch(
+                async (url, init) => {
+                  if (String(url) === endpoint + '/insurance-policies')
+                    return answering([renewal]).impl(url, init);
+                  expect(String(url)).toBe(endpoint + '/insurance-simulations');
+                  expect(JSON.parse(String(init?.body))).toEqual({ ...request, choice });
+                  return answering({
+                    ...recovered,
+                    receiptProof: proof(new Headers(init?.headers), manager.subject, choice),
+                  }).impl(url, init);
+                },
+                () => submitRenewalRecovery(ASSET, renewal.id, form, { choice: token }),
+              );
+              expect(selectedResult).toEqual({
+                kind: 'SIMULATED',
+                policyLookup: expect.any(String),
+                sample: selection.sample,
+                window: selection.window,
+                offer: selected,
+                ...(unresolved && { unresolved: true }),
+              });
+            }
+          });
+
           it('requires an authenticated price list and explicit choice when the review is lost', async () => {
             const form = new FormData();
             const list = () => submitRenewalRecovery(ASSET, renewal.id, form, 'PRICE_CHOICES');

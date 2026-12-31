@@ -3687,11 +3687,16 @@ function LostReceiptLookup({
   const attemptInput = useRef<HTMLInputElement>(null);
   const [validAttempt, setValidAttempt] = useState(false);
   const [exact, setExact] = useState(false);
-  const [checkedGroup, setCheckedGroup] = useState(false);
+  const [checkedGroup, setCheckedGroup] = useState<'all' | 'saved'>();
   const [chosenNumber, setChosenNumber] = useState<string>();
   const [response, check, pending] = useActionState<
     InsuranceRecoveryState | null,
-    string | { choice: string } | { listPrices: true } | { reconcile: true } | undefined
+    | string
+    | { choice: string }
+    | { listPrices: true }
+    | { savedOnly: true }
+    | { reconcile: true }
+    | undefined
   >(async (_, reference): Promise<InsuranceRecoveryState> => {
     const form = new FormData();
     form.set(CSRF_FIELD, review.csrfToken);
@@ -3737,16 +3742,18 @@ function LostReceiptLookup({
           'ATTEMPT',
         );
       }
-      if (reference && 'listPrices' in reference) {
+      const savedOnly = reference && 'savedOnly' in reference;
+      if ((reference && 'listPrices' in reference) || (savedOnly && !reviewedOffer)) {
         if (!review.renewalPolicyId || reviewedOffer) return { kind: 'UNVERIFIED' };
         return await submitRenewalRecovery(
           review.assetId,
           review.renewalPolicyId,
           form,
-          'PRICE_CHOICES',
+          savedOnly ? 'SAVED_CHOICES' : 'PRICE_CHOICES',
         );
       }
-      if (reference?.reconcile && (!renewal || !reviewedOffer)) return { kind: 'UNVERIFIED' };
+      const reconcile = reference && 'reconcile' in reference;
+      if ((reconcile || savedOnly) && (!renewal || !reviewedOffer)) return { kind: 'UNVERIFIED' };
       if (reviewedOffer) {
         if (!isReference(reviewedOffer.reference)) return { kind: 'UNVERIFIED' };
         if (review.renewalPolicyId === null) {
@@ -3764,7 +3771,11 @@ function LostReceiptLookup({
           review.renewalPolicyId,
           reviewedOffer.reference,
           form,
-          reference?.reconcile ? 'RECONCILE_WITH_CHOICES' : 'REVIEW_WITH_CHOICES',
+          savedOnly
+            ? 'SAVED_CHOICES'
+            : reconcile
+              ? 'RECONCILE_WITH_CHOICES'
+              : 'REVIEW_WITH_CHOICES',
         );
       }
       if (review.renewalPolicyId === null) {
@@ -3778,6 +3789,15 @@ function LostReceiptLookup({
     }
   }, null);
   const result = pending ? null : response;
+  const canListSaved =
+    renewal &&
+    (!reviewedOffer || isReference(reviewedOffer.reference)) &&
+    (!response ||
+      response.kind === 'UNVERIFIED' ||
+      (checkedGroup === 'saved' &&
+        (response.kind === 'SIMULATED' ||
+          response.kind === 'UNAVAILABLE' ||
+          (!reviewedOffer && response.kind === 'EXPIRED'))));
   const label = reviewedOffer
     ? renewal
       ? 'پیگیری تمدید با همین شرایط'
@@ -3820,18 +3840,48 @@ function LostReceiptLookup({
         tone="secondary"
         disabled={pending}
         aria-label={label + policyLabel}
-        aria-busy={pending}
+        aria-busy={pending && !checkedGroup}
         onClick={() => {
           onStart?.();
           setExact(false);
-          setCheckedGroup(false);
+          setCheckedGroup(undefined);
           setChosenNumber(undefined);
           setValidAttempt(false);
           startTransition(() => check(undefined));
         }}
       >
-        {pending ? 'در حال بررسی وضعیت…' : label}
+        {pending && !checkedGroup ? 'در حال بررسی وضعیت…' : label}
       </Button>
+      {canListSaved && (
+        <Button
+          type="button"
+          tone="secondary"
+          disabled={pending}
+          aria-busy={pending && checkedGroup === 'saved'}
+          aria-label={'فقط رسیدهای ثبت‌شدهٔ تمدید، بدون استعلام' + policyLabel}
+          onClick={() => {
+            onStart?.();
+            setCheckedGroup('saved');
+            setChosenNumber(undefined);
+            startTransition(() => check({ savedOnly: true }));
+          }}
+        >
+          {pending && checkedGroup === 'saved'
+            ? 'در حال بررسی رسیدها…'
+            : 'فقط رسیدهای ثبت‌شدهٔ تمدید، بدون استعلام'}
+        </Button>
+      )}
+      {pending && checkedGroup && chosenNumber && (
+        <p role="status">در حال بررسی رسید تمدید انتخاب‌شده…</p>
+      )}
+      {renewal &&
+        (result?.kind === 'CHOICES' || result?.kind === 'SIMULATED') &&
+        result.unresolved && (
+          <Alert tone="warning">
+            یک درخواست تمدید آزمایشی هنوز بی‌پاسخ است. برای آن رسیدی نمایش داده نمی‌شود. نتیجهٔ آن
+            مشخص نیست و این رسیدها به معنی صدور بیمه‌نامه یا پرداخت نیستند.
+          </Alert>
+        )}
       {result?.kind === 'SIMULATED' ? (
         <>
           {chosenNumber && (
@@ -3874,13 +3924,15 @@ function LostReceiptLookup({
             className="flex flex-col items-start gap-2"
           >
             <p className="text-sm text-content-muted">
-              {renewal
-                ? reviewedOffer
-                  ? 'چند درخواست تمدید آزمایشی برای همین بیمه‌نامه با شرایط و مبالغ یکسان پیدا شد. درخواست‌ها از قدیمی‌ترین به جدیدترین مرتب شده‌اند. برای دیدن رسید، یکی را انتخاب کنید.'
-                  : 'چند رسید تمدید آزمایشی برای همین بیمه‌نامه و دوره پیدا شد. حق بیمه و فرانشیز هر تمدید ممکن است متفاوت باشد. رسیدها از قدیمی‌ترین به جدیدترین مرتب شده‌اند. برای دیدن مبالغ اصلی، یک رسید را انتخاب کنید.'
-                : reviewedOffer
-                  ? 'چند خرید آزمایشی با شرایط و مبالغ یکسان پیدا شد. خریدها از قدیمی‌ترین به جدیدترین مرتب شده‌اند. برای دیدن رسید، یکی را انتخاب کنید.'
-                  : 'چند خرید آزمایشی برای همین دوره پیدا شد. حق بیمه و فرانشیز هر خرید ممکن است متفاوت باشد. خریدها از قدیمی‌ترین به جدیدترین مرتب شده‌اند. برای دیدن مبالغ اصلی، رسید موردنظر را انتخاب کنید.'}
+              {renewal && result.choices.length === 1
+                ? 'یک رسید تمدید آزمایشی برای همین بیمه‌نامه و دوره ثبت شده است. برای دیدن مبالغ اصلی، رسید را انتخاب کنید.'
+                : renewal
+                  ? reviewedOffer
+                    ? 'چند درخواست تمدید آزمایشی برای همین بیمه‌نامه با شرایط و مبالغ یکسان پیدا شد. درخواست‌ها از قدیمی‌ترین به جدیدترین مرتب شده‌اند. برای دیدن رسید، یکی را انتخاب کنید.'
+                    : 'چند رسید تمدید آزمایشی برای همین بیمه‌نامه و دوره پیدا شد. حق بیمه و فرانشیز هر تمدید ممکن است متفاوت باشد. رسیدها از قدیمی‌ترین به جدیدترین مرتب شده‌اند. برای دیدن مبالغ اصلی، یک رسید را انتخاب کنید.'
+                  : reviewedOffer
+                    ? 'چند خرید آزمایشی با شرایط و مبالغ یکسان پیدا شد. خریدها از قدیمی‌ترین به جدیدترین مرتب شده‌اند. برای دیدن رسید، یکی را انتخاب کنید.'
+                    : 'چند خرید آزمایشی برای همین دوره پیدا شد. حق بیمه و فرانشیز هر خرید ممکن است متفاوت باشد. خریدها از قدیمی‌ترین به جدیدترین مرتب شده‌اند. برای دیدن مبالغ اصلی، رسید موردنظر را انتخاب کنید.'}
             </p>
             {result.choices.map((choice, index) => {
               const number = toPersianDigits(String(index + 1));
@@ -3911,11 +3963,13 @@ function LostReceiptLookup({
                     ? reviewedOffer
                       ? 'رسید تمدید انتخاب‌شده تأیید نشد. برای دیدن فهرست به‌روز، دوباره با همین شرایط پیگیری کنید.'
                       : 'رسید تمدید انتخاب‌شده تأیید نشد. فهرست رسیدهای ذخیره‌شده را دوباره بررسی کنید.'
-                    : checkedGroup
-                      ? reviewedOffer
-                        ? 'همهٔ رسیدهای تمدید آزمایشی تأیید نشدند. نتیجهٔ درخواست بی‌پاسخ همچنان مشخص نیست.'
-                        : 'فهرست رسیدهای تمدید آزمایشی تأیید نشد. نتیجهٔ تمدید همچنان مشخص نیست.'
-                      : unverified,
+                    : checkedGroup === 'saved'
+                      ? 'رسید ذخیره‌شده‌ای برای نمایش تأیید نشد. نتیجهٔ تمدید آزمایشی مشخص نیست.'
+                      : checkedGroup
+                        ? reviewedOffer
+                          ? 'همهٔ رسیدهای تمدید آزمایشی تأیید نشدند. نتیجهٔ درخواست بی‌پاسخ همچنان مشخص نیست.'
+                          : 'فهرست رسیدهای تمدید آزمایشی تأیید نشد. نتیجهٔ تمدید همچنان مشخص نیست.'
+                        : unverified,
                 EXPIRED:
                   renewal && !reviewedOffer && chosenNumber
                     ? 'مهلت انتخاب این رسید تمام شده است. فهرست رسیدهای ذخیره‌شده را دوباره بررسی کنید.'
@@ -3931,6 +3985,7 @@ function LostReceiptLookup({
       ) : null}
       {renewal &&
         !reviewedOffer &&
+        checkedGroup !== 'saved' &&
         (response?.kind === 'UNVERIFIED' ||
           (checkedGroup && (response?.kind === 'EXPIRED' || response?.kind === 'UNAVAILABLE'))) && (
           <>
@@ -3945,7 +4000,7 @@ function LostReceiptLookup({
               aria-busy={pending}
               aria-label={'مشاهدهٔ رسیدهای ذخیره‌شدهٔ تمدید' + policyLabel}
               onClick={() => {
-                setCheckedGroup(true);
+                setCheckedGroup('all');
                 setChosenNumber(undefined);
                 startTransition(() => check({ listPrices: true }));
               }}
@@ -3964,7 +4019,7 @@ function LostReceiptLookup({
           <>
             <p className="text-sm text-content-muted">
               اگر چند تمدید آزمایشی با همین شرایط دارید و پاسخ یکی را نگرفته‌اید، وضعیت آن را بدون
-              ارسال درخواست تازه بررسی کنید. فهرست رسیدها فقط پس از تأیید همهٔ آن‌ها نمایش داده
+              ارسال درخواست تازه بررسی کنید. فهرست کامل رسیدها فقط پس از تأیید همهٔ آن‌ها نمایش داده
               می‌شود.
             </p>
             <Button
@@ -3974,11 +4029,11 @@ function LostReceiptLookup({
               aria-busy={pending}
               aria-label={'پیگیری تمدید بی‌پاسخ' + policyLabel}
               onClick={() => {
-                setCheckedGroup(true);
+                setCheckedGroup('all');
                 startTransition(() => check({ reconcile: true }));
               }}
             >
-              {checkedGroup && pending ? 'در حال پیگیری تمدید…' : 'پیگیری تمدید بی‌پاسخ'}
+              {checkedGroup === 'all' && pending ? 'در حال پیگیری تمدید…' : 'پیگیری تمدید بی‌پاسخ'}
             </Button>
           </>
         )}

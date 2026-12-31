@@ -1059,6 +1059,86 @@ describe('POST insurance-simulations', () => {
       ]);
     });
 
+    it('lists only sealed renewals beside one timeout without lookup, replay or disclosure', async () => {
+      const body = await loseReceipt();
+      const target = recoverReview(body);
+      const list = { ...target, includeChoices: true, savedOnly: true };
+      const unknown = { status: 'UNVERIFIED' };
+      await recover().send(list).expect(200, unknown);
+      jest.setSystemTime(new Date(now.getTime() + 1000));
+      const saved = simulationResponseSchema.parse((await recover().send(body).expect(200)).body);
+      if (saved.status !== 'SIMULATED') throw new Error('Missing sealed sibling');
+      await post().send(list).expect(401);
+      await recover().set('test-role', 'DRIVER').send(list).expect(403);
+      await recover().set('test-org', 'org-b').send(list).expect(404);
+      await recover().set('test-user', 'another').send(list).expect(200, unknown);
+      const reply = await recover()
+        .send(list)
+        .expect(200)
+        .expect('Cache-Control', 'private, no-store');
+      const listing = simulationResponseSchema.parse(reply.body);
+      if (listing.status !== 'CHOICES') throw new Error('Missing saved renewal choices');
+      expect(listing).toEqual({
+        status: 'CHOICES',
+        choices: [expect.stringMatching(/^rc1_/)],
+        unresolved: true,
+        choicesProof: expect.any(String),
+      });
+      expectNotDisclosed(reply.body, [
+        saved.reference,
+        body.ownershipBinding,
+        body.selection.offer.premiumMinor,
+        body.selection.offer.deductibleMinor,
+      ]);
+      const choice = listing.choices[0];
+      for (const invalid of [
+        { ...target, savedOnly: true },
+        { ...list, reconcileUnresolved: true },
+        { ...list, savedOnly: false },
+        { ...list, choice },
+        {
+          ...list,
+          review: {
+            ...target.review,
+            attemptReference: hashRequest({ organizationId: 'org-a', key }),
+          },
+        },
+        { ...recovery, savedOnly: true },
+        { ...body, savedOnly: true },
+      ])
+        await recover().send(invalid).expect(400);
+      const selected = { ...target, savedOnly: true, choice };
+      await recover()
+        .send({ ...target, choice })
+        .expect(200, unknown);
+      const { selection } = target.review;
+      for (const offer of [
+        { ...selection.offer, premiumMinor: '9999999999' },
+        { ...selection.offer, deductibleMinor: '12345' },
+      ])
+        await recover()
+          .send({ ...selected, review: { ...target.review, selection: { ...selection, offer } } })
+          .expect(200, unknown);
+      findFirst.mockResolvedValueOnce(returned);
+      await recover().send(selected).expect(200, unknown);
+      const result = await recover().send(selected).expect(200);
+      expect(result.body).toEqual({
+        status: 'RECOVERED',
+        reference: saved.reference,
+        ...target.review,
+        receiptProof: expect.any(String),
+      });
+      expect(lookup).not.toHaveBeenCalled();
+      expect(simulate).toHaveBeenCalledTimes(2);
+      expect(attempts.createMany).toHaveBeenCalledTimes(2);
+      expect(attempts.updateMany).toHaveBeenCalledTimes(2);
+      expectNotDisclosed(audit.mock.calls, [
+        ...listing.choices,
+        saved.reference,
+        body.ownershipBinding,
+      ]);
+    });
+
     it('reconciles one timed-out renewal only for the explicit, scoped group lookup', async () => {
       const body = await loseReceipt();
       const target = recoverReview(body);
@@ -1089,6 +1169,12 @@ describe('POST insurance-simulations', () => {
       ])
         await recover().send(invalid).expect(400);
       expect(lookup).not.toHaveBeenCalled();
+      const savedOnly = { ...target, includeChoices: true, savedOnly: true };
+      const before = simulationResponseSchema.parse(
+        (await recover().send(savedOnly).expect(200)).body,
+      );
+      if (before.status !== 'CHOICES') throw new Error('Missing saved renewal list');
+      expect(before).toMatchObject({ unresolved: true, choices: [expect.any(String)] });
       lookup.mockRejectedValueOnce(new Error('private lookup outage'));
       await recover().send(group).expect(200, unknown);
       lookup.mockResolvedValueOnce({
@@ -1104,6 +1190,21 @@ describe('POST insurance-simulations', () => {
       const list = simulationResponseSchema.parse(reply.body);
       if (list.status !== 'CHOICES') throw new Error('Missing complete renewal choices');
       expect(new Set(list.choices).size).toBe(2);
+      // Reconciliation changes the set, even though the saved receipt still exists.
+      await recover()
+        .send({ ...target, savedOnly: true, choice: before.choices[0] })
+        .expect(200, unknown);
+      const fresh = simulationResponseSchema.parse(
+        (await recover().send(savedOnly).expect(200)).body,
+      );
+      if (fresh.status !== 'CHOICES') throw new Error('Missing refreshed saved renewal list');
+      expect(fresh).toMatchObject({
+        unresolved: false,
+        choices: [expect.any(String), expect.any(String)],
+      });
+      await recover()
+        .send({ ...target, choice: fresh.choices[0] })
+        .expect(200, unknown);
       const replay = await recover().send(group).expect(200);
       expect(replay.body).toMatchObject({ status: 'CHOICES', choices: list.choices });
       const resolved = await submit()
@@ -1162,6 +1263,9 @@ describe('POST insurance-simulations', () => {
       expect(saved.body).toMatchObject({ status: 'SIMULATED' });
       const group = { ...recoverReview(body), includeChoices: true, reconcileUnresolved: true };
       await recover().send(group).expect(200, { status: 'UNVERIFIED' });
+      await recover()
+        .send({ ...recoverReview(body), includeChoices: true, savedOnly: true })
+        .expect(200, { status: 'UNVERIFIED' });
       expect(lookup).not.toHaveBeenCalled();
       expect(simulate).toHaveBeenCalledTimes(3);
       expect(attempts.createMany).toHaveBeenCalledTimes(3);
