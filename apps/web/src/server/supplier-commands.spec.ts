@@ -16,6 +16,7 @@ import {
   canRegisterSupplier,
   isOwnCase,
   latestSuspensionIdOf,
+  lookupQualificationSubmission,
   offerableCapabilities,
   openSupplierBaseline,
   openSuspensionIdOf,
@@ -29,6 +30,19 @@ import {
   suspendSupplier,
   type SupplierActor,
 } from './supplier-commands';
+import { SUPPLIER_WRITE_PURPOSE, supplierWriteScope } from './supplier-unresolved';
+import {
+  readUnresolved,
+  releaseToken,
+  releaseUnresolved,
+  requestDigest,
+  reserveUnresolved,
+  settleUnresolved,
+  useUnresolvedStore,
+  type UnresolvedAttempt,
+  type UnresolvedRequest,
+} from './unresolved-request';
+import { memoryUnresolvedStore } from './unresolved-request-store';
 import type { WebSession } from './session';
 import { pinnedTokens } from '@/test/session-token';
 
@@ -278,6 +292,8 @@ interface Seen {
   readonly method: string;
   readonly headers: Headers;
   readonly body: unknown;
+  readonly cache: RequestCache | undefined;
+  readonly redirect: RequestRedirect | undefined;
 }
 
 function gateway(status: number, body: unknown, headers: Record<string, string> = {}) {
@@ -288,6 +304,8 @@ function gateway(status: number, body: unknown, headers: Record<string, string> 
       method: init?.method ?? 'GET',
       headers: new Headers(init?.headers),
       body: init?.body ? JSON.parse(String(init.body)) : undefined,
+      cache: init?.cache,
+      redirect: init?.redirect,
     });
     return new Response(JSON.stringify(body), {
       status,
@@ -310,6 +328,206 @@ const problem = (
 });
 
 const S = session();
+
+beforeEach(() => useUnresolvedStore(memoryUnresolvedStore()));
+afterEach(() => useUnresolvedStore());
+
+describe('private lookup of an unresolved qualification submission', () => {
+  const supplierId = 'SUP_1';
+  const scope = supplierWriteScope(supplierId);
+  const body = {
+    capability: 'GOODS_SUPPLY' as const,
+    statement: 'شرح خصوصی',
+    evidence: [{ documentId: 'DOC_PRIVATE' }],
+  };
+  const receipt = {
+    id: 'QUA_1',
+    supplierId,
+    capability: body.capability,
+    state: 'SUBMITTED',
+    submittedAt: '2026-10-23T08:00:00.000Z',
+    supplierStatus: 'ACTIVE',
+    current: false,
+  };
+  const unavailable = { kind: 'UNAVAILABLE' };
+
+  async function reserve(statement = body.statement): Promise<UnresolvedAttempt> {
+    const reservation = await reserveUnresolved(S, scope, {
+      key: 'form-key',
+      digest: requestDigest(S, SUPPLIER_WRITE_PURPOSE, {
+        command: 'SUBMIT_QUALIFICATION',
+        supplierId,
+        qualificationId: null,
+        body: { ...body, statement },
+      }),
+      ref: null,
+      issuedAt: Date.now(),
+      deadline: null,
+      windowMs: null,
+    });
+    if (reservation.kind !== 'RESERVED') throw new Error(reservation.kind);
+    return reservation.attempt;
+  }
+
+  async function pending(): Promise<UnresolvedRequest> {
+    const held = await readUnresolved(S, scope);
+    if (held.kind !== 'PENDING') throw new Error(held.kind);
+    return held.request;
+  }
+
+  async function lostResponse(): Promise<{ token: string; correlationId: string }> {
+    const attempt = await reserve();
+    const sent: (string | null)[] = [];
+    const result = await submitQualification(S, supplierId, body, async (_url, init) => {
+      sent.push(new Headers(init?.headers).get('x-correlation-id'));
+      throw new TypeError('connection lost after dispatch');
+    });
+    expect(result.kind).toBe('UNKNOWN_OUTCOME');
+    expect(sent).toEqual([result.correlationId]);
+    if (!result.recoveryToken) throw new Error('Missing recovery token');
+    await settleUnresolved(attempt, 'UNRESOLVED');
+    return { token: result.recoveryToken, correlationId: result.correlationId };
+  }
+
+  it('uses the original correlation only in a fresh authenticated no-store POST and keeps the hold', async () => {
+    const { token, correlationId } = await lostResponse();
+    const before = await pending();
+    const decoded = Buffer.from(token.split('.')[0]!, 'base64url').toString();
+    expect(decoded).not.toContain('DOC_PRIVATE');
+    expect(decoded).not.toContain(body.statement);
+    const { impl, seen } = gateway(200, receipt, { 'cache-control': 'private, no-store' });
+    expect(await lookupQualificationSubmission(S, supplierId, token, impl)).toEqual({
+      kind: 'FOUND',
+      receipt,
+    });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toMatchObject({
+      method: 'POST',
+      url: 'http://gateway.test:3000/v1/suppliers/SUP_1/qualifications/lookup',
+      cache: 'no-store',
+      redirect: 'manual',
+    });
+    expect(seen[0]!.body).toEqual({ correlationId });
+    const { headers } = seen[0]!;
+    expect(headers.get('authorization')).toBe(`Bearer ${S.accessToken}`);
+    expect(headers.get('x-organization-id')).toBe('ORG-A');
+    expect(headers.get('x-correlation-id')).toEqual(expect.any(String));
+    expect(headers.get('x-correlation-id')).not.toBe(correlationId);
+    expect(headers.has('idempotency-key')).toBe(false);
+    expect(await pending()).toEqual(before);
+  });
+
+  it('re-reads eligibility on each lookup without releasing even an approved submission', async () => {
+    const { token } = await lostResponse();
+    const before = await pending();
+    for (const change of [
+      { state: 'APPROVED', current: true },
+      { state: 'APPROVED', supplierStatus: 'SUSPENDED', current: false },
+      { state: 'REJECTED', current: false },
+    ]) {
+      const updated = { ...receipt, ...change };
+      const { impl, seen } = gateway(200, updated);
+      expect(await lookupQualificationSubmission(S, supplierId, token, impl)).toEqual({
+        kind: 'FOUND',
+        receipt: updated,
+      });
+      expect(seen).toHaveLength(1);
+      expect(await pending()).toEqual(before);
+    }
+  });
+
+  it('refuses another person, login, organization, role, supplier or unsigned reference locally', async () => {
+    const { token, correlationId } = await lostResponse();
+    const { impl, seen } = gateway(200, receipt);
+    for (const caller of [
+      { ...S, subject: 'user-2' },
+      { ...S, csrfToken: 'another-login' },
+      { ...session(tokenFor('ORG-B', ['SUPPLIER'])), organizationId: 'ORG-B' },
+      session(tokenFor('ORG-A', ['SUPPLIER', 'AUDITOR'])),
+      session(tokenFor('ORG-A', ['SYSTEM_ADMIN'])),
+    ]) {
+      expect(await lookupQualificationSubmission(caller, supplierId, token, impl)).toEqual(
+        unavailable,
+      );
+    }
+    for (const bad of [correlationId, 'form-key', token + 'x', { correlationId }, null]) {
+      expect(await lookupQualificationSubmission(S, supplierId, bad, impl)).toEqual(unavailable);
+    }
+    expect(await lookupQualificationSubmission(S, 'SUP_2', token, impl)).toEqual(unavailable);
+    expect(seen).toEqual([]);
+  });
+
+  it('refuses an in-flight attempt and an expired token even after access token renewal', async () => {
+    const attempt = await reserve();
+    const { recoveryToken } = await submitQualification(S, supplierId, body, gateway(504, {}).impl);
+    expect(recoveryToken).toEqual(expect.any(String));
+    const { impl, seen } = gateway(200, receipt);
+    expect(await lookupQualificationSubmission(S, supplierId, recoveryToken, impl)).toEqual(
+      unavailable,
+    );
+    await settleUnresolved(attempt, 'UNRESOLVED');
+    const later = Date.now() + 31 * 60_000;
+    const renewed = { ...S, accessTokenExpiresAt: Math.floor(later / 1000) + 600 };
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(later);
+    try {
+      expect((await pending()).inFlight).toBe(false);
+      expect(await lookupQualificationSubmission(renewed, supplierId, recoveryToken, impl)).toEqual(
+        unavailable,
+      );
+    } finally {
+      clock.mockRestore();
+    }
+    expect(seen).toEqual([]);
+  });
+
+  it.each([
+    [403, problem('FORBIDDEN', 'private')],
+    [404, problem('NOT_FOUND', 'missing, foreign or ambiguous')],
+    [503, receipt],
+    [307, receipt],
+    [200, [receipt, receipt]],
+    [200, { ...receipt, supplierId: 'SUP_2' }],
+    [200, { ...receipt, capability: 'CONTRACTING' }],
+    [200, { ...receipt, id: ' ' }],
+    [200, { ...receipt, submittedAt: '2026-02-31T12:00:00Z' }],
+    [200, { ...receipt, state: 'UNKNOWN' }],
+    [200, { ...receipt, supplierStatus: 'UNKNOWN' }],
+    [200, { ...receipt, current: undefined }],
+    [200, { ...receipt, current: true }],
+    [200, { ...receipt, state: 'APPROVED' }],
+    [200, { ...receipt, state: 'APPROVED', supplierStatus: 'SUSPENDED', current: true }],
+    [200, { ...receipt, decisionNote: 'private' }],
+  ] as const)('fails closed on a refusal or unsafe receipt #%#', async (status, answer) => {
+    const { token } = await lostResponse();
+    const before = await pending();
+    const { impl, seen } = gateway(status, answer);
+    expect(await lookupQualificationSubmission(S, supplierId, token, impl)).toEqual(unavailable);
+    expect(seen.map((call) => call.url)).toEqual([
+      'http://gateway.test:3000/v1/suppliers/SUP_1/qualifications/lookup',
+    ]);
+    expect(await pending()).toEqual(before);
+  });
+
+  it('does not bind a different request sharing the supplier slot', async () => {
+    await reserve('متن دیگر');
+    const result = await submitQualification(S, supplierId, body, gateway(504, {}).impl);
+    expect(result).toEqual({ kind: 'UNKNOWN_OUTCOME', correlationId: expect.any(String) });
+  });
+
+  it('discards a late reply if the hold was explicitly released and replaced', async () => {
+    const { token } = await lostResponse();
+    const release = releaseToken(S, scope, await pending());
+    const { impl, seen } = gateway(200, receipt);
+    const late: typeof fetch = async (url, init) => {
+      await releaseUnresolved(S, scope, release);
+      await settleUnresolved(await reserve(), 'UNRESOLVED');
+      return impl(url, init);
+    };
+    expect(await lookupQualificationSubmission(S, supplierId, token, late)).toEqual(unavailable);
+    expect(await lookupQualificationSubmission(S, supplierId, token, impl)).toEqual(unavailable);
+    expect(seen).toHaveLength(1);
+  });
+});
 
 describe('what is sent to the gateway', () => {
   const OK = { id: 'SUP_1' };

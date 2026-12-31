@@ -97,6 +97,7 @@ const behaviour = [
 const COMMANDS = [
   { method: 'register', verb: 'POST', path: '' },
   { method: 'submitQualification', verb: 'POST', path: ':id/qualifications' },
+  { method: 'lookupSubmission', verb: 'POST', path: ':id/qualifications/lookup' },
   {
     method: 'approveQualification',
     verb: 'POST',
@@ -114,7 +115,7 @@ const COMMANDS = [
 const arrayOf = (source: ts.SourceFile, name: string): string[] =>
   collect(topLevelConst(source, name), ts.isStringLiteral).map((node) => node.text);
 
-describe('the six endpoints', () => {
+describe('the supplier commands and private receipt lookup', () => {
   it.each(COMMANDS)('$method is a $verb of /v1/suppliers/$path', ({ method, verb, path }) => {
     const call = decoratorOf(controller, method, verb[0] + verb.slice(1).toLowerCase());
     expect(call).toBeDefined();
@@ -132,6 +133,16 @@ describe('the six endpoints', () => {
       .map((node) => node.name.getText())
       .sort();
     expect(posts).toEqual(COMMANDS.map((c) => c.method).sort());
+  });
+
+  it('returns a private, non-cacheable receipt with HTTP 200', () => {
+    const status = decoratorOf(controller, 'lookupSubmission', 'HttpCode');
+    expect(status?.arguments.map((arg) => arg.getText())).toEqual(['HttpStatus.OK']);
+    const header = decoratorOf(controller, 'lookupSubmission', 'Header');
+    expect(header?.arguments.map((arg) => (ts.isStringLiteral(arg) ? arg.text : '?'))).toEqual([
+      'Cache-Control',
+      'private, no-store',
+    ]);
   });
 
   it('take no Idempotency-Key: not the controller, not the OpenAPI document, not the gateway route', () => {
@@ -157,6 +168,7 @@ describe('who may do what', () => {
   it.each([
     ['register', '...SUPPLIER_SIDE_ROLES'],
     ['submitQualification', '...SUPPLIER_SIDE_ROLES'],
+    ['lookupSubmission', '...SUPPLIER_SIDE_ROLES'],
     ['approveQualification', '...PLATFORM_ROLES'],
     ['rejectQualification', '...PLATFORM_ROLES'],
     ['suspend', '...PLATFORM_ROLES'],
