@@ -2804,6 +2804,59 @@ describe('POST insurance-simulations', () => {
       },
     );
 
+    it('issues one local receipt only for a freshly selected price after both adapters were unavailable', async () => {
+      const sampleA = offline('offline-a');
+      const sampleB = offline('offline-b');
+      sampleA.quote.mockRejectedValue(new Error(outage));
+      sampleB.quote.mockRejectedValueOnce(new Error(outage));
+      await restart(service(enabled, undefined, { quotes: { sampleA, sampleB } }));
+      const initial = await compareForSale();
+      expect(initial.offers).toEqual({
+        sampleA: { status: 'UNAVAILABLE' },
+        sampleB: { status: 'UNAVAILABLE' },
+      });
+      expectNotDisclosed(initial, [outage, sampleA.adapterId, sampleB.adapterId]);
+
+      const recovered = await compareForSale();
+      expect(recovered.window).toEqual(initial.window);
+      expect(recovered.offers).toEqual({ sampleA: { status: 'UNAVAILABLE' }, sampleB: first });
+      const stale = reviewedBody(recovered, 'sampleB');
+      sampleB.quote.mockResolvedValue({ window, offer: second });
+      const refused = await caller().send(stale).expect(422);
+      expect(refused.body).toHaveProperty('code', ERROR_CODES.BUSINESS_RULE_VIOLATION);
+      expectSaleAudit('FAILED');
+
+      sampleA.quote.mockClear();
+      sampleB.quote.mockClear();
+      const body = reviewedBody(await compareForSale(), 'sampleB');
+      expect(body.selection.offer).toEqual(second);
+      await caller().set('test-role', 'DRIVER').send(body).expect(403);
+      await caller().set('test-org', 'org-b').send(body).expect(404);
+      expect(attempts.createMany).not.toHaveBeenCalled();
+      expect(sampleB.simulate).not.toHaveBeenCalled();
+
+      const response = await caller()
+        .send(body)
+        .expect(200)
+        .expect('Cache-Control', 'private, no-store');
+      const receipt = simulationResponseSchema.parse(response.body);
+      if (receipt.status !== 'SIMULATED') throw new Error('Missing fixture receipt');
+      expect(receipt).toHaveProperty('receiptProof', expectedProof(token, receipt.reference, body));
+      expectSaleAudit('SIMULATED');
+      await caller().send(body).expect(200, receipt);
+      await caller()
+        .send({ ...body, operation: 'NEW_SALE_STATUS' })
+        .expect(200, receipt);
+      expectRevalidation(
+        { body, selected: sampleB, sibling: sampleA },
+        [refused.body, receipt],
+        second.premiumMinor,
+      );
+      expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+      expect(writePolicy).not.toHaveBeenCalled();
+      expect(publish).not.toHaveBeenCalled();
+    });
+
     it('withholds a same-ID replacement during pricing until a fresh authorized sale review', async () => {
       const { body, selected, sibling } = await reviewSale('sampleB', false);
       const replacement = replaceWhilePricing(selected);
