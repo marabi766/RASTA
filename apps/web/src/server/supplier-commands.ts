@@ -276,19 +276,20 @@ const lookupId = z
   .string()
   .max(64)
   .regex(/^[A-Za-z0-9_-]+$/);
-const lookupReference = z.strictObject({
+const supplierReference = z.strictObject({
   holdId: z.string().regex(/^[0-9a-f]{32}$/),
   supplierId: lookupId,
-  capability: z.enum(SUPPLIER_CAPABILITIES),
   correlationId: z.union([z.guid(), z.string().regex(/^[0-9A-HJKMNP-TV-Z]{26}$/)]),
 });
+const lookupReference = supplierReference.extend({ capability: z.enum(SUPPLIER_CAPABILITIES) });
 
 async function supplierHold(
   session: WebSession,
   supplierId: string,
+  roles: readonly string[] = SUPPLIER_SIDE_ROLES,
 ): Promise<UnresolvedRequest | null> {
   const actor = supplierActor(session);
-  if (!actor?.organizationId || !holds(actor, SUPPLIER_SIDE_ROLES)) return null;
+  if (!actor?.organizationId || !holds(actor, roles)) return null;
   const held = await readUnresolved(session, supplierWriteScope(supplierId));
   return held.kind === 'PENDING' && !held.request.former ? held.request : null;
 }
@@ -428,8 +429,51 @@ export async function lookupQualificationSubmission(
   return { kind: 'FOUND', receipt: result.data };
 }
 
-const decisionPath = (supplierId: string, qualificationId: string, verb: string): string =>
+const decisionPath = (
+  supplierId: string,
+  qualificationId: string,
+  verb: 'approve' | 'reject' | 'decision/lookup',
+): string =>
   `${supplierPath(supplierId)}/qualifications/${encodeURIComponent(qualificationId)}/${verb}`;
+
+const decisionReference = supplierReference.extend({
+  qualificationId: lookupId,
+  state: z.enum(['APPROVED', 'REJECTED']),
+});
+
+// The service records rasta_uid. Bind it even if the login subject stays the
+// same on refresh, without putting the reviewer in the readable payload.
+function reviewerPurpose(session: WebSession): string | null {
+  const person = tokenPerson(session.accessToken);
+  return person?.platformUser && person.actorId
+    ? `supplier-qualification-decision-lookup:${person.actorId}`
+    : null;
+}
+
+export async function pendingQualificationDecision(
+  session: WebSession,
+  supplierId: string,
+  qualificationId: string,
+  recoveryToken: unknown,
+): Promise<{ path: string; correlationId: string; state: 'APPROVED' | 'REJECTED' } | null> {
+  const purpose = reviewerPurpose(session);
+  if (!purpose) return null;
+  const reference = verifyPayload(session, purpose, recoveryToken, decisionReference);
+  if (
+    !reference ||
+    reference.supplierId !== supplierId ||
+    reference.qualificationId !== qualificationId
+  ) {
+    return null;
+  }
+  const held = await supplierHold(session, supplierId, PLATFORM_ROLES);
+  if (held?.id !== reference.holdId || held.inFlight) return null;
+  return {
+    path: decisionPath(supplierId, qualificationId, 'decision/lookup'),
+    correlationId: reference.correlationId,
+    state: reference.state,
+  };
+}
 
 // Only the signed target in the requested terminal state can clear the write hold.
 function decisionAnswer(
@@ -444,21 +488,78 @@ function decisionAnswer(
     .transform(({ id }) => ({ id }));
 }
 
+type DecisionResult<F extends string> = WriteResult<WrittenSupplier, F> & {
+  readonly recoveryToken?: string;
+};
+
+async function decideQualification<F extends ApproveField | RejectField>(
+  session: WebSession,
+  supplierId: string,
+  qualificationId: string,
+  command: 'APPROVE_QUALIFICATION' | 'REJECT_QUALIFICATION',
+  body: ApproveBody | RejectBody,
+  mapping: FieldMapping<F>,
+  fetchImpl?: typeof fetch,
+): Promise<DecisionResult<F>> {
+  const approving = command === 'APPROVE_QUALIFICATION';
+  const state = approving ? 'APPROVED' : 'REJECTED';
+  const purpose = reviewerPurpose(session);
+  const held = purpose ? await supplierHold(session, supplierId, PLATFORM_ROLES) : null;
+  const result = await writeThroughGateway(session, {
+    path: decisionPath(supplierId, qualificationId, approving ? 'approve' : 'reject'),
+    body,
+    idempotency: 'NONE',
+    schema: decisionAnswer(qualificationId, state),
+    mapping,
+    fetchImpl,
+  });
+  if (
+    !purpose ||
+    !held?.inFlight ||
+    (result.kind !== 'UNKNOWN_OUTCOME' && result.kind !== 'IN_PROGRESS')
+  ) {
+    return result;
+  }
+
+  // Every supplier command shares this slot. Only the exact reserved decision
+  // may carry its original request correlation into the private lookup.
+  const digest = requestDigest(session, SUPPLIER_WRITE_PURPOSE, {
+    command,
+    supplierId,
+    qualificationId,
+    body,
+  });
+  if (held.digest !== digest) return result;
+  const reference = decisionReference.safeParse({
+    holdId: held.id,
+    supplierId,
+    qualificationId,
+    state,
+    correlationId: result.correlationId,
+  });
+  if (!reference.success) return result;
+  return {
+    ...result,
+    recoveryToken: signPayload(session, purpose, reference.data, BASELINE_TTL_SECONDS),
+  };
+}
+
 export const approveQualification = (
   session: WebSession,
   supplierId: string,
   qualificationId: string,
   body: ApproveBody,
   fetchImpl?: typeof fetch,
-): Promise<WriteResult<WrittenSupplier, ApproveField>> =>
-  writeThroughGateway(session, {
-    path: decisionPath(supplierId, qualificationId, 'approve'),
+): Promise<DecisionResult<ApproveField>> =>
+  decideQualification(
+    session,
+    supplierId,
+    qualificationId,
+    'APPROVE_QUALIFICATION',
     body,
-    idempotency: 'NONE',
-    schema: decisionAnswer(qualificationId, 'APPROVED'),
-    mapping: APPROVE_FIELD_MAPPING,
+    APPROVE_FIELD_MAPPING,
     fetchImpl,
-  });
+  );
 
 export const rejectQualification = (
   session: WebSession,
@@ -466,15 +567,16 @@ export const rejectQualification = (
   qualificationId: string,
   body: RejectBody,
   fetchImpl?: typeof fetch,
-): Promise<WriteResult<WrittenSupplier, RejectField>> =>
-  writeThroughGateway(session, {
-    path: decisionPath(supplierId, qualificationId, 'reject'),
+): Promise<DecisionResult<RejectField>> =>
+  decideQualification(
+    session,
+    supplierId,
+    qualificationId,
+    'REJECT_QUALIFICATION',
     body,
-    idempotency: 'NONE',
-    schema: decisionAnswer(qualificationId, 'REJECTED'),
-    mapping: REJECT_FIELD_MAPPING,
+    REJECT_FIELD_MAPPING,
     fetchImpl,
-  });
+  );
 
 const receiptEpisode = z
   .object({
