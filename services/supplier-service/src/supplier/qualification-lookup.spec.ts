@@ -6,6 +6,7 @@ import {
   AllExceptionsFilter,
   createTenantGuardExtension,
   getContext,
+  type RequestContext,
   RolesGuard,
   runWithContext,
 } from '@rasta/nest-common';
@@ -51,7 +52,9 @@ describe('private qualification receipt', () => {
     scopedModels: TENANT_SCOPED_MODELS,
   });
   const callerRoles = jest.fn(() => ['SUPPLIER']);
+  const caller = jest.fn((next: () => void) => asOwner(next, callerRoles()));
   const query = jest.fn();
+  const decisionQuery = jest.fn();
   const findMany = (args: Record<string, unknown>) =>
     guard.query.$allModels.$allOperations({
       model: 'Qualification',
@@ -59,7 +62,16 @@ describe('private qualification receipt', () => {
       args,
       query,
     });
-  const prisma = { client: { qualification: { findMany } } } as unknown as PrismaService;
+  const findUnique = (args: Record<string, unknown>) =>
+    guard.query.$allModels.$allOperations({
+      model: 'Qualification',
+      operation: 'findUnique',
+      args,
+      query: decisionQuery,
+    });
+  const prisma = {
+    client: { qualification: { findMany, findUnique } },
+  } as unknown as PrismaService;
   const service = new QualificationService(
     prisma,
     new SupplierRepository(prisma),
@@ -85,7 +97,7 @@ describe('private qualification receipt', () => {
     app.useGlobalGuards(new RolesGuard(app.get(Reflector)));
     const logger = { error: jest.fn(), warn: jest.fn(), info: jest.fn(), debug: jest.fn() };
     app.useGlobalFilters(new AllExceptionsFilter(logger as never));
-    app.use((_req: unknown, _res: unknown, next: () => void) => asOwner(next, callerRoles()));
+    app.use((_req: unknown, _res: unknown, next: () => void) => caller(next));
     await app.init();
   });
 
@@ -225,5 +237,189 @@ describe('private qualification receipt', () => {
       code: 'FORBIDDEN',
     });
     expect(query).not.toHaveBeenCalled();
+  });
+
+  describe('private reviewer decision', () => {
+    const decisionPath = '/v1/suppliers/SUP_1/qualifications/QLF_1/decision/lookup';
+    const input = { correlationId, supplierOrganizationId: SUPPLIER_ORG };
+    const decided = {
+      ...row,
+      decidedBy: 'USR_OPERATOR',
+      decidedAt: new Date('2026-02-02T00:00:00Z'),
+      decidedCorrelationId: correlationId,
+      rejectionReason: 'Private reason',
+      evidence: [{ documentId: 'DOC-PRIVATE' }],
+    };
+    function recover(
+      overrides: Partial<RequestContext> = {},
+      body: object = input,
+      url = decisionPath,
+    ): request.Test {
+      caller.mockImplementationOnce((next) =>
+        asOperatorOf(OTHER_ORG, () => runWithContext({ ...getContext(), ...overrides }, next)),
+      );
+      return request(app.getHttpServer()).post(url).send(body);
+    }
+
+    it.each(['APPROVED', 'REJECTED'])(
+      'recovers a lost %s response from the recorded decision without another write or event',
+      async (state) => {
+        const db = new FakePrisma();
+        const records = new FakeRepository();
+        const application = aQualification();
+        const supplier = records.add(aSupplier({ qualifications: [application] }));
+        const record = jest.spyOn(records, 'recordDecision');
+        const writer = new QualificationService(
+          db.asPrismaService(),
+          records.asRepository(),
+          new FakeEvents(db).asEventPublisher(),
+          PARTS_ENV,
+        );
+        await asOperatorOf(OTHER_ORG, () =>
+          runWithContext({ ...getContext(), correlationId }, () =>
+            state === 'APPROVED'
+              ? writer.approve(supplier.id, application.id, { note: 'Private note' })
+              : writer.reject(supplier.id, application.id, { reason: 'Private reason' }),
+          ),
+        );
+
+        for (const status of ['ACTIVE', 'SUSPENDED'] as const) {
+          decisionQuery.mockResolvedValueOnce({
+            ...application,
+            supplier: { ...supplier, status },
+          });
+          const response = await recover().expect(200).expect('Cache-Control', 'private, no-store');
+          expect(response.body).toEqual({
+            id: application.id,
+            supplierId: supplier.id,
+            capability: application.capability,
+            state,
+            decidedAt: application.decidedAt?.toISOString(),
+            supplierStatus: status,
+            current: state === 'APPROVED' && status === 'ACTIVE',
+          });
+        }
+        expect(record).toHaveBeenCalledTimes(1);
+        expect(db.committed).toHaveLength(1);
+        expect(decisionQuery).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it('binds both tenants, the supplier, application, original reviewer and decision before reading', async () => {
+      decisionQuery.mockResolvedValueOnce(decided);
+      await recover({
+        roles: ['SYSTEM_ADMIN'],
+        organizationId: undefined,
+        organizationIds: [],
+      }).expect(200);
+      expect(decisionQuery).toHaveBeenCalledWith({
+        where: {
+          id: decided.id,
+          supplierId: decided.supplierId,
+          organizationId: SUPPLIER_ORG,
+          decidedBy: decided.decidedBy,
+          decidedCorrelationId: correlationId,
+          state: { in: ['APPROVED', 'REJECTED'] },
+          decidedAt: { not: null },
+          supplier: { id: decided.supplierId, organizationId: SUPPLIER_ORG },
+        },
+        select: {
+          id: true,
+          supplierId: true,
+          organizationId: true,
+          submittedBy: true,
+          decidedBy: true,
+          decidedCorrelationId: true,
+          decidedAt: true,
+          capability: true,
+          state: true,
+          supplier: { select: { id: true, organizationId: true, status: true } },
+        },
+      });
+    });
+
+    it('uses the current platform user even if the subject is unchanged', async () => {
+      decisionQuery.mockResolvedValueOnce(decided);
+      const { body } = await recover({ userId: 'USR_ANOTHER' }).expect(404);
+      expect(body.code).toBe('NOT_FOUND');
+      expect(decisionQuery).toHaveBeenCalledWith(
+        expect.objectContaining({ where: expect.objectContaining({ decidedBy: 'USR_ANOTHER' }) }),
+      );
+    });
+
+    it.each([
+      ['absent', null],
+      ['foreign reviewer', { ...decided, decidedBy: 'USR_OTHER' }],
+      ['foreign tenant', { ...decided, organizationId: OTHER_ORG }],
+      ['foreign supplier', { ...decided, supplierId: 'SUP_OTHER' }],
+      ['foreign parent tenant', { ...decided, supplier: aSupplier({ organizationId: OTHER_ORG }) }],
+      ['foreign parent', { ...decided, supplier: aSupplier({ id: 'SUP_OTHER' }) }],
+      ['missing parent', { ...decided, supplier: null }],
+      ['unconfirmed standing', { ...decided, supplier: { ...decided.supplier, status: null } }],
+      ['another application', { ...decided, id: 'QLF_OTHER' }],
+      ['unmatched decision', { ...decided, decidedCorrelationId: '01ARZ3NDEKTSV4RRFFQ69G5FAV' }],
+      ['submission only', { ...decided, decidedCorrelationId: null }],
+      ['undecided', { ...decided, state: 'SUBMITTED' }],
+      ['missing instant', { ...decided, decidedAt: null }],
+      ['submitter', { ...decided, submittedBy: 'USR_OPERATOR' }],
+      ['submitter by subject', { ...decided, submittedBy: 'sub-operator' }],
+    ])('gives the same private miss for %s', async (_label, match) => {
+      decisionQuery.mockResolvedValueOnce(match);
+      const { body, text } = await recover().expect(404);
+      expect(body.code).toBe('NOT_FOUND');
+      expect(body).not.toHaveProperty('current');
+      for (const value of [
+        decided.id,
+        decided.decidedBy,
+        SUPPLIER_ORG,
+        correlationId,
+        'DOC-PRIVATE',
+        'Private',
+      ]) {
+        expect(text).not.toContain(value);
+      }
+    });
+
+    it('refuses revoked, conflicted, subject-only and service callers before looking up a receipt', async () => {
+      for (const overrides of [
+        { roles: [] },
+        { roles: ['SUPPLIER'] },
+        { roles: ['UNION_ADMIN', 'AUDITOR'] },
+        { platformUserId: false },
+        { organizationId: SUPPLIER_ORG },
+        { roles: ['SYSTEM_ADMIN'], organizationIds: [OTHER_ORG, SUPPLIER_ORG] },
+      ]) {
+        await recover(overrides).expect(403);
+      }
+      const read = () => service.lookupDecision(decided.supplierId, decided.id, input);
+      await expect(asService('marketplace-service', read, OTHER_ORG)).rejects.toMatchObject({
+        code: 'FORBIDDEN',
+      });
+      expect(decisionQuery).not.toHaveBeenCalled();
+    });
+
+    it('rejects malformed or forged keys before reading', async () => {
+      for (const body of [
+        { correlationId },
+        { ...input, supplierOrganizationId: 'bad org' },
+        { ...input, correlationId: 'bad-id' },
+        { ...input, decidedBy: 'USR_OPERATOR' },
+        { ...input, organizationId: OTHER_ORG },
+      ]) {
+        await recover({}, body).expect(400);
+      }
+      for (const id of ['SUP_1', 'QLF_1']) {
+        await recover({}, input, decisionPath.replace(id, 'BAD%E2%80%AEID')).expect(400);
+      }
+      expect(decisionQuery).not.toHaveBeenCalled();
+    });
+
+    it('keeps an unavailable read distinct from a missing receipt or any confirmed status', async () => {
+      decisionQuery.mockRejectedValueOnce(new Error('synthetic read failure'));
+      const { body, text } = await recover().expect(500);
+      expect(body).not.toHaveProperty('current');
+      expect(body).not.toHaveProperty('supplierStatus');
+      expect(text).not.toContain('synthetic read failure');
+    });
   });
 });

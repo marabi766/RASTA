@@ -15,6 +15,8 @@ import {
 import {
   approveQualificationSchema,
   listQualifiedForQuerySchema,
+  qualificationDecisionLookupSchema,
+  qualificationDecisionReceiptSchema,
   qualificationLookupSchema,
   qualificationReceiptSchema,
   qualificationViewSchema,
@@ -73,6 +75,13 @@ const reviewQueueEntrySchema = qualificationViewSchema.extend({
  */
 const PERFORMANCE_ROUTE = 'GET /v1/suppliers/{id}/performance';
 const QUALIFICATION_LOOKUP_ROUTE = 'POST /v1/suppliers/{id}/qualifications/lookup';
+const DECISION_LOOKUP_ROUTE =
+  'POST /v1/suppliers/{id}/qualifications/{qualificationId}/decision/lookup';
+const PRIVATE_ROUTES = new Set([
+  PERFORMANCE_ROUTE,
+  QUALIFICATION_LOOKUP_ROUTE,
+  DECISION_LOOKUP_ROUTE,
+]);
 const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.ZodTypeAny }> = {
   'POST /v1/suppliers': { status: '201', schema: supplierDetailViewSchema },
   'GET /v1/suppliers/{id}': { status: '200', schema: supplierDetailViewSchema },
@@ -101,6 +110,7 @@ const RESPONSE_BODIES: Record<string, { status: '200' | '201'; schema: z.ZodType
   },
   'POST /v1/suppliers/{id}/qualifications': { status: '201', schema: qualificationViewSchema },
   [QUALIFICATION_LOOKUP_ROUTE]: { status: '200', schema: qualificationReceiptSchema },
+  [DECISION_LOOKUP_ROUTE]: { status: '200', schema: qualificationDecisionReceiptSchema },
   'POST /v1/suppliers/{id}/qualifications/{qualificationId}/approve': {
     status: '200',
     schema: qualificationViewSchema,
@@ -115,6 +125,7 @@ const REQUEST_BODIES: Record<string, z.ZodTypeAny> = {
   'POST /v1/suppliers': registerSupplierSchema,
   'POST /v1/suppliers/{id}/qualifications': submitQualificationSchema,
   [QUALIFICATION_LOOKUP_ROUTE]: qualificationLookupSchema,
+  [DECISION_LOOKUP_ROUTE]: qualificationDecisionLookupSchema,
   'POST /v1/suppliers/{id}/qualifications/{qualificationId}/approve': approveQualificationSchema,
   'POST /v1/suppliers/{id}/qualifications/{qualificationId}/reject': rejectQualificationSchema,
   'POST /v1/suppliers/{id}/suspend': suspendSupplierSchema,
@@ -202,7 +213,7 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
         operation.responses ??= {};
         operation.responses[response.status] = {
           description: 'Success',
-          ...(key === PERFORMANCE_ROUTE || key === QUALIFICATION_LOOKUP_ROUTE
+          ...(PRIVATE_ROUTES.has(key)
             ? {
                 headers: {
                   'Cache-Control': { schema: { type: 'string', enum: ['private, no-store'] } },

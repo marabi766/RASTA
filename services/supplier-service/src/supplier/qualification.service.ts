@@ -20,9 +20,12 @@ import {
   isCurrentlyQualified,
   type QualificationStateName,
 } from './qualification.state-machine';
+import { SUPPLIER_STATUSES } from './suspension.state-machine';
 import { toQualificationView, type QualificationRow } from './views';
 import type {
   ApproveQualificationDto,
+  QualificationDecisionLookupDto,
+  QualificationDecisionReceipt,
   QualificationLookupDto,
   QualificationReceipt,
   QualificationView,
@@ -197,6 +200,55 @@ export class QualificationService {
     qualificationsSubmittedTotal.inc({ service: SERVICE_NAME, capability });
 
     return submitted;
+  }
+
+  /** Recover a lost response without replaying the decision or exposing the review file. */
+  async lookupDecision(
+    supplierId: string,
+    qualificationId: string,
+    { correlationId, supplierOrganizationId: organizationId }: QualificationDecisionLookupDto,
+  ): Promise<QualificationDecisionReceipt> {
+    assertSuppliersEnabled(this.env.RASTA_PROVINCE_PROFILE);
+    assertCanDecideAbout({ id: supplierId, organizationId });
+    const { userId: actor, subject } = currentActor({ requirePlatformUserId: true });
+
+    const row = await this.repository.findDecisionReceipt({
+      id: qualificationId,
+      supplierId,
+      organizationId,
+      decidedBy: actor,
+      decidedCorrelationId: correlationId,
+    });
+    if (
+      !row ||
+      row.id !== qualificationId ||
+      row.supplierId !== supplierId ||
+      row.organizationId !== organizationId ||
+      row.supplier?.id !== supplierId ||
+      row.supplier.organizationId !== organizationId ||
+      !SUPPLIER_STATUSES.includes(row.supplier.status) ||
+      row.decidedBy !== actor ||
+      row.decidedCorrelationId !== correlationId ||
+      row.submittedBy === actor ||
+      row.submittedBy === subject ||
+      !row.decidedAt ||
+      (row.state !== 'APPROVED' && row.state !== 'REJECTED')
+    ) {
+      throw RastaError.notFound('Qualification');
+    }
+
+    return {
+      id: row.id,
+      supplierId,
+      capability: row.capability,
+      state: row.state,
+      decidedAt: row.decidedAt.toISOString(),
+      supplierStatus: row.supplier.status,
+      current: isCurrentlyQualified({
+        state: row.state,
+        supplierSuspended: row.supplier.status === 'SUSPENDED',
+      }),
+    };
   }
 
   /** ApproveQualification. */

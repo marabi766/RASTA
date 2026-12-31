@@ -129,7 +129,7 @@ export const submitQualificationSchema = z
 
 export type SubmitQualificationDto = z.infer<typeof submitQualificationSchema>;
 
-export const qualificationLookupSupplierIdSchema = identifier;
+export const qualificationLookupIdSchema = identifier;
 export const qualificationLookupSchema = z.strictObject({
   correlationId: z.string().max(CORRELATION_ID_MAX_LENGTH).refine(isWellFormedCorrelationId),
 });
@@ -256,6 +256,12 @@ export const DIRECTORY_ORGANIZATION_ID_PATTERN =
 const directoryOrganizationId = z
   .string()
   .regex(DIRECTORY_ORGANIZATION_ID_PATTERN, 'Expected an identifier of the form ORG_<ULID>');
+
+/** The queue's supplier organization narrows the lookup. It never sets the caller's tenant. */
+export const qualificationDecisionLookupSchema = qualificationLookupSchema.extend({
+  supplierOrganizationId: directoryOrganizationId,
+});
+export type QualificationDecisionLookupDto = z.infer<typeof qualificationDecisionLookupSchema>;
 
 export const orderEligibilitySchema = z.strictObject({
   organizationId: directoryOrganizationId,
@@ -432,6 +438,13 @@ export const qualificationReceiptSchema = qualificationViewSchema
   .pick({ id: true, capability: true, state: true, submittedAt: true, current: true })
   .extend({ supplierId: identifier, supplierStatus: z.enum(SUPPLIER_STATUSES) });
 export type QualificationReceipt = z.infer<typeof qualificationReceiptSchema>;
+
+/** The original reviewer's decision, with the supplier's current standing. */
+export const qualificationDecisionReceiptSchema = qualificationReceiptSchema
+  .omit({ submittedAt: true })
+  .extend({ state: z.enum(['APPROVED', 'REJECTED']), decidedAt: z.iso.datetime() });
+export type QualificationDecisionReceipt = z.infer<typeof qualificationDecisionReceiptSchema>;
+
 export type SuspensionView = z.infer<typeof suspensionViewSchema>;
 export type SupplierDetailView = z.infer<typeof supplierDetailViewSchema>;
 
