@@ -1398,6 +1398,109 @@ describe('POST insurance-simulations', () => {
 
       const pair = () => ({ sampleA: offline('sampleA'), sampleB: offline('sampleB') });
 
+      it('does not present different providers as repricings of the same renewal', async () => {
+        const quotes = {
+          sampleA: offline('sampleA', 'original-a', 'ACKNOWLEDGE'),
+          sampleB: offline('sampleB', 'original-b', 'ACKNOWLEDGE'),
+        };
+        await restart(service(enabled, undefined, { quotes }));
+        for (const sample of ['sampleA', 'sampleB'] as const) {
+          const issued = await recover()
+            .send(await review(sample))
+            .expect(200);
+          expect(issued.body.status).toBe('SIMULATED');
+        }
+        await recover()
+          .send({ ...recovery, includePriceChoices: true })
+          .expect(200, { status: 'UNVERIFIED' });
+        for (const adapter of Object.values(quotes)) {
+          expect(adapter.simulate).toHaveBeenCalledTimes(1);
+          expect(adapter.lookup).not.toHaveBeenCalled();
+        }
+      });
+
+      it('restricts a price list and each selection to the owner of the complete sealed evidence', async () => {
+        const list = { ...recovery, includePriceChoices: true };
+        const unknown = { status: 'UNVERIFIED' };
+        const references = [];
+        for (const premiumMinor of ['9007199254740992', '9007199254740993']) {
+          const sampleA = offline('sampleA', 'original-a', 'ACKNOWLEDGE');
+          const offer = { ...offers.sampleA, premiumMinor };
+          sampleA.quote.mockImplementation(async (terms) => ({ window: terms, offer }));
+          await restart(service(enabled, undefined, { quotes: { ...pair(), sampleA } }));
+          const body = await review();
+          await recover().send(body).expect(200);
+          references.push(`SIM-${sampleA.reference}`);
+          jest.setSystemTime(new Date(Date.now() + 1000));
+        }
+        const quotes = { ...pair(), sampleA: offline('sampleA', 'original-a') };
+        await restart(service(enabled, undefined, { quotes }));
+        await recover().send(recovery).expect(200, unknown);
+        const reply = await recover()
+          .send(list)
+          .expect(200)
+          .expect('Cache-Control', 'private, no-store');
+        const listing = simulationResponseSchema.parse(reply.body);
+        if (listing.status !== 'CHOICES') throw new Error('Missing sealed price choices');
+        expect(listing.choices).toHaveLength(2);
+        expectNotDisclosed(reply.body, [...references, '9007199254740992', '9007199254740993']);
+        const select = { ...list, choice: listing.choices[1] };
+        for (const request of [list, select]) {
+          await post().send(request).expect(401);
+          await recover().set('test-role', 'DRIVER').send(request).expect(403);
+          await recover().set('test-org', 'org-b').send(request).expect(404);
+          await recover().set('test-user', 'another').send(request).expect(200, unknown);
+        }
+        for (const invalid of [
+          { ...select, choice: 'sc1_' + '0'.repeat(64) },
+          { ...select, includePriceChoices: false },
+          { ...select, includeChoices: true },
+          { ...select, reconcileUnresolved: true },
+        ])
+          await recover().send(invalid).expect(400);
+        const nonce = randomUUID();
+        const picked = await recover(nonce).send(select).expect(200);
+        expect(picked.body).toMatchObject({
+          status: 'RECOVERED',
+          reference: references[1],
+          selection: { offer: { premiumMinor: '9007199254740993' } },
+        });
+        await recover(nonce).send(select).expect(200, picked.body);
+        const rows = await attempts.findMany({
+          where: { organizationId: 'org-a', endpoint: 'insurance:renewal:fixture:v1' },
+          take: 2,
+        });
+        expect(rows).toHaveLength(2);
+        const [first, second] = rows;
+        if (!first || !second) throw new Error('Missing renewal attempts');
+        // A shrinking set cannot turn an explicit request into automatic recovery.
+        for (const request of [select, list]) {
+          jest.mocked(attempts.findMany).mockResolvedValueOnce([second]);
+          await recover().send(request).expect(200, unknown);
+        }
+        // A corrupt sibling must not leave the other receipt selectable.
+        jest
+          .mocked(attempts.findMany)
+          .mockResolvedValueOnce([{ ...first, requestHash: second.requestHash }, second]);
+        await recover().send(select).expect(200, unknown);
+        for (const adapter of Object.values(quotes)) expect(adapter.quote).not.toHaveBeenCalled();
+        await retireFirst(quotes);
+        await recover().send(select).expect(200, unknown);
+        await recover().send(list).expect(200, unknown);
+        for (const adapter of Object.values(quotes)) {
+          expect(adapter.simulate).not.toHaveBeenCalled();
+          expect(adapter.lookup).not.toHaveBeenCalled();
+          expect(adapter.quote).not.toHaveBeenCalled();
+        }
+        expect(attempts.createMany).toHaveBeenCalledTimes(2);
+        expect(attempts.updateMany).toHaveBeenCalledTimes(2);
+        expectNotDisclosed(audit.mock.calls, [
+          ...references,
+          ...listing.choices,
+          '9007199254740993',
+        ]);
+      });
+
       async function retireFirst({ sampleA, sampleB }: ReturnType<typeof pair>): Promise<void> {
         sampleA.quote.mockClear();
         sampleB.quote.mockClear();

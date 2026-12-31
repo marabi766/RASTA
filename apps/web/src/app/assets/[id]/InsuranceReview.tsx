@@ -3691,7 +3691,7 @@ function LostReceiptLookup({
   const [chosenNumber, setChosenNumber] = useState<string>();
   const [response, check, pending] = useActionState<
     InsuranceRecoveryState | null,
-    string | { choice: string } | { reconcile: true } | undefined
+    string | { choice: string } | { listPrices: true } | { reconcile: true } | undefined
   >(async (_, reference): Promise<InsuranceRecoveryState> => {
     const form = new FormData();
     form.set(CSRF_FIELD, review.csrfToken);
@@ -3699,8 +3699,12 @@ function LostReceiptLookup({
       if (typeof reference === 'object' && 'choice' in reference) {
         if (!isReference(reference.choice)) return { kind: 'UNVERIFIED' };
         if (review.renewalPolicyId !== null) {
-          if (!review.renewalPolicyId || !reviewedOffer || !isReference(reviewedOffer.reference))
-            return { kind: 'UNVERIFIED' };
+          if (!review.renewalPolicyId) return { kind: 'UNVERIFIED' };
+          if (!reviewedOffer)
+            return await submitRenewalRecovery(review.assetId, review.renewalPolicyId, form, {
+              choice: reference.choice,
+            });
+          if (!isReference(reviewedOffer.reference)) return { kind: 'UNVERIFIED' };
           return await submitReviewedRenewalRecovery(
             review.assetId,
             review.renewalPolicyId,
@@ -3731,6 +3735,15 @@ function LostReceiptLookup({
           reference,
           form,
           'ATTEMPT',
+        );
+      }
+      if (reference && 'listPrices' in reference) {
+        if (!review.renewalPolicyId || reviewedOffer) return { kind: 'UNVERIFIED' };
+        return await submitRenewalRecovery(
+          review.assetId,
+          review.renewalPolicyId,
+          form,
+          'PRICE_CHOICES',
         );
       }
       if (reference?.reconcile && (!renewal || !reviewedOffer)) return { kind: 'UNVERIFIED' };
@@ -3854,7 +3867,7 @@ function LostReceiptLookup({
           )}
         </>
       ) : result?.kind === 'CHOICES' ? (
-        (!renewal || reviewedOffer) && (
+        (!renewal || reviewedOffer || checkedGroup) && (
           <div
             role="group"
             aria-label={renewal ? 'انتخاب رسید تمدید بیمه' : 'انتخاب رسید خرید بیمه'}
@@ -3862,7 +3875,9 @@ function LostReceiptLookup({
           >
             <p className="text-sm text-content-muted">
               {renewal
-                ? 'چند درخواست تمدید آزمایشی برای همین بیمه‌نامه با شرایط و مبالغ یکسان پیدا شد. درخواست‌ها از قدیمی‌ترین به جدیدترین مرتب شده‌اند. برای دیدن رسید، یکی را انتخاب کنید.'
+                ? reviewedOffer
+                  ? 'چند درخواست تمدید آزمایشی برای همین بیمه‌نامه با شرایط و مبالغ یکسان پیدا شد. درخواست‌ها از قدیمی‌ترین به جدیدترین مرتب شده‌اند. برای دیدن رسید، یکی را انتخاب کنید.'
+                  : 'چند رسید تمدید آزمایشی برای همین بیمه‌نامه و دوره پیدا شد. حق بیمه و فرانشیز هر تمدید ممکن است متفاوت باشد. رسیدها از قدیمی‌ترین به جدیدترین مرتب شده‌اند. برای دیدن مبالغ اصلی، یک رسید را انتخاب کنید.'
                 : reviewedOffer
                   ? 'چند خرید آزمایشی با شرایط و مبالغ یکسان پیدا شد. خریدها از قدیمی‌ترین به جدیدترین مرتب شده‌اند. برای دیدن رسید، یکی را انتخاب کنید.'
                   : 'چند خرید آزمایشی برای همین دوره پیدا شد. حق بیمه و فرانشیز هر خرید ممکن است متفاوت باشد. خریدها از قدیمی‌ترین به جدیدترین مرتب شده‌اند. برای دیدن مبالغ اصلی، رسید موردنظر را انتخاب کنید.'}
@@ -3893,11 +3908,18 @@ function LostReceiptLookup({
             : {
                 UNVERIFIED:
                   renewal && chosenNumber
-                    ? 'رسید تمدید انتخاب‌شده تأیید نشد. برای دیدن فهرست به‌روز، دوباره با همین شرایط پیگیری کنید.'
+                    ? reviewedOffer
+                      ? 'رسید تمدید انتخاب‌شده تأیید نشد. برای دیدن فهرست به‌روز، دوباره با همین شرایط پیگیری کنید.'
+                      : 'رسید تمدید انتخاب‌شده تأیید نشد. فهرست رسیدهای ذخیره‌شده را دوباره بررسی کنید.'
                     : checkedGroup
-                      ? 'همهٔ رسیدهای تمدید آزمایشی تأیید نشدند. نتیجهٔ درخواست بی‌پاسخ همچنان مشخص نیست.'
+                      ? reviewedOffer
+                        ? 'همهٔ رسیدهای تمدید آزمایشی تأیید نشدند. نتیجهٔ درخواست بی‌پاسخ همچنان مشخص نیست.'
+                        : 'فهرست رسیدهای تمدید آزمایشی تأیید نشد. نتیجهٔ تمدید همچنان مشخص نیست.'
                       : unverified,
-                EXPIRED: 'مهلت پیگیری با این بررسی تمام شده است. پیشنهاد را دوباره بررسی کنید.',
+                EXPIRED:
+                  renewal && !reviewedOffer && chosenNumber
+                    ? 'مهلت انتخاب این رسید تمام شده است. فهرست رسیدهای ذخیره‌شده را دوباره بررسی کنید.'
+                    : 'مهلت پیگیری با این بررسی تمام شده است. پیشنهاد را دوباره بررسی کنید.',
                 TERMS_CHANGED:
                   'شرایط یا مبالغ بیمه‌نامه تغییر کرده است. پیش از پیگیری، شرایط تازه را بررسی کنید.',
                 DENIED: renewal
@@ -3907,6 +3929,33 @@ function LostReceiptLookup({
               }[result.kind]}
         </Alert>
       ) : null}
+      {renewal &&
+        !reviewedOffer &&
+        (response?.kind === 'UNVERIFIED' ||
+          (checkedGroup && (response?.kind === 'EXPIRED' || response?.kind === 'UNAVAILABLE'))) && (
+          <>
+            <p className="text-sm text-content-muted">
+              اگر برای همین دوره چند تمدید آزمایشی دارید، حتی پس از تغییر قیمت می‌توانید رسیدهای
+              ذخیره‌شده را بررسی کنید. فقط مبلغ ثبت‌شده در رسید انتخابی نمایش داده می‌شود.
+            </p>
+            <Button
+              type="button"
+              tone="secondary"
+              disabled={pending}
+              aria-busy={pending}
+              aria-label={'مشاهدهٔ رسیدهای ذخیره‌شدهٔ تمدید' + policyLabel}
+              onClick={() => {
+                setCheckedGroup(true);
+                setChosenNumber(undefined);
+                startTransition(() => check({ listPrices: true }));
+              }}
+            >
+              {checkedGroup && pending
+                ? 'در حال بررسی رسیدها…'
+                : 'مشاهدهٔ رسیدهای ذخیره‌شدهٔ تمدید'}
+            </Button>
+          </>
+        )}
       {renewal &&
         reviewedOffer &&
         isReference(reviewedOffer.reference) &&

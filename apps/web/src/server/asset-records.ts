@@ -2256,20 +2256,29 @@ async function openInsuranceReference(
   return recoverySelection.parse(payload);
 }
 
+const receiptChoiceMode = z.strictObject({ choice: z.string().min(1).max(RECOVERY_MAX_LENGTH) });
+const renewalReceiptMode = z.union([z.enum(['UNIQUE', 'PRICE_CHOICES']), receiptChoiceMode]);
+export type RenewalReceiptMode = z.infer<typeof renewalReceiptMode>;
+
 export async function recoverInsuranceRenewal(
   session: WebSession,
   assetId: string,
   renewalPolicyId: string,
+  mode: RenewalReceiptMode = 'UNIQUE',
 ): Promise<InsuranceRecoveryResult | undefined> {
+  const parsed = renewalReceiptMode.safeParse(mode);
+  if (!parsed.success) return { kind: 'UNVERIFIED' };
   return recoverInsuranceReceipt(session, assetId, {
     operation: 'RENEWAL_RECOVERY',
     renewalPolicyId,
+    ...(parsed.data !== 'UNIQUE' && { includePriceChoices: true }),
+    ...(typeof parsed.data === 'object' && { choice: parsed.data.choice }),
   });
 }
 
 const renewalRecoveryMode = z.union([
   z.enum(['REVIEW', 'SAVED', 'REVIEW_WITH_CHOICES', 'RECONCILE_WITH_CHOICES']),
-  z.strictObject({ choice: z.string().min(1).max(RECOVERY_MAX_LENGTH) }),
+  receiptChoiceMode,
 ]);
 export type RenewalRecoveryMode = z.infer<typeof renewalRecoveryMode>;
 
@@ -2353,7 +2362,12 @@ async function recoverInsuranceReceipt(
   session: WebSession,
   assetId: string,
   target:
-    | { operation: 'RENEWAL_RECOVERY'; renewalPolicyId: string }
+    | {
+        operation: 'RENEWAL_RECOVERY';
+        renewalPolicyId: string;
+        includePriceChoices?: true;
+        choice?: unknown;
+      }
     | {
         operation: 'RENEWAL_REVIEW_RECOVERY';
         renewalPolicyId: string;
@@ -2384,6 +2398,7 @@ async function recoverInsuranceReceipt(
   )
     return undefined;
   const renewalPolicyId = renewal ? target.renewalPolicyId : null;
+  const priceChoices = target.operation === 'RENEWAL_RECOVERY' && target.includePriceChoices;
   let review: z.infer<typeof recoverySelection> | undefined;
   if ('reference' in target) {
     const { reference } = target;
@@ -2415,7 +2430,7 @@ async function recoverInsuranceReceipt(
           JSON.stringify([renewalPolicyId, review?.submissionId]),
         )
       : insuranceDigest('sale-choice', session, assetId, review?.submissionId ?? null);
-  let selected: { choice: string; exp: number } | undefined;
+  let selected: { choice: string; exp: number; source?: string } | undefined;
   if ('choice' in target) {
     const { choice } = target;
     if (
@@ -2431,7 +2446,13 @@ async function recoverInsuranceReceipt(
         contentEncryptionAlgorithms: [RECOVERY_HEADER.enc],
         requiredClaims: ['exp'],
       });
-      selected = z.strictObject({ choice: choiceSchema, exp: z.int().positive() }).parse(payload);
+      selected = z
+        .strictObject({
+          choice: choiceSchema,
+          exp: z.int().positive(),
+          source: priceChoices ? opaqueBinding : z.never().optional(),
+        })
+        .parse(payload);
     } catch (error) {
       return { kind: error instanceof joseErrors.JWTExpired ? 'EXPIRED' : 'UNVERIFIED' };
     }
@@ -2442,8 +2463,15 @@ async function recoverInsuranceReceipt(
     (selected !== undefined && Date.now() >= selected.exp * MILLISECONDS_PER_SECOND);
   const fresh = await freshReviewContext(session, assetId, renewalPolicyId, 'RECEIPT');
   if (expired()) return { kind: 'EXPIRED' };
-  if (review && !fresh) return { kind: 'DENIED' };
+  if ((review || priceChoices) && !fresh) return { kind: 'DENIED' };
   if (fresh?.kind !== 'OK' || (renewal && !fresh.renewal)) return { kind: 'UNAVAILABLE' };
+  // Eligibility can roll over between listing and selection. Policy identity,
+  // dates and monetary terms must still match the owner's original list.
+  const source =
+    priceChoices && fresh.renewal
+      ? renewalSourceDigest(session, assetId, fresh.renewal)
+      : undefined;
+  if (selected && selected.source !== source) return { kind: 'TERMS_CHANGED' };
   const terms = review?.renewalTerms ?? review?.newSaleTerms;
   if (review && terms && !matchesReview(session, review, terms, fresh.renewal))
     return { kind: 'TERMS_CHANGED' };
@@ -2501,7 +2529,9 @@ async function recoverInsuranceReceipt(
     path: `/v1/assets/${encodeURIComponent(assetId)}/insurance-simulations`,
     body: {
       operation: target.operation,
-      ...(target.operation === 'NEW_SALE_RECOVERY' && { includePriceChoices: true }),
+      ...((target.operation === 'NEW_SALE_RECOVERY' || priceChoices) && {
+        includePriceChoices: true,
+      }),
       ...('includeChoices' in target && target.includeChoices && { includeChoices: true }),
       ...('reconcileUnresolved' in target &&
         target.reconcileUnresolved && {
@@ -2532,13 +2562,13 @@ async function recoverInsuranceReceipt(
     mapping: { paths: {} },
   });
   if (expired()) return { kind: 'EXPIRED' };
-  if (review && (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND'))
+  if ((review || priceChoices) && (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND'))
     return { kind: 'DENIED' };
   if (result.kind !== 'CREATED') return { kind: 'UNAVAILABLE' };
   if (result.data.status === 'UNVERIFIED') return { kind: 'UNVERIFIED' };
   if (
-    'reconcileUnresolved' in target &&
-    target.reconcileUnresolved &&
+    ((priceChoices && !selected) ||
+      ('reconcileUnresolved' in target && target.reconcileUnresolved)) &&
     result.data.status !== 'CHOICES'
   )
     return { kind: 'UNAVAILABLE' };
@@ -2546,7 +2576,9 @@ async function recoverInsuranceReceipt(
     if (
       selected ||
       attemptReference ||
-      (renewal && (!('includeChoices' in target && target.includeChoices) || !review?.renewalTerms))
+      (renewal &&
+        !priceChoices &&
+        (!('includeChoices' in target && target.includeChoices) || !review?.renewalTerms))
     )
       return { kind: 'UNAVAILABLE' };
     const { choices, choicesProof } = result.data;
@@ -2560,7 +2592,8 @@ async function recoverInsuranceReceipt(
           organizationId,
           session.subject,
           assetId,
-          ...(renewal ? [renewalPolicyId, review?.renewalTerms?.ownershipBinding] : []),
+          ...(renewal ? [renewalPolicyId] : []),
+          ...(review?.renewalTerms ? [review.renewalTerms.ownershipBinding] : []),
           submissionId,
           ...(review && terms
             ? [
@@ -2590,7 +2623,7 @@ async function recoverInsuranceReceipt(
       Math.floor(Date.now() / MILLISECONDS_PER_SECOND) + webServerEnv().WEB_SESSION_MAX_AGE_SECONDS;
     const sealed = await Promise.all(
       choices.map((choice) =>
-        new EncryptJWT({ choice })
+        new EncryptJWT({ choice, ...(source && { source }) })
           .setProtectedHeader(RECOVERY_HEADER)
           .setExpirationTime(Math.min(review?.exp ?? expiry, expiry))
           .encrypt(key),

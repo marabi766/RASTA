@@ -24,6 +24,7 @@ import {
   recoverReviewedInsuranceRenewal,
   reviewInsuranceQuote,
   type InsuranceRecoveryResult,
+  type RenewalReceiptMode,
   type RenewalRecoveryMode,
   type InsuranceReviewResult,
   type InsuranceSimulationResult,
@@ -114,9 +115,12 @@ export async function submitRenewalRecovery(
   assetId: string,
   renewalPolicyId: string,
   form: FormData,
+  mode?: RenewalReceiptMode,
 ): Promise<InsuranceRecoveryState> {
   return submitReceiptRead(form, (session) =>
-    recoverInsuranceRenewal(session, assetId, renewalPolicyId),
+    mode === undefined
+      ? recoverInsuranceRenewal(session, assetId, renewalPolicyId)
+      : recoverInsuranceRenewal(session, assetId, renewalPolicyId, mode),
   );
 }
 
