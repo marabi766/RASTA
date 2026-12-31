@@ -889,6 +889,16 @@ const candidateProfile = {
 };
 const profileFile = (value: unknown = candidateProfile): File =>
   new File([JSON.stringify(value, null, 2) + '\n'], 'private-candidate.json');
+const sourceLabel = 'انتخاب فایل نمایهٔ مبدأ';
+const sourceMatched = /نمایهٔ مبدأ با محدودهٔ مجاز و فهرست پشتیبان هم‌خوان است/;
+const sourceMismatch = /نمایهٔ مبدأ با محدودهٔ مجاز و فهرست پشتیبان هم‌خوان نیست/;
+const verifySource = async (): Promise<void> => {
+  select(
+    screen.getByLabelText(sourceLabel),
+    profileFile({ ...profile, modules: [...profile.modules].reverse() }),
+  );
+  expect(await screen.findByText(sourceMatched)).toBeVisible();
+};
 const matching = /ساخت پیشنهادی به‌دلیل خطای مسیر پاداش رد شد و ساخت قبلی بازگردانده شد/;
 const plannedRollback = /بازگشت برنامه‌ریزی‌شده/;
 const expectedPin = 'شناسهٔ مورد انتظار ساخت قبلی';
@@ -1131,6 +1141,8 @@ describe('standalone province-rollback-drill.mjs output', () => {
       await verifySet();
       expect(link()).toBeNull();
       fireEvent.change(screen.getByLabelText(expectedProfile), { target: { value: targetDigest } });
+      expect(link()).toBeNull();
+      await verifySource();
       const href = (await screen.findByRole('link', checklist)).getAttribute('href') ?? '';
       const text = decodeURIComponent(href.slice('data:text/plain;charset=utf-8,'.length));
       select(screen.getByLabelText('انتخاب چک‌لیست قبلی'), new File([text], 'checklist.txt'));
@@ -2803,12 +2815,16 @@ describe('local recovery review checklist', () => {
   const change = (label: string, value: string): void => {
     fireEvent.change(screen.getByLabelText(label), { target: { value } });
   };
-  const verifyBuildsAndProfile = async (label = rejectedFileLabel): Promise<void> => {
+  const verifyBuildsAndTarget = async (label = rejectedFileLabel): Promise<void> => {
     select(screen.getByLabelText(previousFileLabel), digestFile(previous.pin));
     select(screen.getByLabelText(label), digestFile(candidate.pin));
     change(expectedProfile, targetDigest);
     await screen.findByText(pinMatched);
     await screen.findByText(label === replacedFileLabel ? replacedMatched : rejectedMatched);
+  };
+  const verifyBuildsAndProfile = async (label = rejectedFileLabel): Promise<void> => {
+    await verifySource();
+    await verifyBuildsAndTarget(label);
   };
   const load = async (input: HTMLElement, targets = inventory): Promise<HTMLElement> => {
     select(input, file(targets), file(backup));
@@ -2817,6 +2833,97 @@ describe('local recovery review checklist', () => {
     await screen.findByLabelText(expectedPin);
     return picker;
   };
+
+  it('requires a local source profile before review and withdraws the match on changed bytes', async () => {
+    const { input, container } = open();
+    expect(screen.queryByLabelText(sourceLabel)).toBeNull();
+    await load(input);
+    await verifySet();
+    await verifyBuildsAndTarget();
+    expect(link()).toBeNull();
+    expect(screen.getByText('فایل نمایهٔ مبدأ را با فهرست پشتیبان تطبیق دهید.')).toBeVisible();
+    const picker = screen.getByLabelText(sourceLabel);
+    expect(picker).toHaveAccessibleDescription(/فقط در همین مرورگر.*JSON تا ۴ کیلوبایت/);
+    // The synthetic ID also occurs in the static Persian instructions.
+    const mentions = (): number => container.innerHTML.split(profile.provinceId).length - 1;
+    const before = mentions();
+    await verifySource();
+    const saved = contents();
+    expect(mentions()).toBe(before);
+    expect(saved).not.toContain(profile.provinceId);
+    select(screen.getByLabelText(reviewPicker), reviewFile(saved));
+    await screen.findByText(reviewMatch);
+
+    const otherProvince = 'بیگانه';
+    const wrongProvince = profileFile({ ...profile, provinceId: otherProvince });
+    expect(wrongProvince.size).toBe(profileFile(profile).size);
+    const finish = selectPendingFile(picker, wrongProvince);
+    expect(screen.queryByText(sourceMatched)).toBeNull();
+    expect(screen.queryByText(reviewMatch)).toBeNull();
+    expect(screen.queryByLabelText(reviewPicker)).toBeNull();
+    expect(link()).toBeNull();
+    await act(finish);
+    expect(await screen.findByText(sourceMismatch)).toBeVisible();
+    expect(picker).toHaveAttribute('aria-invalid', 'true');
+    expect(link()).toBeNull();
+    expect(mentions()).toBe(before);
+    for (const secret of [wrongProvince.name, otherProvince, source]) {
+      expect(container.innerHTML).not.toContain(secret);
+      expect(saved).not.toContain(secret);
+    }
+
+    await verifySource();
+    expect(contents()).toBe(saved);
+    expect(screen.queryByText(reviewMatch)).toBeNull();
+    select(picker, profileFile());
+    expect(await screen.findByText(sourceMismatch)).toBeVisible();
+    expect(link()).toBeNull();
+  });
+
+  it('rejects malformed or substitute source profile files even with the right digest', async () => {
+    const { input } = open();
+    select(input, file(backup));
+    const picker = await screen.findByLabelText(sourceLabel);
+    for (const files of [
+      [profileFile({ ...targetEvidence, targetDigest: source, modules: profile.modules })],
+      [profileFile({ ...profile, modules: [...profile.modules, 'parts'] })],
+      [new File(['{"provinceId":"other",', JSON.stringify(profile).slice(1)], 'duplicate.json')],
+      [new File([new Uint8Array([0xff]), JSON.stringify(profile)], 'invalid.json')],
+      [new File([JSON.stringify(profile).padEnd(4097)], 'oversize.json')],
+      [profileFile(profile), profileFile(profile)],
+      [],
+    ]) {
+      await verifySource();
+      select(picker, ...files);
+      expect(screen.queryByText(sourceMatched)).toBeNull();
+      await waitFor(() => expect(picker).toHaveAttribute('aria-invalid', 'true'));
+    }
+  });
+
+  it('discards a late source profile hash after another selection or inventory replacement', async () => {
+    const { input } = open();
+    select(input, file(backup));
+    const picker = await screen.findByLabelText(sourceLabel);
+    for (const replaceInventory of [false, true]) {
+      let finish!: (value: ArrayBuffer) => void;
+      const pending = new Promise<ArrayBuffer>((resolve) => {
+        finish = resolve;
+      });
+      const hashing = jest.spyOn(crypto.subtle, 'digest').mockClear().mockReturnValueOnce(pending);
+      select(picker, profileFile(profile));
+      await waitFor(() => expect(hashing).toHaveBeenCalledTimes(1));
+      if (replaceInventory) {
+        select(input, file(backup));
+        await screen.findByLabelText(sourceLabel);
+      } else {
+        select(picker, profileFile());
+        await screen.findByText(sourceMismatch);
+      }
+      await act(async () => finish(Uint8Array.from(Buffer.from(source, 'hex')).buffer));
+      expect(screen.queryByText(sourceMatched)).toBeNull();
+      if (!replaceInventory) expect(screen.getByText(sourceMismatch)).toBeVisible();
+    }
+  });
 
   const replacementLabel = 'انتخاب گزارش تمرین جایگزین';
   const failedAttempt = {
@@ -2904,12 +3011,17 @@ describe('local recovery review checklist', () => {
   it('withholds the retained report for foreign or still mismatched manifests and foreign reports', async () => {
     const { input } = open();
     const retained = await mismatch(input);
+    await verifySource();
     select(screen.getByLabelText(replaceBackup), file(backup.replace(source, hash('foreign'))));
     await screen.findByText(/با پیکربندی فعلی این استان هم‌خوانی ندارد/);
+    expect(screen.queryByLabelText(sourceLabel)).toBeNull();
+    expect(screen.queryByText(sourceMatched)).toBeNull();
     expect(screen.queryByRole('button', recheckReport)).toBeNull();
     expect(screen.queryByLabelText(reportLabel)).toBeNull();
     select(input, file(inventory.replace(source, hash('foreign'))), file(backup));
     await screen.findByText(/با پیکربندی فعلی این استان هم‌خوانی ندارد/);
+    expect(screen.queryByLabelText(sourceLabel)).toBeNull();
+    expect(screen.queryByText(sourceMatched)).toBeNull();
     expect(screen.queryByRole('button', recheckReport)).toBeNull();
     expect(screen.queryByLabelText(reportLabel)).toBeNull();
     select(input, file(inventory), file(backup + ' '));
@@ -3366,6 +3478,7 @@ describe('local recovery review checklist', () => {
   it('requires both original build digest files even when both manual pins match', async () => {
     const { input } = open();
     await load(input);
+    await verifySource();
     await verifySet();
     change(expectedProfile, targetDigest);
     change(expectedPin, previous.pin);
@@ -3466,6 +3579,7 @@ describe('local recovery review checklist', () => {
     const { input, container } = open();
     expect(screen.queryByLabelText(profileFileLabel)).toBeNull();
     await load(input);
+    await verifySource();
     const picker = screen.getByLabelText(profileFileLabel);
     expect(picker).toHaveAccessibleDescription(/فقط در همین مرورگر.*JSON تا ۴ کیلوبایت/);
     change(expectedProfile, hash('other'));
@@ -3505,6 +3619,7 @@ describe('local recovery review checklist', () => {
   it('exports only checked coverage, fixed outcomes, blockers and the exact local bundle reference', async () => {
     const { input, container } = open();
     const picker = await load(input);
+    await verifySource();
     select(screen.getByLabelText(previousFileLabel), digestFile(previous.pin));
     select(screen.getByLabelText(rejectedFileLabel), digestFile(candidate.pin));
     select(
@@ -3737,6 +3852,7 @@ describe('local recovery review checklist', () => {
     expect(screen.queryByText(reviewMatch)).toBeNull();
     expect(screen.queryByLabelText(reviewPicker)).toBeNull();
     await reloading;
+    expect(screen.queryByText(sourceMatched)).toBeNull();
     await verifyBuildsAndProfile();
     expect(link()).toBeNull();
     expect(screen.queryByLabelText(reviewPicker)).toBeNull();
@@ -3748,6 +3864,8 @@ describe('local recovery review checklist', () => {
     select(screen.getByLabelText(reviewPicker), reviewFile(contents()));
     expect(await screen.findByText(reviewMatch)).toBeVisible();
     rerender(<ProvinceBackup source={targetDigest} services={services} />);
+    expect(screen.queryByLabelText(sourceLabel)).toBeNull();
+    expect(screen.queryByText(sourceMatched)).toBeNull();
     expect(link()).toBeNull();
     expect(screen.queryByText(reviewMatch)).toBeNull();
     expect(screen.queryByLabelText(expectedPin)).toBeNull();

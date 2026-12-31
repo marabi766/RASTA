@@ -58,6 +58,14 @@ import { ProvinceDrillComparison } from './ProvinceDrillComparison';
 const fa = new Intl.NumberFormat('fa-IR');
 type Result = Awaited<ReturnType<typeof inspectFiles>>['result'] | { kind: 'reading' } | null;
 type InventoryRead = () => ReturnType<typeof inspectFiles>;
+type SourceProfileCheck = { status: PinComparison | 'reading' | 'choose-one' };
+const sourceProfileMessages: Record<SourceProfileCheck['status'], string> = {
+  reading: 'در حال بررسی نمایهٔ مبدأ…',
+  'choose-one': 'فقط یک فایل نمایهٔ مبدأ انتخاب کنید.',
+  invalid: 'خواندن یا بررسی نمایهٔ مبدأ ممکن نشد. فایل اصلی JSON را دوباره انتخاب کنید.',
+  mismatch: 'نمایهٔ مبدأ با محدودهٔ مجاز و فهرست پشتیبان هم‌خوان نیست. فایل مبدأ را بررسی کنید.',
+  match: 'نمایهٔ مبدأ با محدودهٔ مجاز و فهرست پشتیبان هم‌خوان است.',
+};
 const replacements = [
   { keep: 'dumps', choose: 'انتخاب فهرست بازیابی', replace: 'جایگزینی فهرست بازیابی' },
   { keep: 'targets', choose: 'انتخاب فهرست پشتیبان', replace: 'جایگزینی فهرست پشتیبان' },
@@ -463,10 +471,12 @@ function ReviewImport({
 function RecoveryChecklist({
   drill: { kind, reference, comparisons },
   count,
+  sourceMatched,
   complete,
 }: {
   drill: MatchedDrill & Selection;
   count: number | null;
+  sourceMatched: boolean;
   complete: boolean;
 }): ReactElement {
   const hint = useId();
@@ -476,6 +486,7 @@ function RecoveryChecklist({
     pending.push(
       'شناسهٔ بسته محاسبه نشد. هر دو فهرست و گزارش اصلی را با کدگذاری UTF-8 دوباره انتخاب کنید.',
     );
+  if (!sourceMatched) pending.push('فایل نمایهٔ مبدأ را با فهرست پشتیبان تطبیق دهید.');
   if (!complete) pending.push('یکپارچگی مجموعهٔ کامل فایل‌های پشتیبان را بررسی کنید.');
   if (comparisons.comparePreviousPin !== 'build-file-match')
     pending.push('با انتخاب فایل چکیده، شناسهٔ ساخت قبلی را تطبیق دهید.');
@@ -571,6 +582,42 @@ function takeFiles(input: HTMLInputElement, count: number): File[] {
   const files = input.files?.length === count ? Array.from(input.files) : [];
   input.value = '';
   return files;
+}
+
+function SourceProfilePicker({
+  status,
+  onSelect,
+}: {
+  status: SourceProfileCheck['status'] | undefined;
+  onSelect: (file: File | undefined) => Promise<void>;
+}): ReactElement {
+  const picker = useId();
+  return (
+    <div className="space-y-2">
+      <p id={picker + '-hint'}>
+        پیش از تمرین، فایل نمایهٔ مبدأ را انتخاب کنید. شناسهٔ استان و فهرست ماژول‌ها فقط در همین
+        مرورگر با محدودهٔ مجاز و اثر انگشت نمایه در فهرست پشتیبان سنجیده می‌شوند. فایل JSON تا ۴
+        کیلوبایت پذیرفته می‌شود. ترتیب ماژول‌ها و فاصله‌گذاری JSON در این سنجش اثری ندارند.
+      </p>
+      <label htmlFor={picker} className={pickerStyle}>
+        <Files size={17} aria-hidden />
+        <span id={picker + '-label'}>انتخاب فایل نمایهٔ مبدأ</span>
+        <input
+          id={picker}
+          type="file"
+          accept=".json,application/json"
+          aria-labelledby={picker + '-label'}
+          aria-describedby={`${picker}-hint ${picker}-status`}
+          aria-invalid={status === 'invalid' || status === 'mismatch' || status === 'choose-one'}
+          className="sr-only"
+          onChange={(event) => void onSelect(takeFiles(event.currentTarget, 1)[0])}
+        />
+      </label>
+      <p role="status" id={picker + '-status'} aria-atomic="true">
+        {status && sourceProfileMessages[status]}
+      </p>
+    </div>
+  );
 }
 
 function DumpPicker({
@@ -1267,20 +1314,23 @@ function BackupView({ services, source }: Props): ReactElement {
   const [retained, setRetained] = useState<{ file: File; compareManifest: DigestCheck } | null>(
     null,
   );
-  const [{ result, pair, entries, batch, recheck, rechecked, generation, retry }, setSelection] =
-    useState<{
-      result: Result;
-      pair: InventoryPair;
-      retry?: { read: InventoryRead; attempt: number };
-      entries?: readonly DumpEntry[];
-      batch?: DumpSetStatus | null;
-      recheck?: DrillRecheck;
-      rechecked?: boolean;
-      generation?: number;
-    }>({
-      result: null,
-      pair: {},
-    });
+  const [
+    { result, pair, entries, sourceProfile, batch, recheck, rechecked, generation, retry },
+    setSelection,
+  ] = useState<{
+    result: Result;
+    pair: InventoryPair;
+    retry?: { read: InventoryRead; attempt: number };
+    entries?: readonly DumpEntry[];
+    sourceProfile?: SourceProfileCheck;
+    batch?: DumpSetStatus | null;
+    recheck?: DrillRecheck;
+    rechecked?: boolean;
+    generation?: number;
+  }>({
+    result: null,
+    pair: {},
+  });
   const reportSource = result?.kind === 'listed' || result?.kind === 'dump' ? result : null;
   const manifestSource = result?.kind === 'waiting' && pair.dumps ? result : reportSource;
   const choosingPartner = result?.kind === 'waiting' || result?.kind === 'dump';
@@ -1372,6 +1422,23 @@ function BackupView({ services, source }: Props): ReactElement {
       if (current === ticket.current)
         setSelection({ result: { kind: 'unreadable' }, pair: pending });
     }
+  }
+  async function checkSourceProfile(file: File | undefined): Promise<void> {
+    // inspectFiles supplies entries only after the manifest's profileDigest matches this scope.
+    // Keep only this selection's status. Replacing a file or either list revokes an in-flight check.
+    const request: SourceProfileCheck = { status: file ? 'reading' : 'choose-one' };
+    setSelection((current) =>
+      current.entries === entries ? { ...current, sourceProfile: request } : current,
+    );
+    if (!file) return;
+    const status = await compareTargetFile(
+      file,
+      (digest) => (digest === source ? 'match' : 'mismatch'),
+      'profile',
+    );
+    setSelection((current) =>
+      current.sourceProfile === request ? { ...current, sourceProfile: { status } } : current,
+    );
   }
   function retryLists(): void {
     if (!retry || retry.attempt !== ticket.current) return;
@@ -1509,7 +1576,7 @@ function BackupView({ services, source }: Props): ReactElement {
             <p id={retainedHint}>
               گزارش تمرین فقط در حافظهٔ این صفحه نگه داشته شده است.{' '}
               {reportToRecheck
-                ? 'اکنون می‌توانید همان گزارش را با این دو فهرست بسنجید. فایل‌های پشتیبان، شناسه‌های هر دو ساخت و اثر انگشت نمایهٔ مقصد باید از نو بررسی شوند.'
+                ? 'اکنون می‌توانید همان گزارش را با این دو فهرست بسنجید. نمایهٔ مبدأ، فایل‌های پشتیبان، شناسه‌های هر دو ساخت و اثر انگشت نمایهٔ مقصد باید از نو بررسی شوند.'
                 : 'برای بررسی دوبارهٔ گزارش، هر دو فهرست پشتیبان و بازیابی مربوط به همان تمرین را انتخاب کنید.'}
             </p>
           )}
@@ -1520,6 +1587,9 @@ function BackupView({ services, source }: Props): ReactElement {
             </p>
           )}
         </div>
+        {manifestSource?.manifestHash && entries && (
+          <SourceProfilePicker status={sourceProfile?.status} onSelect={checkSourceProfile} />
+        )}
         {manifestSource?.manifestHash && entries && (
           <DumpVerification
             key={manifestSource.manifestHash + (generation ?? 0)}
@@ -1654,6 +1724,7 @@ function BackupView({ services, source }: Props): ReactElement {
               <RecoveryChecklist
                 drill={evidence}
                 count={reportSource.kind === 'listed' ? reportSource.count : null}
+                sourceMatched={sourceProfile?.status === 'match'}
                 complete={batch?.kind === 'match'}
               />
             )}
