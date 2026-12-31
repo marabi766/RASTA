@@ -546,13 +546,64 @@ it('rechecks required operations for file choices, replacement, prerequisite rep
   });
 });
 
-const supplierQualifications = [
+const supplierOversight = [
+  [
+    '/v1/suppliers/sample/qualifications/sample/decision/lookup',
+    'پیگیری تصمیم دربارهٔ صلاحیت تأمین‌کننده',
+  ],
+  ['/v1/suppliers/sample/suspend', 'تعلیق تأمین‌کننده'],
+  ['/v1/suppliers/sample/reinstate', 'رفع تعلیق تأمین‌کننده'],
+] as const;
+
+const supplierOperations = [
   ['/v1/suppliers/sample/qualifications/lookup', 'پیگیری درخواست صلاحیت تأمین‌کننده'],
   ['/v1/suppliers/sample/qualifications/sample/approve', 'تأیید صلاحیت تأمین‌کننده'],
   ['/v1/suppliers/sample/qualifications/sample/reject', 'رد صلاحیت تأمین‌کننده'],
+  ...supplierOversight,
 ] as const;
 
-it('revalidates required supplier qualification routes when either provider is retained', async () => {
+it.each(supplierOversight)(
+  'requires explicit restoration of %s only after the last supplier provider is removed',
+  async (path, label) => {
+    const modules: ProvinceModule[] = ['insurance', 'parts', 'procurement'];
+    boot(modules);
+    const running = provinceProfile();
+    const parts = 'سفارش مستقیم قطعات';
+    const procurement = 'تجمیع تقاضاها';
+    await expectLocalOnly(async () => {
+      toggle(label);
+      toggle(parts);
+      const retained = screen.getByText('عملیاتی که فعال می‌مانند').nextElementSibling;
+      expect(retained?.textContent?.split('، ')).toContain(label);
+      expect(JSON.parse(download()).modules).toEqual(['insurance', 'procurement']);
+
+      toggle(procurement);
+      expect(getPlan()).toBeNull();
+      const warning = within(screen.getByRole('alert'));
+      const missing = warning.getByRole('listitem');
+      expect(missing.textContent?.split(' — ')[0]).toBe(label);
+      expect(within(missing).getAllByRole('link')).toHaveLength(2);
+      expect(within(missing).getByRole('link', { name: procurement })).toBeInTheDocument();
+      fireEvent.click(within(missing).getByRole('link', { name: parts }));
+      expect(screen.getByRole('checkbox', { name: parts })).toHaveFocus();
+      expect(getPlan()).toBeNull();
+
+      toggle(parts);
+      expect(screen.queryByRole('alert')).toBeNull();
+      expect(requiredOperations().getByRole('checkbox', { name: label })).toBeChecked();
+      const restored = JSON.parse(download()).modules;
+      expect(restored).toEqual(['insurance', 'parts']);
+      withDeploymentGates(JSON.stringify({ provinceId, modules: restored }), (gates) => {
+        expect(gates.provinceApiEnabled(path)).toBe(true);
+        expect(gates.provinceApiEnabled('/v1/rfqs')).toBe(false);
+      });
+      expect(provinceProfile()).toBe(running);
+      expect(running.modules).toEqual(modules);
+    });
+  },
+);
+
+it('revalidates required supplier routes when either provider is retained', async () => {
   const modules: ProvinceModule[] = ['insurance', 'parts', 'procurement'];
   boot(modules);
   const running = provinceProfile();
@@ -560,7 +611,7 @@ it('revalidates required supplier qualification routes when either provider is r
     toggle('سفارش مستقیم قطعات');
     toggle('تجمیع تقاضاها');
     const blocked = screen.getByText('عملیاتی که مسدود می‌شوند').nextElementSibling;
-    for (const [path, label] of supplierQualifications) {
+    for (const [path, label] of supplierOperations) {
       expect(provinceApiAvailable).toHaveBeenCalledWith(
         path,
         expect.any(Function),
@@ -570,23 +621,23 @@ it('revalidates required supplier qualification routes when either provider is r
     }
     const exported = download();
     expect(JSON.parse(exported).modules).toEqual(['insurance']);
-    for (const [, label] of supplierQualifications) toggle(label);
+    for (const [, label] of supplierOperations) toggle(label);
     expect(getPlan()).toBeNull();
     expect(screen.queryByLabelText('انتخاب طرح و پیش‌نمایش تغییر')).toBeNull();
-    for (const [, label] of supplierQualifications) {
+    for (const [, label] of supplierOperations) {
       expect(screen.getByRole('alert')).toHaveTextContent(label);
     }
     expect(screen.getByRole('alert')).not.toHaveTextContent('مشاهدهٔ فهرست تأمین‌کنندگان');
 
     toggle('سفارش مستقیم قطعات');
     const retained = screen.getByText('عملیاتی که فعال می‌مانند').nextElementSibling;
-    for (const [, label] of supplierQualifications) expect(retained).toHaveTextContent(label);
+    for (const [, label] of supplierOperations) expect(retained).toHaveTextContent(label);
     expect(JSON.parse(download()).modules).toEqual(['insurance', 'parts']);
 
     reset();
     pick(file(exported));
     await fileReview().findByText(fileConflict);
-    for (const [, label] of supplierQualifications) {
+    for (const [, label] of supplierOperations) {
       expect(fileReview().getByRole('alert')).toHaveTextContent(label);
     }
     fireEvent.click(fileReview().getByRole('button', { name: keepCurrentName }));
@@ -600,7 +651,7 @@ it('revalidates required supplier qualification routes when either provider is r
         .digest('hex'),
       modules: ['insurance', 'procurement'],
     });
-    for (const [, label] of supplierQualifications) {
+    for (const [, label] of supplierOperations) {
       expect(requiredOperations().getByRole('checkbox', { name: label })).toBeChecked();
     }
     expect(provinceProfile()).toBe(running);
@@ -608,7 +659,7 @@ it('revalidates required supplier qualification routes when either provider is r
   });
 });
 
-it('previews supplier qualification access through RFQ prerequisites without granting it', async () => {
+it('previews supplier access through RFQ prerequisites without granting it', async () => {
   const modules: ProvinceModule[] = ['insurance'];
   boot(modules);
   const running = provinceProfile();
@@ -619,7 +670,7 @@ it('previews supplier qualification access through RFQ prerequisites without gra
     const added = within(review).getByText('عملیاتی که فعال می‌شوند').nextElementSibling;
     expect(review).toHaveTextContent('مجوز هر کاربر همچنان به نقش و سازمان او بستگی دارد.');
     withDeploymentGates(JSON.stringify({ provinceId, modules }), (gates) => {
-      for (const [path, label] of supplierQualifications) {
+      for (const [path, label] of supplierOperations) {
         expect(added).toHaveTextContent(label);
         expect(requiredOperations().queryByRole('checkbox', { name: label })).toBeNull();
         expect(gates.provinceApiEnabled(path)).toBe(false);
