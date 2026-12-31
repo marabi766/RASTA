@@ -22,6 +22,7 @@ import { SESSION_COOKIE } from '@/server/session';
 
 import {
   DIRECT_REFUSALS,
+  INSURANCE_ACTIONS,
   directFormArgs,
   expectedSessionRefusal,
   ORDER_REWARD_READ,
@@ -105,7 +106,17 @@ const CASES = EXPORTS.filter(
 ).map(({ key, label, value }) => ({ key, label, action: value as Action }));
 
 /** Reads with their own missing-session response must not disclose a private result. */
+const SUPPLIER_CREDENTIAL_READ = actionKey(
+  'apps/web/src/app/suppliers/supplier-actions.ts',
+  'readMoreSupplierCredentials',
+);
+const SUPPLIER_QUALIFICATION_READ = actionKey(
+  'apps/web/src/app/suppliers/supplier-actions.ts',
+  'readQualificationSubmission',
+);
 const NO_SESSION_READS = new Map<string, unknown>([
+  [SUPPLIER_CREDENTIAL_READ, { kind: 'FORBIDDEN' }],
+  [SUPPLIER_QUALIFICATION_READ, { kind: 'UNAVAILABLE' }],
   [PROVINCE_PLAN, false],
   [PROVINCE_DESTINATION, null],
   [REQUEUE_STATUS, { kind: 'UNAVAILABLE' }],
@@ -230,6 +241,10 @@ const REDIRECT_CASES = EXPORTS.filter(
 function actionArgs(key: string, action: Action): unknown[] {
   const form = new FormData();
   if (key === ORDER_REWARD_READ) return [{ kind: 'READY' }, form];
+  if (key === SUPPLIER_CREDENTIAL_READ || key === SUPPLIER_QUALIFICATION_READ)
+    return ['SUP_TEST', 'held-reference', form];
+  if (key === actionKey(INSURANCE_ACTIONS, 'submitInsuranceReview'))
+    return ['ID_1', null, { kind: 'IDLE' }, form];
   const direct = directFormArgs(key, form);
   if (direct) return direct;
   if (action.length === 1) return [form];

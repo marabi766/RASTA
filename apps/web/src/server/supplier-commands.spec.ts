@@ -1,6 +1,7 @@
 /**
  * @jest-environment node
  */
+import { UnresolvedSessionOrganization } from './session-organization';
 import { signPayload } from './signed-payload';
 import {
   ALREADY_REGISTERED_MESSAGE,
@@ -415,6 +416,15 @@ describe('private recovery of an unresolved supplier registration', () => {
     expect(await settleUnresolved(attempt, 'UNRESOLVED')).toBe(true);
     return { token: result.recoveryToken, correlationId: result.correlationId };
   }
+
+  it('does not send a registration when the token no longer grants the pinned organization', async () => {
+    const { impl, seen } = gateway(201, profile);
+    const stale = { ...S, accessToken: tokenFor('ORG-B', ['ORGANIZATION_ADMIN']) };
+    await expect(registerSupplier(stale, body, impl)).rejects.toBeInstanceOf(
+      UnresolvedSessionOrganization,
+    );
+    expect(seen).toHaveLength(0);
+  });
 
   it('recovers the original registration and live status without retrying or granting eligibility', async () => {
     const { token, correlationId } = await lostResponse();

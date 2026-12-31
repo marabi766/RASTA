@@ -238,6 +238,10 @@ const SERVER_STORE: Readonly<
       'submitReinstateSupplier',
     ],
     exemptions: {
+      readMoreSupplierCredentials:
+        'Signed cursor and supplier baseline read documents only. No reservation or domain write.',
+      readQualificationSubmission:
+        'A signed lookup reads the original applicant’s receipt through POST without submitting or releasing the pending request.',
       reconcileSupplierWrite: 'Explicit reconciliation; compare-and-delete, no domain write.',
     },
     tests: 'app/suppliers/supplier-actions.spec.ts',
@@ -319,10 +323,17 @@ it.each([
  * posting the held request's key, so the attempt runs (PR-880 r1 F1: another key
  * sends nothing).
  */
-function retry(action: Action, previous: { submissionId?: string }): Promise<unknown> {
+function retry(
+  { action, key }: (typeof CASES)[number],
+  previous: { submissionId?: string },
+): Promise<unknown> {
   const ids = Array.from({ length: Math.max(0, action.length - 2) }, (_, i) => `ID_${i + 1}`);
   const form = new FormData();
   if (previous.submissionId) form.set('submission', previous.submissionId);
+  // Insurance also has a trailing, optional onRefusal parameter. Function.length
+  // includes it, but callers still post previous state and the form in slots 3–4.
+  if (key === actionKey(INSURANCE_ACTIONS, 'submitInsuranceReview'))
+    return action('ID_1', null, previous, form);
   return action(...ids, previous, form);
 }
 
@@ -585,7 +596,7 @@ describe.each([
         .spyOn(globalThis, 'fetch')
         .mockRejectedValue(new Error('unexpected dispatch'));
       try {
-        expect(await retry(entry.action, previous)).toBe(refusal);
+        expect(await retry(entry, previous)).toBe(refusal);
         expect(lookupSession).not.toHaveBeenCalled();
         expect(network).not.toHaveBeenCalled();
       } finally {
@@ -1012,22 +1023,22 @@ describe.each(PURCHASE_LOOKUPS)('$label (form-only purchase lookup)', ({ action 
   );
 });
 
-describe.each(SHARED)('$label (the shared rule)', ({ action }) => {
+describe.each(SHARED)('$label (the shared rule)', (entry) => {
   it('a retry of an UNCONFIRMED send stays UNCONFIRMED, under the first correlation id', async () => {
-    expect(await retry(action, UNCONFIRMED)).toEqual(
+    expect(await retry(entry, UNCONFIRMED)).toEqual(
       expect.objectContaining({ kind: 'UNCONFIRMED', correlationId: 'COR-FIRST' }),
     );
   });
   it('a retry of a send still IN_PROGRESS is UNCONFIRMED', async () => {
-    expect(await retry(action, IN_PROGRESS)).toEqual(
+    expect(await retry(entry, IN_PROGRESS)).toEqual(
       expect.objectContaining({ kind: 'UNCONFIRMED', correlationId: 'COR-WAIT' }),
     );
   });
 });
 
-describe.each(OWN_PREVIOUS)('$label (its own previous-state rule)', ({ action }) => {
+describe.each(OWN_PREVIOUS)('$label (its own previous-state rule)', (entry) => {
   it('a retry of an UNCONFIRMED send stays UNCONFIRMED', async () => {
-    expect(await retry(action, UNCONFIRMED)).toEqual(
+    expect(await retry(entry, UNCONFIRMED)).toEqual(
       expect.objectContaining({ kind: 'UNCONFIRMED' }),
     );
   });

@@ -32,7 +32,7 @@ import {
 import { utcInstant } from './instant';
 import { tokenMemberships, tokenPerson } from './realm-roles';
 import type { WebSession } from './session';
-import { sessionAuthority, type SessionTokens } from './session-organization';
+import { actingOrganizationId, sessionAuthority, type SessionTokens } from './session-organization';
 import { signPayload, verifyPayload } from './signed-payload';
 import {
   SUPPLIER_WRITE_PURPOSE,
@@ -318,6 +318,7 @@ export async function registerSupplier(
   fetchImpl?: typeof fetch,
 ): Promise<WriteResult<WrittenSupplier, RegisterField> & { readonly recoveryToken?: string }> {
   // runRegister reserves the form body itself before the gateway assigns a correlation.
+  const organizationId = actingOrganizationId(session);
   const purpose = registrationPurpose(session);
   const held = purpose ? await supplierHold(session, null) : null;
   const holdId =
@@ -328,7 +329,7 @@ export async function registerSupplier(
     path: '/v1/suppliers',
     body,
     idempotency: 'NONE',
-    schema: registrationAnswer(session.organizationId),
+    schema: registrationAnswer(organizationId),
     mapping: REGISTER_FIELD_MAPPING,
     fetchImpl,
   });
