@@ -1,5 +1,5 @@
 import { Inject, Injectable } from '@nestjs/common';
-import { RastaError, getContext } from '@rasta/nest-common';
+import { RastaError, currentActor, getContext } from '@rasta/nest-common';
 import { ERROR_CODES } from '@rasta/contracts';
 import { PrismaService } from '../prisma/prisma.service';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
@@ -9,11 +9,18 @@ import { SupplierRepository, type SuspensionWrite } from './supplier.repository'
 import { requireActor } from './supplier.service';
 import { toDetailView, type SupplierRow } from './views';
 import {
+  SUPPLIER_STATUSES,
   assertReinstatable,
   assertSuspendable,
   type SupplierStatusName,
 } from './suspension.state-machine';
-import type { ReinstateSupplierDto, SupplierDetailView, SuspendSupplierDto } from './dto';
+import type {
+  ReinstateSupplierDto,
+  SupplierDetailView,
+  SuspendSupplierDto,
+  SuspensionLookupDto,
+  SuspensionReceipt,
+} from './dto';
 import { suspensionTransitionsTotal } from '../observability/metrics';
 import { SERVICE_NAME, type SupplierEnv } from '../config/env';
 import { assertSuppliersEnabled } from '../config/province-profile';
@@ -204,6 +211,52 @@ export class SuspensionService {
     suspensionTransitionsTotal.inc({ service: SERVICE_NAME, transition: 'REINSTATED' });
 
     return this.detailOf(supplierId);
+  }
+
+  /** Recover the original command even if another episode has since changed the standing. */
+  async lookupSuspension(
+    supplierId: string,
+    { command, correlationId, supplierOrganizationId: organizationId }: SuspensionLookupDto,
+  ): Promise<SuspensionReceipt> {
+    assertSuppliersEnabled(this.env.RASTA_PROVINCE_PROFILE);
+    assertCanDecideAbout({ id: supplierId, organizationId });
+    const { userId: actor } = currentActor({ requirePlatformUserId: true });
+    const suspending = command === 'SUSPEND';
+    const row = await this.repository.findSuspensionReceipt({
+      supplierId,
+      organizationId,
+      ...(suspending
+        ? { suspendedBy: actor, suspendedCorrelationId: correlationId }
+        : { reinstatedBy: actor, reinstatedCorrelationId: correlationId }),
+    });
+    if (
+      !row?.id ||
+      row.supplierId !== supplierId ||
+      row.organizationId !== organizationId ||
+      row.supplier?.id !== supplierId ||
+      row.supplier.organizationId !== organizationId ||
+      !SUPPLIER_STATUSES.includes(row.supplier.status) ||
+      (suspending ? row.suspendedBy : row.reinstatedBy) !== actor ||
+      (suspending ? row.suspendedCorrelationId : row.reinstatedCorrelationId) !== correlationId
+    ) {
+      throw RastaError.notFound('Suspension');
+    }
+
+    const occurredAt = suspending ? row.suspendedAt : row.reinstatedAt;
+    if (
+      !(occurredAt instanceof Date) ||
+      !(row.suspendedAt instanceof Date) ||
+      !(occurredAt.getTime() >= row.suspendedAt.getTime())
+    ) {
+      throw RastaError.notFound('Suspension');
+    }
+    return {
+      supplierId,
+      suspensionId: row.id,
+      command,
+      occurredAt: occurredAt.toISOString(),
+      supplierStatus: row.supplier.status,
+    };
   }
 
   private async detailOf(supplierId: string): Promise<SupplierDetailView> {

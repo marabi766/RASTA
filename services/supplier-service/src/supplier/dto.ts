@@ -257,11 +257,17 @@ const directoryOrganizationId = z
   .string()
   .regex(DIRECTORY_ORGANIZATION_ID_PATTERN, 'Expected an identifier of the form ORG_<ULID>');
 
-/** The queue's supplier organization narrows the lookup. It never sets the caller's tenant. */
-export const qualificationDecisionLookupSchema = qualificationLookupSchema.extend({
+/** The supplier organization narrows the lookup. It never sets the caller's tenant. */
+const operatorLookupSchema = qualificationLookupSchema.extend({
   supplierOrganizationId: directoryOrganizationId,
 });
+export const qualificationDecisionLookupSchema = operatorLookupSchema;
 export type QualificationDecisionLookupDto = z.infer<typeof qualificationDecisionLookupSchema>;
+
+const suspensionCommand = z.enum(['SUSPEND', 'REINSTATE']);
+export const suspensionLookupIdSchema = identifier;
+export const suspensionLookupSchema = operatorLookupSchema.extend({ command: suspensionCommand });
+export type SuspensionLookupDto = z.infer<typeof suspensionLookupSchema>;
 
 export const orderEligibilitySchema = z.strictObject({
   organizationId: directoryOrganizationId,
@@ -444,6 +450,16 @@ export const qualificationDecisionReceiptSchema = qualificationReceiptSchema
   .omit({ submittedAt: true })
   .extend({ state: z.enum(['APPROVED', 'REJECTED']), decidedAt: z.iso.datetime() });
 export type QualificationDecisionReceipt = z.infer<typeof qualificationDecisionReceiptSchema>;
+
+/** A historical command receipt. Standing is current and does not establish order eligibility. */
+export const suspensionReceiptSchema = z.strictObject({
+  supplierId: identifier,
+  suspensionId: identifier,
+  command: suspensionCommand,
+  occurredAt: z.iso.datetime(),
+  supplierStatus: z.enum(SUPPLIER_STATUSES),
+});
+export type SuspensionReceipt = z.infer<typeof suspensionReceiptSchema>;
 
 export type SuspensionView = z.infer<typeof suspensionViewSchema>;
 export type SupplierDetailView = z.infer<typeof supplierDetailViewSchema>;

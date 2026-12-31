@@ -125,6 +125,13 @@ describe('supplier deployment selection', () => {
       await denied(qualifications.reject('SUP_1', 'QLF_1', { reason: 'Sample' }));
       await denied(suspensions.suspend('SUP_1', { reason: 'Sample', latestSuspensionId: null }));
       await denied(suspensions.reinstate('SUP_1', { reason: 'Sample', suspensionId: 'SUS_1' }));
+      await denied(
+        suspensions.lookupSuspension('SUP_1', {
+          command: 'SUSPEND',
+          supplierOrganizationId: SUPPLIER_ORG,
+          correlationId: '01ARZ3NDEKTSV4RRFFQ69G5FAV',
+        }),
+      );
     });
     await denied(asService('procurement-service', () => suppliers.standingOf(seller)));
     await denied(asService('construction-service', () => suppliers.standingSnapshot({ limit: 5 })));

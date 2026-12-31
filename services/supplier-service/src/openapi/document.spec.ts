@@ -156,6 +156,26 @@ describe('request bodies', () => {
     ]);
   });
 
+  it('documents the private suspension lookup and separates the command from current standing', () => {
+    const path = '/v1/suppliers/{id}/suspensions/lookup';
+    const document = enrichOpenApiDocument(withPaths({ [path]: { post: {} } }));
+    const lookup = op(document, path, 'post');
+    const body = lookup.requestBody.content['application/json'].schema;
+    expect(body.required.sort()).toEqual(['command', 'correlationId', 'supplierOrganizationId']);
+    expect(Object.keys(body.properties).sort()).toEqual(body.required);
+    expect(body.properties.command.enum).toEqual(['SUSPEND', 'REINSTATE']);
+    const receipt = lookup.responses['200'];
+    expect(receipt.headers['Cache-Control'].schema.enum).toEqual(['private, no-store']);
+    const schema = receipt.content['application/json'].schema;
+    expect(Object.keys(schema.properties).sort()).toEqual([
+      'command',
+      'occurredAt',
+      'supplierId',
+      'supplierStatus',
+      'suspensionId',
+    ]);
+  });
+
   it('publishes a required reason on rejection and an optional note', () => {
     const path = '/v1/suppliers/{id}/qualifications/{qualificationId}/reject';
     const document = enrichOpenApiDocument(withPaths({ [path]: { post: {} } }));

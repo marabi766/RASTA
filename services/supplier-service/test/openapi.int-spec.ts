@@ -95,6 +95,7 @@ describe('the OpenAPI document describes the application that is running', () =>
       'POST /v1/suppliers/{id}/qualifications/{qualificationId}/reject',
       'POST /v1/suppliers/{id}/reinstate',
       'POST /v1/suppliers/{id}/suspend',
+      'POST /v1/suppliers/{id}/suspensions/lookup',
     ]);
   });
 
