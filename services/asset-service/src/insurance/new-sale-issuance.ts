@@ -534,14 +534,12 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
       if (current.ownershipBinding !== ownershipBinding)
         throw RastaError.notFound('Asset', assetId);
     };
-    const readSealed = (key: string, selection: NewSaleSelection): Promise<Receipt | null> =>
-      this.attempts.savedReceipt(
-        savedSaleRequest(key, userId, assetId, selection, ownershipBinding, recheckNewSale),
-      );
+    const receiptRequest = (key: string, selection: NewSaleSelection): AttemptKey =>
+      savedSaleRequest(key, userId, assetId, selection, ownershipBinding, recheckNewSale);
     if (target.data?.attemptReference) {
       const { selection, attemptReference: key } = target.data;
       if (!selection.adapterBinding) return unverified;
-      const receipt = await readSealed(key, selection);
+      const receipt = await this.attempts.savedReceipt(receiptRequest(key, selection));
       if (!receipt) return unverified;
       await recheckNewSale();
       return { status: 'RECOVERED', reference: receipt.reference, selection, ownershipBinding };
@@ -594,6 +592,8 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     const candidates = await match();
     if (!candidates?.[0]) return unverified;
     const candidate = candidates[0];
+    const prepareLookup = (row: typeof candidate): Promise<PreparedAttempt> =>
+      this.prepareReview(row.key, userId, assetId, row.review, 'lookup', ownershipBinding);
     if (candidates.length > 1) {
       const context = saleChoiceContext(candidate.review, includePriceChoices);
       if (
@@ -602,24 +602,75 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
       )
         return unverified;
 
-      // The scan is in key order. Preserve that order for same-time purchases.
-      // A choice refers to the entire verified set, never to an ordinal or to
-      // an idempotency key supplied by the caller.
-      const sealed = [];
+      // Only owner-wide recovery may look up a missing delivery in a group.
+      // A review or choice must never reconcile a sibling purchase.
+      const sealed: {
+        createdAtMs: number;
+        reference: Receipt['reference'];
+        selection: NewSaleSelection;
+      }[] = [];
+      let pending: { row: typeof candidate; index: number; createdAtMs: number } | undefined;
       for (const row of candidates) {
-        const receipt = await readSealed(row.key, row.review);
-        if (!receipt || row.createdAtMs === undefined) return unverified;
-        sealed.push({
-          createdAtMs: row.createdAtMs,
-          reference: receipt.reference,
+        const attempt = await this.attempts.readReceiptAttempt(receiptRequest(row.key, row.review));
+        if (!attempt || attempt.token !== row.claimToken || row.createdAtMs === undefined)
+          return unverified;
+        if (attempt.outcome?.status === 'SIMULATED') {
+          sealed.push({
+            createdAtMs: row.createdAtMs,
+            reference: attempt.outcome.reference,
+            selection: row.review,
+          });
+          continue;
+        }
+        if (
+          target.data ||
+          choice !== undefined ||
+          pending ||
+          (attempt.outcome && attempt.outcome.status !== unresolvedDispatch.status)
+        )
+          return unverified;
+        pending = { row, index: sealed.length, createdAtMs: row.createdAtMs };
+      }
+      const references = new Set(sealed.map(({ reference }) => reference));
+      if (references.size !== sealed.length) return unverified;
+      let recheckChoices = recheckNewSale;
+      if (pending) {
+        const { row, index, createdAtMs } = pending;
+        // Price revisions may be listed once sealed. Reconciliation requires
+        // agreement on both original amounts as well as the other terms.
+        if (includePriceChoices) {
+          const terms = hashRequest(row.review);
+          if (candidates.some(({ review }) => hashRequest(review) !== terms)) return unverified;
+        }
+        const before = await match();
+        if (!before || hashRequest(before) !== hashRequest(candidates)) return unverified;
+        const prepared = await prepareLookup(row);
+        if ('savedOnly' in prepared || !prepared.provider) return unverified;
+        const result = await this.runPrepared(prepared, 'lookup');
+        if (result.status !== 'SIMULATED' || references.has(result.reference)) return unverified;
+        const confirmed = await this.attempts.readReceiptAttempt(
+          receiptRequest(row.key, row.review),
+        );
+        if (
+          confirmed?.outcome?.status !== 'SIMULATED' ||
+          confirmed.outcome.reference !== result.reference
+        )
+          return unverified;
+
+        // Only this seal may change. Keep key order for tied timestamps so
+        // the next cold read produces exactly the same choices.
+        candidates[index] = { ...row, claimToken: confirmed.token };
+        sealed.splice(index, 0, {
+          createdAtMs,
+          reference: result.reference,
           selection: row.review,
         });
+        recheckChoices = () => recheckAccess(prepared.request);
       }
-      if (new Set(sealed.map((entry) => entry.reference)).size !== sealed.length) return unverified;
       const snapshot = hashRequest(candidates);
       const current = await match();
       if (!current || hashRequest(current) !== snapshot) return unverified;
-      await recheckNewSale();
+      await recheckChoices();
       const scope = hashRequest({
         purpose: 'rasta:insurance-new-sale-choice:v1',
         organizationId,
@@ -644,14 +695,7 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     // A forged or stale selection must never fall back to reconciliation.
     if (choice !== undefined) return unverified;
     const { key, review: selection } = candidate;
-    const prepared = await this.prepareReview(
-      key,
-      userId,
-      assetId,
-      selection,
-      'lookup',
-      ownershipBinding,
-    );
+    const prepared = await prepareLookup(candidate);
     const result = await this.runPrepared(prepared, 'lookup');
     if (result.status !== 'SIMULATED') return result;
 

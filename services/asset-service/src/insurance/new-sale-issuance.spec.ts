@@ -292,6 +292,59 @@ async function pairedSale() {
   return { ...fixture, adapters, input, compare };
 }
 
+async function mixedSale(state: 'TIMED_OUT' | 'IN_PROGRESS' = 'TIMED_OUT') {
+  const { issue, input, adapters, idempotencyKey: attempts, insurance } = await pairedSale();
+  const { ownershipBinding } = await runWithContext(actor, () =>
+    insurance.newSaleStatusAccess(command.assetId),
+  );
+  const review = { selection: input.selection, ownershipBinding };
+  const sealed = await issue({ ...input, idempotencyKey: 'sealed-sale' });
+  if (sealed.status !== 'SIMULATED') throw new Error('Missing sealed sibling');
+  const { sampleA, sampleB } = adapters;
+  const acknowledgements = new InMemoryFixtureAcknowledgements();
+  const accepted = jest.spyOn(acknowledgements, 'recordIfAbsent');
+  const dropped = new FixtureNewSaleProvider(acknowledgements, 'LOSE_REPLY_AFTER_ACCEPTANCE');
+  const loseReply = (idempotencyKey: string) => {
+    sampleA.simulate.mockImplementationOnce(dropped.simulate.bind(dropped));
+    return issue({ ...input, idempotencyKey });
+  };
+  sampleA.lookup.mockImplementation(dropped.lookup.bind(dropped));
+  if (state === 'IN_PROGRESS') {
+    jest.spyOn(attempts, 'updateMany').mockRejectedValueOnce(new Error('Lost completion'));
+    await expect(loseReply(input.idempotencyKey)).rejects.toMatchObject({ status: 500 });
+  } else {
+    await expect(loseReply(input.idempotencyKey)).resolves.toEqual({ status: 'UNVERIFIED' });
+  }
+  const [{ binding, reference }] = accepted.mock.calls[0]!;
+  const receipt = { status: 'SIMULATED', reference: `SIM-${reference}` } as const;
+  sampleA.quote.mockClear();
+  sampleB.quote.mockClear();
+  const restart = () => setup(undefined, undefined, adapters, attempts);
+  const history = () =>
+    attempts.findMany({
+      where: {
+        organizationId: originalAsset.organizationId,
+        endpoint: 'insurance:new-sale:fixture:v1',
+      },
+      orderBy: { key: 'asc' },
+      take: 4,
+    });
+  return {
+    input,
+    review,
+    sealed,
+    sampleA,
+    sampleB,
+    dropped,
+    binding,
+    receipt,
+    attempts,
+    restart,
+    history,
+    loseReply,
+  };
+}
+
 function retireSaleSimulator(
   { adapters: { sampleA, sampleB }, idempotencyKey }: Awaited<ReturnType<typeof pairedSale>>,
   mode: 'COMPARISON_ONLY' | 'REMOVED',
@@ -980,6 +1033,149 @@ describe('isolated new-sale simulation', () => {
     }
     expect(simulate).not.toHaveBeenCalled();
     expect(record).not.toHaveBeenCalled();
+  });
+
+  it.each(['TIMED_OUT', 'IN_PROGRESS'] as const)(
+    'recovers one %s sale among sealed matches after UTC rollover and replays both receipts',
+    async (state) => {
+      const {
+        input,
+        review,
+        sealed,
+        sampleA,
+        sampleB,
+        binding,
+        receipt,
+        attempts,
+        restart,
+        history,
+      } = await mixedSale(state);
+      const before = await history();
+      expect(before).toHaveLength(2);
+      const pending = before.findIndex((row) => row.requestHash === binding);
+      expect(before[pending]).toMatchObject(
+        state === 'IN_PROGRESS' ? { state } : { responseBody: { status: state } },
+      );
+      jest.setSystemTime(new Date(input.selection.window.validFrom));
+      const writes = jest.spyOn(attempts, 'updateMany').mockClear();
+      const claims = jest.spyOn(attempts, 'createMany');
+      const first = restart();
+      const record = jest.spyOn(first.insurance, 'recordPolicy');
+      const discovering = first.recover();
+      if (state === 'IN_PROGRESS') await jest.advanceTimersByTimeAsync(IN_FLIGHT_WAIT_MS);
+      const listed = await discovering;
+      if (listed.status !== 'CHOICES') throw new Error('Missing recovered sale choices');
+      expect(listed.choices).toHaveLength(2);
+      const after = await history();
+      expect(after).toHaveLength(2);
+      expect(after[1 - pending]).toEqual(before[1 - pending]);
+      expect(after[pending]).toMatchObject({
+        key: before[pending]!.key,
+        requestHash: binding,
+        state: 'COMPLETED',
+        responseBody: receipt,
+      });
+      expect(after[pending]!.claimToken).not.toEqual(before[pending]!.claimToken);
+
+      const cold = restart();
+      const replayRecord = jest.spyOn(cold.insurance, 'recordPolicy');
+      await expect(cold.recover()).resolves.toEqual(listed);
+      for (const [index, choice] of listed.choices.entries()) {
+        expect(choice).toMatch(/^sc1_[a-f0-9]{64}$/);
+        await expect(cold.recover(undefined, {}, choice)).resolves.toEqual({
+          status: 'RECOVERED',
+          ...review,
+          reference: (index === pending ? receipt : sealed).reference,
+        });
+      }
+      await expect(cold.status(input)).resolves.toEqual(receipt);
+      await expect(cold.issue(input)).resolves.toEqual(receipt);
+      await expect(history()).resolves.toEqual(after);
+      expect(writes).toHaveBeenCalledTimes(1);
+      expect(claims).not.toHaveBeenCalled();
+      expect(sampleA.lookup.mock.calls).toEqual([[binding]]);
+      expect(sampleA.simulate).toHaveBeenCalledTimes(2);
+      expect(sampleA.quote).not.toHaveBeenCalled();
+      expect(sampleB.quote).not.toHaveBeenCalled();
+      expect(sampleB.lookup).not.toHaveBeenCalled();
+      expect(sampleB.simulate).not.toHaveBeenCalled();
+      expect(first.lookup).not.toHaveBeenCalled();
+      expect(cold.lookup).not.toHaveBeenCalled();
+      expect(record).not.toHaveBeenCalled();
+      expect(replayRecord).not.toHaveBeenCalled();
+    },
+  );
+
+  it('refuses two unresolved deliveries alongside a sealed sibling without looking up either', async () => {
+    const { review, sampleA, restart, history, loseReply } = await mixedSale();
+    const refused = { status: 'UNVERIFIED' };
+    await expect(loseReply('third-sale')).resolves.toEqual(refused);
+    const before = await history();
+    expect(before).toHaveLength(3);
+    const { recover } = restart();
+    await expect(recover(review)).resolves.toEqual(refused);
+    await expect(recover()).resolves.toEqual(refused);
+    await expect(recover(undefined, {}, undefined, true)).resolves.toEqual(refused);
+    expect(sampleA.lookup).not.toHaveBeenCalled();
+    expect(sampleA.simulate).toHaveBeenCalledTimes(3);
+    await expect(history()).resolves.toEqual(before);
+  });
+
+  it('keeps discovery scoped to the original owner and refuses a transfer during lookup', async () => {
+    const { review, sampleA, dropped, binding, restart, history } = await mixedSale();
+    const { recover, findFirst } = restart();
+    const before = await history();
+    const refused = { status: 'UNVERIFIED' };
+    await expect(recover(review, { userId: 'USR-OTHER' })).resolves.toEqual(refused);
+    await expect(recover(review, { organizationId: 'ORG-B' })).rejects.toMatchObject({
+      status: 404,
+    });
+    await expect(recover(undefined, { userId: 'USR-OTHER' })).resolves.toEqual(refused);
+    await expect(recover(undefined, { organizationId: 'ORG-B' })).rejects.toMatchObject({
+      status: 404,
+    });
+    await expect(recover(review)).resolves.toEqual(refused);
+    await expect(recover(undefined, {}, 'sc1_' + '0'.repeat(64), true)).resolves.toEqual(refused);
+    expect(sampleA.lookup).not.toHaveBeenCalled();
+    sampleA.lookup.mockImplementationOnce(async (request) => {
+      findFirst.mockResolvedValue(returnedAsset);
+      return dropped.lookup(request);
+    });
+    await expect(recover()).rejects.toMatchObject({ status: 404 });
+    await expect(recover(review)).resolves.toEqual(refused);
+    await expect(recover()).resolves.toEqual(refused);
+    expect(sampleA.lookup.mock.calls).toEqual([[binding]]);
+    expect(sampleA.simulate).toHaveBeenCalledTimes(2);
+    await expect(history()).resolves.toEqual(before);
+  });
+
+  it('withholds choices until the lookup receipt can be read back from the original claim', async () => {
+    const { sampleA, attempts, restart, history } = await mixedSale();
+    const before = await history();
+    jest.spyOn(attempts, 'updateMany').mockResolvedValueOnce({ count: 1 });
+    await expect(restart().recover()).resolves.toEqual({ status: 'UNVERIFIED' });
+    await expect(history()).resolves.toEqual(before);
+    await expect(restart().recover()).resolves.toMatchObject({ status: 'CHOICES' });
+    expect(sampleA.lookup).toHaveBeenCalledTimes(2);
+    expect(sampleA.simulate).toHaveBeenCalledTimes(2);
+  });
+
+  it('withholds a stale set when another purchase arrives during the lookup', async () => {
+    const { input, restart, sampleA, dropped, binding, history } = await mixedSale();
+    const concurrent = restart();
+    sampleA.lookup.mockImplementationOnce(async (request) => {
+      await concurrent.issue({ ...input, idempotencyKey: 'third-sale' });
+      return dropped.lookup(request);
+    });
+    await expect(restart().recover()).resolves.toEqual({ status: 'UNVERIFIED' });
+    const after = await history();
+    expect(after).toHaveLength(3);
+    const fresh = await restart().recover();
+    if (fresh.status !== 'CHOICES') throw new Error('Missing refreshed sale choices');
+    expect(new Set(fresh.choices).size).toBe(3);
+    expect(sampleA.lookup.mock.calls).toEqual([[binding]]);
+    expect(sampleA.simulate).toHaveBeenCalledTimes(3);
+    await expect(history()).resolves.toEqual(after);
   });
 
   it('selects one sealed purchase after restart and invalidates the entire set on a new match', async () => {
