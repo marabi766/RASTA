@@ -1300,11 +1300,15 @@ describe('local database preparation for the staged province change', () => {
     fireEvent.change(screen.getByLabelText(label), { target: { files } });
   }
 
-  function mixedDraft(): ReturnType<typeof boot> & { proposal: string; output: string } {
-    const view = boot(active);
+  function selectMixedModules(): void {
     toggle('تجمیع تقاضاها');
     toggle('استعلام محرمانهٔ قیمت');
     toggle('مدیریت موجودی انبار');
+  }
+
+  function mixedDraft(): ReturnType<typeof boot> & { proposal: string; output: string } {
+    const view = boot(active);
+    selectMixedModules();
     const proposal = download();
     const output = runPlannerCli([changePlan], Buffer.from(proposal), env);
     return { ...view, proposal, output };
@@ -1474,6 +1478,137 @@ describe('local database preparation for the staged province change', () => {
       expect(region().innerHTML).not.toContain('private-');
     }
     expect(download()).toBe(proposal);
+  });
+
+  describe('retrying a local change preview', () => {
+    const retryName = 'تلاش دوباره برای خواندن طرح و پیش‌نمایش تغییر';
+    const retryButton = (): HTMLElement | null =>
+      within(region()).queryByRole('button', { name: retryName });
+
+    function failNextRead(selected: File): void {
+      jest.spyOn(selected, 'slice').mockImplementationOnce(() => {
+        throw new Error('private-error');
+      });
+    }
+
+    async function failRead(first: File, second: File): Promise<HTMLElement> {
+      failNextRead(second);
+      choose(first, second);
+      const panel = region();
+      expect(await within(panel).findByRole('alert')).toHaveTextContent('خواندن فایل‌ها ممکن نشد');
+      expect(second.slice).toHaveBeenCalledTimes(1);
+      expect(panel).not.toHaveTextContent(retained);
+      expect(panel).not.toHaveTextContent(prepare);
+      expect(panel).not.toHaveTextContent(hold);
+      expect(panel.innerHTML).not.toContain('private-');
+      return within(panel).getByRole('button', { name: retryName });
+    }
+
+    it('re-reads both files only on request and restores guidance only after local validation', async () => {
+      const { container, proposal, output } = mixedDraft();
+      await expectLocalOnly(async () => {
+        choose(file(proposal), file(output));
+        expect(await within(region()).findByText(hold)).toBeInTheDocument();
+        const preview = file(output);
+        const plan = file(proposal);
+        const readPreview = jest.spyOn(preview, 'slice');
+        const retry = await failRead(preview, plan);
+        expect(readPreview).toHaveBeenCalledTimes(1);
+        expect(await axe(container)).toHaveNoViolations();
+
+        const finish = holdFileRead(() => fireEvent.click(retry));
+        expect(readPreview).toHaveBeenCalledTimes(2);
+        expect(plan.slice).toHaveBeenCalledTimes(2);
+        expect(screen.getByLabelText(label)).toHaveFocus();
+        expect(retryButton()).toBeNull();
+        expect(region()).toHaveTextContent('در حال بررسی طرح و پیش‌نمایش تغییر');
+        expect(region()).not.toHaveTextContent(retained);
+        await act(finish);
+        expect(await within(region()).findByText(hold)).toBeInTheDocument();
+        expect(region()).toHaveTextContent(prepare);
+        expect(retryButton()).toBeNull();
+        expect(download()).toBe(proposal);
+      });
+    });
+
+    it('rejects a stale proposal and an incompatible preview after retry against the current draft', async () => {
+      const { proposal, output } = mixedDraft();
+      toggle('بیمه');
+      const insured = download();
+      fireEvent.click(await failRead(file(output), file(proposal)));
+      expect(await within(region()).findByText(/طرح انتخابی با استان/)).toBeInTheDocument();
+      expect(retryButton()).toBeNull();
+      fireEvent.click(await failRead(file(insured), file(output)));
+      expect(await within(region()).findByText(incompatible)).toBeInTheDocument();
+      expect(retryButton()).toBeNull();
+      expect(region()).not.toHaveTextContent(retained);
+      expect(download()).toBe(insured);
+    });
+
+    it('requires a new selection when the readable companion already fails a hard check', async () => {
+      const { proposal } = mixedDraft();
+      const plan = file(proposal);
+      failNextRead(plan);
+      choose(plan, file('private-invalid'));
+      expect(
+        await within(region()).findByText(/ساختار فایل طرح یا پیش‌نمایش معتبر نیست/),
+      ).toBeInTheDocument();
+      expect(retryButton()).toBeNull();
+      failNextRead(plan);
+      choose(file(proposal.padEnd(limit + 1)), plan);
+      expect(await within(region()).findByText(/هر دو فایل باید غیرخالی/)).toBeInTheDocument();
+      expect(retryButton()).toBeNull();
+    });
+
+    it('discards the failed pair across provinces with identical module changes', async () => {
+      const { rerender, proposal, output } = mixedDraft();
+      const retry = await failRead(file(proposal), file(output));
+      const other = { provinceId: 'synthetic-other-province', modules: active };
+      jest.mocked(provinceProfile).mockReturnValue(parseProvinceProfile(other));
+      rerender(<ProvinceConfiguration />);
+      expect(retry).not.toBeInTheDocument();
+      fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+      selectMixedModules();
+      expect(download()).not.toBe(proposal);
+      expect(retryButton()).toBeNull();
+      choose(file(proposal), file(output));
+      expect(await within(region()).findByText(/طرح انتخابی با استان/)).toBeInTheDocument();
+      expect(region()).not.toHaveTextContent(retained);
+    });
+
+    it('keeps only the newer pair when a successful retry finishes after replacement', async () => {
+      const { proposal, output } = mixedDraft();
+      const retry = await failRead(file(proposal), file(output));
+      const finish = holdFileRead(() => fireEvent.click(retry));
+      const replacement = await failRead(
+        file(proposal),
+        file(output.replace('unchecked', 'verified')),
+      );
+      await act(finish);
+      expect(retryButton()).toBe(replacement);
+      expect(region()).not.toHaveTextContent(retained);
+      fireEvent.click(replacement);
+      expect(await within(region()).findByText(incompatible)).toBeInTheDocument();
+      expect(retryButton()).toBeNull();
+    });
+
+    it.each(['clear', 'edit and undo'])('ignores a delayed retry after %s', async (action) => {
+      const { proposal, output } = mixedDraft();
+      const retry = await failRead(file(proposal), file(output));
+      const finish = holdFileRead(() => fireEvent.click(retry));
+      if (action === 'clear') {
+        fireEvent.click(within(region()).getByRole('button', { name: clear }));
+        expect(screen.getByLabelText(label)).toHaveFocus();
+      } else {
+        toggle('بیمه');
+        toggle('بیمه');
+      }
+      await act(finish);
+      expect(download()).toBe(proposal);
+      expect(retryButton()).toBeNull();
+      expect(within(region()).queryByRole('button', { name: clear })).toBeNull();
+      expect(region()).not.toHaveTextContent(retained);
+    });
   });
 
   it('drops accepted and delayed evidence on a draft edit, even after undoing the edit', async () => {

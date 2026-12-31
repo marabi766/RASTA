@@ -250,7 +250,8 @@ const previewMessages = {
   reading: 'در حال بررسی طرح و پیش‌نمایش تغییر…',
   pair: 'فایل طرح و فایل پیش‌نمایش تغییر را با هم انتخاب کنید.',
   size: 'هر دو فایل باید غیرخالی و حداکثر ' + count(MAX_PLAN_BYTES) + ' بایت باشند.',
-  unreadable: 'خواندن فایل‌ها ممکن نشد. دوباره انتخاب کنید.',
+  unreadable:
+    'خواندن فایل‌ها ممکن نشد. همین دو فایل را دوباره بررسی کنید یا دو فایل دیگر انتخاب کنید.',
   invalid: 'ساختار فایل طرح یا پیش‌نمایش معتبر نیست.',
   proposal: 'طرح انتخابی با استان، وضعیت جاری یا پیش‌نویس این صفحه سازگار نیست.',
   mismatch: 'پیش‌نمایش با تغییرات این طرح سازگار نیست. خروجی تازهٔ همین طرح را بررسی کنید.',
@@ -260,6 +261,9 @@ const previewMessages = {
     'پیش‌نمایش با طرح سازگار است و از تأیید پشتیبان جاری خبر می‌دهد. این صفحه پشتیبان را بررسی نکرده است.',
 } as const;
 type PreviewStatus = keyof typeof previewMessages;
+type PreviewReview =
+  | Exclude<PreviewStatus, 'unreadable'>
+  | { readonly stage: 'unreadable'; readonly files: readonly File[]; readonly attempt: number };
 
 // The CLI projects modules onto service and setting names. No deployment ID or
 // setting value is needed here. Keep this projection in sync with changePreview.
@@ -348,8 +352,10 @@ async function checkChangePreview(
   const [first, second] = files;
   if (!first || !second) return 'pair';
   const [a, b] = await Promise.all([readLocalJson(first), readLocalJson(second)]);
-  if (typeof a === 'string') return a;
-  if (typeof b === 'string') return b;
+  // A known bad companion requires a new pair even if the other read failed.
+  if (a === 'size' || b === 'size') return 'size';
+  if (a === 'invalid' || b === 'invalid') return 'invalid';
+  if (a === 'unreadable' || b === 'unreadable') return 'unreadable';
   // Only the canonical proposal carries the province and active-module fingerprint.
   const preview = a.raw.trim() === proposal ? b : b.raw.trim() === proposal ? a : null;
   if (!preview) return 'proposal';
@@ -1151,7 +1157,8 @@ function ChangePreview(props: ChangePreviewProps): ReactElement {
   const picker = useId();
   const control = useRef<HTMLInputElement>(null);
   const ticket = useRef(0);
-  const [status, setStatus] = useState<PreviewStatus>('idle');
+  const [review, setReview] = useState<PreviewReview>('idle');
+  const status = typeof review === 'string' ? review : review.stage;
   const matched = status === 'verified' || status === 'unchecked';
 
   useEffect(
@@ -1161,14 +1168,25 @@ function ChangePreview(props: ChangePreviewProps): ReactElement {
     [],
   );
 
-  async function select(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+  async function inspect(files: readonly File[]): Promise<void> {
     const attempt = ++ticket.current;
+    setReview('reading');
+    const result = await checkChangePreview(files, props);
+    if (attempt !== ticket.current) return;
+    setReview(result === 'unreadable' ? { stage: result, files, attempt } : result);
+  }
+
+  function select(event: ChangeEvent<HTMLInputElement>): void {
     const chosen = event.currentTarget.files;
     const files = chosen?.length === PREVIEW_FILE_COUNT ? Array.from(chosen) : [];
     event.currentTarget.value = '';
-    setStatus('reading');
-    const result = await checkChangePreview(files, props);
-    if (attempt === ticket.current) setStatus(result);
+    void inspect(files);
+  }
+
+  function retry(): void {
+    if (typeof review === 'string' || review.attempt !== ticket.current) return;
+    control.current?.focus();
+    void inspect(review.files);
   }
 
   return (
@@ -1200,13 +1218,19 @@ function ChangePreview(props: ChangePreviewProps): ReactElement {
             onChange={select}
           />
         </label>
+        {status === 'unreadable' && (
+          <Button type="button" tone="secondary" onClick={retry}>
+            <RotateCcw size={16} aria-hidden />
+            تلاش دوباره برای خواندن طرح و پیش‌نمایش تغییر
+          </Button>
+        )}
         {status !== 'idle' && (
           <Button
             type="button"
             tone="secondary"
             onClick={() => {
               ticket.current++;
-              setStatus('idle');
+              setReview('idle');
               control.current?.focus();
             }}
           >
@@ -1214,7 +1238,11 @@ function ChangePreview(props: ChangePreviewProps): ReactElement {
           </Button>
         )}
       </div>
-      <p aria-live="polite" aria-atomic="true">
+      <p
+        role={status === 'unreadable' ? 'alert' : undefined}
+        aria-live={status === 'unreadable' ? undefined : 'polite'}
+        aria-atomic="true"
+      >
         {previewMessages[status]}
       </p>
       {matched && (
