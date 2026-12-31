@@ -2652,12 +2652,141 @@ describe('staging changes from a verified comparison', () => {
   const chooseDemands = { name: 'حذف «تجمیع تقاضاها»' };
   const chooseRfq = { name: 'حذف «استعلام محرمانهٔ قیمت»' };
 
-  async function selectExtras(): Promise<HTMLElement> {
-    pick(file(raw));
+  async function selectExtras(contents = raw): Promise<HTMLElement> {
+    pick(file(contents));
     await screen.findByLabelText(originLabel);
     chooseOrigin(original);
     return within(staleDraft()).findByRole('group', removalChoices);
   }
+
+  const previewMix = { name: 'پیش‌نمایش افزودن و حذف موارد انتخاب‌شده' };
+  const chooseInsurance = 'افزودن «بیمه»';
+  const missingMix = /برای تأیید این تغییر، به انتخاب‌ها برگردید/;
+
+  async function previewInsuranceForDemands(): Promise<HTMLElement> {
+    await selectExtras(JSON.stringify({ ...plan, modules: ['insurance', 'inventory'] }));
+    toggle(chooseInsurance);
+    toggle(chooseDemands.name);
+    fireEvent.click(screen.getByRole('button', previewMix));
+    return screen.getByRole('button', { name: confirmCombined });
+  }
+
+  it('refuses a mixed draft that would silently remove or break an unchecked confidential RFQ', async () => {
+    await expectLocalOnly(async () => {
+      boot(['parts', 'procurement', 'rfq']);
+      const before = checkedModules();
+      const confirm = await previewInsuranceForDemands();
+      expect(screen.getByText(missingMix)).toBeInTheDocument();
+      expect(confirm).toBeDisabled();
+      fireEvent.click(confirm);
+      expect(checkedModules()).toEqual(before);
+      expect(getPlan()).toBeNull();
+      expect(screen.queryByRole('group', { name: 'اثر طرح بر عملیات استان' })).toBeNull();
+
+      fireEvent.click(screen.getByRole('button', { name: 'انصراف' }));
+      expect(screen.getByRole('checkbox', { name: chooseInsurance })).toBeChecked();
+      expect(screen.getByRole('checkbox', chooseDemands)).toBeChecked();
+      expect(screen.getByRole('checkbox', chooseRfq)).not.toBeChecked();
+      fireEvent.click(fileReview().getByRole('button', { name: 'کنار گذاشتن فایل' }));
+      expect(checkedModules()).toEqual(before);
+      expect(screen.queryByRole('button', { name: undoCombined })).toBeNull();
+    });
+  });
+
+  it('requires explicit prerequisites for selected RFQ additions when replacing the only module', async () => {
+    await expectLocalOnly(async () => {
+      boot(['parts']);
+      const before = checkedModules();
+      await selectExtras(JSON.stringify({ ...plan, modules: ['insurance', 'rfq'] }));
+      toggle('افزودن «استعلام محرمانهٔ قیمت»');
+      toggle('حذف «سفارش مستقیم قطعات»');
+      fireEvent.click(screen.getByRole('button', previewMix));
+      expect(screen.getByText(missingMix)).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: confirmCombined })).toBeDisabled();
+      expect(checkedModules()).toEqual(before);
+      expect(getPlan()).toBeNull();
+
+      fireEvent.click(screen.getByRole('button', { name: 'انصراف' }));
+      toggle('افزودن «تجمیع تقاضاها»');
+      fireEvent.click(screen.getByRole('button', previewMix));
+      expect(screen.queryByText(missingMix)).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: confirmCombined }));
+      expect(JSON.parse(download()).modules).toEqual(['procurement', 'rfq']);
+      expect(provinceProfile().modules).toEqual(['parts']);
+      fireEvent.click(screen.getByRole('button', { name: undoCombined }));
+      expect(checkedModules()).toEqual(before);
+      expect(getPlan()).toBeNull();
+    });
+  });
+
+  it('keeps direct orders while swapping grouped demands for insurance and honours required operations', async () => {
+    await expectLocalOnly(async () => {
+      boot(['parts', 'procurement']);
+      const before = checkedModules();
+      toggle(requiredDemands);
+      const confirm = await previewInsuranceForDemands();
+      const review = within(screen.getByRole('region', { name: 'مقایسه با وضعیت فعلی' }));
+      expect(review.getByText('عملیات ضروری در پیش‌نویس مسدود می‌شوند.')).toBeInTheDocument();
+      expect(review.getByRole('link', { name: 'تجمیع تقاضاها' })).toBeInTheDocument();
+      expect(confirm).toBeEnabled();
+      expect(getPlan()).toBeNull();
+      fireEvent.click(confirm);
+      expect(getPlan()).toBeNull();
+      toggle(requiredDemands);
+      expect(JSON.parse(download()).modules).toEqual(['insurance', 'parts']);
+      expect(provinceProfile().modules).toEqual(['parts', 'procurement']);
+      fireEvent.click(screen.getByRole('button', { name: undoCombined }));
+      expect(checkedModules()).toEqual(before);
+      expect(getPlan()).toBeNull();
+    });
+  });
+
+  it('refuses a mixed selection when the added module disagrees with the gateway service catalog', async () => {
+    const source = createHash('sha256')
+      .update(JSON.stringify([provinceId, ['parts', 'procurement']]))
+      .digest('hex');
+    const options = catalogWithServices([
+      { id: 'parts', selected: true, requires: [], label: 'سفارش مستقیم قطعات' },
+      { id: 'procurement', selected: true, requires: [], label: 'تجمیع تقاضاها' },
+      { id: 'insurance', selected: false, requires: [], label: 'بیمه' },
+      { id: 'inventory', selected: false, requires: [], label: 'مدیریت موجودی انبار' },
+    ]).map((item) => (item.id === 'insurance' ? { ...item, services: [] } : item));
+    render(
+      <ProvincePlanner source={source} options={options}>
+        وضعیت فعلی
+      </ProvincePlanner>,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+    const before = checkedModules();
+    const confirm = await previewInsuranceForDemands();
+    expect(screen.getByText('وابستگی سرویس‌ها با دسترسی عملیات سازگار نیست.')).toBeInTheDocument();
+    expect(screen.queryByRole('group', { name: 'اثر طرح بر عملیات استان' })).toBeNull();
+    expect(confirm).toBeDisabled();
+    fireEvent.click(confirm);
+    expect(checkedModules()).toEqual(before);
+    expect(getPlan()).toBeNull();
+  });
+
+  it('discards both sides of a pending selection when the province changes with identical modules', async () => {
+    const modules: ProvinceModule[] = ['parts', 'procurement'];
+    const { rerender } = boot(modules);
+    const before = checkedModules();
+    const confirm = await previewInsuranceForDemands();
+    expect(confirm).toBeEnabled();
+    jest
+      .mocked(provinceProfile)
+      .mockReturnValue(parseProvinceProfile({ provinceId: 'other-test-province', modules }));
+    rerender(<ProvinceConfiguration />);
+    fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+    expect(confirm).not.toBeInTheDocument();
+    expectNoStaleNavigation();
+    expect(screen.queryByRole('checkbox', { name: chooseInsurance })).toBeNull();
+    expect(screen.queryByRole('group', removalChoices)).toBeNull();
+    expect(screen.queryByRole('button', { name: confirmCombined })).toBeNull();
+    expect(screen.queryByRole('button', { name: undoCombined })).toBeNull();
+    expect(checkedModules()).toEqual(before);
+    expect(getPlan()).toBeNull();
+  });
 
   it('rejects selected removals that would leave RFQ without grouped demands', async () => {
     await expectLocalOnly(async () => {
