@@ -160,6 +160,73 @@ for (const width of [360, 1366]) {
   });
 }
 
+test('provincial insurance | contract fixture | blocked storage requires fresh consent before one local sale', async ({
+  page,
+}, info) => {
+  test.setTimeout(60_000);
+  const pinned = buildId();
+  info.annotations.push({ type: 'fixture web build', description: pinned });
+  await withInsurancePortal(
+    page.context(),
+    async ({ url, evidence, raisePremiumByOneRial }) => {
+      await page.goto(url);
+      const { confirm, receipt } = await reviewQuote(page, sale);
+      const button = (name: string) => page.getByRole('button', { name, exact: true });
+      const retry = button('بررسی دوبارهٔ پیشنهاد ' + sale.sample);
+      const before = evidence.quoteReads;
+      const restore = await page.evaluateHandle(() => {
+        const write = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (this: Storage, key: string, value: string): void {
+          if (this === window.sessionStorage && key.startsWith('rasta:insurance:'))
+            throw new DOMException('Storage unavailable', 'QuotaExceededError');
+          write.call(this, key, value);
+        };
+        return () => {
+          Storage.prototype.setItem = write;
+        };
+      });
+      await confirm.click();
+      await expect(page.getByText(/درخواستی برای شبیه‌سازی ارسال نشد/)).toBeVisible();
+      await retry.click();
+      await expect(retry).toBeEnabled();
+      await expect(confirm).toHaveCount(0);
+      expect(evidence.quoteReads).toBe(before);
+      expect(evidence.calls).toEqual([]);
+
+      await restore.evaluate((recover) => recover());
+      raisePremiumByOneRial('sale');
+      await retry.click();
+      const changes = page.getByRole('table', {
+        name: 'تغییر مبالغ پیشنهادی ' + sale.sample + ' در همان دورهٔ پوشش',
+      });
+      await expect(changes).toContainText(sale.revised);
+      await expect(confirm).toHaveCount(0);
+      expect(evidence.quoteReads).toBeGreaterThan(before);
+      expect(evidence.calls).toEqual([]);
+
+      await button('بررسی دوبارهٔ پیشنهاد ' + sale.sample + ' با مبالغ تازه').click();
+      await expect(confirm).toBeEnabled();
+      await expect(
+        page.getByText('حق بیمهٔ نمونه ' + sale.revised + ' ریال', { exact: true }),
+      ).toBeVisible();
+      expect(evidence.calls).toEqual([]);
+      await confirm.click();
+      await expect(receipt).toBeVisible();
+      expect(evidence.calls).toEqual(['NEW_SALE']);
+      await page.reload();
+      await button(reopenLabel).click();
+      await expect(receipt).toBeVisible();
+      expect(evidence.calls).toEqual(['NEW_SALE', 'NEW_SALE_STATUS']);
+      expect(evidence.issued).toEqual(['NEW_SALE']);
+      expect(evidence.originals).toHaveLength(1);
+      expect(evidence.resolved).toEqual(evidence.originals);
+      expectNotDisclosed(await page.content(), evidence.originals);
+      expect(buildId()).toBe(pinned);
+    },
+    { confirmation: 'DELIVER' },
+  );
+});
+
 test('provincial insurance | contract fixture | sale and renewal recover once without rewards or cross-tenant access', async ({
   page,
 }, info) => {

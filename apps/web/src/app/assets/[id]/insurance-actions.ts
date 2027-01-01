@@ -250,17 +250,19 @@ export type InsuranceReviewState =
 // The server still decrypts, validates and binds every reference before use.
 const ENCRYPTED_SALE_REFERENCE = /^[\w-]+\.\.[\w-]+\.[\w-]+\.[\w-]+$/;
 
+type SaleRead = 'COMPARE' | 'REVIEW_SALE';
+
 export async function submitInsuranceReview(
   assetId: string,
   renewalPolicyId: string | null,
   previous: InsuranceReviewState,
   form: FormData,
-  onRefusal?: 'COMPARE',
+  saleRead?: SaleRead,
 ): Promise<InsuranceReviewState> {
   // A malformed retry has no matching key. Keep the original outcome unresolved.
   const submitted = form instanceof FormData ? form : new FormData();
   return keepUnconfirmed(previous, submitted, () =>
-    attemptReview(assetId, renewalPolicyId, previous, submitted, onRefusal),
+    attemptReview(assetId, renewalPolicyId, previous, submitted, saleRead),
   );
 }
 
@@ -269,7 +271,7 @@ async function attemptReview(
   renewalPolicyId: string | null,
   previous: InsuranceReviewState,
   form: FormData,
-  onRefusal?: 'COMPARE',
+  saleRead?: SaleRead,
 ): Promise<InsuranceReviewState> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
@@ -285,9 +287,18 @@ async function attemptReview(
   const renewalChecks = form.getAll(RENEWAL_STATUS_FIELD);
   if (selections.length + confirmations.length + saleChecks.length + renewalChecks.length !== 1)
     return { kind: 'UNAVAILABLE' };
+  // Recovery before dispatch can only read the signed sale baseline. Never
+  // let a substituted confirmation or client-supplied terms enter this path.
+  const cleanSelection =
+    selections.length === 1 &&
+    Array.from(form.keys()).every((key) => key === CSRF_FIELD || key === BASELINE_FIELD);
   if (
-    onRefusal !== undefined &&
-    (onRefusal !== 'COMPARE' || renewalPolicyId !== null || saleChecks.length !== 1)
+    saleRead !== undefined &&
+    (renewalPolicyId !== null ||
+      !(
+        (saleRead === 'COMPARE' && saleChecks.length === 1) ||
+        (saleRead === 'REVIEW_SALE' && cleanSelection)
+      ))
   )
     return { kind: 'UNAVAILABLE' };
   let pendingSale = false;
@@ -301,13 +312,10 @@ async function attemptReview(
       Array.from(form.keys()).some((key) => key !== CSRF_FIELD && key !== field)
     )
       return { kind: 'UNAVAILABLE' };
-    pendingSale = onRefusal === 'COMPARE' && ENCRYPTED_SALE_REFERENCE.test(reference);
+    pendingSale = saleRead === 'COMPARE' && ENCRYPTED_SALE_REFERENCE.test(reference);
   }
   // Issue replacement choices only for a clean baseline. Extra client-supplied
   // terms or adapter hints must never qualify a withdrawal for this handoff.
-  const cleanSelection =
-    selections.length === 1 &&
-    Array.from(form.keys()).every((key) => key === CSRF_FIELD || key === BASELINE_FIELD);
   const result = selections.length
     ? await reviewInsuranceQuote(
         session,

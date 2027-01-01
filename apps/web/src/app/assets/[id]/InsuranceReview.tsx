@@ -323,9 +323,13 @@ function displayedTerms({ sample, window, offer }: PreviousTerms): PreviousTerms
   return { sample, window, offer };
 }
 
+// Re-read only the signed baseline. Never replay the previous confirmation.
+type SaleReview = { baseline: string; selection: string | undefined; restarted: boolean };
+
 type LocalState =
   | (InsuranceReviewState & {
       recoveryReference?: string;
+      saleReview?: SaleReview;
       statusRetry?: boolean;
       reopened?: true;
       restarted?: true;
@@ -333,6 +337,14 @@ type LocalState =
       previousTerms?: PreviousTerms;
       failedSample?: keyof Labels;
     })
+  | {
+      kind: 'SALE_STORAGE_FAILED';
+      saleReview: SaleReview;
+      previousTerms: PreviousTerms;
+      referenceLength: number;
+      unverifiedWrite?: string;
+      reviewFailed?: boolean;
+    }
   | { kind: 'REVIEW_RETRY'; sample: keyof Labels }
   | { kind: 'STATUS_UNAVAILABLE'; confirmation: string }
   | { kind: 'STATUS_REFUSED'; confirmation: string; reason: RefusalReason }
@@ -357,6 +369,10 @@ function reviewMessage(state: LocalState): string | null {
       return 'برای مقایسه، نوع و دورهٔ پوشش باید با رسید بازیابی‌شده یکسان باشد.';
     case 'STORAGE_FAILED':
       return 'ذخیرهٔ شناسهٔ پیگیری در این زبانه ممکن نیست. دسترسی مرورگر به حافظهٔ نشست را بررسی و صفحه را تازه کنید. سپس پیشنهاد را دوباره بررسی کنید.';
+    case 'SALE_STORAGE_FAILED':
+      return state.reviewFailed
+        ? 'پاسخ بررسی پیشنهاد دریافت نشد. درخواستی برای شبیه‌سازی ارسال نشد. پیشنهاد را دوباره بررسی کنید.'
+        : 'ذخیرهٔ شناسهٔ پیگیری در این زبانه ممکن نیست. درخواستی برای شبیه‌سازی ارسال نشد. پس از فعال کردن حافظهٔ نشست، پیشنهاد را دوباره بررسی و تأیید کنید.';
     case 'RECOVERY_FAILED':
       return 'شناسهٔ پیگیری معتبر نیست یا مهلت پیگیری پایان یافته است. نتیجهٔ شبیه‌سازی قبلی مشخص نیست.';
     case 'STATUS_UNAVAILABLE':
@@ -1111,6 +1127,23 @@ function restore(slot: string | undefined): LocalState {
     return saved ? { kind: 'SAVED_RECEIPT', reference: saved } : { kind: 'IDLE' };
   } catch {
     return { kind: 'STORAGE_FAILED' };
+  }
+}
+
+function canStoreSaleReference(slot: string, length: number): boolean {
+  // Probe the space needed without creating a pending request or exposing terms.
+  // The actual reference must still round-trip at confirmation.
+  const key = `${slot}:probe`;
+  const probe = '0'.repeat(length);
+  try {
+    sessionStorage.setItem(key, probe);
+    try {
+      return sessionStorage.getItem(key) === probe;
+    } finally {
+      sessionStorage.removeItem(key);
+    }
+  } catch {
+    return false;
   }
 }
 
@@ -5021,7 +5054,11 @@ async function submitWithRecovery(
   review: InsuranceReviewForm,
   slot: string | undefined,
   isActive: () => boolean,
-  { expectedQuote, newSale }: { expectedQuote: Quote | undefined; newSale: Quote | undefined },
+  {
+    expectedQuote,
+    newSale,
+    selectedSale,
+  }: { expectedQuote: Quote | undefined; newSale: Quote | undefined; selectedSale: boolean },
   refreshOffers: RefreshOffers,
   previous: OfferReviewState,
   form: FormData | RenewalReceiptChoice,
@@ -5046,15 +5083,47 @@ async function submitWithRecovery(
   const submit = () =>
     submitInsuranceReview(review.assetId, review.renewalPolicyId, { kind: 'IDLE' }, form);
   const sending = form.has(SUBMISSION_FIELD);
+  const retry = previous.kind === 'SALE_STORAGE_FAILED' ? previous : undefined;
+  if (retry) {
+    if (
+      !slot ||
+      !isActive() ||
+      review.renewalPolicyId !== null ||
+      form.get(BASELINE_FIELD) !== retry.saleReview.baseline ||
+      form.getAll(BASELINE_FIELD).length !== 1 ||
+      Array.from(form.keys()).some((key) => key !== CSRF_FIELD && key !== BASELINE_FIELD)
+    )
+      return previous;
+    // A write can succeed even when its verification read throws. Retire
+    // only that exact undispatched reference. A different request always wins.
+    if (retry.unverifiedWrite) {
+      try {
+        finishPending(slot, retry.unverifiedWrite, false);
+      } catch {
+        return { ...retry, reviewFailed: false };
+      }
+    }
+    const current = restore(slot);
+    if (current.kind === 'RETRY' && current.confirmation !== retry.unverifiedWrite) return current;
+    if (
+      current.kind === 'STORAGE_FAILED' ||
+      current.kind === 'RETRY' ||
+      !canStoreSaleReference(slot, retry.referenceLength)
+    )
+      return { ...retry, reviewFailed: false };
+  }
   if (form.has(BASELINE_FIELD)) {
     // A baseline only reads terms. Never carry a previous confirmation into a retry.
     const baseline = form.get(BASELINE_FIELD);
     const restart = previous.kind === 'CHANGED';
-    const sample = restart
-      ? previous.restartToken === baseline && previous.repricing?.sample
-      : SAMPLES.find((id) => review.tokens[id] === baseline);
+    const sample = retry
+      ? retry.previousTerms.sample
+      : restart
+        ? previous.restartToken === baseline && previous.repricing?.sample
+        : SAMPLES.find((id) => review.tokens[id] === baseline);
     if (
       !sample ||
+      typeof baseline !== 'string' ||
       form.getAll(BASELINE_FIELD).length !== 1 ||
       sending ||
       form.has(NEW_SALE_STATUS_FIELD) ||
@@ -5063,31 +5132,47 @@ async function submitWithRecovery(
       return { kind: 'UNAVAILABLE' };
     // Repricing alone is not consent. Remember the new terms only once the
     // buyer asks to review them using the replacement baseline.
-    if (isActive())
-      rememberSaleSelection(
-        slot,
-        review,
-        restart ? previous.restartSelection : review.selections?.[sample],
-      );
+    const selection = retry
+      ? retry.saleReview.selection
+      : restart
+        ? previous.restartSelection
+        : review.selections?.[sample];
+    if (isActive()) rememberSaleSelection(slot, review, selection);
     try {
-      const result = await submit();
+      const result = retry
+        ? await submitInsuranceReview(review.assetId, null, { kind: 'IDLE' }, form, 'REVIEW_SALE')
+        : await submit();
+      if (retry) {
+        if (!isActive()) return previous;
+        const current = restore(slot);
+        if (current.kind === 'RETRY') return current;
+        if (current.kind === 'STORAGE_FAILED') return previous;
+      }
       if (isActive() && (result.kind === 'CHANGED' || result.kind === 'REFUSED'))
         rememberSaleSelection(slot, review, undefined);
       if (result.kind === 'REVIEWED' && result.sample === sample) {
         // Check the period and amounts actually chosen, including an explicit
         // restart at the new price while the original comparison stays visible.
         const repriced = restart && previous.repricing;
-        if (
-          expectedQuote &&
-          !(repriced
-            ? sameCoverageWindow(expectedQuote.window, result.window) &&
-              sameAmounts(repriced.fresh, result.offer)
-            : matchesQuote(expectedQuote, result))
-        ) {
+        const exact = retry
+          ? sameCoverageWindow(retry.previousTerms.window, result.window) &&
+            sameAmounts(retry.previousTerms.offer, result.offer)
+          : !expectedQuote ||
+            (repriced
+              ? sameCoverageWindow(expectedQuote.window, result.window) &&
+                sameAmounts(repriced.fresh, result.offer)
+              : matchesQuote(expectedQuote, result));
+        if (!exact) {
           if (isActive()) rememberSaleSelection(slot, review, undefined);
           return { kind: 'CHANGED', failedSample: sample };
         }
-        return restart ? { ...result, restarted: true } : result;
+        const restarted = restart || !!retry?.saleReview.restarted;
+        return {
+          ...result,
+          ...(restarted && { restarted: true }),
+          ...(review.renewalPolicyId === null &&
+            (selectedSale || selection) && { saleReview: { baseline, selection, restarted } }),
+        };
       }
       if (result.kind === 'REFUSED') return result;
       if (result.kind === 'CHANGED' || result.kind === 'UNAVAILABLE') {
@@ -5101,9 +5186,14 @@ async function submitWithRecovery(
           isActive()
         ) {
           // Retain only the displayed terms of the withdrawn offer. No command was issued.
-          const terms = { sample, window: newSale.window, offer: priorOffer };
+          const terms = retry?.previousTerms ?? {
+            sample,
+            window: newSale.window,
+            offer: priorOffer,
+          };
           await refreshOffers({ origin: 'REVIEW', previous: terms }, result.replacement, 'REVIEW');
         }
+        if (retry) return { ...result, previousTerms: retry.previousTerms };
         if (previous.kind === 'REVIEWED' && previous.sample === sample)
           return { ...result, previousTerms: displayedTerms(previous) };
         if (restart && previous.previousTerms)
@@ -5112,6 +5202,7 @@ async function submitWithRecovery(
       }
       return { kind: 'UNAVAILABLE' };
     } catch {
+      if (retry) return { ...retry, reviewFailed: true };
       if (restart) return { ...previous, restartFailed: true };
       return { kind: 'REVIEW_RETRY', sample };
     }
@@ -5134,18 +5225,38 @@ async function submitWithRecovery(
     ? 'recoveryReference' in previous && previous.recoveryReference
     : form.get(review.renewalPolicyId === null ? NEW_SALE_STATUS_FIELD : RENEWAL_STATUS_FIELD);
   if (!reference || typeof reference !== 'string') return { kind: 'STORAGE_FAILED' };
+  const previousTerms =
+    previous.kind === 'REVIEWED'
+      ? displayedTerms(previous)
+      : previous.kind === 'RETRY' && previous.retryConfirmation
+        ? previous.previousTerms
+        : undefined;
+  const saleReview = 'saleReview' in previous ? previous.saleReview : undefined;
   if (sending) {
     if (!isReference(reference)) return { kind: 'STORAGE_FAILED' };
+    let written = false;
+    const storageFailure = (): OfferReviewState =>
+      saleReview && previousTerms && review.renewalPolicyId === null
+        ? {
+            kind: 'SALE_STORAGE_FAILED',
+            saleReview,
+            previousTerms,
+            referenceLength: reference.length,
+            ...(written && { unverifiedWrite: reference }),
+          }
+        : { kind: 'STORAGE_FAILED' };
     const existing = restore(slot);
+    if (existing.kind === 'STORAGE_FAILED') return storageFailure();
     if (existing.kind !== 'IDLE' && existing.kind !== 'SAVED_RECEIPT') return existing;
     try {
       // Persist before dispatch, including when navigation interrupts the action itself.
       sessionStorage.setItem(slot, reference);
-      if (sessionStorage.getItem(slot) !== reference) return { kind: 'STORAGE_FAILED' };
+      written = true;
+      if (sessionStorage.getItem(slot) !== reference) return storageFailure();
       rememberSaleSelection(slot, review, undefined);
       window.dispatchEvent(new Event(RECEIPT_CHANGE));
     } catch {
-      return { kind: 'STORAGE_FAILED' };
+      return storageFailure();
     }
   } else {
     const replacement = changedPending(slot, reference);
@@ -5212,18 +5323,17 @@ async function submitWithRecovery(
   if (!sending && result.kind === 'SIMULATED')
     return { ...result, reopened: true, recoveryReference: reference };
   if (!sending && result.kind === 'UNAVAILABLE') return { kind: 'RECOVERY_FAILED' };
-  const previousTerms =
-    previous.kind === 'REVIEWED'
-      ? displayedTerms(previous)
-      : previous.kind === 'RETRY' && previous.retryConfirmation
-        ? previous.previousTerms
-        : undefined;
   if (replacement && previousTerms && isActive())
     await refreshOffers({ origin: 'REVIEW', previous: previousTerms }, replacement);
   if (sending && previousTerms && (result.kind === 'CHANGED' || result.kind === 'UNAVAILABLE'))
     return { ...result, previousTerms };
   if (result.kind === 'RETRY')
-    return { ...result, recoveryReference: reference, ...(previousTerms && { previousTerms }) };
+    return {
+      ...result,
+      recoveryReference: reference,
+      ...(previousTerms && { previousTerms }),
+      ...(result.retryConfirmation && saleReview && { saleReview }),
+    };
   return result;
 }
 
@@ -5311,7 +5421,11 @@ function OfferReview({
       review,
       slot,
       isActive,
-      { expectedQuote: refreshedQuote ?? (unavailableSibling ? newSale : undefined), newSale },
+      {
+        expectedQuote: refreshedQuote ?? (unavailableSibling ? newSale : undefined),
+        newSale,
+        selectedSale: !!requireSelection || picked !== undefined || !!unavailableSibling,
+      },
       refreshOffers,
     ),
     initial,
@@ -5994,6 +6108,18 @@ function OfferReview({
         ) : message ? (
           <div className="flex flex-col gap-2">
             <Alert tone="info">{message}</Alert>
+            {state.kind === 'SALE_STORAGE_FAILED' &&
+              choices.includes(state.previousTerms.sample) &&
+              (!chooseOffer || selected === state.previousTerms.sample) && (
+                <form action={action} className="flex flex-col gap-2">
+                  <PreviousComparison previous={state.previousTerms} samples={samples} />
+                  <input type="hidden" name={CSRF_FIELD} value={review.csrfToken} />
+                  <input type="hidden" name={BASELINE_FIELD} value={state.saleReview.baseline} />
+                  <Button type="submit" disabled={pending}>
+                    بررسی دوبارهٔ پیشنهاد {samples[state.previousTerms.sample]}
+                  </Button>
+                </form>
+              )}
             {state.kind === 'CHANGED' && state.repricing && (
               <RepricedOffer change={state.repricing} samples={samples} />
             )}
