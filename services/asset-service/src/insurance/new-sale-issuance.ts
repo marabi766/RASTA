@@ -65,10 +65,11 @@ export type Recovered = {
 export type Recovery = Recovered | Extract<Simulation, { status: 'UNVERIFIED' }>;
 // Never offer a truncated set. Bound both the response and the sealed reads
 // performed when several purchases share a coverage window.
-const maxSaleChoices = 20;
+export const maxReceiptChoices = 20;
 export const saleChoiceSchema = z.string().regex(/^sc1_[a-f0-9]{64}$/);
-export const saleChoicesSchema = z.array(saleChoiceSchema).min(2).max(maxSaleChoices);
-export type NewSaleRecovery = Recovery | { status: 'CHOICES'; choices: string[] };
+export const saleChoicesSchema = z.array(saleChoiceSchema).min(2).max(maxReceiptChoices);
+export type NewSaleRecovery =
+  Recovery | { status: 'CHOICES'; choices: string[]; unresolved?: boolean };
 
 const replySchema = z.strictObject({
   source: z.literal('FIXTURE'),
@@ -513,6 +514,7 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     review?: z.infer<typeof reviewedNewSale>,
     choice?: string,
     includePriceChoices?: true,
+    savedOnly?: true,
   ): Promise<NewSaleRecovery> {
     const { organizationId, userId, authType } = getContext();
     if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
@@ -520,6 +522,7 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     if (
       !target.success ||
       (includePriceChoices && target.data) ||
+      (savedOnly && includePriceChoices !== true) ||
       (choice !== undefined &&
         (!saleChoiceSchema.safeParse(choice).success || target.data?.attemptReference))
     )
@@ -594,14 +597,14 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
               );
           },
         },
-        maxSaleChoices,
+        maxReceiptChoices,
       );
     const candidates = await match();
     if (!candidates?.[0]) return unverified;
     const candidate = candidates[0];
     const prepareLookup = (row: typeof candidate): Promise<PreparedAttempt> =>
       this.prepareReview(row.key, userId, assetId, row.review, 'lookup', ownershipBinding);
-    if (candidates.length > 1) {
+    if (candidates.length > 1 || savedOnly) {
       const context = saleChoiceContext(candidate.review, includePriceChoices);
       if (
         !candidate.review.adapterBinding ||
@@ -629,19 +632,17 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
           });
           continue;
         }
-        if (
-          target.data ||
-          choice !== undefined ||
-          pending ||
-          (attempt.outcome && attempt.outcome.status !== unresolvedDispatch.status)
-        )
-          return unverified;
+        // A saved-only read can skip one proven timeout. A bare claim is
+        // insufficient, and the skipped row stays in the choice snapshot.
+        const timedOut = attempt.outcome?.status === unresolvedDispatch.status;
+        const mayReconcile = !target.data && choice === undefined && (!attempt.outcome || timedOut);
+        if (pending || (savedOnly ? !timedOut : !mayReconcile)) return unverified;
         pending = { row, index: sealed.length, createdAtMs: row.createdAtMs };
       }
       const references = new Set(sealed.map(({ reference }) => reference));
-      if (references.size !== sealed.length) return unverified;
+      if (!sealed.length || references.size !== sealed.length) return unverified;
       let recheckChoices = recheckNewSale;
-      if (pending) {
+      if (pending && !savedOnly) {
         const { row, index, createdAtMs } = pending;
         // Price revisions may be listed once sealed. Reconciliation requires
         // agreement on both original amounts as well as the other terms.
@@ -684,12 +685,18 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
         userId,
         assetId,
         ownershipBinding,
+        ...(savedOnly && { savedOnly: true }),
         selected,
         snapshot,
       });
       sealed.sort((left, right) => left.createdAtMs - right.createdAtMs);
       const choices = sealed.map(({ reference }) => `sc1_${hashRequest({ scope, reference })}`);
-      if (choice === undefined) return { status: 'CHOICES', choices };
+      if (choice === undefined)
+        return {
+          status: 'CHOICES',
+          choices,
+          ...(savedOnly && { unresolved: pending !== undefined }),
+        };
       const purchase = sealed[choices.indexOf(choice)];
       if (!purchase) return unverified;
       return {
