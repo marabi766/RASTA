@@ -1,4 +1,8 @@
 /** @jest-environment node */
+import { DEFAULT_PAGE_SIZE } from '@rasta/contracts';
+
+import { MAX_EVIDENCE_ITEMS } from '@/lib/supplier-commands';
+import type { SupplierCapability } from '@/lib/supplier-fields';
 import { startDeployment } from '@/test/procurement/deployment';
 import { procurementProfile } from '@/test/procurement/profiles';
 import { actingAccessToken } from '@/test/session-token';
@@ -6,6 +10,7 @@ import { actingAccessToken } from '@/test/session-token';
 import { currentSession, sessionTemporarilyUnavailable } from './current-session';
 import type { WebSession } from './session';
 import { fetchSupplierCredentialOptions } from './supplier-credential-options';
+import type { QualificationRecord } from './suppliers';
 
 jest.mock('./current-session', () => ({
   currentSession: jest.fn(),
@@ -23,6 +28,9 @@ const OWNER = 'ORG-OWNER';
 const OTHER = 'ORG-OTHER';
 const GLOBAL_ADMIN = { realm_access: { roles: ['SYSTEM_ADMIN'] } };
 const SUPPLIER_ID = 'SUP_01J00000000000000000000004';
+const OTHER_SUPPLIER_ID = 'SUP_01J00000000000000000000005';
+const GOODS = 'GOODS_SUPPLY';
+const WORKSHOP = 'WORKSHOP_SERVICE';
 const PROFILE_URL = `http://gateway.test/v1/suppliers/${SUPPLIER_ID}`;
 const DOCUMENTS_URL = 'http://gateway.test/v1/documents?documentClass=SUPPLIER_CREDENTIAL&limit=25';
 const SESSION: WebSession = {
@@ -60,6 +68,24 @@ const SUSPENDED = { ...PROFILE, status: 'SUSPENDED', suspensions: [EPISODE] };
 
 function documentId(n: number): string {
   return `DOC_${String(n).padStart(26, '0')}`;
+}
+
+function rejection(
+  id: string,
+  documents: readonly string[],
+  capability: SupplierCapability = GOODS,
+): Omit<QualificationRecord, 'evidenceCount'> {
+  return {
+    id,
+    capability,
+    state: 'REJECTED',
+    current: false,
+    submittedAt: CREATED,
+    decidedAt: SCANNED,
+    statement: null,
+    rejectionReason: 'دلیل خصوصی رد درخواست',
+    evidence: documents.map((documentId) => ({ documentId, label: 'مدرک قبلی' })),
+  };
 }
 
 const CLEAN = {
@@ -412,6 +438,168 @@ describe('applicant credential picker', () => {
       data: { items: [], truncated: true },
     });
     expect(fetch).toHaveBeenCalledTimes(5);
+  });
+});
+
+describe('capability-scoped credential corrections', () => {
+  const windowSize = 4 * DEFAULT_PAGE_SIZE;
+  const rejectedFilename = 'مدرک ردشده.pdf';
+  const rows = Array.from({ length: windowSize }, (_, index) => ({
+    ...CLEAN,
+    id: documentId(windowSize + 2 - index),
+    filename: rejectedFilename,
+  }));
+  const history = Array.from({ length: Math.ceil(windowSize / MAX_EVIDENCE_ITEMS) }, (_, index) => {
+    const start = index * MAX_EVIDENCE_ITEMS;
+    const documents = rows.slice(start, start + MAX_EVIDENCE_ITEMS).map((row) => row.id);
+    return rejection(`submission-${index}`, documents);
+  });
+
+  async function rejectedWindow(): Promise<string> {
+    answer({ ...PROFILE, qualifications: history });
+    const urls = [PROFILE_URL, DOCUMENTS_URL];
+    for (let start = 0; start < rows.length; start += DEFAULT_PAGE_SIZE) {
+      const boundary = rows[start - 1];
+      if (boundary) urls.push(`${DOCUMENTS_URL}&cursor=${boundary.id}`);
+      const items = rows.slice(start, start + DEFAULT_PAGE_SIZE);
+      answer({ items, nextCursor: items.at(-1)?.id });
+    }
+    const result = await fetchSupplierCredentialOptions(SUPPLIER_ID, { capability: GOODS });
+    expect(result).toStrictEqual({
+      kind: 'OK',
+      data: { items: [], truncated: true, nextCursor: expect.any(String) },
+    });
+    expect(jest.mocked(fetch).mock.calls.map(([url]) => url)).toEqual(urls);
+    if (result.kind !== 'OK' || !result.data.nextCursor) throw new Error('Missing continuation');
+    jest.mocked(fetch).mockClear();
+    return result.data.nextCursor;
+  }
+
+  it('reaches fresh evidence after four rejected pages and refreshes exclusions on resume', async () => {
+    const cursor = await rejectedWindow();
+    const envelope = Buffer.from(cursor.split('.')[0] ?? '', 'base64url').toString('utf8');
+    for (const privateValue of [GOODS, SUPPLIER_ID, documentId(3), rejectedFilename]) {
+      expect(envelope).not.toContain(privateValue);
+    }
+    const recent = { ...CLEAN, id: documentId(2) };
+    answer({ ...PROFILE, qualifications: [...history, rejection('latest', [recent.id])] });
+    answer({ items: [recent, CLEAN], nextCursor: null });
+    expect(
+      await fetchSupplierCredentialOptions(SUPPLIER_ID, { capability: GOODS, cursor }),
+    ).toStrictEqual({
+      kind: 'OK',
+      data: { items: [OPTION], truncated: false },
+    });
+    expect(jest.mocked(fetch).mock.calls.map(([url]) => url)).toEqual([
+      PROFILE_URL,
+      `${DOCUMENTS_URL}&cursor=${documentId(3)}`,
+    ]);
+  });
+
+  it.each([
+    [GOODS, [2, 1]],
+    [WORKSHOP, [4, 3, 1]],
+    ['CONTRACTING', [4, 3, 2, 1]],
+    [undefined, [4, 3, 2, 1]],
+  ] as const)('excludes only the history for %s across all rejections', async (capability, ids) => {
+    answer({
+      ...PROFILE,
+      qualifications: [
+        rejection('latest', [documentId(3)]),
+        rejection('other', [documentId(2)], WORKSHOP),
+        { ...rejection('older', [` ${documentId(4)} `]), submittedAt: '2026-02-01T00:00:00.000Z' },
+      ],
+    });
+    answer({
+      items: [
+        { ...PENDING, id: documentId(5) },
+        ...[4, 3, 2, 1].map((id) => ({ ...CLEAN, id: documentId(id) })),
+      ],
+      nextCursor: null,
+    });
+    expect(
+      await fetchSupplierCredentialOptions(SUPPLIER_ID, capability ? { capability } : {}),
+    ).toStrictEqual({
+      kind: 'OK',
+      data: {
+        items: ids.map((id) => ({ ...OPTION, documentId: documentId(id) })),
+        truncated: false,
+      },
+    });
+  });
+
+  it('binds both directions of a scope change and the supplier before either private read', async () => {
+    const cursor = await rejectedWindow();
+    const invalid = { kind: 'INVALID_QUERY' };
+    expect(await fetchSupplierCredentialOptions(SUPPLIER_ID, { cursor })).toStrictEqual(invalid);
+    expect(
+      await fetchSupplierCredentialOptions(SUPPLIER_ID, { cursor, capability: WORKSHOP }),
+    ).toStrictEqual(invalid);
+    expect(
+      await fetchSupplierCredentialOptions(OTHER_SUPPLIER_ID, { cursor, capability: GOODS }),
+    ).toStrictEqual(invalid);
+    expect(fetch).not.toHaveBeenCalled();
+
+    const unscoped = await filteredWindow();
+    expect(
+      await fetchSupplierCredentialOptions(SUPPLIER_ID, { cursor: unscoped, capability: GOODS }),
+    ).toStrictEqual(invalid);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it('refuses invalid capabilities and client-supplied exclusions locally', async () => {
+    const invalid = { kind: 'INVALID_QUERY' };
+    for (const capability of ['', 'UNKNOWN', ` ${GOODS}`, null, [GOODS]]) {
+      // @ts-expect-error An untyped caller cannot opt out of capability validation.
+      const result = await fetchSupplierCredentialOptions(SUPPLIER_ID, { capability });
+      expect(result).toStrictEqual(invalid);
+    }
+    const injected = { capability: GOODS, rejectedDocumentIds: [CLEAN.id] } as const;
+    expect(await fetchSupplierCredentialOptions(SUPPLIER_ID, injected)).toStrictEqual(invalid);
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['foreign owner', { ...PROFILE, organizationId: OTHER }, 'FORBIDDEN'],
+    ['suspension', SUSPENDED, 'SUSPENDED'],
+    ['different supplier', { ...PROFILE, id: OTHER_SUPPLIER_ID }, 'UNAVAILABLE'],
+    ['missing history', { ...PROFILE, qualifications: undefined }, 'UNAVAILABLE'],
+    ['approved capability', { ...PROFILE, qualifiedFor: [GOODS] }, 'UNAVAILABLE'],
+  ])('does not read documents after a %s on resume', async (_title, profile, kind) => {
+    const cursor = await rejectedWindow();
+    answer(profile);
+    expect(
+      await fetchSupplierCredentialOptions(SUPPLIER_ID, { cursor, capability: GOODS }),
+    ).toStrictEqual({ kind });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    { state: 'APPROVED' },
+    { state: 'SUBMITTED' },
+    { state: 'UNKNOWN' },
+    { current: true },
+    { evidence: [{ documentId: ' ', label: null }] },
+  ])('stops on an ineligible or inconsistent history entry %j', async (patch) => {
+    answer({ ...PROFILE, qualifications: [{ ...rejection('previous', [CLEAN.id]), ...patch }] });
+    expect(await fetchSupplierCredentialOptions(SUPPLIER_ID, { capability: GOODS })).toStrictEqual({
+      kind: 'UNAVAILABLE',
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ['foreign', { ...CLEAN, organizationId: OTHER }],
+    ['out-of-order', { ...CLEAN, id: documentId(3) }],
+  ] as const)('discards earlier options for a %s rejected row', async (_title, row) => {
+    answer({ ...PROFILE, qualifications: [rejection('previous', [row.id])] });
+    answer({
+      items: [{ ...CLEAN, id: documentId(2) }, row],
+      nextCursor: null,
+    });
+    expect(await fetchSupplierCredentialOptions(SUPPLIER_ID, { capability: GOODS })).toStrictEqual({
+      kind: 'UNAVAILABLE',
+    });
   });
 });
 

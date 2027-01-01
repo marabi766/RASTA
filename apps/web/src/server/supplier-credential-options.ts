@@ -8,6 +8,9 @@ import {
 } from '@rasta/contracts';
 import { z } from 'zod';
 
+import { MAX_DOCUMENT_ID_LENGTH } from '@/lib/supplier-commands';
+import { SUPPLIER_CAPABILITIES, type SupplierCapability } from '@/lib/supplier-fields';
+
 import { currentSession, sessionTemporarilyUnavailable } from './current-session';
 import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
@@ -40,6 +43,7 @@ const DOCUMENT_ROLES = [
 
 const supplierIdSchema = prefixedIdSchema(ID_PREFIXES.supplier);
 const documentId = prefixedIdSchema(ID_PREFIXES.document);
+const evidenceReference = referenceId().min(1).max(MAX_DOCUMENT_ID_LENGTH);
 // document-service content/policy.ts and document/dto.ts
 const MAX_CREDENTIAL_BYTES = 10 * 1024 * 1024;
 const MAX_FILENAME_LENGTH = 200;
@@ -85,12 +89,14 @@ const pageSchema = z.strictObject({
   nextCursor: documentId.nullable(),
 });
 const pageRequest = z.strictObject({
+  capability: z.enum(SUPPLIER_CAPABILITIES).optional(),
   cursor: z.string().min(1).max(MAX_CURSOR_LENGTH).optional(),
 });
 const cursorPayload = z.strictObject({ target: z.string().min(1).max(MAX_CURSOR_LENGTH) });
 
 interface Continuation {
   readonly key: string;
+  readonly capability: SupplierCapability | undefined;
   readonly after: string | null;
 }
 
@@ -103,13 +109,13 @@ function resolveContinuation(
   const parsed = pageRequest.safeParse(query);
   if (!parsed.success) return null;
   // The signature binds the person, login, acting tenant and expiry. Seal the raw
-  // boundary separately for this deployment and supplier, even when it was filtered out.
-  const key = requestDigest(session, CURSOR_PURPOSE, { provinceId, supplierId });
-  const { cursor } = parsed.data;
-  if (cursor === undefined) return { key, after: null };
+  // boundary for this deployment, supplier and capability, even when it was filtered out.
+  const { cursor, capability } = parsed.data;
+  const key = requestDigest(session, CURSOR_PURPOSE, { provinceId, supplierId, capability });
+  if (cursor === undefined) return { key, capability, after: null };
   const payload = verifyPayload(session, CURSOR_PURPOSE, cursor, cursorPayload);
   const after = payload && open(payload.target, key, documentId);
-  return after ? { key, after } : null;
+  return after ? { key, capability, after } : null;
 }
 
 export interface SupplierCredentialOption {
@@ -145,6 +151,27 @@ function supplierStatus(supplier: SupplierDetail): 'ACTIVE' | 'SUSPENDED' | 'UNA
   return 'UNAVAILABLE';
 }
 
+// Supplier-service checks every rejection for this capability. Rebuild the set from
+// the authorized profile on every window, keeping private history out of the cursor.
+function rejectedEvidence(
+  supplier: SupplierDetail,
+  capability: SupplierCapability | undefined,
+): ReadonlySet<string> | null {
+  const rejected = new Set<string>();
+  if (capability === undefined) return rejected;
+  if (supplier.qualifiedFor.includes(capability)) return null;
+  for (const qualification of supplier.qualifications) {
+    if (qualification.capability !== capability) continue;
+    if (qualification.state !== 'REJECTED' || qualification.current) return null;
+    for (const item of qualification.evidence) {
+      const reference = evidenceReference.safeParse(item.documentId);
+      if (!reference.success) return null;
+      rejected.add(reference.data);
+    }
+  }
+  return rejected;
+}
+
 function selectable(row: z.infer<typeof documentSchema>): boolean {
   return (
     row.status === 'REGISTERED' &&
@@ -165,6 +192,7 @@ function selectable(row: z.infer<typeof documentSchema>): boolean {
 async function readOptions(
   session: WebSession,
   organizationId: string,
+  rejected: ReadonlySet<string>,
   continuation?: Continuation,
 ): Promise<SupplierCredentialOptionsResult> {
   const search = new URLSearchParams({
@@ -189,7 +217,7 @@ async function readOptions(
         return { kind: 'UNAVAILABLE' };
       }
       previous = row.id;
-      if (selectable(row)) {
+      if (!rejected.has(row.id) && selectable(row)) {
         items.push({ documentId: row.id, filename: row.filename, createdAt: row.createdAt });
       }
     }
@@ -213,7 +241,8 @@ async function readOptions(
  * Server-side picker for the applicant's own supplier profile. Resolve authority afresh on
  * every read. A selectable document is scan-ready only. Qualification submission (including
  * during suspension) and evidence reuse remain decisions of supplier-service.
- * Pass {} to start a paginated read, then { cursor: data.nextCursor } for the next window.
+ * Pass { capability } to exclude that capability's rejected evidence, or {} for all
+ * scan-ready credentials. Repeat the same scope with cursor: data.nextCursor to resume.
  * Omitting the query keeps the single-window picker response free of continuation tokens.
  */
 export async function fetchSupplierCredentialOptions(
@@ -265,7 +294,9 @@ export async function fetchSupplierCredentialOptions(
     if (!canActAsSupplier(actor, supplier.data.organizationId)) return { kind: 'FORBIDDEN' };
     const status = supplierStatus(supplier.data);
     if (status !== 'ACTIVE') return { kind: status };
-    return await readOptions(session, actor.organizationId, continuation);
+    const rejected = rejectedEvidence(supplier.data, continuation?.capability);
+    if (rejected === null) return { kind: 'UNAVAILABLE' };
+    return await readOptions(session, actor.organizationId, rejected, continuation);
   } catch (error) {
     if (error instanceof GatewayRequestError && [401, 403, 404].includes(error.status)) {
       return { kind: 'FORBIDDEN' };
