@@ -526,6 +526,11 @@ const supplierDetailPath = `${supplierDirectoryPath}/sample` as const;
 const ownerIssuancePath = '/v1/rewards/me/issuance';
 const ownerPurchasePath = '/v1/rewards/me/purchase';
 const purchaseReversalsPath = `${ownerPurchasePath}/reversals` as const;
+const claimsPath = '/v1/assets/sample/insurance-claims';
+const claimDetailPath = `${claimsPath}/sample` as const;
+const claimDecisionPath = `${claimDetailPath}/decision` as const;
+const claimDecisionMethod = 'POST';
+const claimDecisionId = `${claimDecisionMethod} ${claimDecisionPath}` as const;
 
 // These owner reads in server/rewards.ts require a second module beyond the rewards gateway.
 // The single purchase lookup here represents the shortcut from an order, not manual search.
@@ -535,7 +540,7 @@ function ownerReadModule(id: string): 'insurance' | 'parts' | undefined {
   return undefined;
 }
 
-const apiOperations = [
+const apiRoutes = [
   ['/v1/orders', 'marketplace', 'ثبت سفارش مستقیم قطعات'],
   ['/v1/aggregations', 'procurement', 'تجمیع نیازهای خرید گروهی'],
   ['/v1/rfqs', 'procurement', 'بررسی استعلام محرمانهٔ قیمت'],
@@ -595,12 +600,25 @@ const apiOperations = [
   [`${paymentResolution}/reject/receipt`, 'economic', 'پیگیری رسید رد پیشنهاد بازپرداخت'],
   ['/v1/insurance-policies', 'asset', 'فهرست بیمه‌نامه‌ها'],
   ['/v1/assets/sample/insurance-policies', 'asset', 'بیمه‌نامه‌های دارایی'],
-  ['/v1/assets/sample/insurance-claims', 'asset', 'پیگیری خسارت بیمه'],
+  [claimsPath, 'asset', 'پیگیری خسارت بیمه', 'GET'],
+  [claimDetailPath, 'asset', 'مشاهدهٔ جزئیات پروندهٔ خسارت بیمه', 'GET'],
+  // Approval and rejection are two bodies on the same gateway operation.
+  [claimDecisionPath, 'asset', 'تأیید یا رد خسارت بیمه', claimDecisionMethod],
   ['/v1/assets/sample/insurance-quotes', 'asset', 'مقایسهٔ پیشنهادهای بیمه'],
   ['/v1/assets/sample/insurance-simulations', 'asset', 'شبیه‌سازی خرید و تمدید بیمه‌نامه'],
   ['/v1/assets/sample/insurance-policies/issuance', 'asset', 'بررسی وضعیت صدور بیمه‌نامه'],
   ['/v1/assets/sample', 'asset', 'مشاهدهٔ مشخصات دارایی'],
-] as const satisfies readonly [string, ProvinceService, string][];
+] as const satisfies readonly [string, ProvinceService, string, ('GET' | 'POST')?][];
+
+// Compare method-specific operations while the province gate receives only the pathname.
+const apiOperations = apiRoutes.map(([path, owner, label, method]) => ({
+  id: method ? (`${method} ${path}` as const) : path,
+  path,
+  owner,
+  label,
+  required: provinceApiModule(path),
+  history: false,
+}));
 
 // Documents are shared. Restoring the picker requires a supplier provider.
 const credentialPicker = {
@@ -621,13 +639,7 @@ const historyLabels = {
 };
 
 const operations = [
-  ...apiOperations.map(([id, owner, label]) => ({
-    id,
-    owner,
-    label,
-    required: provinceApiModule(id),
-    history: false,
-  })),
+  ...apiOperations,
   credentialPicker,
   ...provinceTransactionRules.map(({ id, required }) => ({
     id,
@@ -652,6 +664,7 @@ interface ApiImpact {
   readonly history: AccessChanges;
   readonly missing: Operation[];
   readonly includesCredentialPicker: boolean;
+  readonly includesClaimDecision: boolean;
 }
 
 function missingCompanionModules(
@@ -687,11 +700,11 @@ function effectiveApiAccess(
     id === undefined || modules.has(id);
   const hasService = (id: ProvinceService): boolean => services.has(id) || companions.includes(id);
   const enabled = new Set<OperationId>();
-  for (const [path, owner] of apiOperations) {
+  for (const { id, path, owner } of apiOperations) {
     if (!provinceApiAvailable(path, hasModule, hasService)) continue;
     if (!hasModule(ownerReadModule(path))) continue;
     if (!hasService(owner)) return null;
-    enabled.add(path);
+    enabled.add(id);
   }
   if (
     enabled.has(supplierDirectoryPath) &&
@@ -718,6 +731,7 @@ function reviewApiAccess(
     history: { blocked: [], retained: [], added: [] },
     missing: operations.filter(({ id }) => required.has(id) && !after.has(id)),
     includesCredentialPicker: before.has(credentialPicker.id) || after.has(credentialPicker.id),
+    includesClaimDecision: before.has(claimDecisionId) || after.has(claimDecisionId),
   };
   for (const operation of operations) {
     const { id, label, history } = operation;
@@ -2920,6 +2934,7 @@ function PlannerEditor({
                           id={panelId + '-operation-' + index}
                           aria-label={label}
                           type="checkbox"
+                          value={id}
                           className="size-5 shrink-0 accent-accent"
                           checked={requiredOperations.has(id)}
                           onChange={(event) => {
@@ -3562,6 +3577,12 @@ function PlannerEditor({
                       نقش و سازمان او بستگی دارد. این بررسی هیچ پرداخت یا بازپرداختی را اجرا یا
                       تأیید نمی‌کند.
                     </p>
+                    {access.includesClaimDecision && (
+                      <p className="text-sm leading-6 text-content-muted">
+                        تأیید و رد خسارت یک مسیر مشترک دارند. مجوز تصمیم‌گیری برای هر پرونده جداگانه
+                        بررسی می‌شود.
+                      </p>
+                    )}
                     {access.includesCredentialPicker && (
                       <p className="text-sm leading-6 text-content-muted">
                         برای انتخاب سند، دسترسی به فهرست تأمین‌کنندگان، جزئیات تأمین‌کننده و فهرست
