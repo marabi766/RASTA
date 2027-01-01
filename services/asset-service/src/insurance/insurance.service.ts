@@ -7,6 +7,7 @@ import { referenceId } from '@rasta/contracts/dist/common/text';
 import type { DocumentLink } from './policy-list';
 import type { InsuranceWindow } from '@rasta/contracts/dist/common/insurance-quotes';
 import {
+  COMPARISON_ONLY,
   InsuranceQuoteComparison,
   saleAdapterBinding,
   saleCapabilities,
@@ -445,10 +446,11 @@ export class InsuranceService {
       if (includePriceChoices || !target.success || !target.data.selection.adapterBinding)
         throw RastaError.validation([], 'Invalid new-sale review');
       const { selection, attemptReference } = target.data;
-      // Discovery needs the live adapter. An exact receipt instead verifies
-      // the original adapter against the sealed, owner-scoped request.
       const { ownershipBinding, saleBindings } = await this.newSaleStatusAccess(assetId);
-      if (!attemptReference && saleBindings[selection.sample] !== selection.adapterBinding)
+      // A replacement simulator still requires an exact attempt reference.
+      // A retired offer can only return an already sealed receipt.
+      const current = saleBindings[selection.sample];
+      if (!attemptReference && current !== COMPARISON_ONLY && current !== selection.adapterBinding)
         return { status: 'UNVERIFIED' };
       return this.newSales.recover(assetId, { ...target.data, ownershipBinding }, choice);
     });

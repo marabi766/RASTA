@@ -546,7 +546,12 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     }
     const bindings = readSaleBindings(saleBindings, saleCapabilities(this.saleAdapters));
     if (!bindings) return unverified;
-    const selected = target.data && hashRequest(target.data.selection);
+    const reviewed = target.data?.selection;
+    const selected = reviewed && hashRequest(reviewed);
+    // A retired sample has no live binding. Use the reviewed binding only
+    // to reconstruct its original request hash, never to select a provider.
+    const retired =
+      reviewed && bindings[reviewed.sample] === COMPARISON_ONLY ? reviewed : undefined;
 
     // The claim predates dispatch. Only older or fixed fixture claims can
     // omit the price. Match the original UTC day, adapter and overlap by hash.
@@ -565,14 +570,16 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
             const window = fixtureSaleWindow(createdAt);
             return (['sampleA', 'sampleB'] as const)
               .flatMap((sample): NewSaleSelection[] => {
-                if (bindings[sample] === COMPARISON_ONLY) return [];
+                const adapterBinding =
+                  retired?.sample === sample ? retired.adapterBinding : bindings[sample];
+                if (!adapterBinding || adapterBinding === COMPARISON_ONLY) return [];
                 const selection: NewSaleSelection = {
                   kind: 'REVIEWED',
                   sample,
                   window,
                   offer: offer ?? fixtureOffers[sample],
                 };
-                const bound = { ...selection, adapterBinding: bindings[sample] };
+                const bound = { ...selection, adapterBinding };
                 // Older fixture receipts have no adapter binding. Their complete
                 // request hash must still match this actor and ownership history.
                 return this.saleAdapters ? [bound] : [bound, selection];
@@ -704,6 +711,7 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
         : undefined;
     if (saved && saved.token !== candidate.claimToken) return unverified;
     const receipt = saved?.outcome?.status === 'SIMULATED' ? saved.outcome : undefined;
+    if (!receipt && (retired || 'savedOnly' in prepared)) return unverified;
     const result = receipt ?? (await this.runPrepared(prepared, 'lookup'));
     if (result.status !== 'SIMULATED') return result;
 
