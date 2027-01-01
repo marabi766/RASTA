@@ -86,7 +86,14 @@ function page(params = boundQuery(session, { q: 'لنت' })): Promise<React.JSX.
 }
 
 function demandForm(): HTMLFormElement {
-  return screen.getByRole('button', { name: 'ثبت نیاز' }).closest('form')!;
+  return screen.getByRole('form', { name: 'ثبت نیاز' }) as HTMLFormElement;
+}
+
+const confirmButton = { name: 'تأیید و ثبت نیاز' };
+
+function openReview(): HTMLElement {
+  fireEvent.click(screen.getByRole('button', { name: 'بازبینی نیاز' }));
+  return screen.getByRole('region', { name: 'بازبینی نیاز' });
 }
 
 function selectProduct(): void {
@@ -107,6 +114,103 @@ beforeEach(() => {
     retryAfterSeconds: 30,
     correlationId: 'submit',
   });
+});
+
+it('reviews the exact ID despite a conflicting SKU and sends only one confirmed request', async () => {
+  const conflict = { ...first, sku: second.id, unit: 'بسته' };
+  jest
+    .mocked(callGateway)
+    .mockResolvedValueOnce({ data: { items: [conflict] }, correlationId: 'search' })
+    .mockResolvedValueOnce({ data: second, correlationId: 'exact' });
+  render(await page(boundQuery(session, { q: second.id })));
+  expect(callGateway).toHaveBeenNthCalledWith(
+    2,
+    expect.objectContaining({
+      path: `/v1/products/${second.id}`,
+    }),
+  );
+  expect(screen.getByRole('radio', { name: /لنت ترمز عقب/ })).not.toBeChecked();
+  const form = demandForm();
+  expect(form.method).toBe('post');
+  expect(new FormData(form).has('productId')).toBe(false);
+  const sessionReads = jest.mocked(currentSession).mock.calls.length;
+  selectProduct();
+  fireEvent.change(form.querySelector('[name="quantity"]')!, { target: { value: '۰۰١۲' } });
+  const review = openReview();
+  expect(review).toHaveAttribute('dir', 'rtl');
+  for (const text of [second.id, second.sku, second.name, '۱۲ جفت']) {
+    expect(review).toHaveTextContent(text);
+  }
+  for (const text of [first.id, first.name, conflict.unit, '9007199254740993']) {
+    expect(review).not.toHaveTextContent(text);
+  }
+  // Enter in a field must never act as confirmation, even with a review open.
+  fireEvent.submit(form);
+  expect(currentSession).toHaveBeenCalledTimes(sessionReads);
+  expect(submitDemand).not.toHaveBeenCalled();
+  const confirm = screen.getByRole('button', confirmButton);
+  expect(confirm).toHaveAttribute('type', 'button');
+  const key = new FormData(form).get(SUBMISSION_FIELD);
+  await act(async () => {
+    fireEvent.click(confirm);
+    fireEvent.click(confirm);
+  });
+  expect(submitDemand).toHaveBeenCalledTimes(1);
+  expect(submitDemand).toHaveBeenCalledWith(
+    session,
+    { productId: second.id, quantity: 12 },
+    key,
+    expect.any(Number),
+  );
+  expect(callGateway).toHaveBeenCalledTimes(2);
+});
+
+it('invalidates review on every edit, including edits that restore the old value', async () => {
+  render(await page());
+  selectProduct();
+  const form = demandForm();
+  const quantity = form.querySelector<HTMLInputElement>('[name="quantity"]')!;
+  openReview();
+  fireEvent.change(quantity, { target: { value: '۳' } });
+  fireEvent.change(quantity, { target: { value: '۱۲' } });
+  expect(screen.queryByRole('button', confirmButton)).toBeNull();
+  openReview();
+  fireEvent.change(form.querySelector('textarea')!, { target: { value: 'خصوصی' } });
+  expect(screen.queryByRole('button', confirmButton)).toBeNull();
+  openReview();
+  fireEvent.click(screen.getByRole('radio', { name: /لنت ترمز عقب/ }));
+  expect(screen.queryByRole('button', confirmButton)).toBeNull();
+  expect(openReview()).toHaveTextContent(first.id);
+  quantity.value = '۵';
+  fireEvent.click(screen.getByRole('button', confirmButton));
+  expect(screen.queryByRole('button', confirmButton)).toBeNull();
+  expect(submitDemand).not.toHaveBeenCalled();
+  expect(openReview()).toHaveTextContent('۵ جفت');
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', confirmButton));
+  });
+  expect(submitDemand).toHaveBeenCalledTimes(1);
+  expect(submitDemand).toHaveBeenCalledWith(
+    session,
+    { productId: first.id, quantity: 5, note: 'خصوصی' },
+    expect.any(String),
+    expect.any(Number),
+  );
+});
+
+it('requires a fresh review after the same search returns a different unit', async () => {
+  const view = render(await page());
+  selectProduct();
+  expect(openReview()).toHaveTextContent('۱۲ جفت');
+  jest.mocked(callGateway).mockResolvedValueOnce({
+    data: { items: [{ ...second, unit: 'بسته' }] },
+    correlationId: 'refresh',
+  });
+  view.rerender(await page());
+  expect(screen.queryByRole('button', confirmButton)).toBeNull();
+  selectProduct();
+  expect(openReview()).toHaveTextContent('۱۲ بسته');
+  expect(submitDemand).not.toHaveBeenCalled();
 });
 
 it('searches separately, sends the chosen ID and quantity and preserves the exact held retry', async () => {
@@ -131,8 +235,11 @@ it('searches separately, sends the chosen ID and quantity and preserves the exac
   const data = new FormData(form);
   expect(data.getAll('productId')).toEqual([second.id]);
   expect(data.get(CSRF_FIELD)).toBe(session.csrfToken);
+  fireEvent.submit(form);
+  expect(screen.getByRole('heading', { name: 'بازبینی نیاز' })).toHaveFocus();
+  expect(submitDemand).not.toHaveBeenCalled();
   await act(async () => {
-    fireEvent.submit(form);
+    fireEvent.click(screen.getByRole('button', confirmButton));
   });
   expect(submitDemand).toHaveBeenCalledWith(
     session,
@@ -177,8 +284,10 @@ it('recovers a lost creation response by GET in the acting organization and repl
   const note = 'یادداشت خصوصی';
   fireEvent.change(form.querySelector('textarea')!, { target: { value: note } });
   const sent = new FormData(form);
+  expect(openReview()).not.toHaveTextContent(note);
+  expect(committed.size).toBe(0);
   await act(async () => {
-    fireEvent.submit(form);
+    fireEvent.click(screen.getByRole('button', confirmButton));
   });
   expect(committed.get(String(sent.get(SUBMISSION_FIELD)))).toBe(demandId);
   expect(screen.getByRole('button', { name: 'ثبت نیاز' })).toBeDisabled();
@@ -222,9 +331,11 @@ it('recovers a lost creation response by GET in the acting organization and repl
 it('drops the old organization’s query and selection even when the new catalogue has the same IDs', async () => {
   const view = render(await page());
   selectProduct();
+  openReview();
   const other = buyer('ORG-B');
   jest.mocked(currentSession).mockResolvedValue(other);
   view.rerender(await page(boundQuery(other, { q: 'لنت' })));
+  expect(screen.queryByRole('button', confirmButton)).toBeNull();
   expect(screen.getByRole('radio', { name: /لنت ترمز جلو/ })).not.toBeChecked();
   expect(new FormData(demandForm()).get('quantity')).toBe('');
   view.rerender(await page());
@@ -243,6 +354,8 @@ it('retains the selection after a quantity validation error without dispatching'
     fireEvent.submit(form);
   });
   expect(submitDemand).not.toHaveBeenCalled();
+  expect(screen.getByText(/مقدار دست‌کم ۱ است/)).toBeVisible();
+  expect(screen.queryByRole('button', confirmButton)).toBeNull();
   expect(new FormData(form).getAll('productId')).toEqual([second.id]);
 });
 

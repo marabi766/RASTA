@@ -93,6 +93,8 @@ async function newDemand(
   const result = query.success ? await searchCatalogueChoices(session, query.data) : null;
   const products =
     result?.kind === 'OK' ? result.data.items.filter(({ id }) => PRODUCT_ID_PATTERN.test(id)) : [];
+  // A fresh catalogue read can change the unit even for the same query and ID.
+  const submission = mintDemandSubmission(session);
   return (
     <>
       <form
@@ -107,7 +109,7 @@ async function newDemand(
         {list.history && <input type="hidden" name="history" value={list.history} />}
         <CatalogueSearchField
           name="q"
-          label="نام یا کد کالا"
+          label="نام، کد یا شناسه کالا"
           value={query.data ?? ''}
           maxLength={MAX_CATALOGUE_QUERY}
           required
@@ -116,7 +118,8 @@ async function newDemand(
       </form>
       {params.q !== undefined && !query.success && (
         <Alert tone="warning">
-          نام یا کد کالا را تا {toPersianDigits(String(MAX_CATALOGUE_QUERY))} نویسه وارد کنید.
+          نام، کد یا شناسه کالا را تا {toPersianDigits(String(MAX_CATALOGUE_QUERY))} نویسه وارد
+          کنید.
         </Alert>
       )}
       {result && result.kind !== 'OK' && (
@@ -133,16 +136,22 @@ async function newDemand(
         </Alert>
       )}
       {products.length > 0 && (
-        <div>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <p className="text-sm text-content-muted">
+            پیش از ثبت، شناسه کالا، واحد و مقدار را بازبینی و تأیید کنید.
+          </p>
+          <noscript>
+            برای بازبینی فهرست، جاوااسکریپت را فعال کنید یا شناسه کالا را دستی وارد کنید.
+          </noscript>
           <ButtonLink href={demandsHref(list)} tone="secondary">
             ورود دستی شناسه کالا
           </ButtonLink>
         </div>
       )}
       <DemandForm
-        key={query.data}
+        key={products.length ? submission.id : query.data}
         {...formProps}
-        submission={mintDemandSubmission(session)}
+        submission={submission}
         products={products}
       />
     </>
