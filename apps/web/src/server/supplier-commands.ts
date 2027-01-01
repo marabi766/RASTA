@@ -37,11 +37,16 @@ import { signPayload, verifyPayload } from './signed-payload';
 import { submissionBinding } from './submission';
 import {
   canDecideAbout,
+  canRegisterSupplier,
   holds,
   PLATFORM_ROLES,
   SUPPLIER_SIDE_ROLES,
   supplierActor,
 } from './supplier-access';
+import {
+  readRegistrationLookup,
+  rememberRegistrationLookup,
+} from './supplier-registration-recovery';
 import { checkQualificationDecision } from './suppliers';
 import {
   decisionLookupFields,
@@ -283,11 +288,11 @@ function registrationAnswer(
 
 // The service records the platform actor (or subject). Bind that identity in
 // addition to the login and organization, without putting it in the readable token.
-function registrationPurpose(session: WebSession): string | null {
+function registrationPurpose(session: WebSession, at = Date.now()): string | null {
+  const authority = supplierActor(session);
+  if (!authority || !canRegisterSupplier(authority) || !freshAccess(session, at)) return null;
   const actor = receiptId.safeParse(tokenPerson(session.accessToken)?.actorId);
-  return actor.success && session.accessTokenExpiresAt > Math.floor(Date.now() / 1000)
-    ? `supplier-registration-lookup:${actor.data}`
-    : null;
+  return actor.success ? `supplier-registration-lookup:${actor.data}` : null;
 }
 
 export async function registerSupplier(
@@ -298,11 +303,13 @@ export async function registerSupplier(
   // runRegister reserves the form body itself before the gateway assigns a correlation.
   const organizationId = actingOrganizationId(session);
   const purpose = registrationPurpose(session);
+  const login = purpose ? submissionBinding(session).session : null;
   const held = purpose ? await supplierHold(session, null) : null;
   const holdId =
     held?.inFlight && held.digest === requestDigest(session, SUPPLIER_WRITE_PURPOSE, body)
       ? held.id
       : null;
+  const dispatchedAt = Math.floor(Date.now() / 1000) * 1000;
   const result = await writeThroughGateway(session, {
     path: '/v1/suppliers',
     body,
@@ -318,11 +325,25 @@ export async function registerSupplier(
     holdId,
     correlationId: result.correlationId,
   });
-  if (!reference.success) return result;
-  return {
-    ...result,
-    recoveryToken: signPayload(session, purpose, reference.data, BASELINE_TTL_SECONDS),
-  };
+  // An access token can expire during dispatch. Never move the reference to
+  // a different applicant, login or organization while awaiting the answer.
+  if (
+    !reference.success ||
+    registrationPurpose(session, dispatchedAt) !== purpose ||
+    submissionBinding(session).session !== login
+  ) {
+    return result;
+  }
+  const expiresAt = dispatchedAt + LOOKUP_TTL_SECONDS * 1000;
+  const recoveryToken = signPayload(
+    session,
+    purpose,
+    reference.data,
+    LOOKUP_TTL_SECONDS,
+    dispatchedAt,
+  );
+  await rememberRegistrationLookup(session, purpose, holdId, recoveryToken, expiresAt);
+  return { ...result, recoveryToken };
 }
 
 export type RegistrationLookup =
@@ -335,12 +356,40 @@ export async function lookupSupplierRegistration(
   recoveryToken: unknown,
   fetchImpl?: typeof fetch,
 ): Promise<RegistrationLookup> {
-  const authorize = () => {
+  return readRegistrationReceipt(session, recoveryToken, null, fetchImpl);
+}
+
+/** Reload by the exact pending registration hold, even if the browser received no token. */
+export async function recoverSupplierRegistration(
+  session: WebSession,
+  holdId: unknown,
+  fetchImpl?: typeof fetch,
+): Promise<RegistrationLookup> {
+  const target = registrationReference.shape.holdId.safeParse(holdId);
+  const purpose = registrationPurpose(session);
+  if (!target.success || !purpose) return { kind: 'UNAVAILABLE' };
+  const token = await readRegistrationLookup(session, purpose, target.data);
+  if (!token) return { kind: 'UNAVAILABLE' };
+  return readRegistrationReceipt(session, token, target.data, fetchImpl);
+}
+
+async function readRegistrationReceipt(
+  session: WebSession,
+  recoveryToken: unknown,
+  expectedHoldId: string | null,
+  fetchImpl?: typeof fetch,
+): Promise<RegistrationLookup> {
+  const authorize = (): z.infer<typeof registrationReference> | null => {
     const purpose = registrationPurpose(session);
-    return purpose ? verifyPayload(session, purpose, recoveryToken, registrationReference) : null;
+    // The signed deadline is exclusive, just like the index's absolute expiry.
+    return purpose
+      ? verifyPayload(session, purpose, recoveryToken, registrationReference, Date.now() + 1)
+      : null;
   };
   const reference = authorize();
-  if (!reference) return { kind: 'UNAVAILABLE' };
+  if (!reference || (expectedHoldId !== null && reference.holdId !== expectedHoldId)) {
+    return { kind: 'UNAVAILABLE' };
+  }
   const stillPending = async (): Promise<boolean> => {
     const held = await supplierHold(session, null);
     return held?.id === reference.holdId && !held.inFlight && authorize() !== null;

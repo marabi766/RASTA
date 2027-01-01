@@ -45,7 +45,7 @@ function localStore(): LookupStore {
 
 let store: LookupStore | undefined;
 
-function lookupStore(): LookupStore | undefined {
+export function lookupStore(): LookupStore | undefined {
   if (store) return store;
   const { WEB_REDIS_URL } = webServerEnv();
   if (WEB_REDIS_URL) {
