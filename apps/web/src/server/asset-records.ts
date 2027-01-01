@@ -527,6 +527,7 @@ function insuranceDigest(
     | 'sale-selection'
     | 'individual-sale-selection'
     | 'sale-choice'
+    | 'sale-pending'
     | 'renewal-choice'
     | 'renewal-pending'
     | 'history'
@@ -1599,9 +1600,14 @@ const pendingRenewalTerms = z.strictObject({
     sample: reviewSelection.shape.sample,
   }),
 });
+const pendingSaleTerms = pendingRenewalTerms.extend({
+  selection: pendingRenewalTerms.shape.selection.extend({
+    coverageOverlap: publicQuoteSchema.shape.coverageOverlap,
+  }),
+});
 const recoveredReceipt = z.union([
   receiptChoices,
-  pendingRenewalTerms.extend({
+  pendingSaleTerms.extend({
     status: z.literal('PENDING_REVIEW'),
     reviewProof: opaqueBinding,
   }),
@@ -2252,7 +2258,7 @@ export async function reviewInsuranceQuote(
 export type InsuranceRecoveryResult =
   | (VerifiedReceipt & { unresolved?: true })
   | { kind: 'CHOICES'; choices: string[]; unresolved?: boolean }
-  | (ReviewedTerms & { kind: 'PENDING_REVIEW'; reference: string })
+  | (ReviewedTerms & { kind: 'PENDING_REVIEW'; reference: string; coverageOverlap?: true })
   | { kind: 'UNVERIFIED' }
   | { kind: 'EXPIRED' }
   | { kind: 'TERMS_CHANGED' }
@@ -2278,13 +2284,28 @@ async function openInsuranceReference(
 }
 
 const receiptChoiceMode = z.strictObject({ choice: z.string().min(1).max(RECOVERY_MAX_LENGTH) });
-const renewalReceiptMode = z.union([
-  z.enum(['UNIQUE', 'PRICE_CHOICES', 'SAVED_CHOICES']),
-  receiptChoiceMode,
+const saleReceiptMode = z.union([
+  z.enum(['PRICE_CHOICES', 'SAVED_CHOICES']),
   z.strictObject({ inspectPending: receiptChoiceMode.shape.choice }),
   z.strictObject({ reconcilePending: receiptChoiceMode.shape.choice }),
 ]);
+export type SaleReceiptMode = z.infer<typeof saleReceiptMode>;
+const renewalReceiptMode = z.union([z.literal('UNIQUE'), receiptChoiceMode, saleReceiptMode]);
 export type RenewalReceiptMode = z.infer<typeof renewalReceiptMode>;
+
+type ReceiptTarget = {
+  savedOnly?: true;
+  choice?: string;
+  pendingAction?: 'INSPECT' | 'RECONCILE';
+};
+
+function receiptTarget(mode: RenewalReceiptMode): ReceiptTarget {
+  if (typeof mode === 'string') return mode === 'SAVED_CHOICES' ? { savedOnly: true } : {};
+  if ('choice' in mode) return { choice: mode.choice };
+  return 'inspectPending' in mode
+    ? { pendingAction: 'INSPECT', choice: mode.inspectPending }
+    : { pendingAction: 'RECONCILE', choice: mode.reconcilePending };
+}
 
 export async function recoverInsuranceRenewal(
   session: WebSession,
@@ -2294,23 +2315,11 @@ export async function recoverInsuranceRenewal(
 ): Promise<InsuranceRecoveryResult | undefined> {
   const parsed = renewalReceiptMode.safeParse(mode);
   if (!parsed.success) return { kind: 'UNVERIFIED' };
-  const action = typeof parsed.data === 'object' ? parsed.data : undefined;
   return recoverInsuranceReceipt(session, assetId, {
     operation: 'RENEWAL_RECOVERY',
     renewalPolicyId,
     ...(parsed.data !== 'UNIQUE' && { includePriceChoices: true }),
-    ...(parsed.data === 'SAVED_CHOICES' && { savedOnly: true }),
-    ...(action && 'choice' in action && { choice: action.choice }),
-    ...(action &&
-      'inspectPending' in action && {
-        pendingAction: 'INSPECT',
-        choice: action.inspectPending,
-      }),
-    ...(action &&
-      'reconcilePending' in action && {
-        pendingAction: 'RECONCILE',
-        choice: action.reconcilePending,
-      }),
+    ...receiptTarget(parsed.data),
   });
 }
 
@@ -2350,13 +2359,14 @@ export async function recoverInsuranceNewSale(
   session: WebSession,
   assetId: string,
   recoveryKey: string,
-  mode: 'PRICE_CHOICES' | 'SAVED_CHOICES' = 'PRICE_CHOICES',
+  mode: SaleReceiptMode = 'PRICE_CHOICES',
 ): Promise<InsuranceRecoveryResult | undefined> {
-  if (mode !== 'PRICE_CHOICES' && mode !== 'SAVED_CHOICES') return { kind: 'UNVERIFIED' };
+  const parsed = saleReceiptMode.safeParse(mode);
+  if (!parsed.success) return { kind: 'UNVERIFIED' };
   return recoverInsuranceReceipt(session, assetId, {
     operation: 'NEW_SALE_RECOVERY',
     recoveryKey,
-    ...(mode === 'SAVED_CHOICES' && { savedOnly: true }),
+    ...receiptTarget(parsed.data),
   });
 }
 
@@ -2425,7 +2435,13 @@ async function recoverInsuranceReceipt(
         savedOnly?: true;
         reconcileUnresolved?: true;
       }
-    | { operation: 'NEW_SALE_RECOVERY'; recoveryKey: string; choice?: unknown; savedOnly?: true }
+    | {
+        operation: 'NEW_SALE_RECOVERY';
+        recoveryKey: string;
+        choice?: unknown;
+        savedOnly?: true;
+        pendingAction?: 'INSPECT' | 'RECONCILE';
+      }
     | {
         operation: 'NEW_SALE_REVIEW_RECOVERY';
         recoveryKey: string;
@@ -2447,7 +2463,7 @@ async function recoverInsuranceReceipt(
     return undefined;
   const renewalPolicyId = renewal ? target.renewalPolicyId : null;
   const priceChoices = target.operation === 'RENEWAL_RECOVERY' && target.includePriceChoices;
-  const pendingAction = target.operation === 'RENEWAL_RECOVERY' ? target.pendingAction : undefined;
+  const pendingAction = 'pendingAction' in target ? target.pendingAction : undefined;
   let review: z.infer<typeof recoverySelection> | undefined;
   if ('reference' in target) {
     const { reference } = target;
@@ -2480,14 +2496,19 @@ async function recoverInsuranceReceipt(
         )
       : insuranceDigest('sale-choice', session, assetId, review?.submissionId ?? null);
   const pendingKey = (): Buffer =>
-    insuranceDigest('renewal-pending', session, assetId, renewalPolicyId);
+    insuranceDigest(
+      renewal ? 'renewal-pending' : 'sale-pending',
+      session,
+      assetId,
+      renewalPolicyId,
+    );
   let selected:
     | {
         choice: string;
         exp: number;
         source?: string;
         unresolved?: boolean;
-        pending?: z.infer<typeof pendingRenewalTerms>;
+        pending?: z.infer<typeof pendingSaleTerms>;
       }
     | undefined;
   if ('choice' in target) {
@@ -2516,7 +2537,12 @@ async function recoverInsuranceReceipt(
             : renewal || target.operation === 'NEW_SALE_RECOVERY'
               ? z.boolean().optional()
               : z.never().optional(),
-          pending: pendingAction === 'RECONCILE' ? pendingRenewalTerms : z.never().optional(),
+          pending:
+            pendingAction === 'RECONCILE'
+              ? renewal
+                ? pendingRenewalTerms
+                : pendingSaleTerms
+              : z.never().optional(),
         })
         .parse(payload);
     } catch (error) {
@@ -2534,7 +2560,7 @@ async function recoverInsuranceReceipt(
     (selected !== undefined && Date.now() >= selected.exp * MILLISECONDS_PER_SECOND);
   const fresh = await freshReviewContext(session, assetId, renewalPolicyId, 'RECEIPT');
   if (expired()) return { kind: 'EXPIRED' };
-  if ((review || priceChoices || savedOnly) && !fresh) return { kind: 'DENIED' };
+  if ((review || priceChoices || savedOnly || pendingAction) && !fresh) return { kind: 'DENIED' };
   if (fresh?.kind !== 'OK' || (renewal && !fresh.renewal)) return { kind: 'UNAVAILABLE' };
   // Eligibility can roll over between listing and selection. Policy identity,
   // dates and monetary terms must still match the owner's original list.
@@ -2639,7 +2665,7 @@ async function recoverInsuranceReceipt(
   });
   if (expired()) return { kind: 'EXPIRED' };
   if (
-    (review || priceChoices || savedOnly) &&
+    (review || priceChoices || savedOnly || pendingAction) &&
     (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND')
   )
     return { kind: 'DENIED' };
@@ -2650,22 +2676,24 @@ async function recoverInsuranceReceipt(
       result.data.status !== 'PENDING_REVIEW' ||
       pendingAction !== 'INSPECT' ||
       !selected ||
-      !source ||
-      !fresh.renewal
+      (renewal &&
+        (!source || !fresh.renewal || result.data.selection.coverageOverlap !== undefined))
     )
       return { kind: 'UNAVAILABLE' };
     const { selection, ownershipBinding, reviewProof } = result.data;
     const { sample, window, offer } = selection;
-    if (Date.parse(window.validFrom) !== renewalStart(fresh.renewal.validTo))
+    if (fresh.renewal && Date.parse(window.validFrom) !== renewalStart(fresh.renewal.validTo))
       return { kind: 'UNAVAILABLE' };
     const proof = createHmac('sha256', session.accessToken)
       .update(
         JSON.stringify([
-          'rasta:insurance-renewal-pending-review:v1',
+          renewal
+            ? 'rasta:insurance-renewal-pending-review:v1'
+            : 'rasta:insurance-new-sale-pending-review:v1',
           organizationId,
           session.subject,
           assetId,
-          renewalPolicyId,
+          ...(renewal ? [renewalPolicyId] : []),
           submissionId,
           selected.choice,
           ownershipBinding,
@@ -2676,6 +2704,7 @@ async function recoverInsuranceReceipt(
           offer.currency,
           offer.premiumMinor,
           offer.deductibleMinor,
+          ...(!renewal ? [selection.coverageOverlap === true] : []),
         ]),
       )
       .digest('base64url');
@@ -2685,7 +2714,7 @@ async function recoverInsuranceReceipt(
     // cannot authorize dispatch, open a saved receipt or extend the list's life.
     const reference = await new EncryptJWT({
       choice: selected.choice,
-      source,
+      ...(source && { source }),
       unresolved: true,
       pending: { selection, ownershipBinding },
     })
@@ -2694,7 +2723,14 @@ async function recoverInsuranceReceipt(
       .encrypt(pendingKey());
     return expired()
       ? { kind: 'EXPIRED' }
-      : { kind: 'PENDING_REVIEW', sample, window, offer, reference };
+      : {
+          kind: 'PENDING_REVIEW',
+          sample,
+          window,
+          offer,
+          reference,
+          ...(selection.coverageOverlap && { coverageOverlap: true }),
+        };
   }
   if (
     (((priceChoices || savedOnly) && !selected) ||
@@ -2827,6 +2863,9 @@ async function recoverInsuranceReceipt(
         offer.deductibleMinor,
         ...(saleAdapterProof ? [saleAdapterProof] : []),
         ...(review?.newSaleTerms ? [review.newSaleTerms.coverageOverlap === true] : []),
+        ...(!renewal && selected?.pending
+          ? [selected.pending.selection.coverageOverlap === true]
+          : []),
         ...(attemptReference ? [attemptReference] : []),
         ...(pendingAction ? [pendingAction] : []),
         ...(selected ? [selected.choice] : []),
@@ -2839,8 +2878,13 @@ async function recoverInsuranceReceipt(
     const original = selected.pending;
     if (
       original.selection.sample !== sample ||
+      original.ownershipBinding !== result.data.ownershipBinding ||
       termsDigest(
-        { ...original.selection, ownershipBinding: original.ownershipBinding },
+        {
+          window: original.selection.window,
+          offer: original.selection.offer,
+          ownershipBinding: original.ownershipBinding,
+        },
         sample,
         fresh.renewal,
       ) !==
