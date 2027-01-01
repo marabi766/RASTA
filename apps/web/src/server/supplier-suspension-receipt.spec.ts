@@ -26,6 +26,7 @@ Object.assign(process.env, {
   WEB_SESSION_SECRET: 'synthetic-key-for-private-suspension-tests',
 });
 
+const reviewerId = 'USR_ORIGINAL';
 const reviewer = (
   roles = ['UNION_ADMIN'],
   claims: Record<string, unknown> = {},
@@ -36,7 +37,7 @@ const reviewer = (
   organizationId,
   accessToken: actingAccessToken(organizationId, roles, {
     sub: 'reviewer',
-    rasta_uid: 'USR_ORIGINAL',
+    rasta_uid: reviewerId,
     ...claims,
   }),
   accessTokenExpiresAt: Math.floor(Date.now() / 1000) + 600,
@@ -60,6 +61,23 @@ const receipt = {
   command: 'SUSPEND',
   occurredAt: '2026-10-23T08:00:00.000Z',
   supplierStatus: 'ACTIVE',
+};
+const opened = {
+  id: receipt.suspensionId,
+  suspendedAt: receipt.occurredAt,
+  suspendedBy: reviewerId,
+  reason,
+  reinstatedAt: null,
+  reinstatedBy: null,
+  reinstatementNote: null,
+  open: true,
+};
+const lifted = {
+  ...opened,
+  reinstatedAt: '2026-10-24T08:00:00.000Z',
+  reinstatedBy: reviewerId,
+  reinstatementNote: reason,
+  open: false,
 };
 const unavailable = { kind: 'UNAVAILABLE' };
 const problem = (code: string) => ({
@@ -136,18 +154,34 @@ async function loseReply(
   expect(headers.has('idempotency-key')).toBe(false);
   expect(result.correlationId).toBe(headers.get('x-correlation-id'));
   if (!result.recoveryToken) throw new Error('Missing suspension reference');
+  expect(result).toEqual({
+    kind: 'UNKNOWN_OUTCOME',
+    correlationId: headers.get('x-correlation-id'),
+    recoveryToken: expect.any(String),
+  });
   expect(await settleUnresolved(attempt, 'UNRESOLVED')).toBe(true);
   return { token: result.recoveryToken, correlationId: result.correlationId };
 }
 
 it.each([
-  ['SUSPEND', null, 'ACTIVE'],
-  ['SUSPEND', 'SSP_0', 'ACTIVE'],
-  ['REINSTATE', 'SSP_1', 'SUSPENDED'],
+  ['SUSPEND', null, 'ACTIVE', 'lost reply', undefined],
+  ['SUSPEND', 'SSP_0', 'ACTIVE', 'lost reply', undefined],
+  ['REINSTATE', 'SSP_1', 'SUSPENDED', 'lost reply', undefined],
+  ['SUSPEND', null, 'ACTIVE', 'wrong reviewer', { ...opened, suspendedBy: 'USR_OTHER' }],
+  ['SUSPEND', null, 'ACTIVE', 'wrong reason', { ...opened, reason: 'دلیل متفاوت' }],
+  ['REINSTATE', 'SSP_1', 'SUSPENDED', 'wrong reviewer', { ...lifted, reinstatedBy: 'USR_OTHER' }],
+  ['REINSTATE', 'SSP_1', 'SUSPENDED', 'wrong note', { ...lifted, reinstatementNote: 'متن متفاوت' }],
 ] as const)(
-  'recovers the original %s on baseline %s after a later decision, without replay or release',
-  async (command, baseline, supplierStatus) => {
-    const { token, correlationId } = await loseReply(command, baseline);
+  'recovers the original %s on baseline %s after a later %s decision (%s), without replay or release',
+  async (command, baseline, supplierStatus, _cause, episode) => {
+    const write = episode
+      ? gateway(200, {
+          id: supplierId,
+          status: command === 'SUSPEND' ? 'SUSPENDED' : 'ACTIVE',
+          suspensions: [episode],
+        })
+      : undefined;
+    const { token, correlationId } = await loseReply(command, baseline, write);
     const held = await readUnresolved(session, scope);
     if (held.kind !== 'PENDING') throw new Error(held.kind);
     expect(JSON.parse(Buffer.from(token.split('.')[0]!, 'base64url').toString())).toEqual({
@@ -198,14 +232,7 @@ it('requires a receipt when a successful suspension reply already shows reinstat
   const write = gateway(200, {
     id: supplierId,
     status: 'ACTIVE',
-    suspensions: [
-      {
-        id: receipt.suspensionId,
-        suspendedAt: receipt.occurredAt,
-        reinstatedAt: '2026-10-24T08:00:00.000Z',
-        open: false,
-      },
-    ],
+    suspensions: [lifted],
   });
   const { token } = await loseReply('SUSPEND', null, write);
   const read = gateway(200, receipt);
@@ -382,33 +409,29 @@ it.each([
 });
 
 it.each([
-  [
-    201,
-    {
-      id: supplierId,
-      status: 'SUSPENDED',
-      suspensions: [
-        {
-          id: receipt.suspensionId,
-          suspendedAt: receipt.occurredAt,
-          reinstatedAt: null,
-          open: true,
-        },
-      ],
-    },
-    'CREATED',
-  ],
-  [403, problem('FORBIDDEN'), 'FORBIDDEN'],
+  ['SUSPEND', 201, { id: supplierId, status: 'SUSPENDED', suspensions: [opened] }, 'CREATED'],
+  ['REINSTATE', 200, { id: supplierId, status: 'ACTIVE', suspensions: [lifted] }, 'CREATED'],
+  ['SUSPEND', 403, problem('FORBIDDEN'), 'FORBIDDEN'],
 ] as const)(
-  'does not issue a reference for a conclusive %s reply',
-  async (status, answer, kind) => {
-    await begin();
-    const result = await suspendSupplier(
-      session,
-      supplierId,
-      { reason, latestSuspensionId: null },
-      gateway(status, answer).impl,
-    );
+  'does not issue a reference for a conclusive %s %s reply',
+  async (command, status, answer, kind) => {
+    await begin({ command });
+    const write = gateway(status, answer);
+    const result =
+      command === 'SUSPEND'
+        ? await suspendSupplier(
+            session,
+            supplierId,
+            { reason, latestSuspensionId: null },
+            write.impl,
+          )
+        : await reinstateSupplier(
+            session,
+            supplierId,
+            { reason, suspensionId: receipt.suspensionId },
+            write.impl,
+          );
+    expect(write.calls).toHaveLength(1);
     expect(result).toEqual({
       kind,
       correlationId: expect.any(String),

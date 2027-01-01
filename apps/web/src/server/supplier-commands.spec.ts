@@ -932,23 +932,38 @@ describe('private lookup of an unresolved qualification submission', () => {
 
 describe('what is sent to the gateway', () => {
   const OK = { id: 'SUP_1' };
+  const reviewerId = 'USR_REVIEWER';
+  // A matching older review cannot confirm the latest command.
   const previous = {
     id: 'SSP_A',
+    suspendedBy: reviewerId,
+    reason: 'شکایت تکراری',
     suspendedAt: '2026-10-20T08:00:00.000Z',
+    reinstatedBy: reviewerId,
+    reinstatementNote: 'شکایت برطرف شد',
     reinstatedAt: '2026-10-21T08:00:00.000Z',
     open: false,
   };
   const opened = {
     id: 'SSP_B',
+    suspendedBy: reviewerId,
+    reason: 'شکایت تکراری',
     suspendedAt: '2026-10-22T08:00:00.000Z',
+    reinstatedBy: null,
+    reinstatementNote: null,
     reinstatedAt: null,
     open: true,
-    reason: 'private',
   };
-  const lifted = { ...opened, open: false, reinstatedAt: '2026-10-23T08:00:00.000Z' };
+  const lifted = {
+    ...opened,
+    suspendedBy: 'USR_OTHER',
+    reinstatedBy: reviewerId,
+    reinstatementNote: 'شکایت برطرف شد',
+    reinstatedAt: '2026-10-23T08:00:00.000Z',
+    open: false,
+  };
   const suspended = { ...OK, status: 'SUSPENDED', suspensions: [previous, opened] };
   const active = { ...OK, status: 'ACTIVE', suspensions: [lifted, previous] };
-  const reviewerId = 'USR_REVIEWER';
   const reviewer = session(
     tokenFor('ORG-A', ['UNION_ADMIN'], undefined, { sub: S.subject, rasta_uid: reviewerId }),
   );
@@ -1009,7 +1024,12 @@ describe('what is sent to the gateway', () => {
       path: '/v1/suppliers/SUP_1/suspend',
       body: { reason: 'شکایت تکراری', latestSuspensionId: 'SSP_A' },
       run: (impl) =>
-        suspendSupplier(S, 'SUP_1', { reason: 'شکایت تکراری', latestSuspensionId: 'SSP_A' }, impl),
+        suspendSupplier(
+          reviewer,
+          'SUP_1',
+          { reason: 'شکایت تکراری', latestSuspensionId: 'SSP_A' },
+          impl,
+        ),
     },
     {
       name: 'reinstate',
@@ -1017,10 +1037,17 @@ describe('what is sent to the gateway', () => {
       path: '/v1/suppliers/SUP_1/reinstate',
       body: { reason: 'شکایت برطرف شد', suspensionId: 'SSP_B' },
       run: (impl) =>
-        reinstateSupplier(S, 'SUP_1', { reason: 'شکایت برطرف شد', suspensionId: 'SSP_B' }, impl),
+        reinstateSupplier(
+          reviewer,
+          'SUP_1',
+          { reason: 'شکایت برطرف شد', suspensionId: 'SSP_B' },
+          impl,
+        ),
     },
   ];
 
+  const suspend = CALLS.find((call) => call.name === 'suspend')!;
+  const reinstate = CALLS.find((call) => call.name === 'reinstate')!;
   it.each(CALLS)(
     '$name: POSTs the body to $path with the bearer token and no Idempotency-Key',
     async (call) => {
@@ -1038,14 +1065,12 @@ describe('what is sent to the gateway', () => {
       expect(seen[0]!.url).toBe(`http://gateway.test:3000${call.path}`);
       expect(seen[0]!.method).toBe('POST');
       expect(seen[0]!.body).toEqual(call.body);
-      const sender = call.decision ? reviewer : S;
+      const sender = call.decision || call === suspend || call === reinstate ? reviewer : S;
       expect(seen[0]!.headers.get('authorization')).toBe(`Bearer ${sender.accessToken}`);
       expect(seen[0]!.headers.has('idempotency-key')).toBe(false);
     },
   );
 
-  const suspend = CALLS.find((call) => call.name === 'suspend')!;
-  const reinstate = CALLS.find((call) => call.name === 'reinstate')!;
   const oldest = {
     ...previous,
     id: 'SSP_Z',
@@ -1093,6 +1118,62 @@ describe('what is sent to the gateway', () => {
   const intervening = { ...previous, id: 'SSP_X', suspendedAt: previous.reinstatedAt };
   const later = { ...lifted, id: 'SSP_C', suspendedAt: lifted.reinstatedAt };
   it.each<[string, typeof suspend, unknown]>([
+    [
+      'missing suspending reviewer',
+      suspend,
+      { ...suspended, suspensions: [previous, { ...opened, suspendedBy: undefined }] },
+    ],
+    [
+      'login subject in place of suspending reviewer',
+      suspend,
+      { ...suspended, suspensions: [previous, { ...opened, suspendedBy: reviewer.subject }] },
+    ],
+    [
+      'missing suspension reason',
+      suspend,
+      { ...suspended, suspensions: [previous, { ...opened, reason: undefined }] },
+    ],
+    [
+      'padded suspension reason',
+      suspend,
+      { ...suspended, suspensions: [previous, { ...opened, reason: opened.reason + ' ' }] },
+    ],
+    [
+      'open episode with a reinstating reviewer',
+      suspend,
+      { ...suspended, suspensions: [previous, { ...opened, reinstatedBy: reviewerId }] },
+    ],
+    [
+      'open episode with a reinstatement note',
+      suspend,
+      {
+        ...suspended,
+        suspensions: [previous, { ...opened, reinstatementNote: lifted.reinstatementNote }],
+      },
+    ],
+    [
+      'missing reinstating reviewer',
+      reinstate,
+      { ...active, suspensions: [previous, { ...lifted, reinstatedBy: null }] },
+    ],
+    [
+      'login subject in place of reinstating reviewer',
+      reinstate,
+      { ...active, suspensions: [previous, { ...lifted, reinstatedBy: reviewer.subject }] },
+    ],
+    [
+      'absent reinstatement note',
+      reinstate,
+      { ...active, suspensions: [previous, { ...lifted, reinstatementNote: null }] },
+    ],
+    [
+      'padded reinstatement note',
+      reinstate,
+      {
+        ...active,
+        suspensions: [previous, { ...lifted, reinstatementNote: lifted.reinstatementNote + ' ' }],
+      },
+    ],
     [
       'sub-millisecond overlap',
       suspend,
@@ -1194,13 +1275,27 @@ describe('what is sent to the gateway', () => {
   it('confirms a first suspension only when the new episode stands alone', async () => {
     const body = { reason: 'شکایت تکراری', latestSuspensionId: null };
     const first = gateway(200, { ...suspended, suspensions: [opened] });
-    expect(await suspendSupplier(S, OK.id, body, first.impl)).toEqual({
+    expect(await suspendSupplier(reviewer, OK.id, body, first.impl)).toEqual({
       kind: 'CREATED',
       data: OK,
       correlationId: expect.any(String),
     });
     const stale = gateway(200, suspended);
-    expect((await suspendSupplier(S, OK.id, body, stale.impl)).kind).toBe('UNKNOWN_OUTCOME');
+    expect((await suspendSupplier(reviewer, OK.id, body, stale.impl)).kind).toBe('UNKNOWN_OUTCOME');
+  });
+
+  it('cannot confirm a suspension using a login subject without a platform identity', async () => {
+    const caller = session(tokenFor('ORG-A', ['UNION_ADMIN'], undefined, { sub: S.subject }));
+    const { impl, seen } = gateway(200, {
+      ...suspended,
+      suspensions: [{ ...opened, suspendedBy: caller.subject }],
+    });
+    const body = { reason: opened.reason, latestSuspensionId: null };
+    expect(await suspendSupplier(caller, OK.id, body, impl)).toEqual({
+      kind: 'UNKNOWN_OUTCOME',
+      correlationId: expect.any(String),
+    });
+    expect(seen).toHaveLength(1);
   });
 
   for (const { name, decision, run } of CALLS) {
