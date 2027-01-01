@@ -4,7 +4,12 @@ import { z } from 'zod';
 import { PortalSidebar, visiblePortalNavigation } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { Presentation } from '@/app/Presentation';
-import { AGGREGATIONS, PURCHASE_REWARDS, SUPPLIER_INVITATIONS } from '@/app/nav';
+import {
+  AGGREGATIONS,
+  INVENTORY_NAV_ITEM,
+  PURCHASE_REWARDS,
+  SUPPLIER_INVITATIONS,
+} from '@/app/nav';
 import { returnDetailHref } from '@/app/returns/ReturnsScreen';
 import { walletReviewHref } from '@/app/wallet/transaction-navigation';
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
@@ -15,6 +20,7 @@ import { contextHref } from '@/lib/page-context';
 import { disputeOrderHref } from '@/lib/transaction-dispute-fields';
 import { canRecordAssetCompliance } from '@/server/asset-records';
 import { financialReader } from '@/server/financial-read';
+import { shipmentFilter } from '@/server/inventory';
 import { personalInbox, REWARD_RULES_PATH } from '@/server/notifications';
 import { pageContext, personalNoticeHref } from '@/server/page-context';
 import { canReadPlatformOrganizations } from '@/server/platform-organizations';
@@ -39,6 +45,7 @@ import { markNotificationRead } from './actions';
 import { Agenda, type AgendaItem, type JalaliDay } from './Agenda';
 
 const READ_CHECK_PURPOSE = 'notification-read-recheck';
+const INCOMING_SIDE = 'consignee';
 const readCheckSchema = z.object({ tag: z.string().min(1) });
 
 function supplierDetail(session: WebSession, supplierId: string): Pick<AgendaItem, 'detail'> {
@@ -77,12 +84,14 @@ export async function Center({
   const hasPayment = inbox?.items.some(({ paymentHistory }) => paymentHistory);
   const hasRewardRules = inbox?.items.some(({ rewardRules }) => rewardRules);
   const hasRfqInvitation = inbox?.items.some(({ rfqInvitation }) => rfqInvitation);
+  const hasIncomingShipments = inbox?.items.some(({ incomingShipments }) => incomingShipments);
   const hasSupplier = inbox?.items.some(({ supplierId }) => supplierId);
   const navigation =
     hasInsurance ||
     hasPayment ||
     hasRewardRules ||
     hasRfqInvitation ||
+    hasIncomingShipments ||
     hasSupplier ||
     inbox?.items.some(({ orderId, returnId, reward }) => orderId || returnId || reward)
       ? visiblePortalNavigation(session)
@@ -103,6 +112,13 @@ export async function Center({
     navigation.some(({ destination }) => destination === SUPPLIER_INVITATIONS) &&
     discoveryViews(session).includes('supplier')
       ? personalNoticeHref(session, AGGREGATIONS, { view: 'supplier' })
+      : undefined;
+  // Warehouse access alone does not grant incoming shipment reads.
+  const incomingShipmentsHref =
+    hasIncomingShipments &&
+    navigation.some(({ href }) => href === INVENTORY_NAV_ITEM.href) &&
+    shipmentFilter(session, INCOMING_SIDE).side === INCOMING_SIDE
+      ? personalNoticeHref(session, INVENTORY_NAV_ITEM.href + '#shipments', { side: INCOMING_SIDE })
       : undefined;
   const canOpenRewards = navigation.some(({ destination }) => destination === PURCHASE_REWARDS);
   // Grants and levels cover any activity. Rule receipts require separate read access.
@@ -151,6 +167,9 @@ export async function Center({
           : {}),
         ...(rfqInvitationHref && message.rfqInvitation
           ? { detail: { href: rfqInvitationHref, label: 'مشاهدهٔ دعوت‌نامه‌های استعلام قیمت' } }
+          : {}),
+        ...(incomingShipmentsHref && message.incomingShipments
+          ? { detail: { href: incomingShipmentsHref, label: 'مشاهدهٔ محموله‌های ورودی' } }
           : {}),
         ...(canOpenOrders && message.orderId
           ? { detail: { href: disputeOrderHref(context, message.orderId), label: 'مشاهدهٔ سفارش' } }

@@ -2,12 +2,14 @@ import {
   ID_PREFIXES,
   RETURN_REQUEST_AGGREGATE,
   RFQ_AGGREGATE,
+  SHIPMENT_AGGREGATE,
   ULID_REGEX,
   assetIdSchema,
   prefixedIdSchema,
   returnResolvedPayloadSchema,
   rfqIssuedPayloadSchema,
   seedIdSchema,
+  shipmentDispatchedPayloadSchema,
 } from '@rasta/contracts';
 import { z } from 'zod';
 
@@ -77,6 +79,7 @@ type InboxItem = z.infer<typeof message> & {
   reward?: true;
   rewardRules?: true;
   rfqInvitation?: true;
+  incomingShipments?: true;
   orderId?: string;
   returnId?: string;
   supplierId?: string;
@@ -121,6 +124,15 @@ function inboxItem({
       RFQ_INVITATION_PATH.test(actionPath) &&
       rfqIssuedPayloadSchema.shape.rfqId.safeParse(subjectId).success
       ? { ...item, rfqInvitation: true }
+      : item;
+  }
+  if (typeof ruleKey === 'string' && ruleKey.startsWith('shipment.')) {
+    // Different senders can reuse a shipment ID. Only expose the recipient's queue.
+    return ruleKey === 'shipment.dispatched' &&
+      subjectType === SHIPMENT_AGGREGATE &&
+      actionPath === null &&
+      shipmentDispatchedPayloadSchema.shape.shipmentId.safeParse(subjectId).success
+      ? { ...item, incomingShipments: true }
       : item;
   }
   if (typeof ruleKey === 'string' && ruleKey.startsWith('supplier.')) {

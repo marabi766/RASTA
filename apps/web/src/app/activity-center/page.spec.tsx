@@ -3,6 +3,7 @@ import { fireEvent, render, screen } from '@testing-library/react';
 
 import AssetDossierPage from '@/app/assets/[id]/page';
 import CalendarPage from '@/app/calendar/page';
+import InventoryPage from '@/app/inventory/page';
 import OrderPage from '@/app/orders/[id]/page';
 import DiscoveryPage from '@/app/procurement/discovery/page';
 import ReturnPage from '@/app/returns/[id]/page';
@@ -35,6 +36,8 @@ jest.mock('@/app/PortalSidebar', () => ({
   PortalSidebar: () => null,
 }));
 let mockPartsEnabled = true;
+let mockInventoryEnabled = true;
+let mockWarehouseReaders: string[] = [];
 let mockSuppliersEnabled = true;
 let mockAssetsEnabled = true;
 let mockInsuranceEnabled = true;
@@ -50,6 +53,7 @@ jest.mock('@/server/province', () => {
     },
     provincePageEnabled: (href: string) => {
       if (href === '/assets') return mockAssetsEnabled;
+      if (href === '/inventory') return mockInventoryEnabled;
       if (href === '/suppliers') return mockSuppliersEnabled;
       if (href === '/wallet') return mockWalletEnabled;
       if (href.startsWith('/rewards?')) return true;
@@ -76,7 +80,7 @@ jest.mock('@/server/env', () => ({
     WEB_SESSION_SECRET: 't'.repeat(48),
     WEB_SESSION_MAX_AGE_SECONDS: 3600,
     WEB_INVENTORY_ROLES: [],
-    WEB_INVENTORY_READER_ROLES: [],
+    WEB_INVENTORY_READER_ROLES: mockWarehouseReaders,
     WEB_PROJECT_ROLES: [],
     WEB_PROJECT_READER_ROLES: [],
     WEB_CONTRACT_READER_ROLES: [],
@@ -211,6 +215,8 @@ beforeEach(() => {
   jest.clearAllMocks();
   gateway.mockReset();
   mockPartsEnabled = true;
+  mockInventoryEnabled = true;
+  mockWarehouseReaders = [];
   mockSuppliersEnabled = true;
   mockAssetsEnabled = true;
   mockInsuranceEnabled = true;
@@ -802,6 +808,174 @@ function supplierSession(roles: string[], claims: Record<string, unknown> = {}):
     }),
   };
 }
+
+describe('shipment dispatch notices', () => {
+  const notice = {
+    ...unread,
+    ruleKey: 'shipment.dispatched',
+    subjectType: 'Shipment',
+    subjectId: 'SHP_' + '1'.repeat(26),
+    actionPath: null,
+  };
+  const name = 'مشاهدهٔ محموله‌های ورودی';
+  const owner = supplierSession(['OPERATOR']);
+  const readers = process.env.INVENTORY_CONSIGNEE_READER_ROLES;
+
+  beforeEach(() => {
+    process.env.INVENTORY_CONSIGNEE_READER_ROLES = 'OPERATOR';
+    mockWarehouseReaders = ['FLEET_MANAGER'];
+    current.mockResolvedValue(owner);
+  });
+
+  afterEach(() => {
+    if (readers === undefined) delete process.env.INVENTORY_CONSIGNEE_READER_ROLES;
+    else process.env.INVENTORY_CONSIGNEE_READER_ROLES = readers;
+  });
+
+  function follow(url: URL): ReturnType<typeof InventoryPage> {
+    return InventoryPage({ searchParams: Promise.resolve(Object.fromEntries(url.searchParams)) });
+  }
+
+  it('opens the incoming queue without selecting or receiving either sender’s shipment', async () => {
+    const shipments = ['ORG-SENDER-A', 'ORG-SENDER-C'].map((organizationId) => ({
+      organizationId,
+      id: notice.subjectId,
+      consigneeOrganizationId: member.organizationId,
+      originWarehouseId: 'WH_' + '2'.repeat(26),
+      status: 'DISPATCHED',
+      createdAt: unread.createdAt,
+      dispatchedAt: unread.createdAt,
+      deliveredAt: null,
+      version: 2,
+    }));
+    // The service deduplicates per sender. The inbox only exposes distinct notice IDs.
+    const ids = shipments.map((_, index) => 'NTF_dispatch_' + index);
+    deliverNotices(...ids.map((id) => ({ ...notice, id })), unread);
+    const view = render(await inboxPage());
+    await expect(jest.mocked(personalInbox).mock.results[0]?.value).resolves.toEqual({
+      items: [...ids.map((id) => ({ ...unread, id, incomingShipments: true })), unread],
+      hasMore: false,
+    });
+    const links = screen.getAllByRole<HTMLAnchorElement>('link', { name });
+    expect(links).toHaveLength(2);
+    expect(links[0]?.href).toBe(links[1]?.href);
+    expect(view.container.innerHTML).not.toContain(notice.subjectId);
+    expect(gateway).toHaveBeenCalledTimes(1);
+    for (const link of links) {
+      expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+      const url = new URL(link.href);
+      expect(url.origin).toBe(window.location.origin);
+      expect(url.pathname).toBe('/inventory');
+      expect(url.hash).toBe('#shipments');
+      expect(Object.fromEntries(url.searchParams)).toEqual({
+        side: 'consignee',
+        ctx: pageContext(owner),
+        noticeOwner: expect.stringMatching(/^[\w-]{43}$/),
+      });
+      gateway.mockResolvedValueOnce({
+        correlationId: 'test',
+        data: { items: shipments, hasMore: false, nextCursor: null },
+      });
+      view.rerender(await follow(url));
+      expect(view.container.querySelector(url.hash)).toHaveTextContent('محموله‌ها');
+      expect(screen.getByRole('link', { name: 'ورودی', current: 'page' })).toBeInTheDocument();
+      expect(screen.getAllByText(notice.subjectId)).toHaveLength(2);
+    }
+    expect(gateway.mock.calls.map(([request]) => request.path)).toEqual([
+      '/v1/notifications?limit=100',
+      '/v1/shipments?limit=20&side=consignee',
+      '/v1/shipments?limit=20&side=consignee',
+    ]);
+    for (const [request] of gateway.mock.calls) {
+      expect(request.method ?? 'GET').toBe('GET');
+      expect(credentialHeaders(request.credential)['x-organization-id']).toBe(
+        member.organizationId,
+      );
+    }
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('keeps a dual reader on incoming shipments and rejects a saved link for another recipient', async () => {
+    const dual = supplierSession(['OPERATOR', 'FLEET_MANAGER']);
+    current.mockResolvedValue(dual);
+    deliverNotices(notice);
+    const view = render(await inboxPage());
+    const url = new URL(screen.getByRole<HTMLAnchorElement>('link', { name }).href);
+    expect(url.searchParams.get('side')).toBe('consignee');
+    // A dispatch notice can outlive the queue entry. Never substitute a shipment or receipt.
+    gateway.mockResolvedValue({
+      correlationId: 'test',
+      data: { items: [], hasMore: false, nextCursor: null },
+    });
+    view.rerender(await follow(url));
+    expect(screen.getByText('محموله‌ای نیست')).toBeInTheDocument();
+    expect(screen.queryByText(notice.subjectId)).toBeNull();
+    expect(gateway.mock.calls.map(([request]) => request.path)).toContain(
+      '/v1/shipments?limit=20&side=consignee',
+    );
+    gateway.mockClear();
+    for (const changed of [
+      { ...dual, organizationId: 'ORG-TEST-A' },
+      { ...dual, subject: 'different-reader' },
+      supplierSession(['OPERATOR', 'FLEET_MANAGER'], { rasta_uid: 'USR-OTHER' }),
+    ]) {
+      current.mockResolvedValue(changed);
+      await expect(follow(url)).rejects.toThrow('not found');
+    }
+    current.mockResolvedValue(dual);
+    url.searchParams.set('noticeOwner', 'a'.repeat(43));
+    await expect(follow(url)).rejects.toThrow('not found');
+    expect(gateway).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['disabled inventory', owner, false],
+    ['warehouse access alone', supplierSession(['FLEET_MANAGER']), true],
+    ['auditor', supplierSession(['OPERATOR', 'AUDITOR']), true],
+    [
+      'system administrator',
+      supplierSession(['OPERATOR'], { realm_access: { roles: ['SYSTEM_ADMIN'] } }),
+      true,
+    ],
+    ['missing recipient identity', supplierSession(['OPERATOR'], { rasta_uid: undefined }), true],
+  ] as const)('leaves the notice readable for %s', async (_, reader, enabled) => {
+    current.mockResolvedValue(reader);
+    mockInventoryEnabled = enabled;
+    deliverNotices(notice);
+    render(await inboxPage());
+    expect(screen.queryByRole('link', { name })).toBeNull();
+    expect(screen.getByRole('button', { name: /علامت‌گذاری/ })).toBeInTheDocument();
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(write).not.toHaveBeenCalled();
+  });
+
+  it('ignores untrusted shipment actions, invalid identities and unrelated shipment rules', async () => {
+    const invalid = [
+      { ruleKey: 'shipment.delivered' },
+      { subjectType: 'Order' },
+      { subjectId: 'SHP_invalid' },
+      { actionPath: undefined },
+      { actionPath: '/inventory/shipments/' + notice.subjectId },
+      orderNotice,
+    ].map((fields, index) => ({
+      ...notice,
+      ...fields,
+      incomingShipments: true,
+      id: 'NTF_bad_' + index,
+    }));
+    deliverNotices(...invalid);
+    render(await inboxPage());
+    await expect(jest.mocked(personalInbox).mock.results[0]?.value).resolves.toEqual({
+      items: invalid.map(({ id }) => ({ ...unread, id })),
+      hasMore: false,
+    });
+    expect(screen.queryByRole('link', { name })).toBeNull();
+    expect(screen.queryByRole('link', { name: openOrder })).toBeNull();
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(write).not.toHaveBeenCalled();
+  });
+});
 
 describe('confidential RFQ invitations', () => {
   const notice = {
