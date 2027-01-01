@@ -522,6 +522,14 @@ function serviceNames(services: ServiceMap): string[] {
 const paymentReconciliation = '/v1/payment-intents/sample/reconciliation';
 const paymentResolution = `${paymentReconciliation}/resolutions/sample` as const;
 const supplierDirectoryPath = '/v1/suppliers';
+const ownerIssuancePath = '/v1/rewards/me/issuance';
+
+// The owner reads also require insurance (server/rewards.ts, issuanceOwner).
+// The rewards gateway alone cannot establish access to these records.
+function isOwnerIssuance(id: string): boolean {
+  return id === ownerIssuancePath || id.startsWith(`${ownerIssuancePath}/`);
+}
+
 const apiOperations = [
   ['/v1/orders', 'marketplace', 'ثبت سفارش مستقیم قطعات'],
   ['/v1/aggregations', 'procurement', 'تجمیع نیازهای خرید گروهی'],
@@ -529,6 +537,12 @@ const apiOperations = [
   ['/v1/warehouses', 'inventory', 'مشاهدهٔ انبارها'],
   ['/v1/return-shipments', 'inventory', 'پیگیری حمل مرجوعی قطعات'],
   ['/v1/rewards/me', 'economic', 'مشاهدهٔ پاداش‌ها'],
+  [ownerIssuancePath, 'economic', 'سوابق امتیازهای من از صدور بیمه‌نامه'],
+  [`${ownerIssuancePath}/outcomes`, 'economic', 'فهرست نتایج صدور بیمه‌نامه‌های من'],
+  [`${ownerIssuancePath}/outcome`, 'economic', 'پیگیری نتیجهٔ صدور یک بیمه‌نامه'],
+  [`${ownerIssuancePath}/revoked-outcomes`, 'economic', 'همهٔ ابطال‌های صدور بیمه‌نامه‌های من'],
+  [`${ownerIssuancePath}/revocations`, 'economic', 'فهرست ابطال‌های پیش از ثبت امتیاز صدور'],
+  [`${ownerIssuancePath}/revocation`, 'economic', 'پیگیری یک ابطال پیش از ثبت امتیاز صدور'],
   [supplierDirectoryPath, 'supplier', 'مشاهدهٔ فهرست تأمین‌کنندگان'],
   ['/v1/suppliers/registrations/lookup', 'supplier', 'پیگیری رسید ثبت تأمین‌کننده'],
   ['/v1/suppliers/qualifications', 'supplier', 'مشاهدهٔ صف بررسی صلاحیت تأمین‌کنندگان'],
@@ -659,6 +673,7 @@ function effectiveApiAccess(
   const enabled = new Set<OperationId>();
   for (const [path, owner] of apiOperations) {
     if (!provinceApiAvailable(path, hasModule, hasService)) continue;
+    if (isOwnerIssuance(path) && !hasModule('insurance')) continue;
     if (!hasService(owner)) return null;
     enabled.add(path);
   }
@@ -2274,6 +2289,7 @@ function PlannerEditor({
   }
   const reviewAccess = plan.canReview && changed && (!pending || mixedSelection);
   const access = reviewAccess ? reviewTarget(proposed) : null;
+  const blockedIssuance = access?.operations.blocked.filter(({ id }) => isOwnerIssuance(id)) ?? [];
   const canRestoreModule = validatedDraft && access && !confirmation && (!review || verified);
   // A selected mix must be valid as a whole, with a consistent gateway projection.
   const canConfirm = removal
@@ -2282,6 +2298,7 @@ function PlannerEditor({
   function restoresOperation(item: ModuleOption, { id, required, owner }: Operation): boolean {
     // Suggest inactive providers only for requirements lost from the refreshed source.
     if (proposed.has(item.id) || (!item.selected && activeAccess?.has(id))) return false;
+    if (isOwnerIssuance(id)) return item.id === required || item.id === 'insurance';
     // A retained line (e.g. insurance) may still lose its last economic provider.
     return required && !proposed.has(required)
       ? item.id === required
@@ -2469,7 +2486,7 @@ function PlannerEditor({
 
   function renderDraftAddition(
     item: ModuleOption,
-    intent: 'retain' | 'add' | 'history' | 'destination',
+    intent: 'retain' | 'add' | 'history' | 'issuance' | 'destination',
   ): ReactElement | null {
     // Only the current row supplies prerequisites, even when comparing a file.
     const needed = rows.find((row) => row.item.id === item.id)?.missingForRow;
@@ -2478,6 +2495,7 @@ function PlannerEditor({
       retain: 'حفظ «' + item.label + '» در پیش‌نویس',
       add: 'افزودن «' + item.label + '» به پیش‌نویس',
       history: 'بازگرداندن «' + item.label + '» برای حفظ سوابق کیف پول',
+      issuance: 'بازگرداندن «' + item.label + '» برای حفظ سوابق صدور بیمه‌نامه',
       destination: 'بازگرداندن «' + item.label + '» برای مقصد ضروری',
     };
     return (
@@ -3525,6 +3543,21 @@ function PlannerEditor({
                       {changes('عملیاتی که فعال می‌مانند', access.operations.retained)}
                       {changes('عملیاتی که فعال می‌شوند', access.operations.added)}
                     </dl>
+                    {blockedIssuance.length > 0 && (
+                      <div className="mt-3 space-y-2">
+                        <p>
+                          مشاهدهٔ سوابق امتیاز و ابطال صدور بیمه‌نامه به هر دو ماژول «بیمه» و
+                          «پاداش‌ها» نیاز دارد. فقط صاحب حساب با مجوز لازم در سازمان فعال می‌تواند
+                          سوابق شبیه‌سازی‌شدهٔ خود را ببیند.
+                        </p>
+                        {canRestoreModule &&
+                          options
+                            .filter((item) =>
+                              blockedIssuance.some((op) => restoresOperation(item, op)),
+                            )
+                            .map((item) => renderDraftAddition(item, 'issuance'))}
+                      </div>
+                    )}
                   </div>
                   <WalletHistoryImpact history={access.history}>
                     {canRestoreModule &&
@@ -3581,7 +3614,7 @@ function PlannerEditor({
                               {operation.label} —{' '}
                               {providers.map((item, index) => (
                                 <Fragment key={item.id}>
-                                  {index > 0 && ' یا '}
+                                  {index > 0 && (isOwnerIssuance(operation.id) ? ' و ' : ' یا ')}
                                   <PlannerLink targetId={panelId + '-' + item.id}>
                                     {item.label}
                                   </PlannerLink>

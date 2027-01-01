@@ -12,8 +12,9 @@ import {
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 import { provinceApiAvailable } from '@/lib/province-api';
-import { provinceProfile } from '@/server/province';
+import { moduleEnabled, provinceProfile } from '@/server/province';
 import { mayReadRefundQueue } from '@/server/refund-reconciliation';
+import { lookupIssuance } from '@/server/rewards';
 import { actingAccessToken } from '@/test/session-token';
 import activation from '../../../../../packages/config/province-activation.fixture.json';
 import { MAX_LIST_BYTES } from './province-backup';
@@ -27,7 +28,7 @@ jest.mock('./ReviewedPlanDownload', () => {
   return { ReviewedPlanDownload: jest.fn(actual.ReviewedPlanDownload) };
 });
 
-jest.mock('@/server/province', () => ({ provinceProfile: jest.fn() }));
+jest.mock('@/server/province', () => ({ provinceProfile: jest.fn(), moduleEnabled: jest.fn() }));
 // Record the paths passed to the actual gate even when several operations share a service.
 jest.mock('@/lib/province-api', () => {
   const actual = jest.requireActual<typeof import('@/lib/province-api')>('@/lib/province-api');
@@ -507,6 +508,157 @@ it('rechecks a required business line when importing a plan and restoring RFQ pr
     fireEvent.click(screen.getByRole('button', { name: undoAddition }));
     expect(getPlan()).toBeNull();
     expect(screen.getByRole('alert')).toHaveTextContent(procurementLine);
+  });
+});
+
+const ownerIssuanceOperations = [
+  ['/v1/rewards/me/issuance', 'سوابق امتیازهای من از صدور بیمه‌نامه'],
+  ['/v1/rewards/me/issuance/outcomes', 'فهرست نتایج صدور بیمه‌نامه‌های من'],
+  ['/v1/rewards/me/issuance/outcome', 'پیگیری نتیجهٔ صدور یک بیمه‌نامه'],
+  ['/v1/rewards/me/issuance/revoked-outcomes', 'همهٔ ابطال‌های صدور بیمه‌نامه‌های من'],
+  ['/v1/rewards/me/issuance/revocations', 'فهرست ابطال‌های پیش از ثبت امتیاز صدور'],
+  ['/v1/rewards/me/issuance/revocation', 'پیگیری یک ابطال پیش از ثبت امتیاز صدور'],
+] as const;
+const issuanceReview = () => within(screen.getByRole('group', { name: 'اثر طرح بر عملیات استان' }));
+const restoreRewards = 'بازگرداندن «پاداش‌ها» برای حفظ سوابق صدور بیمه‌نامه';
+const restoreInsurance = 'بازگرداندن «بیمه» برای حفظ سوابق صدور بیمه‌نامه';
+
+async function expectIssuanceGates(
+  modules: ProvinceModule[],
+  rewards: boolean,
+  insurance: boolean,
+): Promise<void> {
+  withDeploymentGates(JSON.stringify({ provinceId, modules }), (gates) => {
+    expect(gates.provinceApiEnabled('/v1/rewards/me')).toBe(rewards);
+    for (const [path] of ownerIssuanceOperations)
+      expect(gates.provinceApiEnabled(path)).toBe(rewards);
+    expect(gates.moduleEnabled('insurance')).toBe(insurance);
+    jest.mocked(moduleEnabled).mockImplementation(gates.moduleEnabled);
+  });
+  // An invalid reference stops an eligible owner at validation, before any gateway request.
+  const claims = { rasta_uid: 'USR-1' };
+  const session = {
+    subject: 'USR-1',
+    username: 'owner',
+    organizationId: 'ORG-A',
+    accessToken: actingAccessToken('ORG-A', ['OPERATOR'], claims),
+    accessTokenExpiresAt: 2_000_000_000,
+    refreshToken: 'fixture',
+    csrfToken: 'csrf',
+    issuedAt: 1_900_000_000,
+  };
+  const request = { reference: '' };
+  try {
+    expect(await lookupIssuance(session, request)).toEqual({
+      kind: rewards && insurance ? 'invalid' : 'forbidden',
+    });
+    for (const denied of [
+      { organizationId: 'ORG-B' },
+      { accessToken: actingAccessToken('ORG-A', ['OPERATOR', 'AUDITOR'], claims) },
+      { accessToken: actingAccessToken('ORG-A', ['OPERATOR'], { sub: session.subject }) },
+    ]) {
+      expect(await lookupIssuance({ ...session, ...denied }, request)).toEqual({
+        kind: 'forbidden',
+      });
+    }
+  } finally {
+    jest.mocked(moduleEnabled).mockReset();
+  }
+}
+
+it('restores required owner issuance history and revocations while insurance and wallet access remain', async () => {
+  const modules: ProvinceModule[] = ['insurance', 'inventory', 'rewards', ...targetModules];
+  jest.mocked(provinceApiAvailable).mockClear();
+  const { container } = boot(modules);
+  const running = provinceProfile();
+  await expectLocalOnly(async () => {
+    toggle('مدیریت موجودی انبار');
+    toggle('پاداش‌ها');
+    const removed = JSON.parse(download()).modules;
+    expect(removed).toEqual(['insurance', ...targetModules]);
+    expectProjectedVisibility(JSON.stringify({ provinceId, modules: removed }), true);
+    const review = issuanceReview();
+    const blocked = review.getByText('عملیاتی که مسدود می‌شوند').nextElementSibling;
+    expect(review.getByText(/فقط صاحب حساب/)).toHaveTextContent('در سازمان فعال');
+    expect(review.getByText(/مجوز هر کاربر/)).toHaveTextContent('نقش و سازمان او');
+    expect(
+      historyImpact().getByText('سوابقی که در دسترس می‌مانند').nextElementSibling,
+    ).toHaveTextContent('سوابق حوزهٔ بیمه');
+    for (const [path, label] of ownerIssuanceOperations) {
+      expect(provinceApiAvailable).toHaveBeenCalledWith(
+        path,
+        expect.any(Function),
+        expect.any(Function),
+      );
+      expect(blocked).toHaveTextContent(label);
+      toggle(label);
+    }
+    await expectIssuanceGates(removed, false, true);
+    expect(
+      requiredOperations().getByRole('checkbox', { name: 'مشاهدهٔ پاداش‌ها' }),
+    ).not.toBeChecked();
+    expect(getPlan()).toBeNull();
+    const links = within(screen.getByRole('alert')).getAllByRole('link');
+    expect(links).toHaveLength(ownerIssuanceOperations.length);
+    for (const link of links) expect(link).toHaveAccessibleName('پاداش‌ها');
+    expect(review.getAllByRole('button')).toHaveLength(1);
+    fireEvent.click(review.getByRole('button', { name: restoreRewards }));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(review.queryByRole('button', { name: restoreRewards })).toBeNull();
+    const retained = review.getByText('عملیاتی که فعال می‌مانند').nextElementSibling;
+    for (const [, label] of ownerIssuanceOperations) {
+      expect(retained).toHaveTextContent(label);
+      expect(requiredOperations().getByRole('checkbox', { name: label })).toBeChecked();
+    }
+    const restored = JSON.parse(download());
+    expect(restored).toEqual({
+      format: 'province-change-v1',
+      source: createHash('sha256')
+        .update(JSON.stringify([provinceId, [...modules].sort()]))
+        .digest('hex'),
+      modules: ['insurance', 'parts', 'procurement', 'rewards', 'rfq'],
+    });
+    await expectIssuanceGates(restored.modules, true, true);
+    expect(provinceProfile()).toBe(running);
+    expect(running.modules).toEqual(modules);
+    fireEvent.click(screen.getByRole('button', { name: undoSingleAddition }));
+    expect(getPlan()).toBeNull();
+    expect(await axe(container)).toHaveNoViolations();
+  });
+});
+
+it('keeps owner issuance blocked until both modules return even when generic rewards are available', async () => {
+  boot(['insurance', 'rewards', ...targetModules]);
+  await expectLocalOnly(async () => {
+    toggle('مدیریت موجودی انبار');
+    toggle('بیمه');
+    await expectIssuanceGates(JSON.parse(download()).modules, true, false);
+    const review = issuanceReview();
+    expect(review.getByText('عملیاتی که فعال می‌مانند').nextElementSibling).toHaveTextContent(
+      'مشاهدهٔ پاداش‌ها',
+    );
+    const revocation = 'پیگیری یک ابطال پیش از ثبت امتیاز صدور';
+    toggle(revocation);
+    expect(getPlan()).toBeNull();
+    expect(within(screen.getByRole('alert')).getByRole('link')).toHaveAccessibleName('بیمه');
+    toggle('پاداش‌ها');
+    const warning = screen.getByRole('alert');
+    expect(warning).toHaveTextContent(revocation);
+    expect(within(warning).getAllByRole('link')).toHaveLength(2);
+    expect(warning).not.toHaveTextContent(' یا ');
+    fireEvent.click(review.getByRole('button', { name: restoreRewards }));
+    expect(getPlan()).toBeNull();
+    expect(within(screen.getByRole('alert')).getByRole('link')).toHaveAccessibleName('بیمه');
+    fireEvent.click(review.getByRole('button', { name: restoreInsurance }));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(JSON.parse(download()).modules).toEqual([
+      'insurance',
+      'inventory',
+      'parts',
+      'procurement',
+      'rewards',
+      'rfq',
+    ]);
   });
 });
 
