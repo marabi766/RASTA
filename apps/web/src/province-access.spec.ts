@@ -707,6 +707,7 @@ it.each([
   );
   const reads = [
     [baseUrl, '/v1/suppliers?limit=1'],
+    [baseUrl, '/v1/suppliers/sample/performance'],
     [baseUrl, '/v1/%53UPPLIERS/S1'],
     [baseUrl + '/portal/', 'v1%2Fsuppliers%2FS1'],
   ] as const;

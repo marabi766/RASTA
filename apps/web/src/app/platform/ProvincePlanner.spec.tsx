@@ -760,6 +760,11 @@ it('rechecks required operations for file choices, replacement, prerequisite rep
   });
 });
 
+const supplierPerformance = [
+  '/v1/suppliers/sample/performance',
+  'مشاهدهٔ عملکرد تأمین‌کنندهٔ سازمان خود',
+] as const;
+
 const supplierReceipts = [
   ['/v1/suppliers/registrations/lookup', 'پیگیری رسید ثبت تأمین‌کننده'],
   ['/v1/suppliers/sample/suspensions/lookup', 'پیگیری رسید تعلیق یا رفع تعلیق تأمین‌کننده'],
@@ -780,6 +785,7 @@ const supplierOversight = [
 ] as const;
 
 const supplierOperations = [
+  supplierPerformance,
   ...supplierQualificationRequests,
   ['/v1/suppliers/sample/qualifications/lookup', 'پیگیری درخواست صلاحیت تأمین‌کننده'],
   ['/v1/suppliers/sample/qualifications/sample/approve', 'تأیید صلاحیت تأمین‌کننده'],
@@ -876,7 +882,12 @@ it.each(['/v1/documents', '/v1/suppliers'])(
   },
 );
 
-it.each([...supplierQualificationRequests, ...supplierOversight, ...supplierReceipts])(
+it.each([
+  supplierPerformance,
+  ...supplierQualificationRequests,
+  ...supplierOversight,
+  ...supplierReceipts,
+])(
   'requires explicit restoration of %s only after the last supplier provider is removed',
   async (path, label) => {
     const modules: ProvinceModule[] = ['insurance', 'parts', 'procurement'];
@@ -988,7 +999,7 @@ it.each([
   'rejects stale or foreign supplier selections after switching to $provinceId with $modules',
   async ({ provinceId: nextId, modules, provider }) => {
     const { rerender } = boot(['insurance', 'parts']);
-    const required = [...supplierQualificationRequests, ...supplierReceipts];
+    const required = [supplierPerformance, ...supplierQualificationRequests, ...supplierReceipts];
     await expectLocalOnly(async () => {
       for (const [, label] of required) toggle(label);
       toggle('تجمیع تقاضاها');
