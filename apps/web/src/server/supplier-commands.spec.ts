@@ -2,7 +2,7 @@
  * @jest-environment node
  */
 import { UnresolvedSessionOrganization } from './session-organization';
-import { withIndependentApplication } from './__fixtures__/supplier-decision';
+import { independentApplication } from './__fixtures__/supplier-decision';
 import { checkQualificationDecision } from './suppliers';
 import { signPayload } from './signed-payload';
 import {
@@ -1365,6 +1365,13 @@ describe('private lookup of an unresolved qualification submission', () => {
 });
 
 describe('what is sent to the gateway', () => {
+  beforeEach(() => {
+    jest.spyOn(globalThis, 'fetch').mockImplementation(independentApplication);
+  });
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   const OK = { id: 'SUP_1' };
   const reviewerId = 'USR_REVIEWER';
   // A matching older review cannot confirm the latest command.
@@ -1442,14 +1449,7 @@ describe('what is sent to the gateway', () => {
       decision: 'APPROVED',
       path: '/v1/suppliers/SUP_1/qualifications/QUA_1/approve',
       body: { note: 'خوب' },
-      run: (impl) =>
-        approveQualification(
-          reviewer,
-          'SUP_1',
-          'QUA_1',
-          { note: 'خوب' },
-          withIndependentApplication(impl),
-        ),
+      run: (impl) => approveQualification(reviewer, 'SUP_1', 'QUA_1', { note: 'خوب' }, impl),
     },
     {
       name: 'reject',
@@ -1457,13 +1457,7 @@ describe('what is sent to the gateway', () => {
       path: '/v1/suppliers/SUP_1/qualifications/QUA_1/reject',
       body: { reason: rejectionReason },
       run: (impl) =>
-        rejectQualification(
-          reviewer,
-          'SUP_1',
-          'QUA_1',
-          { reason: rejectionReason },
-          withIndependentApplication(impl),
-        ),
+        rejectQualification(reviewer, 'SUP_1', 'QUA_1', { reason: rejectionReason }, impl),
     },
     {
       name: 'suspend',

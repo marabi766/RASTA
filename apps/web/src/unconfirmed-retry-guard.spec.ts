@@ -240,6 +240,10 @@ const SERVER_STORE: Readonly<
     exemptions: {
       readMoreSupplierCredentials:
         'Signed cursor and supplier baseline read documents only. No reservation or domain write.',
+      readSupplierRegistration:
+        'Reads the signed registration receipt through POST without repeating registration or releasing the hold.',
+      readSupplierSuspension:
+        'Reads a held suspension or reinstatement receipt without another decision or release.',
       readQualificationSubmission:
         'A signed lookup reads the original applicant’s receipt through POST without submitting or releasing the pending request.',
       readQualificationDecision:
@@ -686,10 +690,17 @@ it.each([
       } else if (read === 'recoverInsuranceNewSale') {
         expect(reads[read]).toHaveBeenNthCalledWith(1, session, ...parameters, 'PRICE_CHOICES');
         expect(reads[read]).toHaveBeenNthCalledWith(2, session, ...parameters, 'SAVED_CHOICES');
+      } else if (read === 'freshInsuranceComparison') {
+        expect(reads[read]).toHaveBeenCalledTimes(1);
+        expect(reads[read]).toHaveBeenNthCalledWith(1, session, ...parameters, undefined);
+        const draft = 'bound-sale-draft';
+        await expect(entry.action(...args(form), draft)).resolves.toEqual({ kind: 'UNAVAILABLE' });
+        expect(reads[read]).toHaveBeenNthCalledWith(2, session, ...parameters, draft);
       } else {
         expect(reads[read]).toHaveBeenCalledWith(session, ...parameters);
       }
-      const expectedReads = read === 'recoverInsuranceNewSale' ? 2 : 1;
+      const expectedReads =
+        read === 'recoverInsuranceNewSale' || read === 'freshInsuranceComparison' ? 2 : 1;
       for (const [name, spy] of Object.entries(reads)) {
         expect(spy).toHaveBeenCalledTimes(name === read ? expectedReads : 0);
       }

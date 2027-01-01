@@ -120,6 +120,7 @@ const QUALIFICATION = SUPPLIER_DETAIL.qualifications[0]!;
 const SUSPENSION = SUPPLIER_DETAIL.suspensions[0]!;
 
 describe('checking the exact application before a supplier decision', () => {
+  afterEach(() => jest.restoreAllMocks());
   beforeEach(() => useUnresolvedStore(memoryUnresolvedStore()));
   afterEach(() => useUnresolvedStore());
 
@@ -179,6 +180,7 @@ describe('checking the exact application before a supplier decision', () => {
         decisionNote: note,
       });
     };
+    jest.spyOn(globalThis, 'fetch').mockImplementation(impl);
     return { impl, requests, options };
   }
 
@@ -312,6 +314,7 @@ describe('checking the exact application before a supplier decision', () => {
       }),
     };
     const { impl, urls } = answering(detail);
+    jest.spyOn(globalThis, 'fetch').mockImplementation(impl);
     expect((await approveQualification(member, supplierId, pending.id, {}, impl)).kind).toBe(
       'FORBIDDEN',
     );
@@ -339,6 +342,7 @@ describe('checking the exact application before a supplier decision', () => {
     'rejects invalid identifiers before the read (case %#)',
     async (supplier, application) => {
       const { impl, urls } = answering(detail);
+      jest.spyOn(globalThis, 'fetch').mockImplementation(impl);
       expect((await approveQualification(reviewer, supplier, application, {}, impl)).kind).toBe(
         'FORBIDDEN',
       );
@@ -358,16 +362,11 @@ describe('checking the exact application before a supplier decision', () => {
   ])('stops if the acting session changes during the read (case %#)', async (change) => {
     const session = { ...reviewer };
     const { impl, urls } = answering(detail);
-    const result = await approveQualification(
-      session,
-      supplierId,
-      pending.id,
-      {},
-      async (url, init) => {
-        Object.assign(session, change);
-        return impl(url, init);
-      },
-    );
+    jest.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+      Object.assign(session, change);
+      return impl(url, init);
+    });
+    const result = await approveQualification(session, supplierId, pending.id, {}, impl);
     expect(result.kind).toBe('FORBIDDEN');
     expect(urls).toEqual([path]);
   });

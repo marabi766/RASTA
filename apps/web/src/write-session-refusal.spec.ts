@@ -110,6 +110,14 @@ const SUPPLIER_CREDENTIAL_READ = actionKey(
   'apps/web/src/app/suppliers/supplier-actions.ts',
   'readMoreSupplierCredentials',
 );
+const SUPPLIER_REGISTRATION_READ = actionKey(
+  'apps/web/src/app/suppliers/supplier-actions.ts',
+  'readSupplierRegistration',
+);
+const SUPPLIER_SUSPENSION_READ = actionKey(
+  'apps/web/src/app/suppliers/supplier-actions.ts',
+  'readSupplierSuspension',
+);
 const SUPPLIER_QUALIFICATION_READ = actionKey(
   'apps/web/src/app/suppliers/supplier-actions.ts',
   'readQualificationSubmission',
@@ -120,6 +128,8 @@ const SUPPLIER_DECISION_READ = actionKey(
 );
 const NO_SESSION_READS = new Map<string, unknown>([
   [SUPPLIER_CREDENTIAL_READ, { kind: 'FORBIDDEN' }],
+  [SUPPLIER_REGISTRATION_READ, { kind: 'UNAVAILABLE' }],
+  [SUPPLIER_SUSPENSION_READ, { kind: 'UNAVAILABLE' }],
   [SUPPLIER_QUALIFICATION_READ, { kind: 'UNAVAILABLE' }],
   [SUPPLIER_DECISION_READ, { kind: 'UNAVAILABLE' }],
   [PROVINCE_PLAN, false],
@@ -248,6 +258,8 @@ function actionArgs(key: string, action: Action): unknown[] {
   if (key === ORDER_REWARD_READ) return [{ kind: 'READY' }, form];
   if (key === SUPPLIER_CREDENTIAL_READ || key === SUPPLIER_QUALIFICATION_READ)
     return ['SUP_TEST', 'held-reference', form];
+  if (key === SUPPLIER_REGISTRATION_READ) return ['held-reference', form];
+  if (key === SUPPLIER_SUSPENSION_READ) return ['SUP_TEST', 'SUSPEND', 'held-reference', form];
   if (key === SUPPLIER_DECISION_READ) return ['SUP_TEST', 'A'.repeat(43), form];
   if (key === actionKey(INSURANCE_ACTIONS, 'submitInsuranceReview'))
     return ['ID_1', null, { kind: 'IDLE' }, form];
