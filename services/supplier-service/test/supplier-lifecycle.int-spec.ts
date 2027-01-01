@@ -11,11 +11,6 @@ import {
 /**
  * The whole lifecycle, against a real PostgreSQL.
  *
- * **NOT RUN.** Written in a phase that may not touch shared infrastructure —
- * no `docker compose`, no `pnpm infra:*`, no migration against any database —
- * so this file is prepared and unexecuted. Running it is an Integration Handoff
- * item. Nothing in the phase report claims it passed.
- *
  * What it covers that a unit test cannot: the transactional coupling of a
  * decision and the event announcing it, the conditional updates that decide a
  * race, and the fact that a suspension withholds a qualification without
@@ -391,12 +386,14 @@ describe('supplier lifecycle', () => {
     );
     // Reproduce stale denormalized status without changing the open episode.
     const setFixtureStatus = (status: 'ACTIVE' | 'SUSPENDED') =>
-      asSupplier(first.organizationId, () =>
-        w.prisma.client.supplier.updateMany({
+      asSupplier(first.organizationId, async () => {
+        // Prisma executes this query on await. Start it before leaving the supplier's tenant context.
+        const updated = await w.prisma.client.supplier.updateMany({
           where: { id: first.id, organizationId: first.organizationId },
           data: { status },
-        }),
-      );
+        });
+        return updated;
+      });
     expect(await setFixtureStatus('ACTIVE')).toEqual({ count: 1 });
     expect(await eligible()).toBe(false);
     const open = await page();
