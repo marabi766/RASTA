@@ -399,7 +399,11 @@ export async function runOnSupplier<V, B, F extends string>(
     (result.kind === 'UNKNOWN_OUTCOME' || result.kind === 'IN_PROGRESS') &&
     result.recoveryToken
   ) {
-    if (command.command === 'SUBMIT_QUALIFICATION') {
+    if (
+      command.command === 'SUBMIT_QUALIFICATION' ||
+      command.command === 'SUSPEND' ||
+      command.command === 'REINSTATE'
+    ) {
       return {
         kind: 'UNCONFIRMED',
         correlationId: result.correlationId,

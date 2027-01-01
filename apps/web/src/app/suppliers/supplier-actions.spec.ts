@@ -786,7 +786,10 @@ describe.each(CASES)('$command — an unresolved write', (testCase) => {
   const reconcile = (token: string | null, confirmed = true, supplierId = SUPPLIER_ID) =>
     redirectedTo(actions.reconcileSupplierWrite(supplierId, reconcileForm(token, confirmed)));
 
-  it('only forwards a receipt reference for a pending applicant submission', async () => {
+  it('forwards pending references for submissions and suspension changes, keeping decisions server-side', async () => {
+    const clientReceipt = ['SUBMIT_QUALIFICATION', 'SUSPEND', 'REINSTATE'].includes(
+      testCase.command,
+    );
     testCase.send.mockResolvedValueOnce({
       kind: 'IN_PROGRESS',
       retryAfterSeconds: 1,
@@ -796,7 +799,7 @@ describe.each(CASES)('$command — an unresolved write', (testCase) => {
     expect(await run()).toEqual({
       kind: 'UNCONFIRMED',
       correlationId: 'corr-pending',
-      ...(testCase.command === 'SUBMIT_QUALIFICATION' ? { recoveryToken: 'signed-reference' } : {}),
+      ...(clientReceipt ? { recoveryToken: 'signed-reference' } : {}),
     });
   });
 

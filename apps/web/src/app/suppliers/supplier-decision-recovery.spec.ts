@@ -24,8 +24,11 @@ import SupplierPage from './[id]/page';
 import { SupplierPendingNotices } from './UnresolvedSupplierNotice';
 import {
   readQualificationDecision,
+  readSupplierSuspension,
   submitApproveQualification,
+  submitReinstateSupplier,
   submitRejectQualification,
+  submitSuspendSupplier,
 } from './supplier-actions';
 import { decisionNotice, type DecisionNotice } from './supplier-decision-recovery';
 import { IDLE_SUPPLIER_FORM } from './supplier-form-state';
@@ -155,6 +158,213 @@ function proof(csrf = session.csrfToken): FormData {
   form.set(CSRF_FIELD, csrf);
   return form;
 }
+describe.each(['SUSPEND', 'REINSTATE'] as const)('%s receipt', (command) => {
+  const suspending = command === 'SUSPEND';
+  const episode = {
+    id: 'SSP_1',
+    reason,
+    suspendedAt: '2026-10-23T08:00:00.000Z',
+    reinstatedAt: '2026-10-24T08:00:00.000Z',
+    reinstatementNote: note,
+    open: false,
+  };
+  const later = {
+    ...episode,
+    id: 'SSP_2',
+    suspendedAt: '2026-10-25T08:00:00.000Z',
+    reinstatedAt: suspending ? '2026-10-26T08:00:00.000Z' : null,
+    reinstatementNote: suspending ? note : null,
+    open: !suspending,
+  };
+  const record: SupplierDetail = {
+    ...supplier,
+    status: suspending ? 'ACTIVE' : 'SUSPENDED',
+    qualifiedFor: suspending ? supplier.qualifiedFor : [],
+    suspensions: [later, episode],
+  };
+  const result = {
+    supplierId,
+    command,
+    suspensionId: episode.id,
+    occurredAt: suspending ? episode.suspendedAt : episode.reinstatedAt,
+    supplierStatus: record.status,
+  };
+
+  function send(): ReturnType<typeof submitSuspendSupplier> {
+    const form = proof();
+    form.set(SUBMISSION_FIELD, mintSubmissionId(session));
+    form.set(
+      BASELINE_FIELD,
+      sealSupplierBaseline(session, {
+        supplierId,
+        command,
+        qualificationId: null,
+        suspensionId: suspending ? null : episode.id,
+      }),
+    );
+    form.set('reason', suspending ? reason : note);
+    const submitCommand = suspending ? submitSuspendSupplier : submitReinstateSupplier;
+    return submitCommand(supplierId, IDLE_SUPPLIER_FORM, form);
+  }
+
+  async function uncertainWrite(): Promise<{
+    token: string;
+    request: UnresolvedRequest;
+    correlationId: string;
+  }> {
+    const state = await send();
+    const [url, init] = gateway.mock.calls.at(-1)!;
+    const correlationId = new Headers(init?.headers).get('x-correlation-id');
+    expect(url).toBe(`${path}/${command.toLowerCase()}`);
+    expect(state).toEqual({
+      kind: 'UNCONFIRMED',
+      correlationId,
+      recoveryToken: expect.any(String),
+    });
+    const pending = await readUnresolved(session, scope);
+    if (pending.kind !== 'PENDING') throw new Error(pending.kind);
+    if (state.kind !== 'UNCONFIRMED' || !state.recoveryToken || !correlationId)
+      throw new Error('Missing suspension reference');
+    return { token: state.recoveryToken, request: pending.request, correlationId };
+  }
+
+  it('recovers the original episode after a lost reply without repeating or releasing the write', async () => {
+    const { token, request, correlationId } = await uncertainWrite();
+    const data = proof();
+    data.set('supplierOrganizationId', 'ORG-FORGED');
+    data.set('suspensionId', later.id);
+    data.set('correlationId', 'forged');
+    data.set('release', releaseToken(session, scope, request));
+    const read = () => readSupplierSuspension(supplierId, command, token, data);
+    gateway.mockResolvedValueOnce(answer(record)).mockRejectedValueOnce(new Error(reason));
+    expect(await read()).toEqual(unavailable);
+    for (const attempt of [1, 2]) {
+      gateway.mockResolvedValueOnce(answer(record)).mockResolvedValueOnce(answer(result));
+      const recovered = await read();
+      expect(recovered).toEqual({ kind: 'FOUND', receipt: result });
+      expect(JSON.stringify(recovered)).not.toMatch(/محرمانه|خصوصی|USR_ORIGINAL|SSP_2/);
+      expect(await send()).toMatchObject({ kind: 'UNCONFIRMED' });
+      expect(gateway).toHaveBeenCalledTimes(3 + 2 * attempt);
+      expect(await readUnresolved(session, scope)).toEqual({
+        kind: 'PENDING',
+        request,
+        now: expect.any(Number),
+      });
+    }
+    for (const index of [1, 3, 5]) {
+      expect(gateway.mock.calls[index]).toEqual([path, expect.objectContaining({ method: 'GET' })]);
+      const [url, init] = gateway.mock.calls[index + 1]!;
+      expect(url).toBe(`${path}/suspensions/lookup`);
+      expect(init).toMatchObject({ method: 'POST', cache: 'no-store', redirect: 'manual' });
+      expect(JSON.parse(String(init?.body))).toEqual({
+        supplierOrganizationId: supplier.organizationId,
+        command,
+        correlationId,
+      });
+      const headers = new Headers(init?.headers);
+      expect(headers.get('x-organization-id')).toBe(session.organizationId);
+      expect(headers.has('idempotency-key')).toBe(false);
+    }
+    expect(setCookie).not.toHaveBeenCalled();
+  });
+
+  it('retains the original reference for a command still in progress', async () => {
+    const conflict = answer(
+      {
+        code: 'CONFLICT',
+        message: reason,
+        correlationId: 'upstream-only',
+        timestamp: result.occurredAt,
+      },
+      409,
+    );
+    conflict.headers.set('retry-after', '5');
+    gateway.mockResolvedValueOnce(conflict);
+    const { token } = await uncertainWrite();
+    gateway.mockResolvedValueOnce(answer(record)).mockResolvedValueOnce(answer(result));
+    expect(await readSupplierSuspension(supplierId, command, token, proof())).toEqual({
+      kind: 'FOUND',
+      receipt: result,
+    });
+    expect(gateway).toHaveBeenCalledTimes(3);
+  });
+
+  it('rejects invalid proofs, applicants, changed actors and misbound targets without a receipt read', async () => {
+    const { token, request } = await uncertainWrite();
+    const read = (data = proof()) => readSupplierSuspension(supplierId, command, token, data);
+    expect(await read(new FormData())).toEqual(unavailable);
+    expect(await read(proof('wrong'))).toEqual(unavailable);
+    expect(await readSupplierSuspension('../SUP_1', command, token, proof())).toEqual(unavailable);
+    expect(await readSupplierSuspension('SUP_2', command, token, proof())).toEqual(unavailable);
+    expect(await readSupplierSuspension(supplierId, command, '', proof())).toEqual(unavailable);
+    const oversized = 'x'.repeat(4097);
+    expect(await readSupplierSuspension(supplierId, command, oversized, proof())).toEqual(
+      unavailable,
+    );
+    // @ts-expect-error A caller can bypass the client-side command union.
+    expect(await readSupplierSuspension(supplierId, 'APPROVE', token, proof())).toEqual(
+      unavailable,
+    );
+    for (const changed of [
+      null,
+      reviewer(['SUPPLIER']),
+      reviewer(['AUDITOR', 'UNION_ADMIN']),
+      reviewer(undefined, {}, 'ORG-B'),
+      { ...session, csrfToken: 'other-login' },
+    ]) {
+      currentSession.mockResolvedValueOnce(changed);
+      expect(await read(proof(changed?.csrfToken))).toEqual(unavailable);
+    }
+    expect(gateway).toHaveBeenCalledTimes(1);
+    for (const changed of [
+      reviewer(undefined, { rasta_uid: 'USR_OTHER' }),
+      reviewer(undefined, { org_ids: [session.organizationId, supplier.organizationId] }),
+    ]) {
+      currentSession.mockResolvedValueOnce(changed);
+      gateway.mockResolvedValueOnce(answer(record));
+      expect(await read()).toEqual(unavailable);
+    }
+    gateway.mockResolvedValueOnce(answer({ ...record, id: 'SUP_2' }));
+    expect(await read()).toEqual(unavailable);
+    gateway.mockResolvedValueOnce(answer(record));
+    expect(await readSupplierSuspension(supplierId, command, token + 'x', proof())).toEqual(
+      unavailable,
+    );
+    gateway.mockResolvedValueOnce(answer(record));
+    const opposite = suspending ? 'REINSTATE' : 'SUSPEND';
+    expect(await readSupplierSuspension(supplierId, opposite, token, proof())).toEqual(unavailable);
+    for (const call of gateway.mock.calls.slice(1)) {
+      expect(call).toEqual([path, expect.objectContaining({ method: 'GET' })]);
+    }
+    expect(await readUnresolved(session, scope)).toEqual({
+      kind: 'PENDING',
+      request,
+      now: expect.any(Number),
+    });
+  });
+
+  it('drops a late receipt and refuses the same token against a replacement hold', async () => {
+    const { token, request } = await uncertainWrite();
+    const read = () => readSupplierSuspension(supplierId, command, token, proof());
+    gateway.mockResolvedValueOnce(answer(record)).mockImplementationOnce(async () => {
+      await releaseUnresolved(session, scope, releaseToken(session, scope, request));
+      return answer(result);
+    });
+    expect(await read()).toEqual(unavailable);
+    expect(await read()).toEqual(unavailable);
+    expect(gateway).toHaveBeenCalledTimes(3);
+    const replacement = await uncertainWrite();
+    gateway.mockResolvedValueOnce(answer(record));
+    expect(await read()).toEqual(unavailable);
+    expect(gateway).toHaveBeenCalledTimes(5);
+    expect(await readUnresolved(session, scope)).toEqual({
+      kind: 'PENDING',
+      request: replacement.request,
+      now: expect.any(Number),
+    });
+  });
+});
+
 type Verb = 'approve' | 'reject';
 function submit(
   verb: Verb,
