@@ -36,9 +36,13 @@ import { actingOrganizationId, sessionAuthority, type SessionTokens } from './se
 import { signPayload, verifyPayload } from './signed-payload';
 import { submissionBinding } from './submission';
 import {
+  decisionLookupFields,
   qualificationLookupFields,
+  readDecisionLookup,
   readQualificationLookup,
+  rememberDecisionLookup,
   rememberQualificationLookup,
+  supplierLookupId as lookupId,
 } from './supplier-submission-recovery';
 import {
   SUPPLIER_WRITE_PURPOSE,
@@ -269,10 +273,6 @@ const supplierPath = (supplierId: string): string =>
 
 const LOOKUP_PURPOSE = 'supplier-qualification-lookup';
 const LOOKUP_TTL_SECONDS = 30 * 60;
-const lookupId = z
-  .string()
-  .max(64)
-  .regex(/^[A-Za-z0-9_-]+$/);
 const supplierReference = z.strictObject({
   holdId: z.string().regex(/^[0-9a-f]{32}$/),
   supplierId: lookupId,
@@ -280,6 +280,13 @@ const supplierReference = z.strictObject({
 });
 const lookupTarget = supplierReference.pick({ supplierId: true, holdId: true });
 const lookupReference = lookupTarget.extend(qualificationLookupFields.shape);
+
+function freshAccess(session: WebSession, at: number): boolean {
+  return (
+    Number.isSafeInteger(session.accessTokenExpiresAt) &&
+    session.accessTokenExpiresAt > Math.floor(at / 1000)
+  );
+}
 
 // A refreshed login may have the same subject but a different platform actor.
 // Bind both recovery paths to the applicant as well as the login and pinned tenant.
@@ -290,8 +297,7 @@ function qualificationBinding(session: WebSession, at = Date.now()): string | nu
     !actor?.organizationId ||
     !holds(actor, SUPPLIER_SIDE_ROLES) ||
     !applicant.success ||
-    !Number.isSafeInteger(session.accessTokenExpiresAt) ||
-    session.accessTokenExpiresAt <= Math.floor(at / 1000)
+    !freshAccess(session, at)
   ) {
     return null;
   }
@@ -606,10 +612,8 @@ const decisionPath = (
 ): string =>
   `${supplierPath(supplierId)}/qualifications/${encodeURIComponent(qualificationId)}/${verb}`;
 
-const decisionReference = supplierReference.extend({
-  qualificationId: lookupId,
-  state: z.enum(['APPROVED', 'REJECTED']),
-});
+const decisionReference = lookupTarget.extend(decisionLookupFields.shape);
+type PendingDecision = z.infer<typeof decisionLookupFields> & { path: string };
 
 // The service records rasta_uid. Bind it even if the login subject stays the
 // same on refresh, without putting the reviewer in the readable payload.
@@ -625,15 +629,44 @@ function reviewerBinding(
   };
 }
 
+function activeReviewer(session: WebSession, at: number): ReturnType<typeof reviewerBinding> {
+  const reviewer = reviewerBinding(session);
+  const actor = supplierActor(session);
+  if (
+    !reviewer ||
+    !receiptId.safeParse(reviewer.actorId).success ||
+    !actor?.organizationId ||
+    !holds(actor, PLATFORM_ROLES) ||
+    !freshAccess(session, at)
+  ) {
+    return null;
+  }
+  return reviewer;
+}
+
+// Scope the supplier's private index to the reviewer, login and pinned tenant.
+function decisionBinding(session: WebSession, at = Date.now()): string | null {
+  const reviewer = activeReviewer(session, at);
+  return reviewer
+    ? requestDigest(session, reviewer.purpose, { login: submissionBinding(session).session })
+    : null;
+}
+
 export async function pendingQualificationDecision(
   session: WebSession,
   supplierId: string,
   qualificationId: string,
   recoveryToken: unknown,
-): Promise<{ path: string; correlationId: string; state: 'APPROVED' | 'REJECTED' } | null> {
-  const purpose = reviewerBinding(session)?.purpose;
-  if (!purpose) return null;
-  const reference = verifyPayload(session, purpose, recoveryToken, decisionReference);
+): Promise<PendingDecision | null> {
+  const authorize = (): z.infer<typeof decisionReference> | null => {
+    const now = Date.now();
+    const purpose = activeReviewer(session, now)?.purpose;
+    // verifyPayload includes its final millisecond. The index expires at that instant.
+    return purpose
+      ? verifyPayload(session, purpose, recoveryToken, decisionReference, now + 1)
+      : null;
+  };
+  const reference = authorize();
   if (
     !reference ||
     reference.supplierId !== supplierId ||
@@ -642,12 +675,50 @@ export async function pendingQualificationDecision(
     return null;
   }
   const held = await supplierHold(session, supplierId, PLATFORM_ROLES);
-  if (held?.id !== reference.holdId || held.inFlight) return null;
+  if (
+    held?.id !== reference.holdId ||
+    held.inFlight ||
+    (held.deadline !== null && held.deadline <= Date.now()) ||
+    !authorize()
+  ) {
+    return null;
+  }
   return {
     path: decisionPath(supplierId, qualificationId, 'decision/lookup'),
+    qualificationId,
     correlationId: reference.correlationId,
     state: reference.state,
   };
+}
+
+/** Restore the lost cookie reference without renewing the original lookup window. */
+export async function recoverQualificationDecisionReference(
+  session: WebSession,
+  supplierId: string,
+  holdId: unknown,
+): Promise<(PendingDecision & { token: string }) | null> {
+  const target = lookupTarget.safeParse({ supplierId, holdId });
+  if (!target.success) return null;
+  const binding = decisionBinding(session);
+  if (!binding) return null;
+  const fields = await readDecisionLookup(session, binding, target.data);
+  const reviewer = reviewerBinding(session);
+  if (!fields || !reviewer || decisionBinding(session) !== binding) return null;
+  const { expiresAt, ...decision } = fields;
+  const token = signPayload(
+    session,
+    reviewer.purpose,
+    { ...target.data, ...decision },
+    LOOKUP_TTL_SECONDS,
+    expiresAt - LOOKUP_TTL_SECONDS * 1000,
+  );
+  const pending = await pendingQualificationDecision(
+    session,
+    supplierId,
+    decision.qualificationId,
+    token,
+  );
+  return pending ? { ...pending, token } : null;
 }
 
 // Check the reviewer's private decision evidence before reducing the view to its ID.
@@ -687,7 +758,10 @@ async function decideQualification<F extends ApproveField | RejectField>(
   const approving = command === 'APPROVE_QUALIFICATION';
   const state = approving ? 'APPROVED' : 'REJECTED';
   const reviewer = reviewerBinding(session);
-  const held = reviewer ? await supplierHold(session, supplierId, PLATFORM_ROLES) : null;
+  const binding = decisionBinding(session);
+  const held = binding ? await supplierHold(session, supplierId, PLATFORM_ROLES) : null;
+  // Match signPayload's whole-second expiry, including for a slow gateway reply.
+  const dispatchedAt = Math.floor(Date.now() / 1000) * 1000;
   const result = await writeThroughGateway(session, {
     path: decisionPath(supplierId, qualificationId, approving ? 'approve' : 'reject'),
     body,
@@ -717,7 +791,9 @@ async function decideQualification<F extends ApproveField | RejectField>(
     qualificationId,
     body,
   });
-  if (held.digest !== digest) return result;
+  if (held.digest !== digest || !binding || decisionBinding(session, dispatchedAt) !== binding) {
+    return result;
+  }
   const reference = decisionReference.safeParse({
     holdId: held.id,
     supplierId,
@@ -726,9 +802,18 @@ async function decideQualification<F extends ApproveField | RejectField>(
     correlationId: result.correlationId,
   });
   if (!reference.success) return result;
+  const expiresAt = dispatchedAt + LOOKUP_TTL_SECONDS * 1000;
+  await rememberDecisionLookup(session, binding, reference.data, expiresAt);
+  if (decisionBinding(session, dispatchedAt) !== binding || Date.now() >= expiresAt) return result;
   return {
     ...result,
-    recoveryToken: signPayload(session, reviewer.purpose, reference.data, BASELINE_TTL_SECONDS),
+    recoveryToken: signPayload(
+      session,
+      reviewer.purpose,
+      reference.data,
+      LOOKUP_TTL_SECONDS,
+      dispatchedAt,
+    ),
   };
 }
 

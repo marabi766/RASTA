@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { SUPPLIER_CAPABILITIES } from '@/lib/supplier-fields';
 
 import { webServerEnv } from './env';
-import type { WebSession } from './session';
+import { open, seal, type WebSession } from './session';
 import { requestDigest } from './unresolved-request';
 
 // A short-lived index for the case where even the browser's reply was lost.
@@ -75,8 +75,13 @@ interface Target {
   readonly holdId: string;
 }
 
-function lookupKey(session: WebSession, binding: string, { supplierId, holdId }: Target): string {
-  return KEY_PREFIX + requestDigest(session, KEY_PREFIX, { binding, supplierId, holdId });
+function lookupKey(
+  session: WebSession,
+  binding: string,
+  { supplierId, holdId }: Target,
+  prefix = KEY_PREFIX,
+): string {
+  return prefix + requestDigest(session, prefix, { binding, supplierId, holdId });
 }
 
 /** Never store the signed token, the form, the applicant or a supplier's status. */
@@ -112,6 +117,60 @@ export async function readQualificationLookup(
     // Even another well-formed record copied into this slot must fail closed.
     const expected = requestDigest(session, RECORD_PURPOSE, { key, ...fields });
     return timingSafeEqual(Buffer.from(integrity), Buffer.from(expected)) ? fields : null;
+  } catch {
+    return null;
+  }
+}
+
+const DECISION_KEY_PREFIX = 'rasta:web:supplier-qualification-decision-lookup:v1:';
+const DECISION_RECORD_PURPOSE = 'supplier-qualification-decision-lookup-record';
+export const supplierLookupId = z
+  .string()
+  .max(64)
+  .regex(/^[A-Za-z0-9_-]+$/);
+export const decisionLookupFields = z.strictObject({
+  qualificationId: supplierLookupId,
+  state: z.enum(['APPROVED', 'REJECTED']),
+  correlationId: qualificationLookupFields.shape.correlationId,
+});
+const decisionMetadata = decisionLookupFields.extend({ expiresAt: metadata.shape.expiresAt });
+
+// A reload knows the supplier and hold, but may have lost even the application
+// ID. Seal that ID and the intended decision under a key unique to this slot.
+// Neither the signed token nor any form fields or service response are stored.
+export async function rememberDecisionLookup(
+  session: WebSession,
+  binding: string,
+  reference: Target & z.infer<typeof decisionLookupFields>,
+  expiresAt: number,
+): Promise<void> {
+  try {
+    if (expiresAt <= Date.now()) return;
+    const key = lookupKey(session, binding, reference, DECISION_KEY_PREFIX);
+    const { qualificationId, state, correlationId } = reference;
+    const fields = decisionMetadata.parse({ qualificationId, state, correlationId, expiresAt });
+    const value = seal(fields, requestDigest(session, DECISION_RECORD_PURPOSE, { key }));
+    await lookupStore()?.putOnce(key, value, expiresAt);
+  } catch {
+    // A lost index cannot change the outcome or prevent the signed fallback.
+  }
+}
+
+export async function readDecisionLookup(
+  session: WebSession,
+  binding: string,
+  target: Target,
+): Promise<z.infer<typeof decisionMetadata> | null> {
+  try {
+    const key = lookupKey(session, binding, target, DECISION_KEY_PREFIX);
+    const raw = await lookupStore()?.get(key);
+    if (!raw || raw.length > MAX_RECORD_LENGTH) return null;
+    const fields = open(
+      raw,
+      requestDigest(session, DECISION_RECORD_PURPOSE, { key }),
+      decisionMetadata,
+    );
+    return fields && fields.expiresAt > Date.now() ? fields : null;
   } catch {
     return null;
   }
