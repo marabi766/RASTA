@@ -1,20 +1,30 @@
 import { URLSearchParams as ServerSearchParams } from 'node:url';
+import { expectNotDisclosed } from '@rasta/testing';
 import { render } from '@testing-library/react';
 
 import { ROLE_LABELS, USER_STATUS_LABELS } from '@/lib/organization-fields';
 import { credentialFetch } from '@/server/credential-fetch';
 import { currentSession } from '@/server/current-session';
-import { callGateway, GatewayRequestError } from '@/server/gateway';
+import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
 import type { CurrentUser } from '@/server/identity';
+import { ORDERS_PER_PAGE } from '@/server/orders';
 import { pageHref, pageParamsWithContext } from '@/server/page-context';
 import { portalNavForSession } from '@/server/portal-nav';
 import { RETURNS_PER_PAGE } from '@/server/returns';
 import type { WebSession } from '@/server/session';
 import { UnresolvedSessionOrganization } from '@/server/session-organization';
-import { AUTHORIZED, BUYER, REQUESTED, STRANGER, SUPPLIER } from '@/test/return-fixtures';
+import {
+  AUTHORIZED,
+  BUYER,
+  COMPLETED_ORDER,
+  REQUESTED,
+  STRANGER,
+  SUPPLIER,
+} from '@/test/return-fixtures';
 import {
   AGGREGATIONS, BUYER_RFQS, PURCHASE_REWARDS, SELLER_OFFERS, SUPPLIER_INVITATIONS, type PortalItem,
 } from './nav';
+import OrderPage from './orders/[id]/page';
 import ReturnsPage from './returns/page';
 import RewardsPage from './rewards/page';
 
@@ -41,6 +51,7 @@ beforeEach(() => {
 });
 
 jest.mock('next/navigation', () => ({
+  useRouter: () => ({ replace: jest.fn(), refresh: jest.fn() }),
   redirect: (url: string) => {
     throw new Error(`NEXT_REDIRECT:${url}`);
   },
@@ -84,21 +95,24 @@ jest.mock('@/app/PortalSidebar', () => ({
     ...mockNavigation,
     ...portalNavForSession(session).filter(item =>
       item.destination === BUYER_RFQS || item.destination === SUPPLIER_INVITATIONS ||
-      item.destination === PURCHASE_REWARDS || item.href === SELLER_OFFERS || item.href === '/returns'),
+      item.destination === PURCHASE_REWARDS || item.href === SELLER_OFFERS ||
+      item.href === '/returns' || item.href === '/orders'),
   ],
 }));
 let mockRewardsEnabled = false;
 let mockPartsEnabled = false;
+let mockOrdersEnabled = false;
 let mockRfqEnabled = false;
 jest.mock('@/server/province', () => ({
   ...jest.requireActual('@/server/province'),
   provinceDiscoveryEnabled: (view: string) => view === "aggregations" || mockRfqEnabled,
-  provincePageEnabled: (href: string) => mockPartsEnabled || (href !== SELLER_OFFERS && href !== '/returns'),
+  provincePageEnabled: (href: string) =>
+    href === '/orders' ? mockOrdersEnabled : mockPartsEnabled || (href !== SELLER_OFFERS && href !== '/returns'),
   moduleEnabled: (name: string) => name === 'rewards' && mockRewardsEnabled,
 }));
 jest.mock('@/server/gateway', () => {
   const gateway = jest.requireActual<typeof import('@/server/gateway')>('@/server/gateway');
-  return { ...gateway, callGateway: jest.fn(gateway.callGateway) };
+  return { ...gateway, callGateway: jest.fn(gateway.callGateway), callGatewayWrite: jest.fn() };
 });
 jest.mock('@/server/credential-fetch', () => ({
   ...jest.requireActual('@/server/credential-fetch'),
@@ -275,8 +289,12 @@ describe('the page', () => {
   });
 });
 
+const buyerReceiptsPath = `/v1/orders?role=BUYER&limit=${ORDERS_PER_PAGE}&status=AWAITING_RECEIPT_CONFIRMATION`;
+const emptyOrders = { data: { items: [], nextCursor: null }, correlationId: 'empty-orders' };
+
 describe('organization purchasing shortcuts', () => {
   it('keeps receipt confirmation beside orders and before pooled demand for a buyer', async () => {
+    jest.mocked(callGateway).mockResolvedValueOnce(emptyOrders);
     mockToken.current = tokenFor(['ORGANIZATION_ADMIN', 'PROCUREMENT_USER']);
     mockNavigation.push(
       { href: '/orders', label: 'سفارش‌ها' },
@@ -307,6 +325,243 @@ describe('organization purchasing shortcuts', () => {
 
 const buyerReturnsPath = `/v1/returns?role=BUYER&limit=${RETURNS_PER_PAGE}&status=RESOLVED`;
 const emptyReturns = { data: { items: [], nextCursor: null }, correlationId: 'empty' };
+
+describe('buyer receipt review from home', () => {
+  const gateway = jest.mocked(callGateway);
+  const filter = { role: 'BUYER', status: 'AWAITING_RECEIPT_CONFIRMATION' };
+  const order = {
+    ...COMPLETED_ORDER,
+    status: filter.status,
+    receiptConfirmedAt: null,
+    completedAt: null,
+    availableActions: ['CONFIRM_RECEIPT'],
+  };
+  const otherOrder = { ...order, id: 'ORD_01J0000000000000000000000B' };
+  const privateDetails = [
+    order.id,
+    otherOrder.id,
+    order.totalAmountMinor,
+    order.lines[0]!.productName,
+    SUPPLIER,
+  ];
+  const disclosure = '/v1/wallets/provider/disclosure';
+  const simulated = { data: { simulated: true }, correlationId: 'simulated' };
+  const detailSelector = '[aria-labelledby="home-shortcuts"] a[href^="/orders/"]';
+  const queueSelector = '[aria-labelledby="home-shortcuts"] a[href^="/orders?role=BUYER"]';
+
+  beforeEach(() => {
+    user = makeUser();
+    mockToken.current = tokenFor(['PROCUREMENT_USER']);
+    mockOrdersEnabled = true;
+    gateway.mockReset();
+  });
+  afterEach(() => {
+    mockOrdersEnabled = false;
+    expect(callGatewayWrite).not.toHaveBeenCalled();
+    gateway
+      .mockReset()
+      .mockImplementation(
+        jest.requireActual<typeof import('@/server/gateway')>('@/server/gateway').callGateway,
+      );
+  });
+
+  function queue(items: unknown[], nextCursor: string | null = null): void {
+    gateway.mockResolvedValueOnce({ data: { items, nextCursor }, correlationId: 'queue' });
+  }
+
+  async function expectQueueOnly(): Promise<void> {
+    const { container } = await renderHome();
+    expect(container.querySelector(queueSelector)).toHaveAttribute(
+      'href',
+      pageHref((await currentSession())!, '/orders', filter),
+    );
+    expect(container.querySelector(detailSelector)).toBeNull();
+    expectNotDisclosed(container.innerHTML, privateDetails);
+  }
+
+  async function openReview(url: URL, currentOrder: typeof order): Promise<HTMLElement> {
+    gateway
+      .mockResolvedValueOnce({ data: currentOrder, correlationId: 'detail' })
+      .mockResolvedValueOnce(emptyReturns)
+      .mockResolvedValueOnce(simulated);
+    const page = await OrderPage({
+      params: Promise.resolve({ id: url.pathname.slice('/orders/'.length) }),
+      searchParams: Promise.resolve(Object.fromEntries(url.searchParams)),
+    });
+    const { children } = page.props as { children: React.ReactNode };
+    return render(<>{children}</>).container;
+  }
+
+  it('opens the sole simulated receipt for review with a scoped route back and no mutation', async () => {
+    queue([order]);
+    gateway.mockResolvedValueOnce(simulated);
+    const session = (await currentSession())!;
+    const home = await renderHome();
+    const queueHref = pageHref(session, '/orders', filter);
+    expect(home.container.querySelector(queueSelector)).toHaveAttribute('href', queueHref);
+    const link = home.container.querySelector<HTMLAnchorElement>(detailSelector)!;
+    expect(link).toHaveAccessibleName('بررسی سفارش پیش از تأیید دریافت');
+    expect(link).toHaveAttribute('href', pageHref(session, `/orders/${order.id}`, filter));
+    expectNotDisclosed(
+      home.container.innerHTML.replace(`/orders/${order.id}?`, ''),
+      privateDetails,
+    );
+    const url = new URL(link.href);
+    home.unmount();
+    const container = await openReview(url, order);
+    expect(container.textContent).toContain(order.id);
+    expect(container.querySelector('a[href^="/orders?role=BUYER"]')).toHaveAttribute(
+      'href',
+      queueHref,
+    );
+    expect(container.querySelector('#command-CONFIRM_RECEIPT')?.closest('form')).toHaveFormValues({
+      command: 'CONFIRM_RECEIPT',
+    });
+    expect(
+      gateway.mock.calls.map(([r]) => [r.method ?? 'GET', r.path, r.credential.organizationId]),
+    ).toEqual([
+      ['GET', buyerReceiptsPath, BUYER],
+      ['GET', disclosure, BUYER],
+      ['GET', `/v1/orders/${order.id}`, BUYER],
+      [
+        'GET',
+        expect.stringMatching(`^/v1/returns\\?role=BUYER&limit=\\d+&orderId=${order.id}$`),
+        BUYER,
+      ],
+      ['GET', disclosure, BUYER],
+    ]);
+  });
+
+  it('rechecks receipt authority on detail when the queue has gone stale', async () => {
+    queue([order]);
+    gateway.mockResolvedValueOnce(simulated);
+    const home = await renderHome();
+    const url = new URL(home.container.querySelector<HTMLAnchorElement>(detailSelector)!.href);
+    home.unmount();
+    const detail = await openReview(url, { ...order, availableActions: [] });
+    expect(detail.textContent).toContain(order.id);
+    expect(detail.querySelector('#command-CONFIRM_RECEIPT')).toBeNull();
+  });
+
+  it.each([
+    { reason: 'empty', items: [] },
+    { reason: 'duplicate', items: [order, order] },
+    { reason: 'two eligible orders', items: [order, otherOrder] },
+    { reason: 'mixed eligibility', items: [order, { ...otherOrder, availableActions: [] }] },
+    { reason: 'further pages', items: [order], cursor: order.id },
+    { reason: 'ambiguous cursor', items: [order], cursor: '' },
+  ])('keeps only the queue for $reason', async ({ items, cursor }) => {
+    queue(items, cursor);
+    await expectQueueOnly();
+    expect(gateway.mock.calls.map(([r]) => r.path)).toEqual([buyerReceiptsPath]);
+  });
+
+  it.each([
+    { reason: 'foreign buyer', change: { buyerOrganizationId: STRANGER } },
+    { reason: 'same party', change: { supplierOrganizationId: BUYER } },
+    { reason: 'missing seller', change: { supplierOrganizationId: '' } },
+    { reason: 'padded party', change: { supplierOrganizationId: ` ${BUYER}` } },
+    { reason: 'unsafe identifier', change: { id: '../orders' } },
+    { reason: 'wrong status', change: { status: 'CONFIRMED' } },
+    { reason: 'open dispute', change: { openDisputeId: 'DSP_OPEN' } },
+    {
+      reason: 'already received',
+      change: { receiptConfirmedAt: COMPLETED_ORDER.receiptConfirmedAt },
+    },
+    { reason: 'completed', change: { completedAt: COMPLETED_ORDER.completedAt } },
+    { reason: 'cancelled', change: { cancelledAt: COMPLETED_ORDER.completedAt } },
+    { reason: 'cancellation reason', change: { cancellationReason: 'cancelled' } },
+    { reason: 'failure reason', change: { failureReason: 'failed' } },
+    { reason: 'no permission', change: { availableActions: ['RAISE_DISPUTE'] } },
+    { reason: 'missing permissions', change: { availableActions: undefined } },
+    { reason: 'invalid amount', change: { totalAmountMinor: '0' } },
+  ])('rejects a single row with $reason', async ({ change }) => {
+    queue([{ ...order, ...change }]);
+    gateway.mockResolvedValueOnce(simulated);
+    await expectQueueOnly();
+  });
+
+  it.each([403, 503])('keeps the queue when the order read fails (%i)', async (status) => {
+    gateway.mockRejectedValueOnce(new GatewayRequestError(status, 'orders-unavailable'));
+    await expectQueueOnly();
+    expect(gateway).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([{ simulated: false }, {}])('withholds the shortcut for disclosure %j', async (data) => {
+    queue([order]);
+    gateway.mockResolvedValueOnce({ data, correlationId: 'disclosure' });
+    await expectQueueOnly();
+    expect(gateway.mock.calls.map(([r]) => r.path)).toEqual([buyerReceiptsPath, disclosure]);
+  });
+
+  it('withholds the shortcut when disclosure is unavailable', async () => {
+    queue([order]);
+    gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'disclosure-unavailable'));
+    await expectQueueOnly();
+    expect(gateway.mock.calls.map(([r]) => r.path)).toEqual([buyerReceiptsPath, disclosure]);
+  });
+
+  it('withholds the shortcut when disclosure is disabled', async () => {
+    const env = jest.replaceProperty(process, 'env', {
+      NODE_ENV: 'test',
+      WEB_PAYMENT_DISCLOSURE_DISABLED: 'true',
+    });
+    try {
+      queue([order]);
+      await expectQueueOnly();
+      expect(gateway.mock.calls.map(([r]) => r.path)).toEqual([buyerReceiptsPath]);
+    } finally {
+      env.restore();
+    }
+  });
+
+  it.each([
+    { roles: ['SUPPLIER'], visible: true },
+    { roles: ['AUDITOR', 'PROCUREMENT_USER'], visible: true },
+    { roles: ['PROCUREMENT_USER'], visible: false },
+  ])(
+    'skips reads outside buyer navigation ($roles, visible=$visible)',
+    async ({ roles, visible }) => {
+      mockToken.current = tokenFor(roles);
+      mockOrdersEnabled = visible;
+      const { container } = await renderHome();
+      expect(container.querySelector(queueSelector)).toBeNull();
+      expect(container.querySelector(detailSelector)).toBeNull();
+      expect(gateway).not.toHaveBeenCalled();
+    },
+  );
+
+  it('does not probe orders after membership is withdrawn despite an old buyer grant', async () => {
+    user = makeUser({ memberships: [] });
+    const { container } = await renderHome();
+    expect(container.querySelector(queueSelector)).toBeNull();
+    expect(container.querySelector(detailSelector)).toBeNull();
+    expect(gateway).not.toHaveBeenCalled();
+  });
+
+  it('rejects a copied review link after switching the acting organization before reading details', async () => {
+    mockToken.current = tokens.actingAccessToken(STRANGER, [], {
+      org_ids: [BUYER, STRANGER],
+      org_roles: [`${BUYER}:PROCUREMENT_USER`, `${STRANGER}:PROCUREMENT_USER`],
+    });
+    queue([order]);
+    gateway.mockResolvedValueOnce(simulated);
+    const home = await renderHome();
+    const url = new URL(home.container.querySelector<HTMLAnchorElement>(detailSelector)!.href);
+    home.unmount();
+    mockToken.organizationId = STRANGER;
+    const params = Object.fromEntries(url.searchParams);
+    expect(await pageParamsWithContext((await currentSession())!, params)).toEqual({
+      kind: 'rejected',
+      params: {},
+    });
+    await OrderPage({
+      params: Promise.resolve({ id: url.pathname.slice('/orders/'.length) }),
+      searchParams: Promise.resolve(params),
+    });
+    expect(gateway.mock.calls.map(([r]) => r.path)).toEqual([buyerReceiptsPath, disclosure]);
+  });
+});
 
 describe('buyer return credit follow-up', () => {
   const gateway = jest.mocked(callGateway);
@@ -609,6 +864,7 @@ describe('completed-purchase rewards shortcut', () => {
     } = {},
   ): void {
     gateway.mockImplementation(async ({ path }) => {
+      if (path === buyerReceiptsPath) return emptyOrders;
       const data = path === discrepancyPath ? points
         : path === shortfallPath || path === shortfallHistoryPath ? shortfall
         : path === evaluationPath || path === filteredHistoryPath ? evaluation
