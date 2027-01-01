@@ -655,7 +655,14 @@ it.each([
     };
     try {
       const { session, form } = signedSubmission();
-      const invoke = (): Promise<unknown> => entry.action(...args(form));
+      const invoke = async (): Promise<unknown> => {
+        const result = await entry.action(...args(form));
+        if (read === 'recoverInsuranceNewSale') {
+          // The saved-only path must enforce the same read-only form checks.
+          await expect(entry.action(...args(form), 'SAVED_CHOICES')).resolves.toEqual(result);
+        }
+        return result;
+      };
       await expect(invoke()).resolves.toEqual({ kind: 'UNAVAILABLE' });
       form.delete(SUBMISSION_FIELD);
       const refused = { kind: 'REFUSED', reason: 'CSRF' };
@@ -676,11 +683,15 @@ it.each([
         read === 'recoverReviewedInsuranceNewSale'
       ) {
         expect(reads[read]).toHaveBeenCalledWith(session, ...parameters, 'REVIEW');
+      } else if (read === 'recoverInsuranceNewSale') {
+        expect(reads[read]).toHaveBeenNthCalledWith(1, session, ...parameters, 'PRICE_CHOICES');
+        expect(reads[read]).toHaveBeenNthCalledWith(2, session, ...parameters, 'SAVED_CHOICES');
       } else {
         expect(reads[read]).toHaveBeenCalledWith(session, ...parameters);
       }
+      const expectedReads = read === 'recoverInsuranceNewSale' ? 2 : 1;
       for (const [name, spy] of Object.entries(reads)) {
-        expect(spy).toHaveBeenCalledTimes(name === read ? 1 : 0);
+        expect(spy).toHaveBeenCalledTimes(name === read ? expectedReads : 0);
       }
       expect(network).not.toHaveBeenCalled();
     } finally {
