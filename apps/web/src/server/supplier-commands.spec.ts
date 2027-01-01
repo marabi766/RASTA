@@ -2,6 +2,8 @@
  * @jest-environment node
  */
 import { UnresolvedSessionOrganization } from './session-organization';
+import { withIndependentApplication } from './__fixtures__/supplier-decision';
+import { checkQualificationDecision } from './suppliers';
 import { signPayload } from './signed-payload';
 import {
   ALREADY_REGISTERED_MESSAGE,
@@ -68,6 +70,10 @@ const mockRedis = {
   get: jest.fn(async (key: string) => lookupEntries.get(key) ?? null),
 };
 jest.mock('ioredis', () => jest.fn(() => mockRedis));
+jest.mock('./suppliers', () => {
+  const actual = jest.requireActual<typeof import('./suppliers')>('./suppliers');
+  return { ...actual, checkQualificationDecision: jest.fn(actual.checkQualificationDecision) };
+});
 jest.mock('./env', () => {
   const actual = jest.requireActual<typeof import('./env')>('./env');
   return {
@@ -1240,7 +1246,14 @@ describe('what is sent to the gateway', () => {
       decision: 'APPROVED',
       path: '/v1/suppliers/SUP_1/qualifications/QUA_1/approve',
       body: { note: 'خوب' },
-      run: (impl) => approveQualification(reviewer, 'SUP_1', 'QUA_1', { note: 'خوب' }, impl),
+      run: (impl) =>
+        approveQualification(
+          reviewer,
+          'SUP_1',
+          'QUA_1',
+          { note: 'خوب' },
+          withIndependentApplication(impl),
+        ),
     },
     {
       name: 'reject',
@@ -1248,7 +1261,13 @@ describe('what is sent to the gateway', () => {
       path: '/v1/suppliers/SUP_1/qualifications/QUA_1/reject',
       body: { reason: rejectionReason },
       run: (impl) =>
-        rejectQualification(reviewer, 'SUP_1', 'QUA_1', { reason: rejectionReason }, impl),
+        rejectQualification(
+          reviewer,
+          'SUP_1',
+          'QUA_1',
+          { reason: rejectionReason },
+          withIndependentApplication(impl),
+        ),
     },
     {
       name: 'suspend',
@@ -1582,6 +1601,10 @@ describe('what is sent to the gateway', () => {
   }
 
   it('cannot confirm a blank qualification even if the answer echoes it', async () => {
+    // Exercise the receipt check independently. The real preflight also refuses a blank ID.
+    jest
+      .mocked(checkQualificationDecision)
+      .mockResolvedValueOnce({ kind: 'ALLOWED', correlationId: 'read' });
     const { impl } = gateway(200, {
       id: '   ',
       state: 'APPROVED',

@@ -1,15 +1,26 @@
-import { z } from 'zod';
-import { plainText } from '@rasta/contracts';
+import { randomUUID } from 'node:crypto';
 
-import { MAX_REASON_LENGTH, MIN_REASON_LENGTH } from '@/lib/supplier-commands';
+import { z } from 'zod';
+import { organizationIdSchema, plainText, referenceId } from '@rasta/contracts';
+
+import { MAX_REASON_LENGTH, MIN_REASON_LENGTH, STALE_MESSAGE } from '@/lib/supplier-commands';
+import { isQualificationState, isSupplierStatus } from '@/lib/supplier-fields';
 import { callGateway, GatewayRequestError } from './gateway';
 import { tokenPerson } from './realm-roles';
 import { tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
-import { canActAsSupplier, supplierActor, type QualificationLookup } from './supplier-commands';
+import {
+  canActAsSupplier,
+  canDecideAbout,
+  holds,
+  PLATFORM_ROLES,
+  supplierActor,
+} from './supplier-access';
+import type { QualificationLookup } from './supplier-commands';
 import { utcInstant } from './instant';
 import type { WebSession } from './session';
 import type { ReadResult } from './assets';
+import type { WriteResult } from './write';
 
 export type { ReadResult };
 
@@ -152,12 +163,14 @@ async function read<S extends z.ZodTypeAny>(
   session: WebSession,
   path: string,
   schema: S,
+  request?: { correlationId: string; fetchImpl?: typeof fetch },
 ): Promise<ReadResult<z.infer<S>>> {
   try {
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
       path,
       credential: tenantCredential(session),
+      ...request,
     });
 
     const parsed = schema.safeParse(response.data);
@@ -212,15 +225,104 @@ export function fetchSupplier(
   return read(session, supplierPath(supplierId), supplierDetailSchema);
 }
 
-// Keep the applicant identity internal to this read. The page's SupplierDetail
-// continues to strip every actor identifier.
-const correctionDetailSchema = supplierDetailSchema.extend({
-  qualifications: z.array(rawQualificationSchema.extend({ submittedBy: z.string() })),
+// Only the two private checks below see the applicant. Neither returns the
+// raw record and the page's SupplierDetail still strips every actor identifier.
+const authoredQualification = rawQualificationSchema.extend({ submittedBy: z.string() });
+const authoredDetailSchema = supplierDetailSchema.extend({
+  qualifications: z.array(authoredQualification),
+});
+const decisionDetailSchema = authoredDetailSchema.extend({
+  qualifications: z.array(authoredQualification.extend({ decidedBy: z.string().nullable() })),
 });
 const correctionReason = plainText().min(MIN_REASON_LENGTH).max(MAX_REASON_LENGTH);
 // Match the supplier and qualification identifiers accepted by the recovery lookup.
 const LOOKUP_ID = /^[A-Za-z0-9_-]{1,64}$/;
 const MILLISECONDS_PER_SECOND = 1_000;
+const exactActorId = z
+  .string()
+  .refine((id) => id === id.trim())
+  .pipe(referenceId().min(1));
+
+type QualificationAccess =
+  | { kind: 'ALLOWED'; correlationId: string }
+  | Extract<
+      WriteResult<never, never>,
+      { kind: 'FORBIDDEN' | 'NOT_FOUND' | 'UNAVAILABLE' | 'INVALID' }
+    >;
+
+/**
+ * A former member can pass the organization check and still be the applicant.
+ * Read the signed target afresh with the reviewer's tenant credential. A lost
+ * read is safe to retry because no decision has been sent.
+ */
+export async function checkQualificationDecision(
+  session: WebSession,
+  supplierId: string,
+  qualificationId: string,
+  fetchImpl?: typeof fetch,
+): Promise<QualificationAccess> {
+  const correlationId = randomUUID();
+  const actor = supplierActor(session);
+  const person = tokenPerson(session.accessToken);
+  const expiresAt = session.accessTokenExpiresAt * MILLISECONDS_PER_SECOND;
+  if (
+    !actor?.organizationId ||
+    !holds(actor, PLATFORM_ROLES) ||
+    !person?.platformUser ||
+    !exactActorId.safeParse(person.actorId).success ||
+    !exactActorId.safeParse(session.subject).success ||
+    !Number.isSafeInteger(session.accessTokenExpiresAt) ||
+    Date.now() >= expiresAt ||
+    !LOOKUP_ID.test(supplierId) ||
+    !LOOKUP_ID.test(qualificationId)
+  ) {
+    return { kind: 'FORBIDDEN', correlationId };
+  }
+
+  const detail = await read(session, supplierPath(supplierId), decisionDetailSchema, {
+    correlationId,
+    fetchImpl,
+  });
+  if (detail.kind === 'FORBIDDEN' || detail.kind === 'NOT_FOUND')
+    return { ...detail, correlationId };
+  if (detail.kind === 'UNAVAILABLE') return { ...detail, correlationId, neverSent: true };
+  const malformed = { kind: 'UNAVAILABLE', status: 502, correlationId, neverSent: true } as const;
+  if (detail.kind === 'MALFORMED') return malformed;
+  const supplier = detail.data;
+  if (
+    supplier.id !== supplierId ||
+    !organizationIdSchema.safeParse(supplier.organizationId).success ||
+    !isSupplierStatus(supplier.status)
+  )
+    return malformed;
+  if (Date.now() >= expiresAt || !canDecideAbout(actor, supplier.organizationId)) {
+    return { kind: 'FORBIDDEN', correlationId };
+  }
+
+  // Match by ID before inspecting authorship so a conflicting duplicate cannot
+  // turn a self-review into an independent one.
+  const matches = supplier.qualifications.filter((row) => row.id === qualificationId);
+  const [target] = matches;
+  if (!target) return { kind: 'NOT_FOUND', correlationId };
+  if (matches.length !== 1 || !exactActorId.safeParse(target.submittedBy).success) return malformed;
+  if (target.submittedBy === person.actorId || target.submittedBy === session.subject) {
+    return { kind: 'FORBIDDEN', correlationId };
+  }
+  if (!isQualificationState(target.state)) return malformed;
+  if (target.state !== 'SUBMITTED') {
+    return { kind: 'INVALID', fieldErrors: {}, message: STALE_MESSAGE, correlationId };
+  }
+  if (
+    target.current ||
+    target.decidedAt !== null ||
+    target.decidedBy !== null ||
+    target.rejectionReason !== null ||
+    target.decisionNote != null
+  ) {
+    return malformed;
+  }
+  return { kind: 'ALLOWED', correlationId };
+}
 
 function compareInstants(left: string, right: string): number {
   const millis = Date.parse(left) - Date.parse(right);
@@ -271,7 +373,7 @@ export async function fetchQualificationCorrectionReason(
   )
     return null;
 
-  const detail = await read(session, supplierPath(supplierId), correctionDetailSchema);
+  const detail = await read(session, supplierPath(supplierId), authoredDetailSchema);
   if (
     detail.kind !== 'OK' ||
     Date.now() >= expiresAt ||

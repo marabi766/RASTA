@@ -2,8 +2,14 @@
  * @jest-environment node
  */
 import { fetchQualificationCorrectionReason, fetchSupplier, fetchSuppliers } from './suppliers';
-import type { QualificationLookup } from './supplier-commands';
+import {
+  approveQualification,
+  rejectQualification,
+  type QualificationLookup,
+} from './supplier-commands';
 import type { WebSession } from './session';
+import { useUnresolvedStore } from './unresolved-request';
+import { memoryUnresolvedStore } from './unresolved-request-store';
 import { actingAccessToken } from '@/test/session-token';
 
 /** A token that grants the session's pinned organization a role (task 118). */
@@ -112,6 +118,279 @@ function omit<T extends object>(value: T, field: keyof T): unknown {
 
 const QUALIFICATION = SUPPLIER_DETAIL.qualifications[0]!;
 const SUSPENSION = SUPPLIER_DETAIL.suspensions[0]!;
+
+describe('checking the exact application before a supplier decision', () => {
+  beforeEach(() => useUnresolvedStore(memoryUnresolvedStore()));
+  afterEach(() => useUnresolvedStore());
+
+  const userId = 'USR_FORMER_APPLICANT';
+  const supplierId = SUPPLIER_DETAIL.id;
+  const organizationId = 'ORG-SUP';
+  const claims = { sub: SESSION.subject, rasta_uid: userId, org_ids: ['ORG-A'] };
+  const reviewer = {
+    ...SESSION,
+    organizationId: 'ORG-A',
+    accessToken: actingAccessToken('ORG-A', ['UNION_ADMIN'], claims),
+  };
+  const pending = {
+    ...QUALIFICATION,
+    submittedBy: 'USR_INDEPENDENT',
+    state: 'SUBMITTED',
+    current: false,
+    decidedAt: null,
+    decidedBy: null,
+    decisionNote: null,
+  };
+  const other = {
+    ...pending,
+    id: 'QUAL_OTHER',
+    capability: 'GOODS_SUPPLY',
+  };
+  const detail = {
+    ...SUPPLIER_DETAIL,
+    organizationId,
+    capabilities: [pending.capability, other.capability],
+    qualifiedFor: [],
+    qualifications: [pending],
+    suspensions: [],
+  };
+  const path = ENV.API_GATEWAY_URL + '/v1/suppliers/' + supplierId;
+  const reason = 'مدارک کافی نیست';
+  const note = 'بازبینی انجام شد';
+
+  function gateway(record: unknown, status = 200) {
+    const requests: { url: string; method: string; body?: BodyInit | null }[] = [];
+    const options: RequestInit[] = [];
+    const impl: typeof fetch = async (url, init) => {
+      const method = init?.method ?? 'GET';
+      requests.push({ url: String(url), method, body: init?.body });
+      options.push(init ?? {});
+      if (method === 'GET') {
+        if (status === 0) throw new TypeError('read interrupted');
+        return Response.json(record, { status });
+      }
+      const approving = String(url).endsWith('/approve');
+      return Response.json({
+        id: other.id,
+        state: approving ? 'APPROVED' : 'REJECTED',
+        decidedBy: userId,
+        decidedAt: QUALIFICATION.decidedAt,
+        rejectionReason: approving ? null : reason,
+        decisionNote: note,
+      });
+    };
+    return { impl, requests, options };
+  }
+
+  const read = { method: 'GET', url: path, body: undefined };
+  it.each([userId, SESSION.subject])(
+    'blocks both decisions for the former member recorded as %s, only on their own application',
+    async (submittedBy) => {
+      const own = { ...pending, submittedBy, decisionNote: undefined };
+      const record = { ...detail, qualifications: [own, other] };
+      const page = await withFetch(answering(record).impl, () =>
+        fetchSupplier(reviewer, supplierId),
+      );
+      expect(page.kind).toBe('OK');
+      const serialized = JSON.stringify(page);
+      for (const value of [
+        userId,
+        reviewer.subject,
+        other.submittedBy,
+        'submittedBy',
+        'decidedBy',
+      ]) {
+        expect(serialized).not.toContain(value);
+      }
+      for (const verb of ['approve', 'reject'] as const) {
+        const { impl, requests, options } = gateway(record);
+        const decide = (id: string) =>
+          verb === 'approve'
+            ? approveQualification(reviewer, supplierId, id, { note }, impl)
+            : rejectQualification(reviewer, supplierId, id, { reason, note }, impl);
+        expect(await decide(own.id)).toEqual({
+          kind: 'FORBIDDEN',
+          correlationId: expect.any(String),
+        });
+        expect(requests).toEqual([read]);
+        expect(await decide(other.id)).toEqual({
+          kind: 'CREATED',
+          data: { id: other.id },
+          correlationId: expect.any(String),
+        });
+        expect(requests).toEqual([
+          read,
+          read,
+          {
+            method: 'POST',
+            url: path + '/qualifications/' + other.id + '/' + verb,
+            body: JSON.stringify(verb === 'approve' ? { note } : { reason, note }),
+          },
+        ]);
+        for (const init of options) {
+          const headers = new Headers(init.headers);
+          expect(headers.get('authorization')).toBe('Bearer ' + reviewer.accessToken);
+          expect(headers.get('x-organization-id')).toBe(reviewer.organizationId);
+          expect(headers.has('idempotency-key')).toBe(false);
+          expect(init.cache).toBe('no-store');
+        }
+      }
+    },
+  );
+
+  it.each([
+    { ...detail, id: 'SUP_ELSEWHERE' },
+    { ...detail, organizationId: ' ' },
+    { ...detail, status: 'UNKNOWN' },
+    { ...detail, qualifications: [pending, { ...pending, submittedBy: userId }] },
+    ...[undefined, null, '', '  ', ' ' + userId, userId + '\u200b'].map((submittedBy) => ({
+      ...detail,
+      qualifications: [{ ...pending, submittedBy }],
+    })),
+    ...[
+      { current: true },
+      { state: 'UNKNOWN' },
+      { decidedAt: QUALIFICATION.decidedAt },
+      { decidedBy: userId },
+    ].map((change) => ({
+      ...detail,
+      qualifications: [{ ...pending, ...change }],
+    })),
+  ])(
+    'refuses unavailable or ambiguous evidence before sending a decision (case %#)',
+    async (record) => {
+      const { impl, requests } = gateway(record);
+      expect(await approveQualification(reviewer, supplierId, pending.id, {}, impl)).toEqual({
+        kind: 'UNAVAILABLE',
+        status: 502,
+        neverSent: true,
+        correlationId: expect.any(String),
+      });
+      expect(requests).toEqual([read]);
+    },
+  );
+
+  it.each([
+    [403, 'FORBIDDEN'],
+    [404, 'NOT_FOUND'],
+    [503, 'UNAVAILABLE'],
+    [0, 'UNAVAILABLE'],
+  ] as const)('never treats a detail failure (%i) as an ambiguous write', async (status, kind) => {
+    const { impl, requests } = gateway({ message: userId }, status);
+    expect(await rejectQualification(reviewer, supplierId, pending.id, { reason }, impl)).toEqual({
+      kind,
+      correlationId: expect.any(String),
+      ...(kind === 'UNAVAILABLE' ? { neverSent: true, status: expect.any(Number) } : {}),
+    });
+    expect(requests).toEqual([read]);
+  });
+
+  it.each([
+    [{ ...detail, qualifications: [other] }, 'NOT_FOUND'],
+    [
+      { ...detail, qualifications: [{ ...QUALIFICATION, submittedBy: other.submittedBy }] },
+      'INVALID',
+    ],
+    [{ ...detail, organizationId: reviewer.organizationId }, 'FORBIDDEN'],
+  ] as const)(
+    'does not decide an absent, stale or own-organization application (case %#)',
+    async (record, kind) => {
+      const { impl, requests } = gateway(record);
+      expect((await approveQualification(reviewer, supplierId, pending.id, {}, impl)).kind).toBe(
+        kind,
+      );
+      expect(requests).toEqual([read]);
+    },
+  );
+
+  it('still excludes a member acting for a different organization', async () => {
+    const member = {
+      ...reviewer,
+      accessToken: actingAccessToken('ORG-A', ['UNION_ADMIN'], {
+        ...claims,
+        org_ids: ['ORG-A', organizationId],
+      }),
+    };
+    const { impl, urls } = answering(detail);
+    expect((await approveQualification(member, supplierId, pending.id, {}, impl)).kind).toBe(
+      'FORBIDDEN',
+    );
+    expect(urls).toEqual([path]);
+  });
+
+  it('allows an independent review while the supplier remains suspended', async () => {
+    const { impl, requests } = gateway({
+      ...detail,
+      status: 'SUSPENDED',
+      suspensions: [SUSPENSION],
+      qualifications: [other],
+    });
+    expect((await approveQualification(reviewer, supplierId, other.id, {}, impl)).kind).toBe(
+      'CREATED',
+    );
+    expect(requests.map(({ method }) => method)).toEqual(['GET', 'POST']);
+  });
+
+  it.each([
+    ['../SUP_2', pending.id],
+    [supplierId, '   '],
+    [supplierId, 'QUAL_1/approve'],
+  ] as const)(
+    'rejects invalid identifiers before the read (case %#)',
+    async (supplier, application) => {
+      const { impl, urls } = answering(detail);
+      expect((await approveQualification(reviewer, supplier, application, {}, impl)).kind).toBe(
+        'FORBIDDEN',
+      );
+      expect(urls).toEqual([]);
+    },
+  );
+
+  it.each([
+    { accessTokenExpiresAt: 0 },
+    { csrfToken: 'new-login' },
+    {
+      accessToken: actingAccessToken('ORG-A', ['UNION_ADMIN'], {
+        ...claims,
+        org_ids: ['ORG-A', organizationId],
+      }),
+    },
+  ])('stops if the acting session changes during the read (case %#)', async (change) => {
+    const session = { ...reviewer };
+    const { impl, urls } = answering(detail);
+    const result = await approveQualification(
+      session,
+      supplierId,
+      pending.id,
+      {},
+      async (url, init) => {
+        Object.assign(session, change);
+        return impl(url, init);
+      },
+    );
+    expect(result.kind).toBe('FORBIDDEN');
+    expect(urls).toEqual([path]);
+  });
+
+  it.each([
+    { accessToken: actingAccessToken('ORG-A', ['UNION_ADMIN'], { sub: SESSION.subject }) },
+    { accessToken: actingAccessToken('ORG-A', ['UNION_ADMIN', 'AUDITOR'], claims) },
+    { accessToken: actingAccessToken('ORG-A', ['SUPPLIER'], claims) },
+    { subject: '' },
+    { organizationId: 'ORG-DIFFERENT' },
+    { accessTokenExpiresAt: 0 },
+  ])(
+    'requires a live and identified platform reviewer before the read (case %#)',
+    async (change) => {
+      const { impl, urls } = answering(detail);
+      expect(
+        (await approveQualification({ ...reviewer, ...change }, supplierId, pending.id, {}, impl))
+          .kind,
+      ).toBe('FORBIDDEN');
+      expect(urls).toEqual([]);
+    },
+  );
+});
 
 describe('an applicant recovering a rejected qualification', () => {
   const claims = { sub: SESSION.subject, rasta_uid: 'USR_APPLICANT' };

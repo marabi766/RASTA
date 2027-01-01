@@ -61,6 +61,7 @@ import {
   registerSupplier,
 } from './supplier-commands';
 import { actingAccessToken } from '@/test/session-token';
+import { withIndependentApplication } from './__fixtures__/supplier-decision';
 
 /**
  * What the supplier write screens depend on, pinned to supplier-service's
@@ -582,8 +583,11 @@ describe('what the service refuses with a sentence, and how the portal says it',
       {
         subject: 's',
         username: 'u',
-        organizationId: 'O',
-        accessToken: actingAccessToken('O'),
+        organizationId: 'ORG-A',
+        accessToken: actingAccessToken('ORG-A', ['UNION_ADMIN'], {
+          sub: 's',
+          rasta_uid: 'USR_REVIEWER',
+        }),
         accessTokenExpiresAt: 9e9,
         refreshToken: 'r',
         csrfToken: 'c',
@@ -592,7 +596,7 @@ describe('what the service refuses with a sentence, and how the portal says it',
       'SUP_1',
       'QUA_1',
       {},
-      impl,
+      withIndependentApplication(impl),
     );
     expect(seen).toEqual([
       'http://gateway.test:3000/v1/suppliers/SUP_1/qualifications/QUA_1/approve {}',

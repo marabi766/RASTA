@@ -4,6 +4,8 @@
 import { actingAccessToken } from '@/test/session-token';
 
 import type { WebSession } from './session';
+import { withIndependentApplication } from './__fixtures__/supplier-decision';
+import { checkQualificationDecision } from './suppliers';
 import {
   approveQualification,
   recoverQualificationDecisionReference,
@@ -36,6 +38,10 @@ const mockRedis = {
   get: jest.fn(async (key: string) => lookupEntries.get(key) ?? null),
 };
 jest.mock('ioredis', () => jest.fn(() => mockRedis));
+jest.mock('./suppliers', () => {
+  const actual = jest.requireActual<typeof import('./suppliers')>('./suppliers');
+  return { ...actual, checkQualificationDecision: jest.fn(actual.checkQualificationDecision) };
+});
 jest.mock('./env', () => {
   const actual = jest.requireActual<typeof import('./env')>('./env');
   return {
@@ -154,7 +160,7 @@ function gateway(status: number, answer: unknown, headers: Record<string, string
       headers: { 'content-type': 'application/json', ...headers },
     });
   };
-  return { calls, impl };
+  return { calls, impl: withIndependentApplication(impl) };
 }
 
 async function loseDecision(verb: 'approve' | 'reject' = 'approve', write = gateway(0, null)) {
@@ -667,6 +673,10 @@ it('uses the sent correlation even on a conflict and waits for the runner to mar
 });
 
 it('cannot confirm a decision using only the login subject without a platform identity', async () => {
+  // Isolate the receipt check. The real preflight refuses this reviewer before dispatch.
+  jest
+    .mocked(checkQualificationDecision)
+    .mockResolvedValueOnce({ kind: 'ALLOWED', correlationId: 'read' });
   const subjectOnly = reviewer(undefined, { rasta_uid: undefined });
   const write = gateway(200, { ...directApproval, decidedBy: subjectOnly.subject });
   expect(
