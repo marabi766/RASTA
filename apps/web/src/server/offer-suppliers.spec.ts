@@ -9,6 +9,7 @@ import {
   MAX_PAGES_PER_BATCH,
 } from './offer-suppliers';
 import type { WebSession } from './session';
+import type { SupplierSummary } from './suppliers';
 import { actingAccessToken } from '@/test/session-token';
 
 const mockCallGateway = jest.fn();
@@ -38,10 +39,13 @@ const entry = (organizationId: string) => ({
   registeredAt: '2026-08-01T08:00:00.000Z',
 });
 
-const page = (ids: string[], nextCursor: string | null) => ({
-  data: { items: ids.map(entry), nextCursor, hasMore: nextCursor !== null },
+const directoryPage = (items: SupplierSummary[], nextCursor: string | null = null) => ({
+  data: { items, nextCursor, hasMore: nextCursor !== null },
   correlationId: 'COR_1',
 });
+
+const page = (ids: string[], nextCursor: string | null) =>
+  directoryPage(ids.map(entry), nextCursor);
 
 beforeEach(() => {
   Object.assign(process.env, {
@@ -65,6 +69,9 @@ const askedIn = (call: number): string[] =>
   new URL(pathOf(call), 'http://x').searchParams.getAll('organizationId');
 
 describe('fetchOfferSuppliers', () => {
+  const active = entry(ORG_A);
+  const suspended = { ...active, status: 'SUSPENDED' };
+
   it('asks the directory for exactly the wanted organizations, once', async () => {
     mockCallGateway.mockResolvedValueOnce(page([ORG_A, ORG_B], null));
     const found = await fetchOfferSuppliers(session, [ORG_A, ORG_B, ORG_A]);
@@ -116,6 +123,48 @@ describe('fetchOfferSuppliers', () => {
     mockCallGateway.mockResolvedValueOnce(page([ORG_A, ORG_B], null));
     const found = await fetchOfferSuppliers(session, [ORG_A]);
     expect([...found.keys()]).toEqual([ORG_A]);
+  });
+
+  it.each([
+    ['active then suspended', active, suspended],
+    ['suspended then active', suspended, active],
+    ['different profiles with the same status', active, { ...active, id: 'SUP_OTHER' }],
+    ['identical entries', active, active],
+  ])('leaves only the repeated organization unknown for %s', async (_case, first, second) => {
+    mockCallGateway.mockResolvedValueOnce(directoryPage([first, entry(ORG_B), second]));
+    const found = await fetchOfferSuppliers(session, [ORG_A, ORG_B]);
+    expect(found.has(ORG_A)).toBe(false);
+    expect(found.get(ORG_B)).toEqual(entry(ORG_B));
+  });
+
+  it('detects a conflict across pages and keeps a uniquely suspended peer', async () => {
+    const peer = { ...entry(ORG_B), status: 'SUSPENDED' };
+    mockCallGateway
+      .mockResolvedValueOnce(directoryPage([suspended, peer], 'NEXT'))
+      .mockResolvedValueOnce(directoryPage([active]));
+    const found = await fetchOfferSuppliers(session, [ORG_A, ORG_B]);
+    expect(found.has(ORG_A)).toBe(false);
+    expect(found.get(ORG_B)).toEqual(peer);
+  });
+
+  it('ignores a third entry on a later page but recovers on a clean fetch', async () => {
+    mockCallGateway
+      .mockResolvedValueOnce(directoryPage([active, suspended], 'NEXT'))
+      .mockResolvedValueOnce(directoryPage([active]))
+      .mockResolvedValueOnce(directoryPage([suspended]));
+    expect((await fetchOfferSuppliers(session, [ORG_A])).has(ORG_A)).toBe(false);
+    expect((await fetchOfferSuppliers(session, [ORG_A])).get(ORG_A)).toEqual(suspended);
+    expect(mockCallGateway).toHaveBeenCalledTimes(3);
+  });
+
+  it('ignores a conflicting entry from a batch that did not ask for the organization', async () => {
+    const ids = Array.from({ length: DIRECTORY_BATCH_SIZE }, (_, i) => org(i));
+    mockCallGateway
+      .mockResolvedValueOnce(directoryPage([active]))
+      .mockResolvedValueOnce(directoryPage([suspended]));
+    const found = await fetchOfferSuppliers(session, [...ids, ORG_A]);
+    expect(askedIn(1)).toEqual([ORG_A]);
+    expect(found.get(ORG_A)).toEqual(suspended);
   });
 
   it('keeps what one batch found when another fails', async () => {
