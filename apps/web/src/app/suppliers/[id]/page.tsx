@@ -13,7 +13,12 @@ import { SUPPLIER_CAPABILITIES } from '@/lib/supplier-fields';
 import { readFlash } from '@/server/flash';
 import { provincePageEnabled } from '@/server/province';
 import { RETURN_ORDER_ID_PATTERN } from '@/server/returns';
-import { fetchOwnPerformance, fetchSupplier } from '@/server/suppliers';
+import {
+  checkQualificationDecision,
+  fetchOwnPerformance,
+  fetchSupplier,
+  type QualificationRecord,
+} from '@/server/suppliers';
 import { canDecideAbout, isOwnCase, supplierActor } from '@/server/supplier-commands';
 import { fetchSupplierCredentialOptions } from '@/server/supplier-credential-options';
 import { supplierWriteScope } from '@/server/supplier-unresolved';
@@ -36,7 +41,7 @@ import {
   supplierRecordHref,
   supplierRecordScope,
 } from '../supplier-record-link';
-import { SupplierDetailScreen } from './SupplierDetailScreen';
+import { matchesReview, SupplierDetailScreen } from './SupplierDetailScreen';
 import { canRetrySupplierRead } from './supplier-read-retry';
 import { actingOrganizationId, actingScope } from '@/server/session-organization';
 import { NO_COMMANDS, supplierCommandsFor } from './SupplierCommands';
@@ -241,8 +246,29 @@ export default async function SupplierPage({
     ? (personalNoticeHref(session, decisionPath, review) ??
       contextHref(context, decisionPath, review, { bindPath: true }))
     : null;
+  const allowedDecisions = new Set<string>();
+  const retryDecisions = new Set<string>();
+  if (decisionPath && result.kind === 'OK') {
+    // The projected history deliberately omits authors. Check only unambiguous
+    // targets in this view, before signing either form. Submission checks again.
+    const targets = new Map<string, QualificationRecord | null>();
+    for (const row of result.data.qualifications) {
+      if (review && row.id !== review.fromReview) continue;
+      targets.set(row.id, targets.has(row.id) ? null : row);
+    }
+    for (const row of targets.values()) {
+      if (row?.state !== 'SUBMITTED' || !matchesReview(row, review)) continue;
+      const access = await checkQualificationDecision(session, id, row.id);
+      if (access.kind === 'ALLOWED') allowedDecisions.add(row.id);
+      else if (access.kind === 'UNAVAILABLE' && canRetrySupplierRead(access)) {
+        retryDecisions.add(row.id);
+      }
+    }
+  }
   const commands =
-    result.kind === 'OK' ? supplierCommandsFor(session, result.data, held, actor) : NO_COMMANDS;
+    result.kind === 'OK'
+      ? supplierCommandsFor(session, result.data, held, allowedDecisions, actor)
+      : NO_COMMANDS;
   let submit = commands.submit;
   // Only the owner's open command can request a list. The flag carries no document
   // or form data. The reader resolves the session and checks this supplier again.
@@ -334,6 +360,7 @@ export default async function SupplierPage({
         <DecisionRecovery key={decisionHref} href={decisionHref}>
           <SupplierDetailScreen
             result={result}
+            retryDecisions={retryDecisions}
             review={review}
             ownReview={Boolean(
               review &&

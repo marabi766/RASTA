@@ -5,9 +5,10 @@ import { axe } from 'jest-axe';
 import type { ReactElement, ReactNode } from 'react';
 
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
+import { CONTEXT_PARAM } from '@/lib/page-context';
 import { currentSession } from '@/server/current-session';
 import { callGateway, callGatewayWrite, GatewayRequestError } from '@/server/gateway';
-import { pageHref } from '@/server/page-context';
+import { pageContext, pageHref } from '@/server/page-context';
 import type { WebSession } from '@/server/session';
 import { openSupplierBaseline } from '@/server/supplier-commands';
 import type { SupplierReviewQueueItem } from '@/server/supplier-review-queue';
@@ -56,13 +57,14 @@ jest.mock('@/server/gateway', () => ({
 }));
 
 const REVIEWER = 'ORG-REVIEWER';
+const REVIEWER_ID = 'USR-REVIEWER-ID';
 const OWNER = 'ORG-OWNER';
 const SYSTEM = { realm_access: { roles: ['SYSTEM_ADMIN'] } };
 const UNION_SESSION: WebSession = {
   subject: 'USR-REVIEWER',
   username: 'reviewer',
   organizationId: REVIEWER,
-  accessToken: actingAccessToken(REVIEWER, ['UNION_ADMIN']),
+  accessToken: actingAccessToken(REVIEWER, ['UNION_ADMIN'], { rasta_uid: REVIEWER_ID }),
   accessTokenExpiresAt: 2_000_000_000,
   refreshToken: 'test-refresh',
   csrfToken: 'test-csrf',
@@ -70,7 +72,7 @@ const UNION_SESSION: WebSession = {
 };
 const SYSTEM_SESSION = {
   ...UNION_SESSION,
-  accessToken: actingAccessToken(REVIEWER, ['OPERATOR'], SYSTEM),
+  accessToken: actingAccessToken(REVIEWER, ['OPERATOR'], { ...SYSTEM, rasta_uid: REVIEWER_ID }),
 };
 const SUPPLIER_SESSION = {
   ...UNION_SESSION,
@@ -135,6 +137,15 @@ const session = jest.mocked(currentSession);
 
 function respond(data: unknown): void {
   gateway.mockResolvedValueOnce({ data, correlationId: 'test-read' });
+}
+
+function respondCheckedProfile(
+  qualifications: readonly Omit<QualificationRecord, 'evidenceCount'>[],
+  checks = 1,
+): void {
+  const profile = { ...PROFILE, qualifications };
+  respond(profile);
+  for (let i = 0; i < checks; i += 1) respond(profile);
 }
 
 function respondPage(items: unknown[] = [], nextCursor: string | null = null): void {
@@ -211,7 +222,7 @@ describe('supplier review inbox', () => {
     respondPage([SUBMISSION]);
     const { container } = await openPage(entry);
     expect(gateway).toHaveBeenLastCalledWith(
-      expect.objectContaining({ path: `${QUEUE}?state=SUBMITTED&limit=20` }),
+      expect.objectContaining({ path: `${QUEUE}?state=SUBMITTED&limit=20&actionable=true` }),
     );
     expect(screen.getByRole('link', { name: 'در انتظار بررسی' })).toHaveAttribute(
       'aria-current',
@@ -334,7 +345,7 @@ describe('supplier review inbox', () => {
     const second = await openPage(next);
     expect(gateway).toHaveBeenLastCalledWith(
       expect.objectContaining({
-        path: `${QUEUE}?state=SUBMITTED&limit=1&capability=GOODS_SUPPLY&cursor=${FIRST}`,
+        path: `${QUEUE}?state=SUBMITTED&limit=1&actionable=true&capability=GOODS_SUPPLY&cursor=${FIRST}`,
       }),
     );
     expect(screen.queryByRole('link', { name: 'صفحه‌ی بعد' })).toBeNull();
@@ -366,7 +377,7 @@ describe('supplier review inbox', () => {
     expect(href.hash).toBe(`#qualification-${SECOND}`);
     queue.unmount();
 
-    respond({ ...PROFILE, qualifications: [{ ...APPROVAL }, { ...PENDING, id: SECOND }] });
+    respondCheckedProfile([APPROVAL, { ...PENDING, id: SECOND }]);
     await openPage(href);
     const target = document.getElementById(href.hash.slice(1))!;
     expect(target).toHaveAttribute('tabindex', '-1');
@@ -416,7 +427,7 @@ describe('supplier review inbox', () => {
       const third = await openPage(pageThree);
       expect(gateway).toHaveBeenLastCalledWith(
         expect.objectContaining({
-          path: `${QUEUE}?state=SUBMITTED&limit=1&capability=GOODS_SUPPLY&cursor=${SECOND}`,
+          path: `${QUEUE}?state=SUBMITTED&limit=1&actionable=true&capability=GOODS_SUPPLY&cursor=${SECOND}`,
         }),
       );
       expect(link('صفحه‌ی قبل').href).toBe(pageTwo.href);
@@ -432,7 +443,7 @@ describe('supplier review inbox', () => {
       expect(profile.hash).toBe(`#qualification-${THIRD}`);
       third.unmount();
 
-      respond({ ...PROFILE, qualifications: [{ ...PENDING, id: THIRD }] });
+      respondCheckedProfile([{ ...PENDING, id: THIRD }]);
       const details = await openPage(profile);
       const selected = within(document.getElementById(profile.hash.slice(1))!);
       expect(selected.getByText('تأیید صلاحیت…')).toBeVisible();
@@ -457,7 +468,7 @@ describe('supplier review inbox', () => {
       await openPage(previous);
       expect(gateway).toHaveBeenLastCalledWith(
         expect.objectContaining({
-          path: `${QUEUE}?state=SUBMITTED&limit=1&capability=GOODS_SUPPLY&cursor=${FIRST}`,
+          path: `${QUEUE}?state=SUBMITTED&limit=1&actionable=true&capability=GOODS_SUPPLY&cursor=${FIRST}`,
         }),
       );
       expect(link('صفحه‌ی نخست').href).toBe(start.href);
@@ -504,17 +515,8 @@ describe('supplier review inbox', () => {
       expect(denied.container.innerHTML).not.toMatch(/QLF_|مشاهده‌ی درخواست|تلاش دوباره|<form/);
     });
 
-    it('offers the independent reviewer signed decisions only for the selected request', async () => {
-      session.mockResolvedValue(reviewer);
-      const href = await selectRequest();
-      respond({ ...PROFILE, qualifications: [OTHER_PENDING, PENDING] });
-      await openPage(href);
-      const sibling = document.getElementById('qualification-' + SECOND)!;
-      expect(within(sibling).getByText('خدمات تعمیرگاهی')).toBeVisible();
-      expect(sibling.querySelector('form')).toBeNull();
-      expect(screen.queryByText('نمایش اسناد من')).toBeNull();
-
-      const target = document.getElementById(href.hash.slice(1))!;
+    function expectSignedDecisions(qualificationId: string): void {
+      const target = document.getElementById('qualification-' + qualificationId)!;
       const submissions = new Set<FormDataEntryValue>();
       for (const [label, command] of [
         ['تأیید صلاحیت…', 'APPROVE_QUALIFICATION'],
@@ -528,14 +530,57 @@ describe('supplier review inbox', () => {
         const fields = new FormData(form);
         expect(openSupplierBaseline(reviewer, fields.get(BASELINE_FIELD), command)).toMatchObject({
           supplierId: PROFILE.id,
-          qualificationId: FIRST,
+          qualificationId,
         });
         expect(fields.get(CSRF_FIELD)).toBe(reviewer.csrfToken);
         expect(fields.get(SUBMISSION_FIELD)).toBeTruthy();
         submissions.add(fields.get(SUBMISSION_FIELD)!);
       }
       expect(submissions.size).toBe(2);
+    }
+
+    it('offers the independent reviewer signed decisions only for the selected request', async () => {
+      session.mockResolvedValue(reviewer);
+      const href = await selectRequest();
+      respondCheckedProfile([OTHER_PENDING, PENDING]);
+      await openPage(href);
+      expect(gateway).toHaveBeenCalledTimes(3);
+      const sibling = document.getElementById('qualification-' + SECOND)!;
+      expect(within(sibling).getByText('خدمات تعمیرگاهی')).toBeVisible();
+      expect(sibling.querySelector('form')).toBeNull();
+      expect(screen.queryByText('نمایش اسناد من')).toBeNull();
+      expectSignedDecisions(FIRST);
     });
+
+    it.each([REVIEWER_ID, UNION_SESSION.subject])(
+      'offers neither decision from the queue to the former applicant recorded as %s',
+      async (submittedBy) => {
+        session.mockResolvedValue(reviewer);
+        const href = await selectRequest();
+        respond({ ...PROFILE, qualifications: [PENDING, OTHER_PENDING] });
+        respond({ ...PROFILE, qualifications: [{ ...PENDING, submittedBy }, OTHER_PENDING] });
+        const view = await openPage(href);
+        expect(gateway).toHaveBeenCalledTimes(3);
+        expectReadOnlyReview();
+        expect(view.container.innerHTML).not.toContain(submittedBy);
+        expect(screen.queryByText(/تلاش دوباره برای بررسی دسترسی/)).toBeNull();
+      },
+    );
+
+    it.each([REVIEWER_ID, UNION_SESSION.subject])(
+      'excludes only the former applicant’s own forms on direct visits (%s)',
+      async (submittedBy) => {
+        session.mockResolvedValue(reviewer);
+        const own = { ...PENDING, submittedBy };
+        respondCheckedProfile([own, OTHER_PENDING], 2);
+        const view = await openPage(pageHref(reviewer, '/suppliers/' + PROFILE.id));
+        expect(gateway).toHaveBeenCalledTimes(3);
+        const denied = document.getElementById('qualification-' + FIRST)!;
+        expect(denied.querySelector('form, input, button')).toBeNull();
+        expect(view.container.innerHTML).not.toContain(submittedBy);
+        expectSignedDecisions(SECOND);
+      },
+    );
 
     it('keeps the applicant’s private document picker on the ordinary profile', async () => {
       session.mockResolvedValue(SUPPLIER_SESSION);
@@ -587,11 +632,82 @@ describe('supplier review inbox', () => {
   });
 
   it('preserves independent decisions on direct visits outside the queue', async () => {
-    respond({ ...PROFILE, qualifications: [OTHER_PENDING, PENDING] });
+    respondCheckedProfile([OTHER_PENDING, PENDING], 2);
     await openPage(pageHref(UNION_SESSION, '/suppliers/' + PROFILE.id));
+    expect(gateway).toHaveBeenCalledTimes(3);
     expect(screen.getAllByText('تأیید صلاحیت…')).toHaveLength(2);
     expect(screen.getAllByText('رد صلاحیت…')).toHaveLength(2);
     expect(screen.queryByRole('link', { name: 'انتخاب درخواست دیگری از صف' })).toBeNull();
+  });
+
+  it.each(['queue', 'direct'])('rechecks unreadable %s access on a scoped retry', async (route) => {
+    const href =
+      route === 'queue'
+        ? await selectRequest(pageHref(UNION_SESSION, INBOX, FILTERS))
+        : new URL(pageHref(UNION_SESSION, '/suppliers/' + PROFILE.id), window.location.origin);
+    respond(PROFILE);
+    if (route === 'queue')
+      gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'test-outage'));
+    else respond({ ...PROFILE, qualifications: [{ ...PENDING, submittedBy: null }] });
+    const view = await openPage(href);
+    expect(document.querySelector('li[id^="qualification-"] form')).toBeNull();
+    const retry = screen.getByRole('link', { name: 'تلاش دوباره برای بررسی دسترسی' });
+    expect(retry).toHaveAttribute('referrerpolicy', 'no-referrer');
+    const target = new URL(retry.getAttribute('href')!, window.location.origin);
+    if (route === 'direct') href.searchParams.set(CONTEXT_PARAM, pageContext(UNION_SESSION));
+    href.hash = '';
+    expect(target.href).toBe(href.href);
+    view.unmount();
+    respondCheckedProfile([PENDING]);
+    await openPage(target);
+    expect(screen.getByText('تأیید صلاحیت…')).toBeVisible();
+    expect(screen.getByText('رد صلاحیت…')).toBeVisible();
+    expect(screen.queryByText(/تلاش دوباره برای بررسی دسترسی/)).toBeNull();
+  });
+
+  it('keeps an independent request actionable while a sibling check recovers to a denial', async () => {
+    const row = (id: string): HTMLElement => document.getElementById('qualification-' + id)!;
+    const profile = { ...PROFILE, qualifications: [PENDING, OTHER_PENDING] };
+    respond(profile);
+    gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'test-outage'));
+    respond(profile);
+    const view = await openPage(pageHref(UNION_SESSION, '/suppliers/' + PROFILE.id));
+    expect(row(FIRST).querySelector('form, input, button')).toBeNull();
+    const retry = link('تلاش دوباره برای بررسی دسترسی');
+    expect(within(row(FIRST)).getByRole('link')).toHaveAttribute(
+      'href',
+      retry.pathname + retry.search,
+    );
+    expect(row(SECOND).querySelectorAll('form')).toHaveLength(2);
+    view.unmount();
+
+    const own = { ...PENDING, submittedBy: REVIEWER_ID };
+    respondCheckedProfile([own, OTHER_PENDING], 2);
+    await openPage(retry);
+    expect(screen.queryByText(/تلاش دوباره برای بررسی دسترسی/)).toBeNull();
+    expect(row(FIRST).querySelector('form, input, button')).toBeNull();
+    expect(row(SECOND).querySelectorAll('form')).toHaveLength(2);
+  });
+
+  it.each([403, 404])(
+    'keeps a private check returning %i read-only without retry',
+    async (status) => {
+      const href = await selectRequest();
+      respond(PROFILE);
+      gateway.mockRejectedValueOnce(new GatewayRequestError(status, 'test-denial'));
+      await openPage(href);
+      expectReadOnlyReview();
+      expect(screen.queryByText(/تلاش دوباره برای بررسی دسترسی/)).toBeNull();
+    },
+  );
+
+  it('withholds both forms when the request closes between profile and private check', async () => {
+    const href = await selectRequest();
+    respond(PROFILE);
+    respond({ ...PROFILE, qualifications: [APPROVAL] });
+    await openPage(href);
+    expectReadOnlyReview();
+    expect(screen.queryByText(/تلاش دوباره برای بررسی دسترسی/)).toBeNull();
   });
 
   it('uses the live status after another reviewer has already decided', async () => {
@@ -653,6 +769,7 @@ describe('supplier review inbox', () => {
     const href = await selectRequest();
     gateway.mockRejectedValueOnce(new GatewayRequestError(503, 'test-outage'));
     await openPage(href);
+    href.hash = '';
     expect(link(/تلاش دوباره برای دریافت پرونده/).href).toBe(href.href);
     expect(screen.queryByText(/تأیید صلاحیت…|رد صلاحیت…/)).toBeNull();
   });

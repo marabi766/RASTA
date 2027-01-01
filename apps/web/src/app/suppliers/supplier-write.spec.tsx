@@ -830,6 +830,8 @@ const SUSPENDED: SupplierDetail = {
   ],
 };
 
+const ALLOWED_DECISIONS = new Set(['QUA_OPEN']);
+
 function drawn(
   detail: SupplierDetail,
   organizationId: string | null,
@@ -837,7 +839,7 @@ function drawn(
   memberships?: string[],
 ) {
   const session = sessionFor(tokenFor(organizationId, roles, memberships));
-  const commands = supplierCommandsFor(session, detail, false);
+  const commands = supplierCommandsFor(session, detail, false, ALLOWED_DECISIONS);
   return render(<SupplierDetailScreen result={{ kind: 'OK', data: detail }} commands={commands} />);
 }
 
@@ -863,7 +865,7 @@ describe('private decision recovery across cookie revalidation', () => {
       <DecisionRecovery key={href} href={href}>
         <SupplierDetailScreen
           result={{ kind: 'OK', data: DETAIL }}
-          commands={supplierCommandsFor(session, DETAIL, href === null)}
+          commands={supplierCommandsFor(session, DETAIL, href === null, ALLOWED_DECISIONS)}
         />
       </DecisionRecovery>
     );
@@ -1189,7 +1191,7 @@ it('keeps reviews independent across qualifications and drops them on a fresh ev
   const screenFor = (data: SupplierDetail) => (
     <SupplierDetailScreen
       result={{ kind: 'OK', data }}
-      commands={supplierCommandsFor(session, data, false)}
+      commands={supplierCommandsFor(session, data, false, new Set([open.id, 'QUA_OTHER']))}
     />
   );
   const { rerender } = render(screenFor(detail));
@@ -1305,6 +1307,11 @@ describe('who is drawn which form on a supplier', () => {
   it('draws nothing for a token it cannot read', () => {
     const session = sessionFor('not-a-jwt');
     expect(supplierCommandsFor(session, DETAIL, false)).toEqual(NO_COMMANDS);
+  });
+
+  it('signs neither decision for a reviewer without a positive application check', () => {
+    const session = sessionFor(tokenFor('ORG-UNION', ['UNION_ADMIN']));
+    expect(supplierCommandsFor(session, DETAIL, false).decisions).toEqual({});
   });
 
   it('signs every form for its own command, supplier and — for a decision — qualification', () => {

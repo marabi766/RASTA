@@ -83,6 +83,8 @@ export function supplierCommandsFor(
    * open a path (a form drawn "open" by default).
    */
   held: boolean,
+  /** Only applications the private authorship check allowed on this read. */
+  allowedDecisions?: ReadonlySet<string>,
   actor: SupplierActor | null = supplierActor(session),
 ): SupplierCommandsView {
   if (!actor) return NO_COMMANDS;
@@ -123,7 +125,7 @@ export function supplierCommandsFor(
   let suspension: ReactNode = null;
   if (canDecideAbout(actor, supplier.organizationId)) {
     for (const qualification of supplier.qualifications) {
-      if (qualification.state !== 'SUBMITTED') continue;
+      if (qualification.state !== 'SUBMITTED' || !allowedDecisions?.has(qualification.id)) continue;
       const capabilityLabel = supplierCapabilityLabel(qualification.capability);
       const approval = identity('APPROVE_QUALIFICATION', { qualificationId: qualification.id });
       const rejection = identity('REJECT_QUALIFICATION', { qualificationId: qualification.id });
