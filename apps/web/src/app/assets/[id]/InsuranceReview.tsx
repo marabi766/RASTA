@@ -3844,6 +3844,7 @@ function LostReceiptLookup({
         if (
           reviewedOffer ||
           previous?.kind !== 'PENDING_REVIEW' ||
+          previous.renewalWindowClosed ||
           !isReference(previous.reference)
         )
           return { kind: 'UNVERIFIED' };
@@ -4114,12 +4115,21 @@ function LostReceiptLookup({
       {result?.kind === 'PENDING_REVIEW' ? (
         !reviewedOffer &&
         checkedGroup === 'inspect' &&
-        isReference(result.reference) && (
+        (result.renewalWindowClosed ? renewal : isReference(result.reference)) && (
           <>
             <Alert tone="warning">
-              نتیجهٔ این {renewal ? 'تمدید' : 'خرید بیمهٔ'} آزمایشی هنوز مشخص نیست. این شرایط هنگام
-              درخواست ثبت شده‌اند و ممکن است با پیشنهاد امروز متفاوت باشند. پیش از پیگیری، دورهٔ
-              پوشش و مبالغ را بررسی کنید.
+              {result.renewalWindowClosed ? (
+                <>
+                  بازهٔ تمدید این بیمه‌نامه بسته است. نتیجهٔ تمدید آزمایشی هنوز مشخص نیست و امکان
+                  استعلام آن وجود ندارد. می‌توانید رسیدهای ثبت‌شده را بدون استعلام ببینید.
+                </>
+              ) : (
+                <>
+                  نتیجهٔ این {renewal ? 'تمدید' : 'خرید بیمهٔ'} آزمایشی هنوز مشخص نیست. این شرایط
+                  هنگام درخواست ثبت شده‌اند و ممکن است با پیشنهاد امروز متفاوت باشند. پیش از پیگیری،
+                  دورهٔ پوشش و مبالغ را بررسی کنید.
+                </>
+              )}
             </Alert>
             <div
               className={result.comparedReceipt ? 'grid w-full gap-3 md:grid-cols-2' : undefined}
@@ -4137,18 +4147,20 @@ function LostReceiptLookup({
                 overlapCandidates={undefined}
               />
             </div>
-            <Button
-              type="button"
-              disabled={pending}
-              aria-label={reconcileLabel + policyLabel}
-              onClick={() => {
-                setChosenNumber(undefined);
-                setCheckedGroup('reconcile');
-                startTransition(() => check({ reconcilePending: true }));
-              }}
-            >
-              {reconcileLabel}
-            </Button>
+            {!result.renewalWindowClosed && (
+              <Button
+                type="button"
+                disabled={pending}
+                aria-label={reconcileLabel + policyLabel}
+                onClick={() => {
+                  setChosenNumber(undefined);
+                  setCheckedGroup('reconcile');
+                  startTransition(() => check({ reconcilePending: true }));
+                }}
+              >
+                {reconcileLabel}
+              </Button>
+            )}
           </>
         )
       ) : result?.kind === 'SIMULATED' ? (

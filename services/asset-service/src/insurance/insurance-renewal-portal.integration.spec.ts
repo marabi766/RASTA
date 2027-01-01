@@ -1089,6 +1089,7 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
     return {
       inspect,
       reconcile,
+      saved,
       choices,
       token,
       body,
@@ -1183,6 +1184,77 @@ describe('insurance renewal through the portal and asset HTTP API', () => {
     expect(sampleB.lookup).not.toHaveBeenCalled();
     expect(sampleB.simulate).not.toHaveBeenCalled();
     expect(writes).not.toHaveBeenCalled();
+  });
+
+  it('shows a closed review and reads only the chosen owner receipt across rollover without reconciliation', async () => {
+    const { inspect, saved, original, writes, body } = await lostRepricedReview();
+    const before = posts.length;
+    jest.setSystemTime(new Date(window.validFrom));
+    await expect(inspect()).resolves.toEqual({
+      kind: 'PENDING_REVIEW',
+      ...terms,
+      offer: original,
+      renewalWindowClosed: true,
+    });
+    expect(replies.at(-1)).toMatchObject({
+      status: 'PENDING_REVIEW',
+      renewalWindowClosed: true,
+      reviewProof: expect.stringMatching(/^[\w-]{43}$/),
+    });
+    const listSaved = () =>
+      portal.recoverInsuranceRenewal(session, assetId, selected.id, 'SAVED_CHOICES');
+    const list = await listSaved();
+    const { choices } = twoChoices.extend({ unresolved: z.literal(true) }).parse(list);
+    const raw = z.object({ choices: twoChoices.shape.choices }).parse(replies.at(-1));
+    expectNotDisclosed(list, [
+      ...raw.choices,
+      original.premiumMinor,
+      original.deductibleMinor,
+      ...saved.flatMap(({ reference, original }) => [
+        reference,
+        original.premiumMinor,
+        original.deductibleMinor,
+      ]),
+    ]);
+    const unknown = { kind: 'UNVERIFIED' };
+    await expect(chooseRenewal(choices[1], sibling.id)).resolves.toEqual(unknown);
+    const chosen = saved[1]!;
+    const picked = await chooseRenewal(choices[1]);
+    expect(picked).toEqual({ ...simulated, offer: chosen.original, unresolved: true });
+    expect(replies.at(-1)).toMatchObject({
+      status: 'RECOVERED',
+      reference: chosen.reference,
+      selection: { ...terms, offer: chosen.original },
+    });
+    await expectScopedSuccessor(picked, chosen.original.premiumMinor);
+    policies.shift();
+
+    transferAwayAndBack();
+    await expect(inspect()).resolves.toEqual(unknown);
+    await expect(chooseRenewal(choices[1])).resolves.toEqual(unknown);
+    await expect(listSaved()).resolves.toEqual(unknown);
+    const { pendingReview, ...base } = body;
+    const inspection = {
+      ...base,
+      pendingReview: { action: 'INSPECT', choice: pendingReview.choice },
+    };
+    const listing = { ...base, savedOnly: true };
+    const selection = { ...listing, choice: raw.choices[1] };
+    expect(posts.slice(before).map(({ body }) => body)).toEqual([
+      inspection,
+      listing,
+      selection,
+      inspection,
+      selection,
+      listing,
+    ]);
+    expect(writes).not.toHaveBeenCalled();
+    expect(attempts.createMany).toHaveBeenCalledTimes(3);
+    for (const current of [sampleA, sampleB]) {
+      expect(current.lookup).not.toHaveBeenCalled();
+      expect(current.quote).not.toHaveBeenCalled();
+      expect(current.simulate).not.toHaveBeenCalled();
+    }
   });
 
   it('refuses substituted timeout terms, a different actor and returned ownership before lookup', async () => {

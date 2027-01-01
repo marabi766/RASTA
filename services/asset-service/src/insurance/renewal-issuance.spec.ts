@@ -221,13 +221,109 @@ describe('fixture renewal issuance', () => {
           includePriceChoices: true,
           savedOnly: true,
         });
+      const recoverPaired = (options: object, context: Partial<RequestContext> = {}) =>
+        run(
+          initial,
+          'recovery-key',
+          { operation: 'RENEWAL_RECOVERY', includePriceChoices: true, ...options },
+          context,
+        );
       const expectReadOnly = (issued = 1): void => {
         expect(current.simulate).toHaveBeenCalledTimes(issued);
         for (const action of [current.lookup, current.record, fallbackDispatch, fallbackLookup])
           expect(action).not.toHaveBeenCalled();
       };
-      return { ...current, attempts, issue, recover, review, quote, withoutReview, expectReadOnly };
+      return {
+        ...current,
+        original,
+        attempts,
+        issue,
+        recover,
+        recoverPaired,
+        review,
+        quote,
+        withoutReview,
+        expectReadOnly,
+      };
     }
+
+    it('signs rollover during inspection and keeps saved receipts scoped and read-only', async () => {
+      const {
+        original,
+        recoverPaired,
+        review,
+        quote,
+        issue,
+        loseReply,
+        expectReadOnly,
+        attempts,
+        withoutReview,
+      } = await restart();
+      const first = await issue();
+      if (first.status !== 'SIMULATED') throw new Error('Missing simulation receipt');
+      loseReply();
+      const pending = issue('timed-out');
+      await jest.advanceTimersByTimeAsync(IN_FLIGHT_WAIT_MS);
+      await expect(pending).resolves.toEqual(unverified);
+      quote.mockClear();
+      const claim = jest.spyOn(attempts, 'createMany');
+      const finish = jest.spyOn(attempts, 'updateMany');
+      const saved = await recoverPaired({ savedOnly: true });
+      if (saved.status !== 'CHOICES' || !saved.choices[0]) throw new Error('Missing saved choice');
+      const choice = saved.choices[0];
+      const inspect = { pendingReview: { action: 'INSPECT', choice } };
+      const open = await recoverPaired(inspect);
+      if (open.status !== 'PENDING_REVIEW') throw new Error('Missing pending review');
+      expect(open).toEqual({
+        status: 'PENDING_REVIEW',
+        ...review,
+        reviewProof: expect.stringMatching(/^[\w-]{43}$/),
+      });
+
+      const read = original.insurance.renewalReceiptContext.bind(original.insurance);
+      jest
+        .spyOn(original.insurance, 'renewalReceiptContext')
+        .mockImplementationOnce(async (...args) => {
+          const snapshot = await read(...args);
+          jest.setSystemTime(expiry);
+          return snapshot;
+        });
+      const closed = await recoverPaired(inspect);
+      if (closed.status !== 'PENDING_REVIEW') throw new Error('Missing closed review');
+      expect(closed).toEqual({
+        ...open,
+        renewalWindowClosed: true,
+        reviewProof: expect.stringMatching(/^[\w-]{43}$/),
+      });
+      expect(closed.reviewProof).not.toBe(open.reviewProof);
+      await expect(recoverPaired(inspect)).resolves.toEqual(closed);
+      const select = { savedOnly: true, choice };
+      await expect(recoverPaired(select)).resolves.toEqual({
+        status: 'RECOVERED',
+        ...review,
+        reference: first.reference,
+        receiptProof: expect.stringMatching(/^[\w-]{43}$/),
+      });
+      await expect(
+        recoverPaired({ pendingReview: { action: 'RECONCILE', choice, ...review } }),
+      ).rejects.toMatchObject({ status: 422 });
+      await expect(withoutReview()).resolves.toEqual(unverified);
+      await expect(recoverPaired(inspect, { userId: 'USR-B' })).resolves.toEqual(unverified);
+      await expect(recoverPaired(inspect, { organizationId: 'ORG-B' })).rejects.toMatchObject({
+        status: 404,
+      });
+      await expect(recoverPaired(inspect, { roles: ['DRIVER'] })).rejects.toMatchObject({
+        status: 403,
+      });
+      original.asset.ownershipGeneration += 2;
+      original.policy.ownershipGeneration += 2;
+      original.asset.transfers.push({ id: 'third' }, { id: 'fourth' });
+      await expect(recoverPaired(inspect)).resolves.toEqual(unverified);
+      await expect(recoverPaired(select)).resolves.toEqual(unverified);
+      expectReadOnly(2);
+      for (const action of [claim, finish, quote, original.record])
+        expect(action).not.toHaveBeenCalled();
+    });
 
     it.each([
       { terms: 'fixture', offer: offers.sampleA },

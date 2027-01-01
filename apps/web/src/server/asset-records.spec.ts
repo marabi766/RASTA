@@ -3391,11 +3391,17 @@ describe('reading', () => {
               offer.premiumMinor,
               offer.deductibleMinor,
             ];
-            const inspection = (signedChoice: string, overlap: boolean, offer = selected) =>
+            const inspection = (
+              signedChoice: string,
+              overlap: boolean,
+              offer = selected,
+              renewalWindowClosed = false,
+            ) =>
               withFetch(
                 read((key) => ({
                   status: 'PENDING_REVIEW',
                   selection: pending,
+                  ...(renewalWindowClosed && { renewalWindowClosed }),
                   ownershipBinding: binding,
                   reviewProof: sign(
                     'rasta:insurance-new-sale-pending-review:v1',
@@ -3428,7 +3434,12 @@ describe('reading', () => {
               coverageOverlap: true,
               reference: expect.any(String),
             });
-            if (reviewed.kind !== 'PENDING_REVIEW') throw new Error('Missing sealed sale terms');
+            if (reviewed.kind !== 'PENDING_REVIEW' || reviewed.renewalWindowClosed)
+              throw new Error('Missing sealed sale terms');
+            expect(await inspection(choice, true, selected, true)).toEqual({ kind: 'UNAVAILABLE' });
+            expect(calls.splice(0)).toEqual([
+              request({ pendingReview: { action: 'INSPECT', choice } }),
+            ]);
             const { reference } = reviewed;
             await withFetch(blocked.impl, async () => {
               expect(await inspect(reference)).toEqual({ kind: 'UNVERIFIED' });
@@ -3819,6 +3830,8 @@ describe('reading', () => {
           });
 
           it('binds the inspection to a saved timeout and only reconciles the exact authenticated terms', async () => {
+            const expiry = Date.parse(renewal.validTo);
+            jest.setSystemTime(expiry - 1);
             const { form, load, choice } = savedRenewalList();
             form.set(CSRF_FIELD, manager.csrfToken);
             const list = await load(true, true);
@@ -3835,7 +3848,14 @@ describe('reading', () => {
               expect(await inspect(settled.choices[0]!)).toEqual({ kind: 'UNVERIFIED' });
               expect(await reconcile(token)).toEqual({ kind: 'UNVERIFIED' });
             });
-            const lookup = (signedChoice: string) =>
+            const lookup = (
+              signedChoice: string,
+              {
+                closed = false,
+                signedClosed = closed,
+                expireInTransit = false,
+              }: { closed?: boolean; signedClosed?: boolean; expireInTransit?: boolean } = {},
+            ) =>
               withFetch(
                 async (url, init) => {
                   if (String(url) === endpoint + '/insurance-policies')
@@ -3866,19 +3886,34 @@ describe('reading', () => {
                         selected.currency,
                         selected.premiumMinor,
                         selected.deductibleMinor,
+                        ...(signedClosed ? [true] : []),
                       ]),
                     )
                     .digest('base64url');
+                  if (expireInTransit) jest.setSystemTime(expiry);
                   return answering({
                     status: 'PENDING_REVIEW',
                     selection,
                     ownershipBinding: binding,
+                    ...(closed && { renewalWindowClosed: true }),
                     reviewProof,
                   }).impl(url, init);
                 },
                 () => inspect(token),
               );
             expect(await lookup('rc1_' + '2'.repeat(64))).toEqual({ kind: 'UNAVAILABLE' });
+            expect(await lookup(choice, { closed: true, signedClosed: false })).toEqual({
+              kind: 'UNAVAILABLE',
+            });
+            expect(await lookup(choice, { signedClosed: true })).toEqual({ kind: 'UNAVAILABLE' });
+            const readOnly = {
+              kind: 'PENDING_REVIEW',
+              renewalWindowClosed: true,
+              sample: selection.sample,
+              window: selection.window,
+              offer: selected,
+            };
+            expect(await lookup(choice, { closed: true })).toEqual(readOnly);
             const result = await lookup(choice);
             expect(result).toEqual({
               kind: 'PENDING_REVIEW',
@@ -3887,7 +3922,8 @@ describe('reading', () => {
               offer: selected,
               reference: expect.any(String),
             });
-            if (result.kind !== 'PENDING_REVIEW') throw new Error('Missing renewal review');
+            if (result.kind !== 'PENDING_REVIEW' || result.renewalWindowClosed)
+              throw new Error('Missing renewal review');
             const { reference } = result;
             expect(reference).not.toContain(choice);
             expect(reference).not.toContain(binding);
@@ -3932,6 +3968,7 @@ describe('reading', () => {
               () => reconcile(reference),
             );
             expect(repriced).toEqual({ kind: 'TERMS_CHANGED' });
+            expect(await lookup(choice, { expireInTransit: true })).toEqual(readOnly);
             jest.setSystemTime(new Date('2037-01-01T00:00:00Z'));
             await withFetch(blocked.impl, async () => {
               expect(await inspect(token)).toEqual({ kind: 'EXPIRED' });

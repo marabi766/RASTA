@@ -98,7 +98,10 @@ const renewalLookup = z.union([reviewedLookup, renewalPriceLookup]);
 type RenewalRecovery =
   | Recovery
   | { status: 'CHOICES'; choices: string[]; unresolved?: boolean }
-  | ({ status: 'PENDING_REVIEW' } & Pick<BoundReview, 'selection' | 'ownershipBinding'>);
+  | ({ status: 'PENDING_REVIEW'; renewalWindowClosed?: true } & Pick<
+      BoundReview,
+      'selection' | 'ownershipBinding'
+    >);
 type ReceiptContext = Awaited<ReturnType<InsuranceService['renewalReceiptContext']>>;
 type BoundReview = Omit<z.infer<typeof boundRenewalSchema>, 'idempotencyKey'>;
 type Review = BoundReview | Omit<z.infer<typeof renewalSchema>, 'idempotencyKey'>;
@@ -179,6 +182,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     const retiredAdapter = ownershipBinding !== context.ownershipBinding;
     const removedPair =
       retiredAdapter && !adapters && context.ownershipBinding === context.receiptBinding;
+    let renewalWindowClosed = context.renewalWindowClosed;
     const recheckRenewal = async (): Promise<void> => {
       const current = await this.insurance.renewalReceiptContext(assetId, renewalPolicyId);
       if (
@@ -187,6 +191,8 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
         hashRequest(current.window) !== hashRequest(window)
       )
         throw RastaError.notFound('Asset', assetId);
+      // The policy may roll over while the saved attempts are being read.
+      renewalWindowClosed ||= current.renewalWindowClosed;
     };
     const recoverSaved = async (
       key: string,
@@ -395,7 +401,12 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
       if (requested && pending) {
         const { selection } = pending.row.review;
         if (requested.action === 'INSPECT')
-          return { status: 'PENDING_REVIEW', selection, ownershipBinding };
+          return {
+            status: 'PENDING_REVIEW',
+            selection,
+            ownershipBinding,
+            ...(renewalWindowClosed && { renewalWindowClosed }),
+          };
         if (!reconciled) return { status: 'UNVERIFIED' };
         return { status: 'RECOVERED', reference: reconciled, selection, ownershipBinding };
       }
@@ -660,6 +671,7 @@ export const simulationResponseSchema = z.union([
   }),
   z.strictObject({
     status: z.literal('PENDING_REVIEW'),
+    renewalWindowClosed: z.literal(true).optional(),
     selection: pendingSaleSelection,
     ownershipBinding: ownershipBindingSchema,
     reviewProof: receiptProofSchema,
@@ -757,11 +769,12 @@ export class InsuranceSimulations {
     if (result.status === 'PENDING_REVIEW') {
       if (!token || pending?.action !== 'INSPECT') throw RastaError.forbidden();
       const renewal = 'renewalPolicyId' in body;
+      const closed = 'renewalWindowClosed' in result && result.renewalWindowClosed;
       const { adapterBinding, ...terms }: NewSaleSelection = result.selection;
       if (
         renewal
           ? adapterBinding !== undefined || terms.coverageOverlap !== undefined
-          : !adapterBinding
+          : !adapterBinding || closed
       )
         throw RastaError.forbidden();
       const { sample, window, offer } = terms;
@@ -786,6 +799,7 @@ export class InsuranceSimulations {
             offer.premiumMinor,
             offer.deductibleMinor,
             ...(!renewal ? [terms.coverageOverlap === true] : []),
+            ...(closed ? [true] : []),
           ]),
         )
         .digest('base64url');

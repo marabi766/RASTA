@@ -530,20 +530,26 @@ export class InsuranceService {
   async renewalReceiptContext(
     assetId: string,
     renewalPolicyId: string,
-  ): Promise<OwnershipBindings & { window: InsuranceWindow }> {
+  ): Promise<OwnershipBindings & { window: InsuranceWindow; renewalWindowClosed?: true }> {
     this.assertInsuranceEnabled();
     const { organizationId } = this.comparisonAccess();
-    const { ownershipBinding, receiptBinding, window } = await this.comparisonContext({
-      organizationId,
-      assetId,
-      renewalPolicyId,
-      reviewedOwnership: undefined,
-      purpose: 'RECEIPT',
-      includeOverlap: false,
-      bindOwnership: true,
-    });
+    const { ownershipBinding, receiptBinding, window, renewalWindowClosed } =
+      await this.comparisonContext({
+        organizationId,
+        assetId,
+        renewalPolicyId,
+        reviewedOwnership: undefined,
+        purpose: 'RECEIPT',
+        includeOverlap: false,
+        bindOwnership: true,
+      });
     if (!ownershipBinding || !receiptBinding) throw RastaError.notFound('Asset', assetId);
-    return { ownershipBinding, receiptBinding, window };
+    return {
+      ownershipBinding,
+      receiptBinding,
+      window,
+      ...(renewalWindowClosed && { renewalWindowClosed }),
+    };
   }
 
   async assertRenewalStatusAccess(
@@ -651,6 +657,7 @@ export class InsuranceService {
   ): Promise<{
     ownershipGeneration: number;
     window: InsuranceWindow;
+    renewalWindowClosed?: true;
     coverageOverlap?: boolean;
     ownershipBinding?: string;
     receiptBinding?: string;
@@ -753,7 +760,7 @@ export class InsuranceService {
           decision.reason === 'TOO_EARLY' ||
           decision.reason === 'OVERLAP')
       ) {
-        return { ...ownership, window: fixtureWindow(policy.validTo) };
+        return { ...ownership, window: fixtureWindow(policy.validTo), renewalWindowClosed: true };
       }
       throw RastaError.businessRule(
         decision.reason === 'OVERLAP'
