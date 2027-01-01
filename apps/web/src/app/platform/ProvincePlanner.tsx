@@ -519,7 +519,11 @@ function serviceNames(services: ServiceMap): string[] {
 }
 
 // Representative API paths only. No user identifiers, requests or role decisions.
-const paymentReconciliation = '/v1/payment-intents/sample/reconciliation';
+const paymentIntentPath = '/v1/payment-intents/sample';
+const paymentRecheckPath = `${paymentIntentPath}/recheck` as const;
+const paymentRecheckMethod = 'POST';
+const paymentRecheckId = `${paymentRecheckMethod} ${paymentRecheckPath}` as const;
+const paymentReconciliation = `${paymentIntentPath}/reconciliation` as const;
 const paymentResolution = `${paymentReconciliation}/resolutions/sample` as const;
 const suppliersPath = '/v1/suppliers';
 const supplierDirectoryMethod = 'GET';
@@ -612,6 +616,8 @@ const apiRoutes = [
     'پیگیری رسید تعلیق یا رفع تعلیق تأمین‌کننده',
   ],
   ['/v1/wallets/me', 'economic', 'مشاهدهٔ کیف پول'],
+  [paymentIntentPath, 'economic', 'مشاهدهٔ وضعیت درخواست پرداخت', 'GET'],
+  [paymentRecheckPath, 'economic', 'استعلام دوبارهٔ نتیجهٔ شارژ کیف پول', paymentRecheckMethod],
   ['/v1/payment-intents/reconciliation/escalated', 'economic', 'مشاهدهٔ صف رسیدگی به بازپرداخت‌ها'],
   [paymentReconciliation, 'economic', 'مشاهدهٔ پروندهٔ تطبیق پرداخت'],
   [`${paymentReconciliation}/requeue`, 'economic', 'بازگرداندن پروندهٔ پرداخت به صف بررسی'],
@@ -695,6 +701,7 @@ interface ApiImpact {
   readonly missing: Operation[];
   readonly includesCredentialPicker: boolean;
   readonly includesClaimDecision: boolean;
+  readonly includesPaymentRecheck: boolean;
   readonly includesPurchaseFixture: boolean;
 }
 
@@ -763,6 +770,7 @@ function reviewApiAccess(
     missing: operations.filter(({ id }) => required.has(id) && !after.has(id)),
     includesCredentialPicker: before.has(credentialPicker.id) || after.has(credentialPicker.id),
     includesClaimDecision: before.has(claimDecisionId) || after.has(claimDecisionId),
+    includesPaymentRecheck: before.has(paymentRecheckId) || after.has(paymentRecheckId),
     includesPurchaseFixture: purchaseFixtureRoutes.some(
       ([path]) => before.has(path) || after.has(path),
     ),
@@ -3611,6 +3619,13 @@ function PlannerEditor({
                       نقش و سازمان او بستگی دارد. این بررسی هیچ پرداخت یا بازپرداختی را اجرا یا
                       تأیید نمی‌کند.
                     </p>
+                    {access.includesPaymentRecheck && (
+                      <p className="text-sm leading-6 text-content-muted">
+                        فقط ایجادکنندهٔ مجاز درخواست در سازمان فعال می‌تواند نتیجهٔ شارژ
+                        شبیه‌سازی‌شده را دوباره استعلام کند. پاسخ استعلام به‌تنهایی ثبت اعتبار در
+                        دفتر کل را تأیید نمی‌کند.
+                      </p>
+                    )}
                     {access.includesPurchaseFixture && (
                       <p className="text-sm leading-6 text-content-muted">
                         مشاهدهٔ سابقه، صورت‌حساب‌ها و رسیدهای کسر امتیاز خرید فقط برای دارندهٔ مجاز
