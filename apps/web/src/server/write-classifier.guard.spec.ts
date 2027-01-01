@@ -161,6 +161,8 @@ const PACKAGES: Readonly<Record<string, '*' | Readonly<Record<string, string>>>>
   'node:async_hooks': NO_NETWORK,
   'pkg:ioredis': {
     'src/server/session-refresh.ts': 'Redis (session refresh lock), not the gateway',
+    'src/server/supplier-submission-recovery.ts':
+      'Private Redis GET and SET PXAT NX for supplier qualification lookup metadata by session and hold',
     'src/server/unresolved-request.ts': 'Redis (unresolved-request store), not the gateway',
   },
   [NODE_UTIL]: {
@@ -885,6 +887,8 @@ describe('the guard, on each way a write could bypass the writer', () => {
     "require('jose');",
   ];
   virtual.set(join(WEB_ROOT, RFQ_DECISION), proofEscapes.join('\n'));
+  const otherRecovery = 'src/server/other/supplier-submission-recovery.ts';
+  virtual.set(join(WEB_ROOT, otherRecovery), "import Redis from 'ioredis';");
   for (const [set, probes] of [
     ['f', PROBES],
     ['ok', ALLOWED],
@@ -923,6 +927,10 @@ describe('the guard, on each way a write could bypass the writer', () => {
   it.each(proofEscapes)('refuses broader jose access in RFQ decisions: %s', (source) => {
     const line = proofEscapes.indexOf(source) + 1;
     expect(findings).toContain(`${RFQ_DECISION}:${line} reaches an unreviewed jose capability`);
+  });
+
+  it('refuses ioredis in another module with the supplier recovery filename', () => {
+    expect(findings).toContain(`${otherRecovery}:1 uses pkg:ioredis, not reviewed for this module`);
   });
 
   it('resolves every probe it means to: only the file outside src/ names no module', () => {
