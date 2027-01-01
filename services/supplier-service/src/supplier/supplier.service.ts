@@ -10,7 +10,7 @@ import {
   assertCanBrowseDirectory,
   assertCanRegisterSupplier,
   assertSupplierReadable,
-  mayReadReviewerNote,
+  detailAudienceFor,
 } from '../access/access';
 import { transactionNow } from '../shared/clock';
 import { isUniqueViolation } from '../shared/prisma-errors';
@@ -131,9 +131,7 @@ export class SupplierService {
 
     // The registering organization is the supplier, so never a reviewer — and a
     // new profile has no decision to carry a note anyway.
-    return toDetailView(created as unknown as SupplierRow, {
-      reviewer: mayReadReviewerNote(created),
-    });
+    return toDetailView(created as unknown as SupplierRow, detailAudienceFor(created));
   }
 
   /** Recover the original registration even if the supplier's standing has changed. */
@@ -181,9 +179,7 @@ export class SupplierService {
 
     assertSupplierReadable(supplier);
 
-    return toDetailView(supplier as unknown as SupplierRow, {
-      reviewer: mayReadReviewerNote(supplier),
-    });
+    return toDetailView(supplier as unknown as SupplierRow, detailAudienceFor(supplier));
   }
 
   /**

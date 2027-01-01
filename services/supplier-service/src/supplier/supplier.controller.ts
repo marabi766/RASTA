@@ -228,7 +228,8 @@ export class SupplierController {
     description:
       'Cross-tenant and restricted to SYSTEM_ADMIN and UNION_ADMIN, because it returns the ' +
       'private qualification record including evidence document identifiers. It exists so a ' +
-      'reviewer can find submissions without already knowing which supplier applied.',
+      'reviewer can find submissions without already knowing which supplier applied. ' +
+      'Each row applies the same decision note restrictions as supplier detail.',
   })
   async reviewQueue(@Query(zodPipe(reviewQueueQuerySchema)) query: ReviewQueueQuery) {
     return this.qualifications.reviewQueue(query);
@@ -259,9 +260,9 @@ export class SupplierController {
       'organization answers 404 rather than 403, so its existence is never disclosed — the ' +
       'directory is where a stranger legitimately sees that a supplier exists, and it ' +
       'returns a different, catalogue-safe object. A qualification’s `decisionNote` (the ' +
-      'reviewer’s private note) is present only for a platform operator who is not a member ' +
-      'of the supplier’s organization; the supplier’s own organization never receives the ' +
-      'key. A rejected qualification’s `rejectionReason` is the reason stated for the ' +
+      'reviewer’s private note) requires a platform user ID and is omitted for members ' +
+      'of the supplier’s organization and for the submitter, even after membership ends. ' +
+      'A rejected qualification’s `rejectionReason` is the reason stated for the ' +
       'supplier, and every reader of this record receives it.',
   })
   async get(@Param('id') id: string) {

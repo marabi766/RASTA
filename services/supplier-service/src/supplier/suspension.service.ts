@@ -3,7 +3,7 @@ import { RastaError, currentActor, getContext } from '@rasta/nest-common';
 import { ERROR_CODES } from '@rasta/contracts';
 import { PrismaService } from '../prisma/prisma.service';
 import { EventPublisher, ID_PREFIX, newId } from '../events/publisher';
-import { assertCanDecideAbout, mayReadReviewerNote } from '../access/access';
+import { assertCanDecideAbout, detailAudienceFor } from '../access/access';
 import { transactionNow } from '../shared/clock';
 import { SupplierRepository, type SuspensionWrite } from './supplier.repository';
 import { requireActor } from './supplier.service';
@@ -264,9 +264,7 @@ export class SuspensionService {
     if (!supplier) {
       throw RastaError.internal('The supplier disappeared immediately after being written');
     }
-    return toDetailView(supplier as unknown as SupplierRow, {
-      reviewer: mayReadReviewerNote(supplier),
-    });
+    return toDetailView(supplier as unknown as SupplierRow, detailAudienceFor(supplier));
   }
 }
 

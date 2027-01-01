@@ -196,6 +196,33 @@ describe('reading one profile', () => {
     expect(supplier.qualifications[0].decisionNote).toContain('referee');
   });
 
+  it.each(['USR_OPERATOR', 'sub-operator'])(
+    'hides only the note on the operator’s own submission (%s) after membership ends',
+    async (submittedBy) => {
+      const rejected = aQualification({
+        id: 'QLF_REJECTED',
+        state: 'REJECTED',
+        submittedBy,
+        decisionNote: 'Private assessment',
+        rejectionReason: 'Replace the expired licence',
+      });
+      const h = harness([aSupplier({ qualifications: [rejected, APPROVED] })]);
+
+      const detail = await asOperatorOf(OTHER_ORG, () => h.service.get('SUP_1'));
+
+      expect(detail.qualifications[0]).toMatchObject({
+        id: rejected.id,
+        rejectionReason: rejected.rejectionReason,
+      });
+      expect(detail.qualifications[0]).not.toHaveProperty('decisionNote');
+      expect(JSON.stringify(detail)).not.toContain(rejected.decisionNote);
+      expect(detail.qualifications[1].decisionNote).toBe(APPROVED.decisionNote);
+
+      const independent = await asRole(OTHER_ORG, ['SYSTEM_ADMIN'], () => h.service.get('SUP_1'));
+      expect(independent.qualifications[0].decisionNote).toBe(rejected.decisionNote);
+    },
+  );
+
   it.each([
     ['acting for the union, a member of the supplier', 'UNION_ADMIN', OTHER_ORG, [SUPPLIER_ORG]],
     ['acting for the supplier itself', 'SYSTEM_ADMIN', SUPPLIER_ORG, []],
@@ -215,6 +242,8 @@ describe('reading one profile', () => {
           roles: [role],
           organizationId,
           userId: 'USR_BOTH',
+          platformUserId: true,
+          subject: 'sub-both',
           startedAt: 0,
         } as RequestContext,
         () => h.service.get('SUP_1'),

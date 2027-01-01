@@ -383,24 +383,31 @@ export function assertNotDecidingOwnCase(supplier: SupplierOwnership): void {
   }
 }
 
+export interface DetailAudience {
+  readonly mayReadReviewerNote: (submittedBy: string) => boolean;
+}
+
 /**
- * Whether the caller may read a reviewer's private decision note on this
- * supplier's qualifications.
+ * Scope the reviewer check to this supplier, then check authorship separately
+ * for each qualification. A submitter can leave the supplier's organization
+ * and still be the person who filed one of its submissions.
  *
- * The note is written by a platform reviewer for the platform's record, so it
- * is projected to the people who could have written it: platform scope, and
- * **not** a member of the supplier's organization (Codex review of PR 366,
- * finding 1). The second half is the same membership-set rule as
- * {@link assertNotDecidingOwnCase}, for the same reason: a `UNION_ADMIN` who
- * also belongs to the supplier is the supplier's side reading its own file, and
- * the role they hold does not change that. The supplier's own organization reads
- * the rejection reason, which is the part written for it.
- *
- * A predicate rather than an assertion: it shapes what a reader the caller has
- * already admitted is shown, and never refuses a read.
+ * As in decide(), a subject-only token cannot rule out a submission under
+ * the platform id. Keep the read and the supplier-facing reason available.
  */
-export function mayReadReviewerNote(supplier: SupplierOwnership): boolean {
-  return hasPlatformScope() && !isMemberOfOrganization(supplier.organizationId);
+export function detailAudienceFor(supplier: SupplierOwnership): DetailAudience {
+  const { authType, userId, platformUserId, subject } = getContext();
+  const reviewer =
+    authType === 'USER' &&
+    platformUserId === true &&
+    !!userId &&
+    hasPlatformScope() &&
+    !isMemberOfOrganization(supplier.organizationId);
+
+  return {
+    mayReadReviewerNote: (submittedBy) =>
+      reviewer && submittedBy !== userId && submittedBy !== subject,
+  };
 }
 
 /**
