@@ -3227,6 +3227,227 @@ describe('reading', () => {
             },
           );
 
+          it('inspects only an unresolved saved sale and binds the status read to its original terms', async () => {
+            const slot = await saleSlot();
+            const form = new FormData();
+            form.set(CSRF_FIELD, manager.csrfToken);
+            const choice = 'sc1_' + '1'.repeat(64);
+            const scope = [manager.organizationId, manager.subject, ASSET];
+            const sign = (...values: unknown[]): string =>
+              createHmac('sha256', manager.accessToken)
+                .update(JSON.stringify(values))
+                .digest('base64url');
+            const calls: unknown[] = [];
+            const read =
+              (answer: (key: string) => unknown): typeof fetch =>
+              async (url, init) => {
+                const key = new Headers(init?.headers).get('Idempotency-Key');
+                if (!key) throw new Error('Missing recovery request key');
+                calls.push([
+                  String(url),
+                  init?.method,
+                  init?.cache,
+                  JSON.parse(String(init?.body)),
+                ]);
+                return answering(answer(key)).impl(url, init);
+              };
+            const request = (fields: object): unknown[] => [
+              endpoint + '/insurance-simulations',
+              'POST',
+              'no-store',
+              {
+                operation: 'NEW_SALE_RECOVERY',
+                receipt: 'BOUND_V1',
+                includePriceChoices: true,
+                ...fields,
+              },
+            ];
+            const list = async (unresolved: boolean): Promise<string> => {
+              const result = await withFetch(
+                read((key) => ({
+                  status: 'CHOICES',
+                  choices: [choice],
+                  unresolved,
+                  choicesProof: sign(
+                    'rasta:insurance-new-sale-choices:v1',
+                    'NEW_SALE_RECOVERY',
+                    ...scope,
+                    key,
+                    unresolved,
+                    [choice],
+                  ),
+                })),
+                () => submitNewSaleRecovery(ASSET, slot, form, 'SAVED_CHOICES'),
+              );
+              if (result.kind !== 'CHOICES') throw new Error('Missing saved sale choice');
+              return result.choices[0]!;
+            };
+            const token = await list(true);
+            const settled = await list(false);
+            expect(calls.splice(0)).toEqual([
+              request({ savedOnly: true }),
+              request({ savedOnly: true }),
+            ]);
+            const inspect = (inspectPending: string) =>
+              submitNewSaleRecovery(ASSET, slot, form, { inspectPending });
+            const reconcile = (reconcilePending: string) =>
+              submitNewSaleRecovery(ASSET, slot, form, { reconcilePending });
+            const blocked = answering([]);
+            await withFetch(blocked.impl, async () => {
+              expect(await inspect(settled)).toEqual({ kind: 'UNVERIFIED' });
+              expect(await inspect(choice)).toEqual({ kind: 'UNVERIFIED' });
+              expect(await reconcile(token)).toEqual({ kind: 'UNVERIFIED' });
+              expect(
+                await submitNewSaleRecovery(ASSET, slot, form, {
+                  inspectPending: token,
+                  reconcilePending: token,
+                }),
+              ).toEqual({ kind: 'UNVERIFIED' });
+              form.delete(CSRF_FIELD);
+              expect(await inspect(token)).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+              form.set(CSRF_FIELD, manager.csrfToken);
+            });
+            const pending = { ...selection, coverageOverlap: true };
+            const terms = (offer: typeof selected): string[] => [
+              selection.sample,
+              both.window.coverage,
+              both.window.validFrom,
+              both.window.validTo,
+              offer.currency,
+              offer.premiumMinor,
+              offer.deductibleMinor,
+            ];
+            const inspection = (signedChoice: string, overlap: boolean, offer = selected) =>
+              withFetch(
+                read((key) => ({
+                  status: 'PENDING_REVIEW',
+                  selection: pending,
+                  ownershipBinding: binding,
+                  reviewProof: sign(
+                    'rasta:insurance-new-sale-pending-review:v1',
+                    ...scope,
+                    key,
+                    signedChoice,
+                    binding,
+                    ...terms(offer),
+                    overlap,
+                  ),
+                })),
+                () => inspect(token),
+              );
+            expect(await inspection('sc1_' + '2'.repeat(64), true)).toEqual({
+              kind: 'UNAVAILABLE',
+            });
+            expect(await inspection(choice, false)).toEqual({ kind: 'UNAVAILABLE' });
+            expect(await inspection(choice, true, { ...selected, ...fresh })).toEqual({
+              kind: 'UNAVAILABLE',
+            });
+            const reviewed = await inspection(choice, true);
+            expect(calls.splice(0)).toEqual(
+              Array(4).fill(request({ pendingReview: { action: 'INSPECT', choice } })),
+            );
+            expect(reviewed).toEqual({
+              kind: 'PENDING_REVIEW',
+              sample: selection.sample,
+              window: both.window,
+              offer: selected,
+              coverageOverlap: true,
+              reference: expect.any(String),
+            });
+            if (reviewed.kind !== 'PENDING_REVIEW') throw new Error('Missing sealed sale terms');
+            const { reference } = reviewed;
+            await withFetch(blocked.impl, async () => {
+              expect(await inspect(reference)).toEqual({ kind: 'UNVERIFIED' });
+              expect(await reconcile('x' + reference)).toEqual({ kind: 'UNVERIFIED' });
+              expect(await submitNewSaleChoice(ASSET, slot, reference, null, form)).toEqual({
+                kind: 'UNVERIFIED',
+              });
+              form.delete(CSRF_FIELD);
+              expect(await reconcile(reference)).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+              form.set(CSRF_FIELD, manager.csrfToken);
+              for (const actor of [
+                { ...manager, subject: 'USR_2' },
+                {
+                  ...manager,
+                  organizationId: 'ORG_2',
+                  accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+                },
+              ]) {
+                jest.mocked(currentSession).mockResolvedValueOnce(actor);
+                expect(await reconcile(reference)).toEqual({ kind: 'UNAVAILABLE' });
+              }
+            });
+            const status = (offer: typeof selected, overlap: boolean, bound = true) =>
+              withFetch(
+                read((key) => {
+                  const saleAdapterProof = sign(
+                    'rasta:insurance-new-sale-adapter:v1',
+                    key,
+                    receipt.reference,
+                    saleBindings.sampleB,
+                  );
+                  return {
+                    ...recovered,
+                    selection: { ...selection, offer },
+                    ...(bound && { saleAdapterProof }),
+                    receiptProof: sign(
+                      'rasta:insurance-new-sale-recovery:v1',
+                      ...scope,
+                      key,
+                      receipt.reference,
+                      binding,
+                      ...terms(offer),
+                      ...(bound ? [saleAdapterProof] : []),
+                      overlap,
+                      'RECONCILE',
+                      choice,
+                    ),
+                  };
+                }),
+                () => reconcile(reference),
+              );
+            expect(
+              await withFetch(
+                read(() => ({ status: 'UNVERIFIED' })),
+                () => reconcile(reference),
+              ),
+            ).toEqual({ kind: 'UNVERIFIED' });
+            expect(await status(selected, true, false)).toEqual({ kind: 'UNAVAILABLE' });
+            expect(await status(selected, false)).toEqual({ kind: 'UNAVAILABLE' });
+            expect(await status({ ...selected, ...fresh }, true)).toEqual({
+              kind: 'TERMS_CHANGED',
+            });
+            expect(await status(selected, true)).toEqual({
+              kind: 'SIMULATED',
+              policyLookup: expect.any(String),
+              sample: selection.sample,
+              window: both.window,
+              offer: selected,
+            });
+            expect(calls).toEqual(
+              Array(5).fill(
+                request({
+                  pendingReview: {
+                    action: 'RECONCILE',
+                    choice,
+                    selection: pending,
+                    ownershipBinding: binding,
+                  },
+                }),
+              ),
+            );
+            const denied = answering({ code: 'FORBIDDEN', message: 'Denied' }, 403);
+            expect(await withFetch(denied.impl, () => reconcile(reference))).toEqual({
+              kind: 'DENIED',
+            });
+            jest.setSystemTime(new Date('2037-01-01T00:00:00Z'));
+            await withFetch(blocked.impl, async () => {
+              expect(await inspect(token)).toEqual({ kind: 'EXPIRED' });
+              expect(await reconcile(reference)).toEqual({ kind: 'EXPIRED' });
+            });
+            expect(blocked.urls).toEqual([]);
+          });
+
           it('keeps a saved sale list private until selection and distinguishes denial from missing evidence', async () => {
             const slot = await saleSlot();
             const form = new FormData();

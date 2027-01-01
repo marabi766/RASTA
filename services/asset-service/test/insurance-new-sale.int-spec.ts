@@ -635,6 +635,39 @@ describe('durable fixture issuance', () => {
       unresolved: true,
     });
     const selectSaved = () => live.recoverNewSale(assetId, undefined, saved.choices[0], true, true);
+    const inspect = { action: 'INSPECT', choice: saved.choices[0]! } as const;
+    const selection = {
+      kind: reviewed.kind,
+      sample: reviewed.sample,
+      window: reviewed.window,
+      offer,
+    };
+    const reconcile = { ...inspect, action: 'RECONCILE', selection, ownershipBinding } as const;
+    const readPending = (request: typeof inspect | typeof reconcile) =>
+      replica.recoverNewSale(assetId, undefined, undefined, true, undefined, request);
+    await expect(asActor(actor, () => readPending(inspect))).resolves.toEqual({
+      status: 'PENDING_REVIEW',
+      selection: { ...reviewed, offer },
+      ownershipBinding,
+    });
+    for (const request of [inspect, reconcile]) {
+      const read = () => readPending(request);
+      await expect(asActor({ ...actor, roles: ['DRIVER'] }, read)).rejects.toMatchObject({
+        status: 403,
+      });
+      await expect(asActor({ ...actor, organizationId: org.b }, read)).rejects.toMatchObject({
+        status: 404,
+      });
+      await expect(asActor({ ...actor, userId: id('USR') }, read)).resolves.toEqual(refused);
+      await expect(
+        asActor(actor, () => readPending({ ...request, choice: initial.choices[0]! })),
+      ).resolves.toEqual(refused);
+    }
+    await expect(
+      asActor(actor, () =>
+        readPending({ ...reconcile, selection: { ...selection, offer: reviewed.offer } }),
+      ),
+    ).resolves.toEqual(refused);
     await expect(
       asActor(actor, () => cold.recoverNewSale(assetId, undefined, initial.choices[0], true, true)),
     ).resolves.toEqual(refused);
@@ -686,6 +719,8 @@ describe('durable fixture issuance', () => {
     await expect(asActor(actor, recover)).resolves.toEqual(refused);
     await expect(asActor(actor, recoverRetired)).resolves.toEqual(refused);
     await expect(asActor(actor, selectSaved)).resolves.toEqual(refused);
+    await expect(asActor(actor, () => readPending(inspect))).resolves.toEqual(refused);
+    await expect(asActor(actor, () => readPending(reconcile))).resolves.toEqual(refused);
     await expect(attempts()).resolves.toEqual(before);
     expect(sampleA.simulate).not.toHaveBeenCalled();
     expect(sampleB.simulate).toHaveBeenCalledTimes(2);
@@ -693,6 +728,79 @@ describe('durable fixture issuance', () => {
     expect(sampleB.lookup).not.toHaveBeenCalled();
     expect(sampleA.quote).not.toHaveBeenCalled();
     expect(sampleB.quote).not.toHaveBeenCalled();
+  });
+
+  it('checks the exact persisted timeout across replicas without reselling or issuing a policy', async () => {
+    const { seed, live, quotes, accepted, acknowledgements, reviewed, ownershipBinding } =
+      await reviewLocalSale('ACKNOWLEDGE');
+    const { actor, assetId, expectNoPolicyEffects } = seed;
+    const { sampleA, sampleB } = quotes;
+    const saved = await asActor(actor, () => live.simulateNewSale(assetId, randomUUID(), reviewed));
+    expect(saved).toMatchObject({ status: 'SIMULATED' });
+    const offer = { ...reviewed.offer, premiumMinor: '9007199254740994' };
+    sampleB.quote.mockResolvedValue({ window: reviewed.window, offer });
+    const lost = new FixtureNewSaleProvider(acknowledgements, 'LOSE_REPLY_AFTER_ACCEPTANCE');
+    sampleB.simulate.mockImplementationOnce(lost.simulate.bind(lost));
+    await expect(
+      asActor(actor, () => live.simulateNewSale(assetId, randomUUID(), { ...reviewed, offer })),
+    ).resolves.toEqual({ status: 'UNVERIFIED' });
+    const [{ binding, reference }] = accepted.mock.calls[1]!;
+    jest.setSystemTime(new Date(reviewed.window.validFrom));
+    sampleA.quote.mockClear();
+    sampleB.quote.mockClear();
+    const reader = saleServices(second, undefined, quotes).service;
+    const replica = saleServices(restarted, undefined, quotes).service;
+    const choices = () =>
+      asActor(actor, () => reader.recoverNewSale(assetId, undefined, undefined, true, true));
+    const mixed = await choices();
+    if (mixed.status !== 'CHOICES' || !mixed.unresolved || !mixed.choices[0])
+      throw new Error('Missing mixed sale');
+    const choice = mixed.choices[0];
+    const pending = await asActor(actor, () =>
+      reader.recoverNewSale(assetId, undefined, undefined, true, undefined, {
+        action: 'INSPECT',
+        choice,
+      }),
+    );
+    expect(pending).toEqual({
+      status: 'PENDING_REVIEW',
+      selection: { ...reviewed, offer },
+      ownershipBinding,
+    });
+    expect(sampleB.lookup).not.toHaveBeenCalled();
+    const check = () =>
+      asActor(actor, () =>
+        replica.recoverNewSale(assetId, undefined, undefined, true, undefined, {
+          action: 'RECONCILE',
+          choice,
+          ownershipBinding,
+          selection: {
+            kind: reviewed.kind,
+            sample: reviewed.sample,
+            window: reviewed.window,
+            offer,
+          },
+        }),
+      );
+    await expect(check()).resolves.toEqual({
+      status: 'RECOVERED',
+      selection: { ...reviewed, offer },
+      ownershipBinding,
+      reference: `SIM-${reference}`,
+    });
+    await expect(check()).resolves.toEqual({ status: 'UNVERIFIED' });
+    const updated = await choices();
+    if (updated.status !== 'CHOICES') throw new Error('Missing saved sales');
+    expect(updated.unresolved).toBe(false);
+    expect(updated.choices).toHaveLength(2);
+    expect(updated.choices).not.toContain(choice);
+    expect(sampleB.lookup.mock.calls).toEqual([[binding]]);
+    expect(sampleB.simulate).toHaveBeenCalledTimes(2);
+    expect(sampleA.simulate).not.toHaveBeenCalled();
+    expect(sampleA.lookup).not.toHaveBeenCalled();
+    expect(sampleA.quote).not.toHaveBeenCalled();
+    expect(sampleB.quote).not.toHaveBeenCalled();
+    await expectNoPolicyEffects();
   });
 
   it('blocks changed selected terms on either side of the claim while the other quote is offline', async () => {

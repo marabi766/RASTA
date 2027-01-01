@@ -550,6 +550,21 @@ describe('new sale after losing the tab receipt', () => {
     name: `مقایسهٔ انتخاب رسید بازیابی‌شده (${samples.sampleB}) با پیشنهادهای تازه`,
   };
   const changedOffer = { ...offer, premiumMinor: '510001', deductibleMinor: '35001' };
+  const inspectPending = { name: 'نمایش شرایط خرید بیمهٔ بی‌پاسخ، بدون استعلام' };
+  const reconcilePending = { name: 'پیگیری خرید بیمهٔ بی‌پاسخ با همین شرایط ثبت‌شده' };
+  const saleList = {
+    kind: 'CHOICES' as const,
+    choices: ['earlier-sale', 'later-sale'],
+    unresolved: true,
+  };
+  const pendingReview = {
+    kind: 'PENDING_REVIEW',
+    reference: 'encrypted-sale-review',
+    sample: receipt.sample,
+    window: receipt.window,
+    offer: changedOffer,
+    coverageOverlap: true,
+  } as const;
   const currentOffers = {
     kind: 'COMPARISON',
     quote: {
@@ -682,6 +697,129 @@ describe('new sale after losing the tab receipt', () => {
     expect(sessionStorage).toHaveLength(0);
     expect(localStorage).toHaveLength(0);
   });
+
+  it('compares the chosen sale with the original timeout and checks only the displayed receipt for issuance', async () => {
+    const choose = jest.mocked(submitNewSaleChoice).mockResolvedValueOnce({
+      ...receipt,
+      unresolved: true,
+    });
+    const confirmed = { ...receipt, offer: changedOffer, policyLookup: 'confirmed-sale-lookup' };
+    recovery
+      .mockResolvedValueOnce(saleList)
+      .mockResolvedValueOnce(pendingReview)
+      .mockResolvedValueOnce(confirmed);
+    const page = render(<InsuranceReview {...saleProps} review={sale} />);
+    fireEvent.click(screen.getByRole('button', savedSales));
+    fireEvent.click(await screen.findByRole('button', { name: 'نمایش رسید خرید شمارهٔ ۲' }));
+    expect(await screen.findByRole('heading', heading)).toBeVisible();
+    expect(screen.queryByRole('button', reconcilePending)).toBeNull();
+    fireEvent.click(screen.getByRole('button', inspectPending));
+    const reconcile = await screen.findByRole('button', reconcilePending);
+    expect(reconcile.closest('[dir]')).toHaveAttribute('dir', 'rtl');
+    expect(screen.getByText('رسید خرید آزمایشی شمارهٔ ۲')).toBeVisible();
+    expect(screen.getByRole('heading', heading)).toBeVisible();
+    expect(
+      screen.getByRole('heading', {
+        name: 'شرایط ثبت‌شدهٔ خرید بیمهٔ بی‌پاسخ ' + samples.sampleB,
+      }),
+    ).toBeVisible();
+    expect(screen.getByText(/نتیجهٔ این خرید بیمهٔ آزمایشی هنوز مشخص نیست/)).toBeVisible();
+    expect(screen.getByText(/هنگام ثبت این درخواست.*هم‌پوشانی داشت/)).toBeVisible();
+    for (const terms of [receipt.offer, changedOffer]) {
+      expect(screen.getByText('حق بیمهٔ نمونه ' + formatMoney(terms.premiumMinor))).toBeVisible();
+      expect(screen.getByText('فرانشیز نمونه ' + formatMoney(terms.deductibleMinor))).toBeVisible();
+    }
+    expect(recovery.mock.calls.map((call) => call[3])).toEqual([
+      'SAVED_CHOICES',
+      { inspectPending: saleList.choices[1] },
+    ]);
+    for (const token of [...saleList.choices, pendingReview.reference, receipt.policyLookup])
+      expect(page.container.innerHTML).not.toContain(token);
+    expect(readPolicies).not.toHaveBeenCalled();
+    readPolicies.mockResolvedValueOnce(foundPolicies);
+    fireEvent.click(screen.getByRole('button', policyLookup));
+    expect(await screen.findByRole('link', { name: /POL-15/ })).toHaveAttribute(
+      'href',
+      foundPolicy.href,
+    );
+    expect(readPolicies).toHaveBeenCalledWith(
+      sale.assetId,
+      null,
+      receipt.policyLookup,
+      expect.any(FormData),
+    );
+    fireEvent.click(reconcile);
+    expect(await screen.findByRole('heading', heading)).toBeVisible();
+    expect(screen.queryByRole('link', { name: /POL-15/ })).toBeNull();
+    expect(screen.queryByText('رسید خرید آزمایشی شمارهٔ ۲')).toBeNull();
+    expect(
+      screen.queryByText('حق بیمهٔ نمونه ' + formatMoney(receipt.offer.premiumMinor)),
+    ).toBeNull();
+    expect(
+      screen.getByText('حق بیمهٔ نمونه ' + formatMoney(changedOffer.premiumMinor)),
+    ).toBeVisible();
+    expect(screen.queryByRole('button', reconcilePending)).toBeNull();
+    expect(screen.queryByText(unanswered)).toBeNull();
+    expect(recovery).toHaveBeenCalledTimes(3);
+    expect(recovery.mock.calls[2]![3]).toEqual({ reconcilePending: pendingReview.reference });
+    for (const [asset, slot, form] of recovery.mock.calls)
+      expect([asset, slot, ...form.entries()]).toEqual([
+        sale.assetId,
+        sale.recoveryKey,
+        [CSRF_FIELD, review.csrfToken],
+      ]);
+    readPolicies.mockResolvedValueOnce({ ...foundPolicies, policies: [] });
+    fireEvent.click(screen.getByRole('button', policyLookup));
+    await waitFor(() =>
+      expect(readPolicies).toHaveBeenLastCalledWith(
+        sale.assetId,
+        null,
+        confirmed.policyLookup,
+        expect.any(FormData),
+      ),
+    );
+    expect(choose).toHaveBeenCalledTimes(1);
+    expect(submitReviewedNewSaleRecovery).not.toHaveBeenCalled();
+    expect(submitRenewalRecovery).not.toHaveBeenCalled();
+    expect(action).not.toHaveBeenCalled();
+    expect(sessionStorage).toHaveLength(0);
+    expect(localStorage).toHaveLength(0);
+  });
+
+  it.each([
+    ['UNVERIFIED', /نتیجهٔ خرید آزمایشی مشخص نیست. فهرست رسیدهای ذخیره‌شده/],
+    ['EXPIRED', /مهلت بررسی شرایط خرید بیمهٔ بی‌پاسخ تمام شده است/],
+    ['DENIED', /اجازهٔ پیگیری این درخواست خرید بیمه را ندارید/],
+    ['TERMS_CHANGED', /شرایط یا مبالغ خرید بیمه تغییر کرده است/],
+    ['UNAVAILABLE', /پیگیری فعلاً ممکن نیست. نتیجهٔ خرید آزمایشی مشخص نیست/],
+  ] as const)(
+    'withholds the unanswered sale and its policy evidence on %s',
+    async (kind, message) => {
+      recovery
+        .mockResolvedValueOnce(saleList)
+        .mockResolvedValueOnce(pendingReview)
+        .mockResolvedValueOnce({ kind });
+      render(<InsuranceReview {...saleProps} review={sale} />);
+      fireEvent.click(screen.getByRole('button', savedSales));
+      fireEvent.click(await screen.findByRole('button', inspectPending));
+      const reconcile = await screen.findByRole('button', reconcilePending);
+      expect(screen.queryByRole('heading', heading)).toBeNull();
+      expect(screen.queryByRole('button', policyLookup)).toBeNull();
+      expect(recovery.mock.calls[1]![3]).toEqual({ inspectPending: saleList.choices[0] });
+      fireEvent.click(reconcile);
+      expect(await screen.findByText(message)).toBeVisible();
+      expect(screen.queryByRole('button', reconcilePending)).toBeNull();
+      expect(screen.queryByRole('heading', heading)).toBeNull();
+      expect(screen.queryByRole('button', policyLookup)).toBeNull();
+      expect(
+        screen.queryByText('حق بیمهٔ نمونه ' + formatMoney(changedOffer.premiumMinor)),
+      ).toBeNull();
+      if (kind !== 'DENIED') expect(screen.getByRole('button', savedSales)).toBeVisible();
+      expect(submitNewSaleChoice).not.toHaveBeenCalled();
+      expect(readPolicies).not.toHaveBeenCalled();
+      expect(action).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     ['UNVERIFIED', /رسید خرید انتخاب‌شده تأیید نشد/],

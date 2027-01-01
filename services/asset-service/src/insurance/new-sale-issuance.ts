@@ -1,7 +1,7 @@
 import { createCipheriv, createDecipheriv, hkdfSync, randomBytes, randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { z } from 'zod';
-import { assetIdSchema, ERROR_CODES } from '@rasta/contracts';
+import { assetIdSchema, ERROR_CODES, isoDateTime } from '@rasta/contracts';
 import { insuranceComparisonSchema } from '@rasta/contracts/dist/common/insurance-quotes';
 import { getContext, RastaError } from '@rasta/nest-common';
 import { hashRequest, requiredIdempotencyKey } from '../asset/idempotency';
@@ -68,8 +68,33 @@ export type Recovery = Recovered | Extract<Simulation, { status: 'UNVERIFIED' }>
 export const maxReceiptChoices = 20;
 export const saleChoiceSchema = z.string().regex(/^sc1_[a-f0-9]{64}$/);
 export const saleChoicesSchema = z.array(saleChoiceSchema).min(2).max(maxReceiptChoices);
+// Publish UTC strings in the API and still apply the full midnight and duration checks.
+const windowSchema = newSaleSelectionSchema.shape.window;
+export const simulationSelection = newSaleSelectionSchema.extend({
+  window: z
+    .strictObject({
+      ...windowSchema.shape,
+      validFrom: z.string().check(isoDateTime()),
+      validTo: z.string().check(isoDateTime()),
+    })
+    .pipe(windowSchema),
+});
+// The saved choice already commits to the adapter. Its identity stays inside the service.
+export const pendingSaleSelection = simulationSelection.omit({ adapterBinding: true });
+export const pendingSaleReviewSchema = z.discriminatedUnion('action', [
+  z.strictObject({ action: z.literal('INSPECT'), choice: saleChoiceSchema }),
+  z.strictObject({
+    action: z.literal('RECONCILE'),
+    choice: saleChoiceSchema,
+    selection: pendingSaleSelection,
+    ownershipBinding: ownershipBindingSchema,
+  }),
+]);
+export type PendingSaleReview = z.infer<typeof pendingSaleReviewSchema>;
 export type NewSaleRecovery =
-  Recovery | { status: 'CHOICES'; choices: string[]; unresolved?: boolean };
+  | Recovery
+  | { status: 'CHOICES'; choices: string[]; unresolved?: boolean }
+  | ({ status: 'PENDING_REVIEW' } & Pick<Recovered, 'selection' | 'ownershipBinding'>);
 
 const replySchema = z.strictObject({
   source: z.literal('FIXTURE'),
@@ -515,18 +540,23 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     choice?: string,
     includePriceChoices?: true,
     savedOnly?: true,
+    pendingReview?: PendingSaleReview,
   ): Promise<NewSaleRecovery> {
     const { organizationId, userId, authType } = getContext();
     if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
     const target = reviewedNewSale.optional().safeParse(review);
+    const request = pendingSaleReviewSchema.optional().safeParse(pendingReview);
     if (
       !target.success ||
+      !request.success ||
+      (request.data && (includePriceChoices !== true || savedOnly || choice !== undefined)) ||
       (includePriceChoices && target.data) ||
       (savedOnly && includePriceChoices !== true) ||
       (choice !== undefined &&
         (!saleChoiceSchema.safeParse(choice).success || target.data?.attemptReference))
     )
       throw RastaError.validation([], 'Invalid new-sale review');
+    const requested = request.data;
     const { ownershipBinding, saleBindings } = await this.insurance.newSaleStatusAccess(assetId);
     if (!ownershipBinding || !ownershipBindingSchema.safeParse(ownershipBinding).success) {
       throw RastaError.notFound('Asset', assetId);
@@ -604,7 +634,7 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     const candidate = candidates[0];
     const prepareLookup = (row: typeof candidate): Promise<PreparedAttempt> =>
       this.prepareReview(row.key, userId, assetId, row.review, 'lookup', ownershipBinding);
-    if (candidates.length > 1 || savedOnly) {
+    if (candidates.length > 1 || savedOnly || requested) {
       const context = saleChoiceContext(candidate.review, includePriceChoices);
       if (
         !candidate.review.adapterBinding ||
@@ -612,8 +642,8 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
       )
         return unverified;
 
-      // Only owner-wide recovery may look up a missing delivery in a group.
-      // A review or choice must never reconcile a sibling purchase.
+      // A sealed receipt selection never authorizes a sibling lookup. A pending
+      // review must identify the one proven timeout in the same saved set.
       const sealed: {
         createdAtMs: number;
         reference: Receipt['reference'];
@@ -636,17 +666,48 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
         // insufficient, and the skipped row stays in the choice snapshot.
         const timedOut = attempt.outcome?.status === unresolvedDispatch.status;
         const mayReconcile = !target.data && choice === undefined && (!attempt.outcome || timedOut);
-        if (pending || (savedOnly ? !timedOut : !mayReconcile)) return unverified;
+        if (pending || (savedOnly || requested ? !timedOut : !mayReconcile)) return unverified;
         pending = { row, index: sealed.length, createdAtMs: row.createdAtMs };
       }
       const references = new Set(sealed.map(({ reference }) => reference));
       if (!sealed.length || references.size !== sealed.length) return unverified;
+      const choiceFor = (snapshot: string): ((reference: string) => string) => {
+        const scope = hashRequest({
+          purpose: 'rasta:insurance-new-sale-choice:v1',
+          organizationId,
+          userId,
+          assetId,
+          ownershipBinding,
+          ...((savedOnly || requested) && { savedOnly: true }),
+          selected,
+          snapshot,
+        });
+        return (reference) => `sc1_${hashRequest({ scope, reference })}`;
+      };
+      if (requested) {
+        // Authenticate the complete saved set before revealing terms or looking up a timeout.
+        const savedChoice = choiceFor(hashRequest(candidates));
+        if (
+          !pending ||
+          !sealed.some(({ reference }) => savedChoice(reference) === requested.choice)
+        )
+          return unverified;
+        const { adapterBinding, ...original } = pending.row.review;
+        if (
+          !adapterBinding ||
+          (requested.action === 'RECONCILE' &&
+            (requested.ownershipBinding !== ownershipBinding ||
+              hashRequest(requested.selection) !== hashRequest(original)))
+        )
+          return unverified;
+      }
+      let reconciled: Receipt['reference'] | undefined;
       let recheckChoices = recheckNewSale;
-      if (pending && !savedOnly) {
+      if (pending && !savedOnly && requested?.action !== 'INSPECT') {
         const { row, index, createdAtMs } = pending;
-        // Price revisions may be listed once sealed. Reconciliation requires
-        // agreement on both original amounts as well as the other terms.
-        if (includePriceChoices) {
+        // An owner-wide lookup still requires identical amounts. Only the exact
+        // timeout reviewed above can be checked beside a differently priced sale.
+        if (includePriceChoices && !requested) {
           const terms = hashRequest(row.review);
           if (candidates.some(({ review }) => hashRequest(review) !== terms)) return unverified;
         }
@@ -667,6 +728,7 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
 
         // Only this seal may change. Keep key order for tied timestamps so
         // the next cold read produces exactly the same choices.
+        reconciled = result.reference;
         candidates[index] = { ...row, claimToken: confirmed.token };
         sealed.splice(index, 0, {
           createdAtMs,
@@ -679,18 +741,16 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
       const current = await match();
       if (!current || hashRequest(current) !== snapshot) return unverified;
       await recheckChoices();
-      const scope = hashRequest({
-        purpose: 'rasta:insurance-new-sale-choice:v1',
-        organizationId,
-        userId,
-        assetId,
-        ownershipBinding,
-        ...(savedOnly && { savedOnly: true }),
-        selected,
-        snapshot,
-      });
+      if (requested && pending) {
+        const selection = pending.row.review;
+        if (requested.action === 'INSPECT')
+          return { status: 'PENDING_REVIEW', selection, ownershipBinding };
+        if (!reconciled) return unverified;
+        return { status: 'RECOVERED', reference: reconciled, selection, ownershipBinding };
+      }
+      const savedChoice = choiceFor(snapshot);
       sealed.sort((left, right) => left.createdAtMs - right.createdAtMs);
-      const choices = sealed.map(({ reference }) => `sc1_${hashRequest({ scope, reference })}`);
+      const choices = sealed.map(({ reference }) => savedChoice(reference));
       if (choice === undefined)
         return {
           status: 'CHOICES',
