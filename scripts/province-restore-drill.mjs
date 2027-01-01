@@ -99,7 +99,7 @@ const DATABASE_CHECKS = new Map([
   ],
   [
     INSURANCE_CHECK,
-    'Check both tenants for missing or swapped insurance policy and claim fingerprints against the pinned snapshot. Check sale and renewal idempotency records and recovery bindings included in each policy fingerprint. Never resubmit a request, even after a timeout. Check claim document fingerprints, including removal timestamps. Check referenced asset fingerprints, owners and ownership generations. Verify each claim links to a policy and each document to a claim for the same tenant and asset. Never rebuild evidence from the restored database.',
+    'Check both tenants for missing or swapped insurance policy and claim fingerprints against the pinned snapshot. Check sale and renewal idempotency records and recovery bindings included in each policy fingerprint. Check the claim submission receipts retained at snapshot time in each claim fingerprint. Never resubmit a request, even after a timeout. Check claim document fingerprints, including removal timestamps. Check referenced asset fingerprints, owners and ownership generations. Verify each claim links to a policy and each document to a claim for the same tenant and asset. Never rebuild evidence from the restored database.',
   ],
 ]);
 const RECOVERY_CHECKS = new Map([
@@ -555,6 +555,8 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
 FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant)${returnRefunds ? RETURN_REFUND_SQL : ''};`;
 }
 
+export const CLAIM_SUBMISSION_ENDPOINT = 'POST /v1/assets/{id}/insurance-claims';
+
 // Ownership never transfers in this fixture. Check every policy against its
 // asset, then hash each referenced asset once even if multiple policies use it.
 // A broken link invalidates the entire child digest. Include document_removed_at
@@ -564,6 +566,9 @@ FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant)${returnRefunds
 // Only reviewed-price sales carry a v3 claim with an opaque 44-byte offer.
 // Hash whole rows in primary-key order so swapping a well-formed recovery tag,
 // offer, seal or outcome changes the pin without disclosing any of them.
+// Claims outlive their submission receipts. Bind exactly the completed rows
+// retained in the snapshot, including an explicit empty set after pruning.
+// Never filter by the rehearsal clock. Later reviews can change updated_at.
 const INSURANCE_SQL = `
 SET TIME ZONE 'UTC';
 SET DateStyle = 'ISO, YMD';
@@ -593,7 +598,26 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
   (SELECT CASE WHEN bool_and(EXISTS (
        SELECT 1 FROM public.insurance_policy p
        WHERE p.organization_id = t.organization_id AND p.id = t.policy_id AND p.asset_id = t.asset_id
-     )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
+     )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text || (
+       SELECT COALESCE(jsonb_agg(to_jsonb(i) ORDER BY i.key COLLATE "C")::text, '[]')
+       FROM public.idempotency_key i
+       WHERE i.organization_id = tenant AND i.endpoint = '${CLAIM_SUBMISSION_ENDPOINT}'
+         AND i.state = 'COMPLETED'
+       HAVING count(*) = 0 OR bool_and((
+         i.key <> '' AND i.request_hash COLLATE "C" ~ '^[0-9a-f]{64}$'
+         AND i.claim_token COLLATE "C" ~ '^claim-v1:[0-9a-f]{64}$'
+         AND i.response_status = 201
+         AND i.response_body->>'updatedAt' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{3}Z$'
+         AND EXISTS (
+           SELECT 1 FROM public.insurance_claim c
+           WHERE c.organization_id = i.organization_id AND c.id = i.response_body->>'id'
+             AND i.response_body = jsonb_build_object(
+               'id', c.id, 'createdAt', to_char(c.created_at, 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),
+               'updatedAt', i.response_body->>'updatedAt'
+             )
+         )
+       ) IS TRUE)
+     ), 'UTF8')), 'hex') END
      FROM public.insurance_claim t WHERE t.organization_id = tenant),
   (SELECT CASE WHEN bool_and(EXISTS (
        SELECT 1 FROM public.insurance_claim c

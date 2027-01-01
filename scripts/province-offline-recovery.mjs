@@ -10,6 +10,7 @@ import { DATABASES_SQL, readRegularFile } from './backup-restore-drill-lib.mjs';
 import { assertPrivateDirectory } from './backup-restore-drill-recovery.mjs';
 import { prepareBundle } from './province-bundle-plan.mjs';
 import {
+  CLAIM_SUBMISSION_ENDPOINT,
   EMPTY_SQL,
   MARKERS_SQL,
   QUOTATION_RECEIPTS,
@@ -343,6 +344,31 @@ export function supplierJourney(organizationId, i) {
   ];
 }
 
+// Synthetic database row for both local transports. The same opaque key may
+// belong to different tenants. No service call or replay is involved.
+/**
+ * @typedef {{organization_id: string, endpoint: string, key: string, request_hash: string,
+ *   claim_token: string, state: string, response_status: number,
+ *   response_body: {id: string, createdAt: string, updatedAt: string},
+ *   created_at: string, expires_at: string}} ClaimSubmissionReceipt
+ * @param {string} organizationId @param {string} claimId @returns {ClaimSubmissionReceipt}
+ */
+export function claimSubmissionReceipt(organizationId, claimId) {
+  const submitted = '2026-12-01T00:00:00.123Z';
+  return {
+    organization_id: organizationId,
+    endpoint: CLAIM_SUBMISSION_ENDPOINT,
+    key: 'fixture-submission',
+    request_hash: rowDigest([organizationId, 'synthetic-request', claimId]),
+    claim_token: 'claim-v1:' + rowDigest([organizationId, 'synthetic-binding', claimId]),
+    state: 'COMPLETED',
+    response_status: 201,
+    response_body: { id: claimId, createdAt: submitted, updatedAt: submitted },
+    created_at: '2026-12-01T00:00:00.000Z',
+    expires_at: '2026-12-02T00:00:00.456Z',
+  };
+}
+
 // Each tenant has its own synthetic rows in the selected check's table order.
 // No payment processor or workflow participates in this byte-for-byte check.
 /** @typedef {{purchaseRewards?: boolean, returnRefunds?: boolean, purchaseFulfilment?: boolean}} EvidenceOptions */
@@ -509,6 +535,7 @@ function transactions(database, { purchaseRewards, returnRefunds, purchaseFulfil
         const ownershipGeneration = 0;
         const policyId = 'policy-' + i;
         const claimId = 'claim-' + i;
+        const receipt = claimSubmissionReceipt(organizationId, claimId);
         const documents = [null, '2026-12-02T12:00:00.123Z'].map((documentRemovedAt, index) => ({
           organizationId,
           id: 'attachment-' + i + '-' + index,
@@ -529,9 +556,17 @@ function transactions(database, { purchaseRewards, returnRefunds, purchaseFulfil
             validFrom: '2026-01-01T00:00:00.000Z',
             validTo: '2027-01-01T00:00:00.000Z',
           },
-          { organizationId, id: claimId, assetId, policyId, claimedAmountMinor: amountMinor },
+          {
+            organizationId,
+            id: claimId,
+            assetId,
+            policyId,
+            claimedAmountMinor: amountMinor,
+            createdAt: receipt.response_body.createdAt,
+          },
           documents,
           { organizationId, id: assetId, ownershipGeneration, name: 'machine-' + i },
+          [receipt],
         ];
       }
       default:
@@ -545,7 +580,7 @@ function transactions(database, { purchaseRewards, returnRefunds, purchaseFulfil
  * @typedef {OrderKey & {origin: string, outcome: string, ruleIds: string[], eventId: string, subjectUserId: string, occurredAt: string}} Reservation
  * @typedef {OrderKey & {ruleId: string, points: number, periodKey: string}} ReservationDetail
  * @typedef {{organizationId: string, id?: string, assetId?: string, policyId?: string, paymentIntentId?: string, taskId?: string}} FixtureRow
- * @typedef {FixtureRow | Reservation | ReservationDetail[] | FixtureRow[]} FixtureTable
+ * @typedef {FixtureRow | Reservation | ReservationDetail[] | FixtureRow[] | ClaimSubmissionReceipt[]} FixtureTable
  */
 
 // Each synthetic tenant has one evaluated purchase. Match the complete set
@@ -847,8 +882,46 @@ export function insuranceFingerprints(records) {
   });
 }
 
+// A pruned receipt set is valid only when the source pin also covered [].
+/** @param {FixtureRow & Record<string, unknown>} claim @param {unknown} receipts @returns {string} */
+function claimFingerprint(claim, receipts) {
+  if (!Array.isArray(receipts) || !Number.isFinite(utcMillis(claim.createdAt))) throw new Error();
+  /** @type {Set<string>} */
+  const keys = new Set();
+  for (const receipt of receipts) {
+    if (
+      receipt?.organization_id !== claim.organizationId ||
+      receipt.endpoint !== CLAIM_SUBMISSION_ENDPOINT ||
+      receipt.state !== 'COMPLETED' ||
+      !nonempty(receipt.key) ||
+      keys.has(receipt.key) ||
+      typeof receipt.request_hash !== 'string' ||
+      !/^[0-9a-f]{64}$/.test(receipt.request_hash) ||
+      typeof receipt.claim_token !== 'string' ||
+      !/^claim-v1:[0-9a-f]{64}$/.test(receipt.claim_token) ||
+      receipt.response_status !== 201 ||
+      receipt.response_body?.id !== claim.id ||
+      receipt.response_body.createdAt !== claim.createdAt ||
+      !Number.isFinite(utcMillis(receipt.response_body.updatedAt)) ||
+      Object.keys(receipt.response_body).length !== 3 ||
+      !Number.isFinite(utcMillis(receipt.created_at)) ||
+      !Number.isFinite(utcMillis(receipt.expires_at))
+    )
+      throw new Error();
+    keys.add(receipt.key);
+  }
+  const ordered = receipts.toSorted((a, b) =>
+    Buffer.compare(Buffer.from(a.key), Buffer.from(b.key)),
+  );
+  return rowDigest([claim, ordered]);
+}
+
 /** @param {string} org @param {unknown[]} tables @param {Set<string>} attachmentIds @returns {string[]} */
-function insuranceEvidence(org, [policy, claim, documents, asset, ...extra], attachmentIds) {
+function insuranceEvidence(
+  org,
+  [policy, claim, documents, asset, receipts, ...extra],
+  attachmentIds,
+) {
   if (
     extra.length ||
     !tenantRow(policy, org) ||
@@ -884,7 +957,12 @@ function insuranceEvidence(org, [policy, claim, documents, asset, ...extra], att
     attachmentIds.add(row.id);
     documentIds.add(row.documentId);
   }
-  return [rowDigest(policy), rowDigest(claim), rowDigest(documents), rowDigest(asset)];
+  return [
+    rowDigest(policy),
+    claimFingerprint(claim, receipts),
+    rowDigest(documents),
+    rowDigest(asset),
+  ];
 }
 
 /** @typedef {Map<string, unknown>} Deliveries */

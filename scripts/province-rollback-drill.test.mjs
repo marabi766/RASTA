@@ -179,6 +179,10 @@ function checkOfflineReport(flag, run = runCLI([flag])) {
   );
   assert.doesNotMatch(
     stdout,
+    /fixture-submission|claim-v1|response_body|request_hash|claim_token/i,
+  );
+  assert.doesNotMatch(
+    stdout,
     /po-[01]|supplier-[01]|purchaseOrderId|unitPriceMinor|18014398509481986|27021597764222982/,
   );
 }
@@ -596,7 +600,7 @@ function traceCLI(flag, fault, phase, input) {
           ? schedule(phase === 'interrupt' ? () => process.emit('SIGINT') : fn, 1)
           : schedule(fn, delay, ...args);
     }
-    const assetFault = fault === 'missing asset' || fault === 'swapped asset owners';
+    const assetFault = ['missing asset', 'swapped asset owners', 'missing receipt', 'foreign receipt binding'].includes(fault);
     const economicFault = ${ECONOMIC_LINK_FAULTS.includes(fault)};
     const owner = assetFault ? 'asset' : economicFault ? 'economic' : payment ? (fault === 'marketplace return' ? 'marketplace' : 'economic') :
       { order: 'marketplace', journal: 'economic', premium: 'asset', claim: 'asset', tombstone: 'asset' }[fault] ?? 'procurement';
@@ -611,6 +615,8 @@ function traceCLI(flag, fault, phase, input) {
       else if (fault === 'foreign wallet') a[0].wallet.organizationId = b[0].organizationId;
       else if (fault === 'wallet currency') a[0].wallet.currency = 'USD';
       else if (fault === 'missing asset') a.splice(3, 1);
+      else if (fault === 'missing receipt') b[4] = [];
+      else if (fault === 'foreign receipt binding') b[4][0].claim_token = a[4][0].claim_token;
       else [a[3].organizationId, b[3].organizationId] = [b[3].organizationId, a[3].organizationId];
     }
     const trace = (value) => fs.writeSync(3, value + '\\n');
@@ -794,6 +800,8 @@ for (const [flag, fault, phase] of [
   [GUIDED_INSURANCE, 'missing asset', 'restore'],
   [GUIDED_INSURANCE, 'swapped asset owners', 'restore'],
   [GUIDED_INSURANCE, 'swapped asset owners', 'baseline'],
+  [GUIDED_INSURANCE, 'missing receipt', 'restore'],
+  [GUIDED_INSURANCE, 'foreign receipt binding', 'baseline'],
   [OFFLINE, 'quotation', 'recovery verification'],
   [OFFLINE, 'PO quantity', 'recovery verification'],
   [OFFLINE, 'PO unit price', 'recovery verification'],
@@ -1043,6 +1051,8 @@ for (const [fault, when, ...extra] of [
   ['missing asset', 'second check', 'previous--check', 'altered'],
   ['swapped asset owners', 'recovery verification', 'previous--check', 'previous', 'altered'],
   ['claim', 'recovery verification', 'previous--check', 'previous', 'altered'],
+  ['missing receipt', 'recovery verification', 'previous--check', 'previous', 'altered'],
+  ['foreign receipt binding', 'recovery verification', 'previous--check', 'previous', 'altered'],
   ['tombstone', 'recovery verification', 'previous--check', 'previous', 'altered'],
 ]) {
   test(`guided insurance recovery stops on ${fault} during ${when}`, () => {
