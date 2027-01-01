@@ -178,10 +178,16 @@ const tenants = ['ORG-DRILL-A', 'ORG-DRILL-B'];
 const firstQuoteRial = BigInt(Number.MAX_SAFE_INTEGER) + 2n;
 const paymentMinor = BigInt(Number.MAX_SAFE_INTEGER) + 10n;
 const journeys = tenants.map((org, i) => returnJourney(org, i, paymentMinor.toString()));
+const supplierJourneys = tenants.map(supplierJourney);
 /** @typedef {{organizationId: string, id?: string, purchaseOrderId?: string} & Record<string, unknown>} TestRow */
+// The SQL tests add pending submissions separately to isolate the decision fingerprint.
+/** @param {TestRow[]} journey @returns {TestRow[]} */
+function decidedSupplierRows([supplier, decided, , ...episodes]) {
+  return [supplier, decided, ...episodes];
+}
 /** @type {Record<string, TestRow[][]>} */
 const records = {
-  rasta_supplier: tenants.map(supplierJourney),
+  rasta_supplier: supplierJourneys.map(decidedSupplierRows),
   rasta_marketplace: journeys.map(({ marketplace }) => marketplace),
   rasta_procurement: tenants.map((organizationId, i) => [
     { organizationId, id: 'request-' + i, aggregationId: 'group-' + i, productId: 'product-' + i },
@@ -753,7 +759,8 @@ test('supplier evidence follows direct orders, grouped demands and confidential 
       const targets = requiredRestores.filter(({ service }) => plan.services.includes(service));
       const { restored, supplierFile } = await offlineRestore(t, source, targets);
       const snapshot = JSON.parse(readFileSync(supplierFile, 'utf8'));
-      assert.deepEqual(snapshot.records, records.rasta_supplier);
+      assert.deepEqual(snapshot.records, supplierJourneys);
+      assert.deepEqual(snapshot.records.map(decidedSupplierRows), records.rasta_supplier);
       // Removing only the unreviewed claim must invalidate every supplier profile.
       snapshot.records[1][0].capabilities.pop();
       writeFileSync(supplierFile, JSON.stringify(snapshot));
@@ -986,6 +993,18 @@ test('supplier SQL pins all submissions and only complete decisions linked to th
   const [[supplier, submission, ...episodes], other] = records.rasta_supplier;
   const [firstPin, otherPin] = transactions.rasta_supplier;
   assert.deepEqual(supplierReadback(check.sql, records.rasta_supplier), [firstPin, otherPin]);
+  const withPending = supplierReadback(
+    check.sql,
+    records.rasta_supplier,
+    supplierJourneys.map((journey) => journey[2]),
+  );
+  for (const [index, actual] of withPending.entries()) {
+    const decidedOnly = transactions.rasta_supplier[index];
+    assert.ok(actual[2]);
+    assert.notEqual(actual[2], decidedOnly[2]);
+    // Pending evidence changes only the submissions, never the decision.
+    assert.deepEqual(actual.with(2, decidedOnly[2]), decidedOnly);
+  }
   const [left, right] = /** @type {TestRow[]} */ (submission.evidence);
   const pending = {
     ...submission,
@@ -3182,7 +3201,101 @@ async function offlineRestore(t, source, targets = requiredRestores) {
 }
 
 const privateSupplierEvidence =
-  /declaration-[01]|registrar-[01]|declaredBy|declaredAt|WORKSHOP_SERVICE|CONTRACTING|GOODS_SUPPLY|reviewer-[01]|applicant-[01]|qualification-[01]|یادداشت خصوصی|نقص مدرک|decisionNote|decidedBy|attachment-[01]|private-document-|برچسب خصوصی|documentId|attachedBy|attachedAt|suspension-[01]|suspender-[01]|reinstater-[01]|دلیل خصوصی|توضیح خصوصی|suspendedBy|reinstatedBy|reinstatementNote/;
+  /declaration-[01]|registrar-[01]|declaredBy|declaredAt|WORKSHOP_SERVICE|CONTRACTING|GOODS_SUPPLY|reviewer-[01]|applicant-[01]|qualification-[01]|pending-|submittedBy|submittedAt|submittedCorrelationId|درخواست آزمایشی|یادداشت خصوصی|نقص مدرک|decisionNote|decidedBy|attachment-[01]|private-document-|برچسب خصوصی|documentId|attachedBy|attachedAt|suspension-[01]|suspender-[01]|reinstater-[01]|دلیل خصوصی|توضیح خصوصی|suspendedBy|reinstatedBy|reinstatementNote/;
+
+const pendingDecision = {
+  state: 'SUBMITTED',
+  decidedBy: null,
+  decidedAt: null,
+  decidedCorrelationId: null,
+  decisionNote: null,
+  rejectionReason: null,
+};
+
+/** @param {unknown} error @returns {boolean} */
+function privateSupplierFailure(error) {
+  assert.ok(error instanceof Error && 'provinceFailure' in error);
+  assert.equal(error.message, supplierFailure.message);
+  assert.deepEqual(error.provinceFailure, supplierFailure.provinceFailure);
+  assert.doesNotMatch(String(error.stack), privateSupplierEvidence);
+  assert.doesNotMatch(JSON.stringify(error), privateSupplierEvidence);
+  return true;
+}
+
+test('offline supplier restore preserves each SUBMITTED qualification awaiting independent review', async (t) => {
+  const { restored, supplierFile } = await offlineRestore(t, profile);
+  const original = readFileSync(supplierFile, 'utf8');
+  const {
+    rows,
+    records: [a, b],
+  } = JSON.parse(original);
+  for (const [index, [supplier, decided, pending]] of [a, b].entries()) {
+    const organizationId = tenants[index];
+    const submittedBy = 'pending-applicant-' + index;
+    const submittedAt = '2026-11-03T12:00:00.000Z';
+    const qualificationId = 'pending-qualification-' + index;
+    assert.equal(pending.state, 'SUBMITTED');
+    assert.notEqual(pending.id, decided.id);
+    assert.deepEqual(pending, {
+      organizationId,
+      supplierId: supplier.id,
+      id: qualificationId,
+      capability: index === 0 ? 'WORKSHOP_SERVICE' : 'CONTRACTING',
+      statement: 'درخواست آزمایشی در انتظار بررسی ' + index,
+      submittedBy,
+      submittedAt,
+      submittedCorrelationId: 'pending-submission-' + index,
+      evidence: [0, 1].map((n) => ({
+        id: 'pending-attachment-' + index + '-' + n,
+        organizationId,
+        qualificationId,
+        documentId: 'pending-private-document-' + index + '-' + n,
+        label: n === 0 ? 'برچسب خصوصی مدرک آزمایشی ' + index : null,
+        attachedBy: submittedBy,
+        attachedAt: submittedAt,
+      })),
+      ...pendingDecision,
+    });
+  }
+  assert.doesNotMatch(JSON.stringify(restored), privateSupplierEvidence);
+  const [, decided, pending] = a;
+  const foreign = b[2];
+  const [left, right] = pending.evidence;
+  const changed = [
+    foreign,
+    { ...pending, organizationId: foreign.organizationId },
+    { ...pending, supplierId: foreign.supplierId },
+    { ...pending, statement: foreign.statement },
+    { ...pending, submittedCorrelationId: foreign.submittedCorrelationId },
+    {
+      ...pending,
+      submittedBy: foreign.submittedBy,
+      evidence: [left, right].map((row) => ({ ...row, attachedBy: foreign.submittedBy })),
+    },
+    { ...pending, evidence: [] },
+    { ...pending, evidence: [left] },
+    { ...pending, evidence: foreign.evidence },
+    { ...pending, evidence: [left, { ...right, documentId: foreign.evidence[1].documentId }] },
+    { ...pending, evidence: [left, { ...right, label: foreign.evidence[0].label }] },
+    { ...pending, decidedBy: decided.decidedBy },
+    {
+      ...pending,
+      state: 'APPROVED',
+      decidedBy: decided.decidedBy,
+      decidedAt: '2026-11-04T00:00:00.000Z',
+      decidedCorrelationId: decided.decidedCorrelationId,
+    },
+  ];
+  for (const first of [decidedSupplierRows(a), ...changed.map((row) => a.with(2, row))]) {
+    const damaged = JSON.stringify({ rows, records: [first, b] });
+    writeFileSync(supplierFile, damaged);
+    await assert.rejects(restored.recheck(), privateSupplierFailure);
+    assert.equal(readFileSync(supplierFile, 'utf8'), damaged);
+  }
+  writeFileSync(supplierFile, original);
+  await restored.recheck();
+  assert.equal(readFileSync(supplierFile, 'utf8'), original);
+});
 
 // Corrupt the source before any trusted digest exists. A checksum mismatch
 // during readback alone would not prove that the relationship checks ran.
@@ -3233,8 +3346,71 @@ for (const [fault, change] of [
     'an unrelated attachment time',
     'records[0][1].evidence[0].attachedAt = records[0][1].decidedAt',
   ],
-  ['a missing reinstatement cycle', 'records[0].splice(2, 1)'],
-  ['swapped episodes', '[records[0][2], records[1][2]] = [records[1][2], records[0][2]]'],
+  ['a missing pending submission', 'records[0].splice(2, 1)'],
+  ['a pending submission from another tenant', 'pending.organizationId = foreign.organizationId'],
+  ['a pending submission for another supplier', 'pending.supplierId = foreign.supplierId'],
+  ['an unknown pending capability', "pending.capability = 'UNKNOWN'"],
+  [
+    'a blank pending applicant',
+    "pending.submittedBy = ' '; for (const row of pending.evidence) row.attachedBy = pending.submittedBy",
+  ],
+  ['a blank pending correlation', "pending.submittedCorrelationId = ' '"],
+  [
+    'an invalid pending timestamp',
+    "pending.submittedAt = 'invalid'; for (const row of pending.evidence) row.attachedAt = pending.submittedAt",
+  ],
+  [
+    'a reused qualification ID',
+    'pending.id = records[0][1].id; for (const row of pending.evidence) row.qualificationId = pending.id',
+  ],
+  ['absent pending evidence', 'delete pending.evidence'],
+  ['empty pending evidence', 'pending.evidence = []'],
+  [
+    'swapped pending evidence',
+    '[pending.evidence, foreign.evidence] = [foreign.evidence, pending.evidence]',
+  ],
+  [
+    'a foreign pending attachment tenant',
+    'pending.evidence[0].organizationId = foreign.organizationId',
+  ],
+  [
+    'a pending attachment assigned to the decided row',
+    'pending.evidence[0].qualificationId = records[0][1].id',
+  ],
+  [
+    'a pending attachment reused from a decision',
+    'pending.evidence[0].id = records[0][1].evidence[0].id',
+  ],
+  [
+    'a repeated pending document',
+    'pending.evidence[0].documentId = pending.evidence[1].documentId',
+  ],
+  ['a foreign pending attacher', 'pending.evidence[0].attachedBy = foreign.submittedBy'],
+  [
+    'a changed pending attachment time',
+    'pending.evidence[0].attachedAt = records[0][1].submittedAt',
+  ],
+  ['an unknown review state', "pending.state = 'UNKNOWN'"],
+  [
+    'a second submission replacing the required decision',
+    `Object.assign(records[0][1], ${JSON.stringify(pendingDecision)})`,
+  ],
+  [
+    'a fabricated independent approval',
+    "Object.assign(pending, { state: 'APPROVED', decidedBy: records[0][1].decidedBy, decidedAt: '2026-11-04T00:00:00.000Z', decidedCorrelationId: 'fabricated' })",
+  ],
+  ...[
+    ['decidedBy', 'reviewer'],
+    ['decidedAt', 'review time'],
+    ['decidedCorrelationId', 'review correlation'],
+    ['decisionNote', 'review note'],
+    ['rejectionReason', 'rejection reason'],
+  ].flatMap(([field, name]) => [
+    ['an omitted pending ' + name, `delete pending.${field}`],
+    ['a fabricated pending ' + name, `pending.${field} = records[1][1].${field}`],
+  ]),
+  ['a missing reinstatement cycle', 'records[0].splice(3, 1)'],
+  ['swapped episodes', '[records[0][3], records[1][3]] = [records[1][3], records[0][3]]'],
   ['suspended status without an open episode', "records[1][0].status = 'SUSPENDED'"],
 ]) {
   test(`offline supplier evidence refuses to pin ${fault}`, async (t) => {
@@ -3243,7 +3419,11 @@ for (const [fault, change] of [
     const createRecovery = await offlineFixture(fault, (source) =>
       source.replace(
         'const records = check && transactions(database, check);',
-        `$&\n    if (database === SUPPLIER) { ${change}; }`,
+        `$&\n    if (database === SUPPLIER) {
+          const pending = records[0][2];
+          const foreign = records[1][2];
+          ${change};
+        }`,
       ),
     );
     await assert.rejects(createRecovery(root, profile, revision), (error) => {
@@ -3263,14 +3443,19 @@ test('offline supplier restore keeps approved and rejected submissions private a
   const original = readFileSync(supplierFile, 'utf8');
   const {
     rows,
-    records: [a, b],
+    records: [first, second],
   } = JSON.parse(original);
+  const a = decidedSupplierRows(first);
+  const b = decidedSupplierRows(second);
   for (const [index, [supplier, submission, ...episodes]] of [a, b].entries()) {
     assert.equal(supplier.organizationId, tenants[index]);
     assert.equal(submission.organizationId, tenants[index]);
     assert.equal(submission.supplierId, supplier.id);
     assert.equal(submission.state, index === 0 ? 'APPROVED' : 'REJECTED');
     assert.notEqual(submission.decidedBy, submission.submittedBy);
+    assert.ok(
+      typeof submission.decidedAt === 'string' && typeof submission.submittedAt === 'string',
+    );
     assert.ok(submission.decidedAt >= submission.submittedAt && submission.decidedCorrelationId);
     assert.equal(supplier.status, index === 0 ? 'SUSPENDED' : 'ACTIVE');
     assert.equal(episodes.length, index === 0 ? 2 : 1);
@@ -3295,21 +3480,13 @@ test('offline supplier restore keeps approved and rejected submissions private a
     decisionNote,
     rejectionReason,
   };
-  const missingDecision = {
-    state: 'SUBMITTED',
-    decidedBy: null,
-    decidedAt: null,
-    decidedCorrelationId: null,
-    decisionNote: null,
-    rejectionReason: null,
-  };
   const changedDecisions = [
     [supplier],
     [{ ...supplier, displayName: b[0].displayName }, submission],
     [supplier, b[1]],
     [supplier, { ...submission, supplierId: b[0].id }],
     [supplier, { ...submission, statement: b[1].statement }],
-    [supplier, { ...submission, ...missingDecision }],
+    [supplier, { ...submission, ...pendingDecision }],
     [supplier, { ...submission, ...foreignDecision }],
     [supplier, { ...submission, decidedBy: null }],
     [supplier, { ...submission, decidedBy: submission.submittedBy }],
@@ -3317,7 +3494,7 @@ test('offline supplier restore keeps approved and rejected submissions private a
     [supplier, { ...submission, decidedCorrelationId: null }],
     [supplier, { ...submission, decisionNote: null }],
   ];
-  for (const records of [
+  for (const [left, right] of [
     ...changedDecisions.map((changed) => [[...changed, closed, open], b]),
     ...brokenSuspensions(a, b).map((changed) => [changed, b]),
     [a, b.slice(0, 2)],
@@ -3330,15 +3507,10 @@ test('offline supplier restore keeps approved and rejected submissions private a
     [[supplier, submission, { ...closed, reinstatementNote: b[2].reinstatementNote }, open], b],
     [[supplier, submission, closed, { ...open, reason: b[2].reason }], b],
   ]) {
+    const records = [left.toSpliced(2, 0, first[2]), right.toSpliced(2, 0, second[2])];
     const damaged = JSON.stringify({ rows, records });
     writeFileSync(supplierFile, damaged);
-    await assert.rejects(restored.recheck(), (error) => {
-      assert.doesNotMatch(JSON.stringify(error), privateSupplierEvidence);
-      assert.ok(error instanceof Error && 'provinceFailure' in error);
-      assert.equal(error.message, supplierFailure.message);
-      assert.deepEqual(error.provinceFailure, supplierFailure.provinceFailure);
-      return true;
-    });
+    await assert.rejects(restored.recheck(), privateSupplierFailure);
     assert.equal(readFileSync(supplierFile, 'utf8'), damaged);
   }
   writeFileSync(supplierFile, original);

@@ -283,10 +283,29 @@ export function supplierJourney(organizationId, i) {
   const registeredAt = '2026-11-01T00:00:00.000Z';
   // Each registration includes a claim with no qualification decision.
   const capabilities = ['GOODS_SUPPLY', i === 0 ? 'WORKSHOP_SERVICE' : 'CONTRACTING'];
-  const qualificationId = 'qualification-' + i;
-  const submittedBy = 'applicant-' + i;
-  const submittedAt = '2026-11-02T00:00:00.000Z';
   const rejected = i === 1;
+  /** @param {string} prefix @param {string} submittedAt */
+  function submission(prefix, submittedAt) {
+    const qualificationId = prefix + 'qualification-' + i;
+    const submittedBy = prefix + 'applicant-' + i;
+    return {
+      organizationId,
+      supplierId,
+      id: qualificationId,
+      submittedBy,
+      submittedAt,
+      submittedCorrelationId: prefix + 'submission-' + i,
+      evidence: [0, 1].map((index) => ({
+        id: prefix + 'attachment-' + i + '-' + index,
+        organizationId,
+        qualificationId,
+        documentId: prefix + 'private-document-' + i + '-' + index,
+        label: index === 0 ? 'برچسب خصوصی مدرک آزمایشی ' + i : null,
+        attachedBy: submittedBy,
+        attachedAt: submittedAt,
+      })),
+    };
+  }
   // Supplier status is independent of the qualification decision.
   const suspended = i === 0;
   const reinstatedAt = '2026-11-05T00:00:00.000Z';
@@ -328,29 +347,26 @@ export function supplierJourney(organizationId, i) {
       })),
     },
     {
-      organizationId,
-      supplierId,
-      id: qualificationId,
-      capability: 'GOODS_SUPPLY',
+      ...submission('', '2026-11-02T00:00:00.000Z'),
+      capability: capabilities[0],
       state: rejected ? 'REJECTED' : 'APPROVED',
       statement: 'درخواست آزمایشی ' + i,
-      submittedBy,
-      submittedAt,
-      submittedCorrelationId: 'submission-' + i,
-      evidence: [0, 1].map((index) => ({
-        id: 'attachment-' + i + '-' + index,
-        organizationId,
-        qualificationId,
-        documentId: 'private-document-' + i + '-' + index,
-        label: index === 0 ? 'برچسب خصوصی مدرک آزمایشی ' + i : null,
-        attachedBy: submittedBy,
-        attachedAt: submittedAt,
-      })),
       decidedBy: 'reviewer-' + i,
       decidedAt: '2026-11-03T00:00:00.000Z',
       decidedCorrelationId: 'decision-' + i,
       decisionNote: 'یادداشت خصوصی آزمایشی ' + i,
       rejectionReason: rejected ? 'نقص مدرک آزمایشی' : null,
+    },
+    {
+      ...submission('pending-', '2026-11-03T12:00:00.000Z'),
+      capability: capabilities[1],
+      state: 'SUBMITTED',
+      statement: 'درخواست آزمایشی در انتظار بررسی ' + i,
+      decidedBy: null,
+      decidedAt: null,
+      decidedCorrelationId: null,
+      decisionNote: null,
+      rejectionReason: null,
     },
     episode(false),
     ...(suspended ? [episode(true)] : []),
@@ -767,24 +783,46 @@ function checkQualificationEvidence(submission, evidenceIds) {
   }
 }
 
-// Exactly one submission per synthetic tenant. It must carry a complete
-// decision, even if its supplier still has an active registration.
+// Each synthetic tenant has one decided submission and one awaiting review.
+// Pin both submissions with their evidence, but only the independent decision.
 /**
  * @param {string} organizationId
  * @param {FixtureTable[]} tables
- * @param {Set<string>} evidenceIds
- * @param {Set<string>} declarationIds
+ * @param {{declarations: Set<string>, qualifications: Set<string>, evidence: Set<string>}} ids
  * @returns {string[]}
  */
-function supplierEvidence(organizationId, tables, evidenceIds, declarationIds) {
-  const [supplier, qualification, ...episodes] = tables;
+function supplierEvidence(organizationId, tables, ids) {
+  const [supplier, qualification, pending, ...episodes] = tables;
   if (
     !tenantRow(supplier, organizationId) ||
     !tenantRow(qualification, organizationId) ||
-    qualification.supplierId !== supplier.id ||
-    !nonempty(qualification.capability) ||
-    !nonempty(qualification.submittedBy) ||
-    !nonempty(qualification.submittedCorrelationId) ||
+    !tenantRow(pending, organizationId)
+  )
+    throw new Error();
+  for (const submission of [qualification, pending]) {
+    if (
+      submission.supplierId !== supplier.id ||
+      ids.qualifications.has(submission.id) ||
+      !nonempty(submission.capability) ||
+      !SUPPLIER_CAPABILITIES.has(submission.capability) ||
+      !nonempty(submission.submittedBy) ||
+      !nonempty(submission.submittedCorrelationId) ||
+      !Number.isFinite(utcMillis(submission.submittedAt))
+    )
+      throw new Error();
+    ids.qualifications.add(submission.id);
+    checkQualificationEvidence(submission, ids.evidence);
+  }
+  if (
+    pending.state !== 'SUBMITTED' ||
+    pending.decidedBy !== null ||
+    pending.decidedAt !== null ||
+    pending.decidedCorrelationId !== null ||
+    pending.decisionNote !== null ||
+    pending.rejectionReason !== null
+  )
+    throw new Error();
+  if (
     (qualification.state !== 'APPROVED' && qualification.state !== 'REJECTED') ||
     !nonempty(qualification.decidedBy) ||
     qualification.decidedBy === qualification.submittedBy ||
@@ -794,7 +832,6 @@ function supplierEvidence(organizationId, tables, evidenceIds, declarationIds) {
   )
     throw new Error();
   checkSuspensions(supplier, episodes);
-  checkQualificationEvidence(qualification, evidenceIds);
   const decision = [
     organizationId,
     supplier.id,
@@ -809,8 +846,8 @@ function supplierEvidence(organizationId, tables, evidenceIds, declarationIds) {
   ];
   return [
     organizationId,
-    supplierDigest(supplier, episodes, declarationIds),
-    rowDigest(qualification),
+    supplierDigest(supplier, episodes, ids.declarations),
+    rowDigest([qualification, pending]),
     rowDigest(decision),
   ];
 }
@@ -1304,11 +1341,8 @@ function fingerprints(
 ) {
   if (database === ASSET) return insuranceFingerprints(records);
   if (database === SUPPLIER) {
-    const evidenceIds = new Set();
-    const declarationIds = new Set();
-    return records.map((tables, index) =>
-      supplierEvidence(TENANTS[index], tables, evidenceIds, declarationIds),
-    );
+    const ids = { declarations: new Set(), qualifications: new Set(), evidence: new Set() };
+    return records.map((tables, index) => supplierEvidence(TENANTS[index], tables, ids));
   }
   const ledger =
     database === ECONOMIC
