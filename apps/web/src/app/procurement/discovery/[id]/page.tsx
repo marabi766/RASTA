@@ -29,7 +29,9 @@ import {
 } from '@/ui';
 import { Fact, formatCount, ProcurementTime } from '../../ProcurementFacts';
 import { ProcurementReadError } from '../../ProcurementReadError';
+import { PRODUCT_ID_PATTERN } from '@/lib/demand-commands';
 import { roleLabel } from '@/lib/organization-fields';
+import { canonicalQuantity } from '@/lib/place-order-fields';
 import { scoringMethodLabel, tenderNatureLabel } from '@/lib/tender-fields';
 import { formatScaledDecimal, formatMoney } from '@/lib/format';
 import { currentSession } from '@/server/current-session';
@@ -55,8 +57,15 @@ import {
   type RfqDetail,
 } from '@/server/rfqs';
 import { pageContext, pageHref, pageParamsWithContext } from '@/server/page-context';
+import { canPlaceOrder } from '@/server/place-order';
+import { provincePageEnabled } from '@/server/province';
 import { tokenPerson } from '@/server/realm-roles';
-import { actingScope, actingOrganizationId, sessionRoles } from '@/server/session-organization';
+import {
+  actingScope,
+  actingOrganizationId,
+  sessionRoles,
+  sessionWriteRoles,
+} from '@/server/session-organization';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { AggregationLink } from '../../ProcurementLinks';
@@ -850,6 +859,20 @@ function reviewerKey(
     .digest('base64url');
 }
 
+function marketplaceProductHref(
+  session: WebSession,
+  { productId, totalQuantity }: Pick<RfqDetail, 'productId' | 'totalQuantity'>,
+): string | undefined {
+  if (!provincePageEnabled('/marketplace') || !PRODUCT_ID_PATTERN.test(productId)) return undefined;
+  const roles = sessionWriteRoles(session);
+  if (!roles || !canPlaceOrder(roles)) return undefined;
+
+  // An RFQ can exceed the marketplace limit. Never substitute a smaller quantity.
+  const quantity = canonicalQuantity(String(totalQuantity));
+  if (!quantity) return undefined;
+  return pageHref(session, `/marketplace/${encodeURIComponent(productId)}`, { quantity });
+}
+
 async function evaluationView({
   buyerPanelHref,
   rejectedReviewKey,
@@ -967,6 +990,11 @@ async function evaluationView({
     );
   }
   const fields = mintFinalization(session, rfq, result.data);
+  const requestedReview = quotation ?? comparison;
+  const productHref =
+    !requestedReview || requestedReview.kind === 'OK'
+      ? marketplaceProductHref(session, rfq)
+      : undefined;
   const view = (
     <div className="flex flex-col gap-3">
       {readinessBlockedBy ? (
@@ -977,6 +1005,17 @@ async function evaluationView({
             ? 'ارزیابی نهایی شده است و امکان ویرایش وجود ندارد.'
             : 'ارزیابی برای بررسی نهایی آماده است.'}
         </p>
+      )}
+      {productHref && (
+        <div className="flex flex-wrap items-center gap-2">
+          <ButtonLink tone="quiet" href={productHref} referrerPolicy="no-referrer">
+            مشاهدهٔ همین کالا در بازار
+          </ButtonLink>
+          <p className="text-sm text-content-muted">
+            قیمت بازار را برای کل مقدار استعلام ({formatCount(rfq.totalQuantity)}) بررسی کنید. شرایط
+            استعلام تغییر نمی‌کند.
+          </p>
+        </div>
       )}
       {rows.length ? (
         <>

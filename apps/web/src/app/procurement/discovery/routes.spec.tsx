@@ -2583,6 +2583,115 @@ describe('provisional buyer evaluation', () => {
 
   const frozen = { ...opened, version: 4, status: 'EVALUATED' };
 
+  describe('marketplace product from the buyer evaluation', () => {
+    const productId = 'PRD_01J00000000000000000000001';
+    const productRfq = { ...frozen, productId, totalQuantity: 37 };
+    const quotationContent = /sealed-marker|private-offer|unitPriceMinor|قیمت واحد<\/dt>|ریال/;
+
+    beforeEach(() => {
+      startDeployment(
+        JSON.stringify({ provinceId: 'test', modules: ['parts', 'procurement', 'rfq'] }),
+      );
+    });
+
+    it.each([
+      { actor: evaluator, record: productRfq },
+      { actor: buyer, record: { ...opened, productId, totalQuantity: 1_000_000 } },
+    ])(
+      'links only the scoped product and full quantity for $record.status',
+      async ({ actor, record }) => {
+        session.mockResolvedValue(actor);
+        answer(record);
+        answer(matrix);
+        const html = await detail({
+          ...query(),
+          ctx: pageContext(actor),
+          productId: 'PRD_01J00000000000000000000002',
+          quantity: '1',
+          offerId: 'private-offer',
+        });
+        const links = [...html.matchAll(/<a [^>]*href="(\/marketplace\/[^"]*)"[^>]*>/g)];
+        expect(links.map(([, href]) => href!.replaceAll('&amp;', '&'))).toEqual([
+          pageHref(actor, `/marketplace/${productId}`, { quantity: String(record.totalQuantity) }),
+        ]);
+        expect(links[0]![0]).toMatch(/referrerpolicy="no-referrer"/i);
+        expect(html).toContain('مشاهدهٔ همین کالا در بازار');
+        expect(html).not.toMatch(quotationContent);
+        expect(html).not.toMatch(/\/award|\/purchase-orders/);
+        expect(gateway.mock.calls.map(([url]) => String(url))).toEqual([
+          'http://gateway.test:3000/v1/rfqs/RFQ-1',
+          'http://gateway.test:3000/v1/rfqs/RFQ-1/evaluation',
+        ]);
+        expectScopedReads(gateway.mock.calls, actor);
+      },
+    );
+
+    it.each([
+      { productId: 'offers' },
+      { productId: 'PRD_SHORT' },
+      { productId: productId + '/..' },
+      { totalQuantity: 1_000_001 },
+    ])('keeps evaluation without a misleading destination for %j', async (change) => {
+      answer({ ...productRfq, ...change });
+      answer(matrix);
+      const html = await detail(query());
+      expect(html).toContain('رتبه نهایی');
+      expect(html).not.toContain('/marketplace');
+      expect(html).not.toMatch(quotationContent);
+      expect(gateway).toHaveBeenCalledTimes(2);
+    });
+
+    it.each(['disabled marketplace', 'lost order role'])(
+      'keeps evaluation with %s',
+      async (reason) => {
+        if (reason === 'disabled marketplace') startDeployment(rfqProfile);
+        else {
+          mockDemandRoles = 'FLEET_MANAGER';
+          session.mockResolvedValue(member('ORG-A', 'FLEET_MANAGER'));
+        }
+        answer(productRfq);
+        answer(matrix);
+        const html = await detail(query());
+        expect(html).toContain('رتبه نهایی');
+        expect(html).not.toContain('/marketplace');
+        expect(html).not.toMatch(quotationContent);
+        expect(gateway).toHaveBeenCalledTimes(2);
+      },
+    );
+
+    it('drops the evaluation and product link on a change of organization', async () => {
+      const switched = member('ORG-B', 'ORGANIZATION_ADMIN');
+      session.mockResolvedValue(switched);
+      answer({ ...productRfq, organizationId: switched.organizationId });
+      const html = await detail(query());
+      expect(html).toContain('مشاهده ارزیابی');
+      expect(html).not.toMatch(/\/marketplace|QOT-|رتبه نهایی/);
+      expect(html).not.toMatch(quotationContent);
+      expect(gateway).toHaveBeenCalledTimes(1);
+      expectScopedReads(gateway.mock.calls, switched);
+    });
+
+    it('hides the destination if evaluation access is revoked', async () => {
+      answer(productRfq);
+      answer(matrix, 403);
+      const html = await detail(query());
+      expect(html).toContain('دسترسی به ارزیابی این استعلام امکان‌پذیر نیست');
+      expect(html).not.toMatch(/\/marketplace|QOT-/);
+      expect(html).not.toMatch(quotationContent);
+      expect(gateway).toHaveBeenCalledTimes(2);
+    });
+
+    it('hides the destination if access to quotations is revoked during comparison', async () => {
+      answer(productRfq);
+      answer(matrix);
+      answer({}, 403);
+      const html = await detail({ ...query(), evaluation: 'compare' });
+      expect(html).not.toContain('/marketplace');
+      expect(html).not.toMatch(quotationContent);
+      expect(gateway).toHaveBeenCalledTimes(3);
+    });
+  });
+
   async function finalizeForm(): Promise<FormData> {
     answer(opened);
     answer(matrix);
