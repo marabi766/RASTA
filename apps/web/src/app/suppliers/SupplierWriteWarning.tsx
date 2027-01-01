@@ -2,7 +2,7 @@
 
 import { useRef, useState, type ReactElement } from 'react';
 
-import { formatJalaliDateLong } from '@/lib/format';
+import { formatJalaliDateLong, formatJalaliDateTime } from '@/lib/format';
 import { CSRF_FIELD } from '@/lib/form-fields';
 import { HELD_IN_PROGRESS_MESSAGE } from '@/lib/supplier-commands';
 import {
@@ -11,7 +11,11 @@ import {
   supplierStatusLabel,
 } from '@/lib/supplier-fields';
 import { UNCONFIRMED_WRITE_MESSAGE } from '@/lib/unconfirmed-write';
-import type { QualificationLookup, RegistrationLookup } from '@/server/supplier-commands';
+import type {
+  QualificationLookup,
+  RegistrationLookup,
+  SuspensionLookup,
+} from '@/server/supplier-commands';
 import { Button, StatusBadge } from '@/ui';
 import { ReceiptIdentifier } from '@/ui/text/Identifier';
 
@@ -19,6 +23,7 @@ import {
   readQualificationDecision,
   readQualificationSubmission,
   readSupplierRegistration,
+  readSupplierSuspension,
 } from './supplier-actions';
 import type { DecisionRead } from './supplier-decision-recovery';
 
@@ -27,6 +32,8 @@ const RECEIPT_WARNINGS = {
     'نتیجهٔ ثبت پروندهٔ تأمین‌کننده روشن نیست. پیش از تازه کردن صفحه، رسید را همین‌جا بررسی کنید.',
   qualification:
     'هنگام ارسال، نتیجه درخواست صلاحیت روشن نبود. پیش از تازه کردن صفحه، رسید را همین‌جا بررسی کنید.',
+  suspension:
+    'هنگام ارسال، نتیجهٔ درخواست روشن نبود. پیش از تازه کردن صفحه، رسید همین درخواست را بررسی کنید.',
 };
 
 /** Both the immediate response and the reloaded page keep the write on hold. */
@@ -55,7 +62,9 @@ export function SupplierWriteWarning({
 }
 
 /** A lookup never serializes the editor, a submission id or the reconciliation form. */
-function useReceipt<T extends RegistrationLookup | QualificationLookup | DecisionRead>(
+function useReceipt<
+  T extends RegistrationLookup | QualificationLookup | SuspensionLookup | DecisionRead,
+>(
   csrfToken: string,
   read: (proof: FormData) => Promise<T>,
 ): {
@@ -124,6 +133,63 @@ export function RegistrationReceiptLookup({
         با بررسی رسید، درخواست ثبت دوباره ارسال نمی‌شود. برای رفع محدودیت ارسال، صفحه را تازه کنید و
         پروندهٔ سازمان خود را بررسی کنید. تنها پس از روشن شدن نتیجه، اجازهٔ ارسال تازه را تأیید
         کنید.
+      </p>
+    </div>
+  );
+}
+
+export function SuspensionReceiptLookup({
+  supplierId,
+  command,
+  recoveryToken,
+  csrfToken,
+}: {
+  supplierId: string;
+  command: 'SUSPEND' | 'REINSTATE';
+  recoveryToken: string;
+  csrfToken: string;
+}): ReactElement {
+  const { result, pending, lookup } = useReceipt(csrfToken, (proof) =>
+    readSupplierSuspension(supplierId, command, recoveryToken, proof),
+  );
+
+  return (
+    <div className="flex min-w-0 flex-col gap-3">
+      <Button
+        type="button"
+        className="sm:self-start"
+        disabled={pending}
+        onClick={() => void lookup()}
+      >
+        {pending
+          ? 'در حال بررسی رسید…'
+          : command === 'SUSPEND'
+            ? 'بررسی رسید تعلیق'
+            : 'بررسی رسید رفع تعلیق'}
+      </Button>
+      <div role="status" aria-busy={pending} className="min-w-0">
+        {result?.kind === 'FOUND' ? (
+          <div className="flex flex-col gap-2 rounded-md border border-border p-4">
+            <p className="font-bold">
+              {result.receipt.command === 'SUSPEND' ? 'رسید ثبت تعلیق' : 'رسید ثبت رفع تعلیق'}
+            </p>
+            <p>
+              شناسهٔ دورهٔ تعلیق: <ReceiptIdentifier value={result.receipt.suspensionId} />
+            </p>
+            <p>زمان ثبت این درخواست: {formatJalaliDateTime(result.receipt.occurredAt)}</p>
+            <p>
+              وضعیت تأمین‌کننده هنگام بررسی رسید:{' '}
+              {supplierStatusLabel(result.receipt.supplierStatus)}
+            </p>
+            <p>ممکن است وضعیت پس از این درخواست تغییر کرده باشد. این رسید مجوز ثبت سفارش نیست.</p>
+          </div>
+        ) : result?.kind === 'UNAVAILABLE' ? (
+          <p>نتوانستیم رسید این درخواست را تأیید کنیم. ممکن است درخواست ثبت شده باشد.</p>
+        ) : null}
+      </div>
+      <p className="text-sm text-content-muted">
+        بررسی رسید، درخواست را دوباره ارسال نمی‌کند و محدودیت ارسال را برنمی‌دارد. صفحه را تازه کنید
+        و پیش از تأیید اجازهٔ ارسال تازه، سابقهٔ تعلیق را در پرونده بررسی کنید.
       </p>
     </div>
   );

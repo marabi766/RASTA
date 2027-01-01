@@ -88,6 +88,7 @@ import {
   QualificationReceiptLookup,
   RegistrationReceiptLookup,
   SupplierWriteWarning,
+  SuspensionReceiptLookup,
 } from './SupplierWriteWarning';
 
 /**
@@ -101,8 +102,8 @@ import {
  *
  * Each carries the submission id minted for it and keeps it across an attempt
  * that came back with something to read. supplier-service takes no key on any
- * of these routes: the id only proves the form was drawn for this session, and
- * what makes a second press harmless is the service's own state rules.
+ * of these routes. The id only proves the form was drawn for this session.
+ * An unresolved write blocks another send until it is reconciled separately.
  */
 
 export interface SupplierIdentity {
@@ -1267,6 +1268,16 @@ export function QualificationDecisionForm({
 // Suspend and reinstate
 // ---------------------------------------------------------------------------
 
+function reasonFormScope(identity: SupplierBoundIdentity): string {
+  return JSON.stringify([
+    identity.supplierId,
+    identity.baseline,
+    identity.submissionId,
+    identity.csrfToken,
+    identity.held === true,
+  ]);
+}
+
 function ReasonForm({
   command,
   label,
@@ -1277,18 +1288,41 @@ function ReasonForm({
   actionFor,
   ...identity
 }: SupplierBoundIdentity & {
-  readonly command: SupplierCommand;
+  readonly command: 'SUSPEND' | 'REINSTATE';
   readonly label: string;
   readonly hint: string;
   readonly submitLabel: string;
   readonly pendingLabel: string;
   readonly tone: 'primary' | 'secondary';
   readonly actionFor: typeof submitSuspendSupplier;
-}) {
+}): ReactNode {
   const [state, action, pending] = useActionState<
     SupplierFormState<ReasonFormValues, ReasonField>,
     FormData
-  >(actionFor.bind(null, identity.supplierId), IDLE_SUPPLIER_FORM);
+  >(
+    async (previous, form) =>
+      blocked(identity, previous) ? previous : actionFor(identity.supplierId, previous, form),
+    IDLE_SUPPLIER_FORM,
+  );
+
+  if (state.kind === 'UNCONFIRMED' && state.recoveryToken) {
+    return (
+      <div className="flex min-w-0 flex-col gap-4" dir="rtl">
+        <h3 ref={focusStep} tabIndex={-1} className="font-bold">
+          {command === 'SUSPEND' ? 'پیگیری تعلیق تأمین‌کننده' : 'پیگیری رفع تعلیق تأمین‌کننده'}
+        </h3>
+        <Alert tone="warning">
+          <SupplierWriteWarning correlationId={state.correlationId} lookup="suspension" />
+        </Alert>
+        <SuspensionReceiptLookup
+          supplierId={identity.supplierId}
+          command={command}
+          csrfToken={identity.csrfToken}
+          recoveryToken={state.recoveryToken}
+        />
+      </div>
+    );
+  }
 
   const values = state.kind === 'INVALID' ? state.values : EMPTY_REASON_FORM;
   const errors = state.kind === 'INVALID' ? state.fieldErrors : {};
@@ -1319,9 +1353,10 @@ function ReasonForm({
   );
 }
 
-export function SuspendSupplierForm(identity: SupplierBoundIdentity) {
+export function SuspendSupplierForm(identity: SupplierBoundIdentity): ReactNode {
   return (
     <ReasonForm
+      key={reasonFormScope(identity)}
       {...identity}
       command="SUSPEND"
       label="دلیل تعلیق"
@@ -1334,9 +1369,10 @@ export function SuspendSupplierForm(identity: SupplierBoundIdentity) {
   );
 }
 
-export function ReinstateSupplierForm(identity: SupplierBoundIdentity) {
+export function ReinstateSupplierForm(identity: SupplierBoundIdentity): ReactNode {
   return (
     <ReasonForm
+      key={reasonFormScope(identity)}
       {...identity}
       command="REINSTATE"
       label="دلیل رفع تعلیق"

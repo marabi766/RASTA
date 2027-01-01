@@ -21,6 +21,7 @@ const reconcile = jest.fn();
 const lookup = jest.fn();
 const registrationLookup = jest.fn();
 const readDecision = jest.fn();
+const suspensionLookup = jest.fn();
 jest.mock('./supplier-actions', () => ({
   submitRegisterSupplier: (...args: unknown[]) => act_('register', ...(args as [])),
   submitQualificationRequest: (...args: unknown[]) => act_('submit', ...(args as [])),
@@ -32,6 +33,7 @@ jest.mock('./supplier-actions', () => ({
   readQualificationSubmission: (...args: unknown[]) => lookup(...args),
   readSupplierRegistration: (...args: unknown[]) => registrationLookup(...args),
   readQualificationDecision: (...args: unknown[]) => readDecision(...args),
+  readSupplierSuspension: (...args: unknown[]) => suspensionLookup(...args),
 }));
 
 Object.assign(process.env, {
@@ -91,6 +93,7 @@ beforeEach(() => {
   reconcile.mockReset();
   lookup.mockReset();
   registrationLookup.mockReset();
+  suspensionLookup.mockReset();
 });
 
 describe.each(Object.entries(FORMS))('the %s form', (name, draw) => {
@@ -117,18 +120,16 @@ describe.each(Object.entries(FORMS))('the %s form', (name, draw) => {
     });
     expect(screen.getByText(new RegExp(`corr-${name}`))).toBeInTheDocument();
     expect(container.querySelector('button[type="submit"]')).toBeDisabled();
-    if (name === 'register' || name === 'submit' || name === 'approve' || name === 'reject') {
-      await act(async () => {
-        fireEvent.submit(container.querySelector('form')!);
-      });
-      expect(act_).toHaveBeenCalledTimes(1);
-      expect(screen.getByText(new RegExp(`corr-${name}`))).toBeInTheDocument();
-      expect(container.querySelector('button[type="submit"]')).toBeDisabled();
-    }
+    await act(async () => {
+      fireEvent.submit(container.querySelector('form')!);
+    });
+    expect(act_).toHaveBeenCalledTimes(1);
+    expect(screen.getByText(new RegExp(`corr-${name}`))).toBeInTheDocument();
+    expect(container.querySelector('button[type="submit"]')).toBeDisabled();
   });
 });
 
-describe.each([390, 1280])('applicant receipt at %ipx', (width) => {
+describe.each([390, 1280])('private receipt at %ipx', (width) => {
   const token = 'signed-lookup-reference';
   const button = 'بررسی رسید درخواست صلاحیت';
   const found = {
@@ -157,6 +158,99 @@ describe.each([390, 1280])('applicant receipt at %ipx', (width) => {
       fireEvent.click(control);
     });
   }
+
+  it.each(['suspend', 'reinstate'] as const)(
+    'recovers the original %s episode separately from the later standing and keeps the hold',
+    async (verb) => {
+      const viewport = jest.replaceProperty(window, 'innerWidth', width);
+      try {
+        const suspending = verb === 'suspend';
+        const command = suspending ? 'SUSPEND' : 'REINSTATE';
+        const check = suspending ? 'بررسی رسید تعلیق' : 'بررسی رسید رفع تعلیق';
+        const reason = 'دلیل خصوصی بازبین';
+        const result = {
+          kind: 'FOUND',
+          receipt: {
+            supplierId: BOUND.supplierId,
+            command,
+            suspensionId: 'SSP_' + 'A'.repeat(60),
+            occurredAt: '2026-10-23T08:00:00.000Z',
+            supplierStatus: suspending ? 'ACTIVE' : 'SUSPENDED',
+          },
+        };
+        act_.mockResolvedValue({
+          kind: 'UNCONFIRMED',
+          correlationId: 'corr-held',
+          recoveryToken: token,
+        });
+        const { container, rerender } = render(FORMS[verb](false));
+        fireEvent.change(screen.getByRole('textbox'), { target: { value: reason } });
+        const form = container.querySelector('form')!;
+        await act(async () => {
+          fireEvent.submit(form);
+          fireEvent.submit(form);
+        });
+        expect(act_).toHaveBeenCalledTimes(1);
+        const heading = screen.getByRole('heading', {
+          name: suspending ? 'پیگیری تعلیق تأمین‌کننده' : 'پیگیری رفع تعلیق تأمین‌کننده',
+        });
+        expect(heading).toHaveFocus();
+        expect(heading.closest('[dir="rtl"]')).not.toBeNull();
+        expect(container.querySelector('form')).toBeNull();
+        expect(container.innerHTML).not.toContain(reason);
+        expect(container.innerHTML).not.toContain(token);
+        expect(screen.getByText(/corr-held/)).toBeInTheDocument();
+        expect(suspensionLookup).not.toHaveBeenCalled();
+
+        suspensionLookup.mockRejectedValueOnce(new Error(token)).mockResolvedValueOnce(result);
+        await activate(check);
+        const status = screen.getByRole('status');
+        expect(status).toHaveTextContent('نتوانستیم رسید این درخواست را تأیید کنیم');
+        expect(container.innerHTML).not.toContain(token);
+        await activate(check);
+        for (const [id, requestedCommand, reference, proof] of suspensionLookup.mock.calls) {
+          expect([id, requestedCommand, reference, ...proof.entries()]).toEqual([
+            BOUND.supplierId,
+            command,
+            token,
+            [CSRF_FIELD, BOUND.csrfToken],
+          ]);
+        }
+        expect(status).toHaveTextContent(suspending ? 'رسید ثبت تعلیق' : 'رسید ثبت رفع تعلیق');
+        expect(status).toHaveTextContent(/زمان ثبت این درخواست: .*۱۴۰۵/);
+        expect(status).toHaveTextContent(
+          `وضعیت تأمین‌کننده هنگام بررسی رسید: ${suspending ? 'فعال' : 'معلق'}`,
+        );
+        expect(status).toHaveTextContent('این رسید مجوز ثبت سفارش نیست');
+        const identifier = within(status).getByText(result.receipt.suspensionId);
+        expect(identifier).toHaveAttribute('dir', 'ltr');
+        expect(identifier).toHaveClass('break-all');
+        expect(nonStandardSpelling(container.textContent ?? '')).toBeNull();
+
+        let finish!: (value: typeof result) => void;
+        suspensionLookup.mockReturnValueOnce(
+          new Promise<typeof result>((resolve) => {
+            finish = resolve;
+          }),
+        );
+        await activate(check);
+        expect(status).toHaveAttribute('aria-busy', 'true');
+        expect(status).not.toHaveTextContent(result.receipt.suspensionId);
+        const busy = screen.getByRole('button');
+        expect(busy).toBeDisabled();
+        fireEvent.click(busy);
+        expect(suspensionLookup).toHaveBeenCalledTimes(3);
+        rerender(FORMS[verb](true));
+        await act(async () => finish(result));
+        expect(container.innerHTML).not.toContain(result.receipt.suspensionId);
+        expect(container.querySelector('button[type="submit"]')).toBeDisabled();
+        expect(act_).toHaveBeenCalledTimes(1);
+        expect(reconcile).not.toHaveBeenCalled();
+      } finally {
+        viewport.restore();
+      }
+    },
+  );
 
   it('recovers a registration privately without resubmission or releasing the hold', async () => {
     const viewport = jest.replaceProperty(window, 'innerWidth', width);

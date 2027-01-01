@@ -1,6 +1,7 @@
 'use server';
 
 import { redirect } from 'next/navigation';
+import { z } from 'zod';
 
 import { BASELINE_FIELD } from '@/lib/form-fields';
 import {
@@ -44,15 +45,20 @@ import { readUnresolved } from '@/server/unresolved-request';
 import { settleRelease } from '@/server/release-feedback';
 import {
   approveQualification,
+  canDecideAbout,
   lookupQualificationSubmission,
   lookupSupplierRegistration,
+  lookupSupplierSuspension,
   openSupplierBaseline,
+  PLATFORM_ROLES,
   rejectQualification,
   reinstateSupplier,
   submitQualification,
+  supplierActor,
   suspendSupplier,
   type QualificationLookup,
   type RegistrationLookup,
+  type SuspensionLookup,
 } from '@/server/supplier-commands';
 
 import {
@@ -120,6 +126,63 @@ export async function readQualificationSubmission(
     return await lookupQualificationSubmission(session, supplierId, recoveryToken);
   } catch {
     return { kind: 'UNAVAILABLE' };
+  }
+}
+
+// Match the signed-payload reader's bound before loading any supplier data.
+const MAX_RECOVERY_TOKEN_LENGTH = 4096;
+const OVERSIGHT_ROLE = 'AUDITOR';
+const suspensionSelection = z.strictObject({
+  supplierId: decisionSelection.shape.supplierId,
+  command: z.enum(['SUSPEND', 'REINSTATE']),
+  recoveryToken: z.string().min(1).max(MAX_RECOVERY_TOKEN_LENGTH),
+});
+
+/** Read the original episode without treating today's standing as proof of the write. */
+export async function readSupplierSuspension(
+  supplierId: string,
+  command: 'SUSPEND' | 'REINSTATE',
+  recoveryToken: string,
+  proof: FormData,
+): Promise<SuspensionLookup> {
+  const unavailable = { kind: 'UNAVAILABLE' } as const;
+  try {
+    const session = await currentSession();
+    if (
+      !session ||
+      !(proof instanceof FormData) ||
+      !verifyCsrf(session, proof).ok ||
+      !suspensionSelection.safeParse({ supplierId, command, recoveryToken }).success
+    )
+      return unavailable;
+
+    const actor = supplierActor(session);
+    if (
+      !actor?.organizationId ||
+      actor.roles.includes(OVERSIGHT_ROLE) ||
+      !PLATFORM_ROLES.some((role) => actor.roles.includes(role))
+    )
+      return unavailable;
+    const pending = await readUnresolved(session, supplierWriteScope(supplierId));
+    if (pending.kind !== 'PENDING' || pending.request.inFlight || pending.request.former)
+      return unavailable;
+
+    // Only the authorized record supplies the organization filter. The adapter
+    // binds the proof to the reviewer and rechecks the hold around the lookup.
+    const record = await fetchSupplier(session, supplierId);
+    if (
+      record.kind !== 'OK' ||
+      record.data.id !== supplierId ||
+      !canDecideAbout(actor, record.data.organizationId)
+    )
+      return unavailable;
+    return await lookupSupplierSuspension(
+      session,
+      { supplierId, supplierOrganizationId: record.data.organizationId, command },
+      recoveryToken,
+    );
+  } catch {
+    return unavailable;
   }
 }
 
