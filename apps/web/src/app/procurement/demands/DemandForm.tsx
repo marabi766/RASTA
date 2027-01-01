@@ -1,6 +1,6 @@
 'use client';
 
-import { useActionState, useEffect, useId, useState } from 'react';
+import { startTransition, useActionState, useEffect, useId, useRef, useState } from 'react';
 
 import { Alert, Button, ButtonLink, Field, Identifier, IsolatedText, controlClassName } from '@/ui';
 import type { CatalogueChoice } from '@/server/marketplace';
@@ -19,24 +19,32 @@ import {
   PENDING_CAPACITY_MESSAGE,
   PENDING_UNCHECKED_MESSAGE,
   demandFailureText,
+  demandFormValues,
+  parseDemandForm,
+  type DemandField,
   type DemandFormValues,
 } from '@/lib/demand-commands';
 import { toPersianDigits } from '@/lib/format';
 import { isSessionRefusal, SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 
+import { Fact, formatCount } from '../ProcurementFacts';
 import { AggregationPreview, useWindowOpen, type AggregationSnapshot } from './AggregationPreview';
 import { submitContributionRequest, submitDemandRequest } from './demand-actions';
 import { CONTRIBUTION_FIELD, IDLE_DEMAND_FORM, type DemandFormState } from './demand-form-state';
 
 /**
- * The demand form (ثبت نیاز). A plain `<form>` around a server action, so it
- * works before any bundle has loaded (docs/16 § ۱۶٫۲). The organization is the
- * session's; no field names it.
+ * Catalogue selection needs a local review before the explicit confirmation.
+ * Manual entry and held retries work before any bundle has loaded (docs/16
+ * § ۱۶٫۲). The organization is the session's; no field names it.
  *
  * The note has no `maxLength`: the browser counts UTF-16 units and the service
  * counts code points, so the limit is the action's (`lib/demand-commands.ts`),
  * said in the hint and, past it, on the field.
  */
+
+type CatalogueCheck =
+  | { product: CatalogueChoice; quantity: number }
+  | { fieldErrors: Partial<Record<DemandField, string>> };
 
 function valuesOf(state: DemandFormState): DemandFormValues {
   switch (state.kind) {
@@ -80,9 +88,23 @@ export function DemandForm({
   );
   const [draft, setDraft] = useState<Pick<DemandFormValues, 'productId' | 'quantity'> | null>(null);
   const choiceId = useId();
+  const [ready, setReady] = useState(false);
+  useEffect(() => setReady(true), []);
+  const [check, setCheck] = useState<CatalogueCheck | null>(null);
+  const reviewedPost = useRef<FormData | null>(null);
+  const review = check && 'product' in check ? check : null;
+  const reviewHeading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    if (review) reviewHeading.current?.focus();
+  }, [review]);
 
   const values = valuesOf(state);
-  const errors = state.kind === 'INVALID' ? state.fieldErrors : {};
+  const errors =
+    check && 'fieldErrors' in check
+      ? check.fieldErrors
+      : !review && state.kind === 'INVALID'
+        ? state.fieldErrors
+        : {};
   const current =
     state.kind === 'INVALID' || state.kind === 'IN_PROGRESS'
       ? { id: state.submissionId, replay: state.replay, contribution: state.contribution }
@@ -95,10 +117,48 @@ export function DemandForm({
   const closed =
     state.kind === 'EXPIRED' || state.kind === 'UNCONFIRMED' || state.kind === 'WINDOW_UNAVAILABLE';
   const choosing = products.length > 0 && !locked && !closed && state.kind !== 'HELD';
+  const disabled = pending || waiting || closed || !open || (choosing && !ready);
   const preview =
     !choosing && !pending && (state.kind === 'IDLE' || state.kind === 'INVALID')
       ? aggregation
       : undefined;
+
+  function clearReview(): void {
+    reviewedPost.current = null;
+    setCheck(null);
+  }
+
+  function reviewSelection(event: React.FormEvent<HTMLFormElement>): void {
+    event.preventDefault();
+    if (disabled) return;
+    const post = new FormData(event.currentTarget);
+    const parsed = parseDemandForm(demandFormValues(post));
+    clearReview();
+    if (!parsed.ok) {
+      setCheck({ fieldErrors: parsed.fieldErrors });
+      return;
+    }
+    const product = products.find(({ id }) => id === parsed.body.productId);
+    if (!product) {
+      setCheck({ fieldErrors: { productId: 'کالا را از فهرست انتخاب کنید.' } });
+      return;
+    }
+    reviewedPost.current = post;
+    setCheck({ product, quantity: parsed.body.quantity });
+  }
+
+  function confirmSelection(event: React.MouseEvent<HTMLButtonElement>): void {
+    const form = event.currentTarget.form;
+    const post = reviewedPost.current;
+    if (!form || !post || disabled) return;
+    // Consume once, even on a double click. Also catch silent changes such as autofill.
+    clearReview();
+    const live = new FormData(form);
+    for (const [name, value] of post) {
+      if (live.getAll(name).length !== 1 || live.get(name) !== value) return;
+    }
+    startTransition(() => action(post));
+  }
 
   function updateDraft(event: React.ChangeEvent<HTMLInputElement>): void {
     const form = event.currentTarget.form;
@@ -125,7 +185,18 @@ export function DemandForm({
   }
 
   return (
-    <form action={action} onReset={() => setDraft(null)} className="flex flex-col gap-4">
+    <form
+      aria-label="ثبت نیاز"
+      action={choosing ? undefined : action}
+      method={choosing ? 'post' : undefined}
+      onSubmit={choosing ? reviewSelection : undefined}
+      onChange={choosing ? clearReview : undefined}
+      onReset={() => {
+        setDraft(null);
+        clearReview();
+      }}
+      className="flex flex-col gap-4"
+    >
       <input type="hidden" name={CSRF_FIELD} value={csrfToken} />
       <input type="hidden" name={SUBMISSION_FIELD} value={current.id} />
       <input type="hidden" name={REPLAY_FIELD} value={current.replay} />
@@ -149,7 +220,7 @@ export function DemandForm({
         : null}
 
       {choosing && (
-        <fieldset disabled={pending} className="grid min-w-0 gap-2">
+        <fieldset disabled={disabled} className="grid min-w-0 gap-2">
           <legend className="mb-2 font-medium">
             کالای مورد نیاز را با بررسی کد و واحد آن انتخاب کنید
           </legend>
@@ -228,7 +299,7 @@ export function DemandForm({
               dir="ltr"
               autoComplete="off"
               className={controlClassName}
-              disabled={locked}
+              disabled={locked || (choosing && disabled)}
             />
           )}
         </Field>
@@ -262,16 +333,56 @@ export function DemandForm({
             rows={3}
             defaultValue={values.note}
             className={controlClassName}
-            disabled={locked}
+            disabled={locked || (choosing && disabled)}
           />
         )}
       </Field>
 
-      <div className="flex flex-wrap items-center gap-2 pt-2">
-        <Button type="submit" disabled={pending || waiting || closed || !open}>
-          {pending ? 'در حال ثبت…' : waiting ? 'کمی صبر کنید…' : 'ثبت نیاز'}
-        </Button>
-      </div>
+      {choosing && review ? (
+        <section
+          dir="rtl"
+          aria-labelledby={`${choiceId}-review`}
+          className="grid gap-3 rounded-lg border border-border bg-surface-sunken p-4"
+        >
+          <h3 id={`${choiceId}-review`} ref={reviewHeading} tabIndex={-1} className="font-medium">
+            بازبینی نیاز
+          </h3>
+          <dl className="grid gap-3 sm:grid-cols-2">
+            <Fact label="نام کالا">
+              <IsolatedText>{review.product.name}</IsolatedText>
+            </Fact>
+            <Fact label="مقدار">
+              {formatCount(review.quantity)} <IsolatedText>{review.product.unit}</IsolatedText>
+            </Fact>
+            <Fact label="کد کالا">
+              <Identifier>{review.product.sku}</Identifier>
+            </Fact>
+            <Fact label="شناسه کالا">
+              <Identifier>{review.product.id}</Identifier>
+            </Fact>
+          </dl>
+          <p className="text-sm text-content-muted">
+            با تغییر هر مورد، نیاز را دوباره بازبینی کنید.
+          </p>
+          <div>
+            <Button type="button" onClick={confirmSelection} disabled={disabled}>
+              تأیید و ثبت نیاز
+            </Button>
+          </div>
+        </section>
+      ) : (
+        <div className="flex flex-wrap items-center gap-2 pt-2">
+          <Button type="submit" disabled={disabled}>
+            {pending
+              ? 'در حال ثبت…'
+              : waiting
+                ? 'کمی صبر کنید…'
+                : choosing
+                  ? 'بازبینی نیاز'
+                  : 'ثبت نیاز'}
+          </Button>
+        </div>
+      )}
     </form>
   );
 }
