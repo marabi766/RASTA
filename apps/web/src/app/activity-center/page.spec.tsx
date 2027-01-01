@@ -370,17 +370,42 @@ it.each([
 describe('reward rule change receipts', () => {
   const openRules = 'مشاهدهٔ قواعد پاداش';
   const ruleId = 'RWR_' + '0'.repeat(26);
+  function receiptDigest(id: string): string {
+    return createHash('sha256')
+      .update([member.organizationId, id, member.userId].join('|'))
+      .digest('hex');
+  }
+
   const receipt = {
     ...unread,
     title: 'رسید تغییر قاعدهٔ پاداش',
     body: 'پیش‌نویس قاعدهٔ پاداش خرید ثبت شد و غیرفعال است.',
     ruleKey: 'reward.rule-changed',
     subjectType: 'RewardRule',
-    subjectId: createHash('sha256')
-      .update([member.organizationId, ruleId, member.userId].join('|'))
-      .digest('hex'),
+    subjectId: receiptDigest(ruleId),
     actionPath: '/rewards/rules',
   };
+  const receipts = [
+    receipt,
+    {
+      ...receipt,
+      id: 'NTF_participation',
+      title: 'رسید ثبت قاعدهٔ مشارکت',
+      body: 'نسخهٔ جدید قاعدهٔ امتیاز مشارکت ثبت شد.',
+      ruleKey: 'reward.participation-rule-changed',
+      subjectType: 'ParticipationRule',
+      subjectId: receiptDigest('PRL_' + '1'.repeat(26)),
+    },
+    {
+      ...receipt,
+      id: 'NTF_recognition',
+      title: 'رسید ثبت قاعدهٔ سطح و نشان‌ها',
+      body: 'نسخهٔ جدید قاعدهٔ سطح و نشان‌ها ثبت شد.',
+      ruleKey: 'reward.recognition-rule-changed',
+      subjectType: 'RecognitionRule',
+      subjectId: receiptDigest('RCR_' + '2'.repeat(26)),
+    },
+  ];
 
   function ruleSession(system: boolean, actor = member.userId): WebSession {
     return {
@@ -396,12 +421,13 @@ describe('reward rule change receipts', () => {
 
   const owner = ruleSession(true);
 
-  it('opens the private receipt in the pinned organization and rechecks access on arrival', async () => {
+  it.each(receipts)('opens $ruleKey and rechecks access on arrival', async (notice) => {
     current.mockResolvedValue(owner);
-    deliverNotices(receipt);
+    deliverNotices(notice);
     const view = render(await inboxPage());
+    const { id, title, body } = notice;
     await expect(jest.mocked(personalInbox).mock.results[0]?.value).resolves.toEqual({
-      items: [{ ...unread, title: receipt.title, body: receipt.body, rewardRules: true }],
+      items: [{ ...unread, id, title, body, rewardRules: true }],
       hasMore: false,
     });
     const link = screen.getByRole<HTMLAnchorElement>('link', { name: openRules });
@@ -412,8 +438,8 @@ describe('reward rule change receipts', () => {
       ctx: pageContext(owner),
       noticeOwner: expect.stringMatching(/^[\w-]{43}$/),
     });
-    expect(view.container.innerHTML).not.toContain(receipt.subjectId);
-    expect(link.href).not.toMatch(/ORG-TEST|USR-TEST|test-reader|NTF_|RWR_/);
+    expect(view.container.innerHTML).not.toContain(notice.subjectId);
+    expect(link.href).not.toMatch(/ORG-TEST|USR-TEST|test-reader|NTF_|RWR_|PRL_|RCR_/);
     expect(screen.queryByRole('link', { name: openRewards })).toBeNull();
     expect(gateway).toHaveBeenCalledTimes(1);
     const follow = (): ReturnType<typeof RewardRulesPage> =>
@@ -452,25 +478,19 @@ describe('reward rule change receipts', () => {
     await expect(follow()).rejects.toThrow('not found');
     expect(gateway).not.toHaveBeenCalled();
     mockRewardsEnabled = true;
-    gateway.mockResolvedValue({ correlationId: 'rules', data: { items: [] } });
     for (const changed of [
       { ...owner, organizationId: 'ORG-TEST-A' },
       ruleSession(true, 'USR-OTHER'),
       { ...owner, subject: 'other-reader' },
     ]) {
-      gateway.mockClear();
       current.mockResolvedValue(changed);
       await expect(follow()).rejects.toThrow('not found');
-      for (const [request] of gateway.mock.calls) {
-        expect(request.method ?? 'GET').toBe('GET');
-        expect(credentialHeaders(request.credential)['x-organization-id']).toBe(
-          changed.organizationId,
-        );
-      }
+      expect(gateway).not.toHaveBeenCalled();
     }
     current.mockResolvedValue(owner);
     url.searchParams.set('noticeOwner', 'a'.repeat(43));
     await expect(follow()).rejects.toThrow('not found');
+    expect(gateway).not.toHaveBeenCalled();
     expect(write).not.toHaveBeenCalled();
   });
 
@@ -505,31 +525,41 @@ describe('reward rule change receipts', () => {
     async (_label, viewer, enabled) => {
       current.mockResolvedValue(viewer);
       mockRewardsEnabled = enabled;
-      deliverNotices(receipt);
+      deliverNotices(...receipts);
       render(await inboxPage());
-      expect(screen.getByText(receipt.body)).toBeVisible();
+      for (const notice of receipts) expect(screen.getByText(notice.body)).toBeVisible();
       expect(screen.queryByRole('link', { name: openRules })).toBeNull();
       expect(screen.queryByRole('link', { name: openRewards })).toBeNull();
       expect(gateway).toHaveBeenCalledTimes(1);
     },
   );
 
+  const alteredReceipts = receipts.flatMap((notice) => [
+    ...receipts
+      .filter(({ subjectType }) => subjectType !== notice.subjectType)
+      .map(({ subjectType }) => ({ ...notice, subjectType })),
+    { ...notice, ruleKey: 'reward.granted' },
+    { ...notice, subjectType: 'Reward' },
+    { ...notice, subjectId: ruleId },
+    { ...notice, subjectId: 'a'.repeat(63) },
+    { ...notice, subjectId: 'A'.repeat(64) },
+    { ...notice, subjectId: 'z'.repeat(64) },
+    { ...notice, actionPath: null },
+    { ...notice, actionPath: '/rewards' },
+    { ...notice, actionPath: '/rewards/rules?trigger=ORDER_COMPLETED' },
+    { ...notice, actionPath: '/rewards/rules#rules' },
+    { ...notice, actionPath: 'https://external.test/rewards/rules' },
+    { ...orderNotice, ruleKey: notice.ruleKey },
+  ]);
   it.each([
-    { ruleKey: 'reward.granted' },
-    { subjectType: 'Reward' },
-    { subjectId: ruleId },
-    { subjectId: 'a'.repeat(63) },
-    { subjectId: 'z'.repeat(64) },
-    { actionPath: null },
-    { actionPath: '/rewards' },
-    { actionPath: '/rewards/rules?trigger=ORDER_COMPLETED' },
-    { actionPath: '/rewards/rules#rules' },
-    { actionPath: 'https://external.test/rewards/rules' },
-    orderNotice,
-  ])('does not navigate on altered rule receipt %#', async (changes) => {
+    ...alteredReceipts,
+    { ...receipt, ruleKey: 'reward.unknown', subjectType: undefined },
+    { ...orderNotice, ruleKey: 'reward.unknown' },
+  ])('does not navigate on altered rule receipt %#', async (notice) => {
     current.mockResolvedValue(owner);
-    deliverNotices({ ...receipt, ...changes });
+    deliverNotices(notice);
     render(await inboxPage());
+    expect(screen.getByText(notice.body)).toBeVisible();
     expect(screen.queryByRole('link', { name: openRules })).toBeNull();
     expect(screen.queryByRole('link', { name: openRewards })).toBeNull();
     expect(screen.queryByRole('link', { name: openOrder })).toBeNull();
