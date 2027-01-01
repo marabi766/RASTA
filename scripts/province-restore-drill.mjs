@@ -130,6 +130,7 @@ export function provinceRestoreFailure({ phase, database }, cleaned = false) {
       ...(phase === TRANSACTION_CHECK && database === SUPPLIER
         ? [
             'Check each tenant’s supplier and qualification against the pinned submission and decision, including the reviewer and decision time. Never replay registration, submission or review.',
+            'Compare capability declarations with the pinned registration. Keep declarer details private. Never replay a declaration.',
             'Check each submission’s local attachment rows against the pinned snapshot. Keep document identifiers and labels private. Never fetch the documents.',
             'Compare supplier status with the pinned suspension and reinstatement history. Never replay either action or copy private reasons into the report.',
           ]
@@ -633,7 +634,9 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
 ) ORDER BY tenant COLLATE "C"))
 FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
 
-// The first digest binds the supplier to its complete suspension history.
+// The first digest binds the supplier to all declarations and suspensions.
+// Read every declaration in the tenant, including unreviewed capabilities,
+// and validate its parent before hashing so an orphan cannot disappear.
 // Each rehearsal tenant must show a reinstatement. Only the final episode
 // may remain open. Include private reasons in the hash, never in the output.
 // A human decision lives on the qualification itself. Pin all submissions
@@ -666,9 +669,20 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
            ORDER BY h.suspended_at, h.reinstated_at NULLS LAST, h.id COLLATE "C"
          ) AS next_start FROM public.suspension h WHERE h.organization_id = t.organization_id
        ) e
+     )::text || (
+       SELECT CASE WHEN count(*) > 0 AND count(DISTINCT c.id) = count(*)
+         AND count(DISTINCT c.capability) = count(*)
+         AND bool_and((
+           c.supplier_id = t.id AND btrim(c.id) <> ''
+           AND c.capability IN ('GOODS_SUPPLY', 'WORKSHOP_SERVICE', 'CONTRACTING')
+           AND btrim(c.declared_by) <> '' AND c.declared_by = t.registered_by
+           AND c.declared_at = t.registered_at
+         ) IS TRUE)
+         THEN jsonb_agg(to_jsonb(c) ORDER BY c.id COLLATE "C") END
+       FROM public.supplier_capability c WHERE c.organization_id = t.organization_id
      )::text, 'UTF8')), 'hex') END
      FROM public.supplier t WHERE t.organization_id = tenant
-     GROUP BY t.id, t.organization_id, t.status, t.registered_at),
+     GROUP BY t.id, t.organization_id, t.status, t.registered_at, t.registered_by),
   (SELECT CASE WHEN bool_and((
        btrim(t.id) <> '' AND t.capability IS NOT NULL AND btrim(t.submitted_by) <> ''
        AND t.submitted_at IS NOT NULL AND btrim(t.submitted_correlation_id) <> ''
