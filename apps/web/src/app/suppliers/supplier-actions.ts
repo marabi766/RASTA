@@ -4,6 +4,7 @@ import { redirect } from 'next/navigation';
 import { z } from 'zod';
 
 import { BASELINE_FIELD } from '@/lib/form-fields';
+import { isSupplierCapability, type SupplierCapability } from '@/lib/supplier-fields';
 import {
   approveFormValues,
   parseApproveForm,
@@ -235,6 +236,7 @@ export async function readMoreSupplierCredentials(
   supplierId: string,
   cursor: string,
   proof: FormData,
+  capability?: SupplierCapability,
 ): Promise<SupplierCredentialOptionsResult> {
   const session = await currentSession();
   if (!session || !(proof instanceof FormData) || !verifyCsrf(session, proof).ok) {
@@ -248,14 +250,15 @@ export async function readMoreSupplierCredentials(
     baseline.qualificationId !== null ||
     baseline.suspensionId !== null ||
     typeof cursor !== 'string' ||
-    !cursor
+    !cursor ||
+    (capability !== undefined && !isSupplierCapability(capability))
   ) {
     return { kind: 'INVALID_QUERY' };
   }
   const hold = await readUnresolved(session, supplierWriteScope(supplierId));
   if (hold.kind === 'UNAVAILABLE') return { kind: 'UNAVAILABLE' };
   if (hold.kind !== 'NONE') return { kind: 'INVALID_QUERY' };
-  return fetchSupplierCredentialOptions(supplierId, { cursor });
+  return fetchSupplierCredentialOptions(supplierId, { cursor, capability });
 }
 
 export async function submitRegisterSupplier(
