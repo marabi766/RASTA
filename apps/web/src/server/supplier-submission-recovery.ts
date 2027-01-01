@@ -1,0 +1,118 @@
+import { timingSafeEqual } from 'node:crypto';
+
+import { assertRedisDiagnosticsSafe, protectRedisReadyCheck } from '@rasta/config';
+import Redis from 'ioredis';
+import { z } from 'zod';
+
+import { SUPPLIER_CAPABILITIES } from '@/lib/supplier-fields';
+
+import { webServerEnv } from './env';
+import type { WebSession } from './session';
+import { requestDigest } from './unresolved-request';
+
+// A short-lived index for the case where even the browser's reply was lost.
+// The supplier hold remains the authority on whether a lookup is still allowed.
+export const qualificationLookupFields = z.strictObject({
+  correlationId: z.union([z.guid(), z.string().regex(/^[0-9A-HJKMNP-TV-Z]{26}$/)]),
+  capability: z.enum(SUPPLIER_CAPABILITIES),
+});
+const metadata = qualificationLookupFields.extend({ expiresAt: z.number().int().positive() });
+const stored = metadata.extend({ integrity: z.string().regex(/^[A-Za-z0-9_-]{43}$/) });
+const KEY_PREFIX = 'rasta:web:supplier-qualification-lookup:v1:';
+const RECORD_PURPOSE = 'supplier-qualification-lookup-record';
+const MAX_RECORD_LENGTH = 512;
+const REDIS_TIMEOUT_MS = 2_000;
+const MAX_LOCAL_RECORDS = 1_024;
+
+interface LookupStore {
+  putOnce(key: string, value: string, expiresAt: number): Promise<void>;
+  get(key: string): Promise<string | null>;
+}
+
+function localStore(): LookupStore {
+  const entries = new Map<string, string>();
+  return {
+    async putOnce(key, value, expiresAt) {
+      if (entries.has(key) || entries.size >= MAX_LOCAL_RECORDS) return;
+      entries.set(key, value);
+      setTimeout(() => entries.delete(key), expiresAt - Date.now()).unref();
+    },
+    async get(key) {
+      return entries.get(key) ?? null;
+    },
+  };
+}
+
+let store: LookupStore | undefined;
+
+function lookupStore(): LookupStore | undefined {
+  if (store) return store;
+  const { WEB_REDIS_URL } = webServerEnv();
+  if (WEB_REDIS_URL) {
+    assertRedisDiagnosticsSafe();
+    const redis = new Redis(WEB_REDIS_URL, {
+      enableOfflineQueue: true,
+      maxRetriesPerRequest: 1,
+      connectTimeout: REDIS_TIMEOUT_MS,
+      commandTimeout: REDIS_TIMEOUT_MS,
+    });
+    protectRedisReadyCheck(redis);
+    redis.on('error', () => undefined);
+    store = {
+      async putOnce(key, value, expiresAt) {
+        await redis.set(key, value, 'PXAT', expiresAt, 'NX');
+      },
+      get: (key) => redis.get(key),
+    };
+  } else if (process.env.NODE_ENV !== 'production') {
+    store = localStore();
+  }
+  return store;
+}
+
+interface Target {
+  readonly supplierId: string;
+  readonly holdId: string;
+}
+
+function lookupKey(session: WebSession, binding: string, { supplierId, holdId }: Target): string {
+  return KEY_PREFIX + requestDigest(session, KEY_PREFIX, { binding, supplierId, holdId });
+}
+
+/** Never store the signed token, the form, the applicant or a supplier's status. */
+export async function rememberQualificationLookup(
+  session: WebSession,
+  binding: string,
+  reference: Target & z.infer<typeof qualificationLookupFields>,
+  expiresAt: number,
+): Promise<void> {
+  try {
+    if (expiresAt <= Date.now()) return;
+    const key = lookupKey(session, binding, reference);
+    const { correlationId, capability } = reference;
+    const fields = metadata.parse({ correlationId, capability, expiresAt });
+    const integrity = requestDigest(session, RECORD_PURPOSE, { key, ...fields });
+    await lookupStore()?.putOnce(key, JSON.stringify({ ...fields, integrity }), expiresAt);
+  } catch {
+    // The write was already dispatched. Preserve its ambiguity and signed reply.
+  }
+}
+
+export async function readQualificationLookup(
+  session: WebSession,
+  binding: string,
+  target: Target,
+): Promise<z.infer<typeof metadata> | null> {
+  try {
+    const key = lookupKey(session, binding, target);
+    const raw = await lookupStore()?.get(key);
+    if (!raw || raw.length > MAX_RECORD_LENGTH) return null;
+    const { integrity, ...fields } = stored.parse(JSON.parse(raw));
+    if (fields.expiresAt <= Date.now()) return null;
+    // Even another well-formed record copied into this slot must fail closed.
+    const expected = requestDigest(session, RECORD_PURPOSE, { key, ...fields });
+    return timingSafeEqual(Buffer.from(integrity), Buffer.from(expected)) ? fields : null;
+  } catch {
+    return null;
+  }
+}
