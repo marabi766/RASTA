@@ -1280,6 +1280,8 @@ it('rechecks required operations for file choices, replacement, prerequisite rep
   });
 });
 
+const supplierDirectory = ['/v1/suppliers', 'مشاهدهٔ فهرست تأمین‌کنندگان'] as const;
+const supplierRegistration = [supplierDirectory[0], 'ثبت تأمین‌کننده'] as const;
 const supplierDetail = ['/v1/suppliers/sample', 'مشاهدهٔ جزئیات تأمین‌کننده'] as const;
 const supplierPerformance = [
   '/v1/suppliers/sample/performance',
@@ -1306,6 +1308,8 @@ const supplierOversight = [
 ] as const;
 
 const supplierOperations = [
+  supplierDirectory,
+  supplierRegistration,
   supplierDetail,
   supplierPerformance,
   ...supplierQualificationRequests,
@@ -1317,6 +1321,16 @@ const supplierOperations = [
 ] as const;
 
 const credentialPicker = 'مسیر انتخاب سند برای درخواست صلاحیت تأمین‌کننده';
+
+function expectMissingSupplierOperations(
+  required: readonly (typeof supplierOperations)[number][],
+): void {
+  const missing = within(screen.getByRole('alert'))
+    .getAllByRole('listitem')
+    .map((item) => item.textContent?.split(' — ')[0]);
+  expect(missing).toHaveLength(required.length);
+  expect(missing).toEqual(expect.arrayContaining(required.map(([, label]) => label)));
+}
 
 function expectCredentialRoutes(modules: ProvinceModule[], suppliers: boolean): void {
   withDeploymentGates(JSON.stringify({ provinceId, modules }), (gates) => {
@@ -1378,7 +1392,7 @@ it('checks all three credential picker routes in proposed and retained plans', a
   });
 });
 
-it.each(['/v1/documents', '/v1/suppliers', supplierDetail[0]])(
+it.each(['/v1/documents', supplierDirectory[0], supplierDetail[0]])(
   'blocks the credential picker when only %s closes despite an available qualification route',
   async (closedPath) => {
     const gate = jest.mocked(provinceApiAvailable);
@@ -1396,6 +1410,13 @@ it.each(['/v1/documents', '/v1/suppliers', supplierDetail[0]])(
         const retained = screen.getByText('عملیاتی که فعال می‌مانند').nextElementSibling;
         expect(retained).toHaveTextContent('ثبت یا اصلاح درخواست صلاحیت تأمین‌کننده');
         expect(retained).not.toHaveTextContent(credentialPicker);
+        if (closedPath === supplierDirectory[0]) {
+          const blocked = screen.getByText('عملیاتی که مسدود می‌شوند').nextElementSibling;
+          expect(blocked?.textContent?.split('، ')).toEqual(
+            expect.arrayContaining([supplierDirectory[1], supplierRegistration[1]]),
+          );
+          expect(retained?.textContent?.split('، ')).toContain(supplierReceipts[0][1]);
+        }
         if (closedPath === supplierDetail[0]) {
           expect(retained).toHaveTextContent('مشاهدهٔ فهرست تأمین‌کنندگان');
           expect(screen.getByText('عملیاتی که مسدود می‌شوند').nextElementSibling).toHaveTextContent(
@@ -1412,13 +1433,15 @@ it.each(['/v1/documents', '/v1/suppliers', supplierDetail[0]])(
 );
 
 it.each([
+  supplierDirectory,
+  supplierRegistration,
   supplierDetail,
   supplierPerformance,
   ...supplierQualificationRequests,
   ...supplierOversight,
   ...supplierReceipts,
 ])(
-  'requires explicit restoration of %s only after the last supplier provider is removed',
+  'requires explicit restoration of %s (%s) only after the last supplier provider is removed',
   async (path, label) => {
     const modules: ProvinceModule[] = ['insurance', 'parts', 'procurement'];
     boot(modules);
@@ -1467,6 +1490,8 @@ it.each([
 
 it('revalidates required supplier routes when either provider is retained', async () => {
   const modules: ProvinceModule[] = ['insurance', 'parts', 'procurement'];
+  // Registration must not implicitly mark the directory as required on the same path.
+  const required = supplierOperations.filter((operation) => operation !== supplierDirectory);
   boot(modules);
   const running = provinceProfile();
   await expectLocalOnly(async () => {
@@ -1479,7 +1504,7 @@ it('revalidates required supplier routes when either provider is retained', asyn
         expect.any(Function),
         expect.any(Function),
       );
-      expect(blocked).toHaveTextContent(label);
+      expect(blocked?.textContent?.split('، ')).toContain(label);
     }
     const exported = download();
     const removed = JSON.parse(exported).modules;
@@ -1487,25 +1512,25 @@ it('revalidates required supplier routes when either provider is retained', asyn
     withDeploymentGates(JSON.stringify({ provinceId, modules: removed }), (gates) => {
       for (const [path] of supplierOperations) expect(gates.provinceApiEnabled(path)).toBe(false);
     });
-    for (const [, label] of supplierOperations) toggle(label);
+    for (const [, label] of required) toggle(label);
     expect(getPlan()).toBeNull();
     expect(screen.queryByLabelText('انتخاب طرح و پیش‌نمایش تغییر')).toBeNull();
-    for (const [, label] of supplierOperations) {
-      expect(screen.getByRole('alert')).toHaveTextContent(label);
-    }
-    expect(screen.getByRole('alert')).not.toHaveTextContent('مشاهدهٔ فهرست تأمین‌کنندگان');
+    expectMissingSupplierOperations(required);
 
     toggle('سفارش مستقیم قطعات');
     const retained = screen.getByText('عملیاتی که فعال می‌مانند').nextElementSibling;
-    for (const [, label] of supplierOperations) expect(retained).toHaveTextContent(label);
+    for (const [, label] of supplierOperations)
+      expect(retained?.textContent?.split('، ')).toContain(label);
     expect(JSON.parse(download()).modules).toEqual(['insurance', 'parts']);
 
     reset();
     pick(file(exported));
     await fileReview().findByText(fileConflict);
-    for (const [, label] of supplierOperations) {
-      expect(fileReview().getByRole('alert')).toHaveTextContent(label);
-    }
+    const fileMissing = within(fileReview().getByRole('alert'))
+      .getByText((text) => text.split('، ').includes(supplierRegistration[1]))
+      .textContent?.split('، ');
+    expect(fileMissing).toHaveLength(required.length);
+    expect(fileMissing).toEqual(expect.arrayContaining(required.map(([, label]) => label)));
     fireEvent.click(fileReview().getByRole('button', { name: keepCurrentName }));
     toggle('حفظ تجمیع تقاضاها');
     expect(fileReview().queryByText(fileConflict)).toBeNull();
@@ -1535,9 +1560,12 @@ it('revalidates required supplier routes when either provider is retained', asyn
       expect(gates.provinceApiEnabled('/v1/orders')).toBe(false);
       expect(gates.provinceApiEnabled('/v1/rfqs')).toBe(false);
     });
-    for (const [, label] of supplierOperations) {
+    for (const [, label] of required) {
       expect(requiredOperations().getByRole('checkbox', { name: label })).toBeChecked();
     }
+    expect(
+      requiredOperations().getByRole('checkbox', { name: supplierDirectory[1] }),
+    ).not.toBeChecked();
     expect(provinceProfile()).toBe(running);
     expect(running.modules).toEqual(modules);
   });
@@ -1551,6 +1579,8 @@ it.each([
   async ({ provinceId: nextId, modules, provider }) => {
     const { rerender } = boot(['insurance', 'parts']);
     const required = [
+      supplierDirectory,
+      supplierRegistration,
       supplierDetail,
       supplierPerformance,
       ...supplierQualificationRequests,
@@ -1563,7 +1593,7 @@ it.each([
       toggle('تجمیع تقاضاها');
       toggle('سفارش مستقیم قطعات');
       expect(getPlan()).toBeNull();
-      for (const [, label] of required) expect(screen.getByRole('alert')).toHaveTextContent(label);
+      expectMissingSupplierOperations(required);
 
       const next = parseProvinceProfile({ provinceId: nextId, modules });
       jest.mocked(provinceProfile).mockReturnValue(next);
@@ -1604,7 +1634,7 @@ it('previews supplier access through RFQ prerequisites without granting it', asy
     expect(within(review).queryByRole('link')).toBeNull();
     withDeploymentGates(JSON.stringify({ provinceId, modules }), (gates) => {
       for (const [path, label] of supplierOperations) {
-        expect(added).toHaveTextContent(label);
+        expect(added?.textContent?.split('، ')).toContain(label);
         expect(requiredOperations().queryByRole('checkbox', { name: label })).toBeNull();
         expect(gates.provinceApiEnabled(path)).toBe(false);
       }

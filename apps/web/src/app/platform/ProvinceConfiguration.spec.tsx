@@ -11,7 +11,7 @@ import { prospectivePortalNavigation } from '@/app/PortalSidebar';
 import { currentSession } from '@/server/current-session';
 import { callGateway } from '@/server/gateway';
 import { provinceProfile } from '@/server/province';
-import { canActAsSupplier, supplierActor } from '@/server/supplier-commands';
+import { canActAsSupplier, canRegisterSupplier, supplierActor } from '@/server/supplier-commands';
 import { actingAccessToken, pinnedTokens } from '@/test/session-token';
 
 import PlatformPage from './page';
@@ -79,9 +79,20 @@ it('distinguishes a disabled module from a missing dependency across purchasing 
   expect(screen.queryByText(/برای فعال‌سازی/)).not.toBeInTheDocument();
 });
 
-it('preserves fail-closed validation when deployment configuration is absent', () => {
-  jest.mocked(provinceProfile).mockImplementation(() => loadProvinceProfile({ NODE_ENV: 'test' }));
+it.each([
+  ['an absent profile', undefined],
+  ['malformed JSON', '{'],
+  ['a duplicate supplier provider', JSON.stringify({ provinceId, modules: ['parts', 'parts'] })],
+  ['RFQ without grouped demands', JSON.stringify({ provinceId, modules: ['parts', 'rfq'] })],
+] as const)('rejects %s before preview', (_, raw) => {
+  jest.mocked(callGateway).mockClear();
+  jest
+    .mocked(provinceProfile)
+    .mockImplementation(() =>
+      loadProvinceProfile({ NODE_ENV: 'test', RASTA_PROVINCE_PROFILE: raw }),
+    );
   expect(() => ProvinceConfiguration()).toThrow(EnvValidationError);
+  expect(callGateway).not.toHaveBeenCalled();
 });
 
 describe('planner scope within the same province and modules', () => {
@@ -241,12 +252,21 @@ describe('planner scope within the same province and modules', () => {
     expectFreshPlanner();
   });
 
-  it('retains private supplier detail and performance across a provider switch without granting authority', () => {
+  it('retains distinct supplier operations across a provider switch without granting authority', () => {
     const modules = ['insurance', 'parts'];
     jest.mocked(provinceProfile).mockReturnValue(parseProvinceProfile({ provinceId, modules }));
     jest.mocked(callGateway).mockClear();
     const running = provinceProfile();
-    const required = ['مشاهدهٔ جزئیات تأمین‌کننده', 'مشاهدهٔ عملکرد تأمین‌کنندهٔ سازمان خود'];
+    const directory = 'مشاهدهٔ فهرست تأمین‌کنندگان';
+    const registration = 'ثبت تأمین‌کننده';
+    const receipt = 'پیگیری رسید ثبت تأمین‌کننده';
+    const required = [
+      directory,
+      registration,
+      receipt,
+      'مشاهدهٔ جزئیات تأمین‌کننده',
+      'مشاهدهٔ عملکرد تأمین‌کنندهٔ سازمان خود',
+    ];
     function expectOwnerScope(): void {
       const owner = supplierActor(pinnedTokens(actingAccessToken('ORG-A', ['SUPPLIER'])));
       const admin = supplierActor(
@@ -254,6 +274,12 @@ describe('planner scope within the same province and modules', () => {
           actingAccessToken('ORG-A', ['OPERATOR'], { realm_access: { roles: ['SYSTEM_ADMIN'] } }),
         ),
       );
+      const auditor = supplierActor(
+        pinnedTokens(actingAccessToken('ORG-A', ['SUPPLIER', 'AUDITOR'])),
+      );
+      expect(owner && canRegisterSupplier(owner)).toBe(true);
+      expect(admin && canRegisterSupplier(admin)).toBe(false);
+      expect(auditor && canRegisterSupplier(auditor)).toBe(false);
       expect(owner && canActAsSupplier(owner, 'ORG-A')).toBe(true);
       expect(owner && canActAsSupplier(owner, 'ORG-B')).toBe(false);
       expect(admin && canActAsSupplier(admin, 'ORG-A')).toBe(false);
@@ -262,9 +288,25 @@ describe('planner scope within the same province and modules', () => {
     expectOwnerScope();
     render(<ProvinceConfiguration />);
     openPlanner();
+    expect(screen.getByRole('checkbox', { name: directory })).toHaveAttribute(
+      'value',
+      'GET /v1/suppliers',
+    );
+    expect(screen.getByRole('checkbox', { name: registration })).toHaveAttribute(
+      'value',
+      'POST /v1/suppliers',
+    );
+    expect(screen.getByRole('checkbox', { name: receipt })).toHaveAttribute(
+      'value',
+      'POST /v1/suppliers/registrations/lookup',
+    );
     for (const name of required) fireEvent.click(screen.getByRole('checkbox', { name }));
     fireEvent.click(screen.getByRole('checkbox', { name: 'سفارش مستقیم قطعات' }));
-    for (const name of required) expect(screen.getByRole('alert')).toHaveTextContent(name);
+    const missing = within(screen.getByRole('alert')).getAllByRole('listitem');
+    expect(missing.map((item) => item.textContent?.split(' — ')[0])).toEqual(
+      expect.arrayContaining(required),
+    );
+    expect(missing).toHaveLength(required.length);
     expect(screen.queryByRole('button', download)).toBeNull();
 
     fireEvent.click(screen.getByRole('checkbox', { name: 'تجمیع تقاضاها' }));
@@ -273,7 +315,7 @@ describe('planner scope within the same province and modules', () => {
     expect(review).toHaveTextContent('مجوز هر کاربر همچنان به نقش و سازمان او بستگی دارد.');
     const retained = within(review).getByText('عملیاتی که فعال می‌مانند').nextElementSibling;
     for (const name of required) {
-      expect(retained).toHaveTextContent(name);
+      expect(retained?.textContent?.split('، ')).toContain(name);
       expect(screen.getByRole('checkbox', { name })).toBeChecked();
     }
     expect(JSON.parse(proposal()).modules).toEqual(['insurance', 'procurement']);
