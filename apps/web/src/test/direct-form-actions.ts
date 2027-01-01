@@ -106,6 +106,16 @@ export const DIRECT_REFUSALS = new Map<string, (form: FormData) => unknown[]>([
     ],
   ],
   [
+    actionKey(INSURANCE_ACTIONS, 'submitReceiptPolicyRecovery'),
+    (form): Parameters<InsuranceActions['submitReceiptPolicyRecovery']> => [
+      'AST_1',
+      null,
+      'receipt-lookup',
+      { policyId: 'POL_1', receiptSnapshot: 'R'.repeat(43) },
+      form,
+    ],
+  ],
+  [
     actionKey(INSURANCE_ACTIONS, 'submitRenewalRecovery'),
     (form): Parameters<InsuranceActions['submitRenewalRecovery']> => ['AST_1', 'POL_1', form],
   ],

@@ -608,6 +608,7 @@ describe.each([
 
 it.each([
   ['submitReceiptPolicies', 'fetchReceiptPolicies'],
+  ['submitReceiptPolicyRecovery', 'recoverReceiptPolicyVerification'],
   ['submitRenewalRecovery', 'recoverInsuranceRenewal'],
   ['submitReviewedRenewalRecovery', 'recoverReviewedInsuranceRenewal'],
   ['submitNewSaleRecovery', 'recoverInsuranceNewSale'],
@@ -627,6 +628,9 @@ it.each([
     const reads = {
       fetchReceiptPolicies: jest
         .spyOn(records, 'fetchReceiptPolicies')
+        .mockResolvedValue(undefined),
+      recoverReceiptPolicyVerification: jest
+        .spyOn(records, 'recoverReceiptPolicyVerification')
         .mockResolvedValue(undefined),
       recoverInsuranceRenewal: jest
         .spyOn(records, 'recoverInsuranceRenewal')
