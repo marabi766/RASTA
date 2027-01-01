@@ -85,11 +85,12 @@ const replacements = [
 type BuildKey = 'comparePreviousPin' | 'compareCandidatePin';
 type ComparisonKey = BuildKey | 'compareCandidateProfileDigest';
 type DigestComparison = PinComparison | 'matches-other-build';
-type BuildRead = { digest: string } | 'invalid' | 'unreadable-file';
+type BuildReadFailure = { unreadableFile: File };
+type BuildRead = { digest: string } | 'invalid' | BuildReadFailure;
 type SharedBuildFile = { key: BuildKey; file: File | null; read: Promise<BuildRead> };
 type CompareShared = (selection: SharedBuildFile) => void;
 type BuildFileComparison =
-  Exclude<DigestComparison, 'match'> | 'build-file-match' | 'unreadable-file';
+  Exclude<DigestComparison, 'match'> | 'build-file-match' | BuildReadFailure;
 type Comparison =
   | DigestComparison
   | BuildFileComparison
@@ -200,10 +201,14 @@ function compareDigest(field: ComparisonField, value: string): DigestComparison 
     : result;
 }
 
+function isBuildReadFailure(value: Comparison | undefined): value is BuildReadFailure {
+  return value != null && typeof value === 'object' && 'unreadableFile' in value;
+}
+
 function comparisonError(field: ComparisonField, comparison: Comparison): string | undefined {
   if (comparison === 'invalid-profile')
     return 'بررسی فایل نمایهٔ پیشنهادی ممکن نشد. فایل JSON اصلی نمایه را با شناسهٔ استان و فهرست ماژول‌ها انتخاب کنید.';
-  if (comparison === 'unreadable-file')
+  if (isBuildReadFailure(comparison))
     return `خواندن ${field.fileSubject} ممکن نشد. فایل انتخاب‌شده فقط در حافظهٔ این صفحه نگه داشته می‌شود.`;
   if (comparison === 'invalid-file')
     return field.key === 'compareCandidateProfileDigest'
@@ -2070,11 +2075,15 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
     if (!input || kind === 'profile') return record('invalid-file');
     record('reading');
     const result = compareBuildFile(await (sharedRead ?? readBuildFile(input)), field);
-    if (result === 'unreadable-file' && !('matchesRevision' in build))
-      return record('invalid-file');
+    if (isBuildReadFailure(result)) {
+      // A drill can retry its retained shared file independently without retaining new local files.
+      const previous = build.comparisons[key];
+      const retry = isBuildReadFailure(previous) && previous.unreadableFile === input;
+      return record(sharedRead || retry || 'matchesRevision' in build ? result : 'invalid-file');
+    }
     record(
       result === 'invalid' ? 'invalid-file' : result,
-      result === 'matches-other-build' || result === 'unreadable-file' ? input : undefined,
+      result === 'matches-other-build' ? input : undefined,
     );
   }
 
@@ -2301,7 +2310,7 @@ function buildFileStatus(result: Comparison | undefined): string {
   if (result === 'match') return 'فقط شناسهٔ دستی هم‌خوان است';
   if (result === 'mismatch') return 'شناسه هم‌خوان نیست';
   if (result === 'matches-other-build') return 'مربوط به ساخت دیگر است';
-  if (result === 'unreadable-file') return 'فایل خوانده نشد';
+  if (isBuildReadFailure(result)) return 'فایل خوانده نشد';
   return 'ورودی نامعتبر است';
 }
 
@@ -2315,13 +2324,18 @@ function SharedBuildFiles({
   onSelect: CompareShared;
 }): ReactElement {
   const shared = useId();
+  const controls = useRef<Partial<Record<BuildKey, HTMLInputElement | null>>>({});
+
+  function compareBoth(key: BuildKey, file: File | null): void {
+    // Share only the read. Each report checks its own pins, selection and latest attempt.
+    onSelect({ key, file, read: readBuildFile(file) });
+  }
 
   function selectBuild(key: BuildKey, event: ChangeEvent<HTMLInputElement>): void {
     const files = event.currentTarget.files;
     const file = files?.length === 1 ? files[0] : null;
     event.currentTarget.value = '';
-    // Share only the read. Each report checks its own pins, selection and latest attempt.
-    onSelect({ key, file, read: readBuildFile(file) });
+    compareBoth(key, file);
   }
 
   return (
@@ -2329,6 +2343,12 @@ function SharedBuildFiles({
       {(['comparePreviousPin', 'compareCandidatePin'] as const).map((key) => {
         const id = shared + key;
         const name = key === 'comparePreviousPin' ? 'ساخت قبلی' : 'ساخت پیشنهادی';
+        const failure = drill.comparisons[key];
+        // A later independent read can fail on the same File. Only retry the same failed attempt.
+        const retryFile =
+          isBuildReadFailure(failure) && failure === rollback.comparisons[key]
+            ? failure.unreadableFile
+            : null;
         return (
           <div key={key} className="min-w-0 space-y-1">
             <label htmlFor={id} className={pickerStyle}>
@@ -2336,6 +2356,9 @@ function SharedBuildFiles({
               <span id={id + '-label'}>انتخاب فایل چکیدهٔ {name} برای هر دو گزارش</span>
               <input
                 id={id}
+                ref={(control) => {
+                  controls.current[key] = control;
+                }}
                 type="file"
                 aria-labelledby={id + '-label'}
                 aria-describedby={id + '-status'}
@@ -2347,6 +2370,20 @@ function SharedBuildFiles({
               <p>تمرین محلی — {buildFileStatus(drill.comparisons[key])}</p>
               <p>بازگشت مستقل — {buildFileStatus(rollback.comparisons[key])}</p>
             </div>
+            {retryFile && (
+              <Button
+                type="button"
+                tone="secondary"
+                aria-describedby={id + '-status'}
+                onClick={() => {
+                  controls.current[key]?.focus();
+                  compareBoth(key, retryFile);
+                }}
+              >
+                <RotateCcw size={16} aria-hidden />
+                تلاش دوباره برای خواندن فایل چکیدهٔ {name} برای هر دو گزارش
+              </Button>
+            )}
           </div>
         );
       })}
@@ -2506,7 +2543,7 @@ async function readBuildFile(file: File | null): Promise<BuildRead> {
   try {
     bytes = await readExactBytes(file, BUILD_DIGEST_FILE_BYTES);
   } catch {
-    return 'unreadable-file';
+    return { unreadableFile: file };
   }
   if (!bytes) return 'invalid';
   try {
@@ -2519,7 +2556,7 @@ async function readBuildFile(file: File | null): Promise<BuildRead> {
 }
 
 function compareBuildFile(read: BuildRead, field: ComparisonField): BuildFileComparison {
-  if (typeof read === 'string') return read;
+  if (typeof read === 'string' || 'unreadableFile' in read) return read;
   try {
     const result = compareDigest(field, read.digest);
     return result === 'match' ? 'build-file-match' : result;
@@ -2665,7 +2702,7 @@ function ReportReview({
               buildHint={buildHint}
               error={check.error}
               retryFile={
-                check.comparison === 'unreadable-file' ? build.retainedFiles[check.key] : undefined
+                isBuildReadFailure(check.comparison) ? check.comparison.unreadableFile : undefined
               }
               compare={compare}
             />
