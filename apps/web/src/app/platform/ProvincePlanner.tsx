@@ -585,6 +585,12 @@ const apiRoutes = [
   [`${ownerIssuancePath}/revocation`, 'economic', 'پیگیری یک ابطال پیش از ثبت امتیاز صدور'],
   [suppliersPath, 'supplier', 'مشاهدهٔ فهرست تأمین‌کنندگان', supplierDirectoryMethod],
   [suppliersPath, 'supplier', 'ثبت تأمین‌کننده', 'POST'],
+  [
+    `${suppliersPath}/qualified`,
+    'supplier',
+    'مشاهدهٔ تأمین‌کنندگان واجد صلاحیت در یک دستهٔ فعالیت',
+    supplierDirectoryMethod,
+  ],
   [supplierDetailPath, 'supplier', 'مشاهدهٔ جزئیات تأمین‌کننده'],
   ['/v1/suppliers/sample/performance', 'supplier', 'مشاهدهٔ عملکرد تأمین‌کنندهٔ سازمان خود'],
   [`${suppliersPath}/registrations/lookup`, 'supplier', 'پیگیری رسید ثبت تأمین‌کننده', 'POST'],
