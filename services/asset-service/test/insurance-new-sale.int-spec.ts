@@ -20,6 +20,7 @@ import { NewSaleAttemptStore } from '../src/insurance/new-sale-attempt-store';
 import {
   FixtureNewSaleProvider,
   InMemoryFixtureAcknowledgements,
+  maxReceiptChoices,
   NewSaleIssuanceAdapter,
   type FixtureDispatchScenario,
 } from '../src/insurance/new-sale-issuance';
@@ -1029,6 +1030,54 @@ describe('durable fixture issuance', () => {
       await expectNoPolicyEffects();
     },
   );
+
+  it('selects a persisted receipt by UTC quote day after an overflowing day and restart', async () => {
+    const { seed, live, quotes, reviewed, ownershipBinding } = await reviewLocalSale('ACKNOWLEDGE');
+    const { actor, assetId, expectNoPolicyEffects } = seed;
+    const { sampleA, sampleB } = quotes;
+    const simulate = (selection: typeof reviewed) =>
+      asActor(actor, () => live.simulateNewSale(assetId, randomUUID(), selection));
+    for (let i = 0; i <= maxReceiptChoices; i++) {
+      await expect(simulate(reviewed)).resolves.toMatchObject({ status: 'SIMULATED' });
+    }
+    jest.setSystemTime(new Date(reviewed.window.validFrom));
+    const window = fixtureSaleWindow(new Date());
+    const offer = { ...reviewed.offer, premiumMinor: '9007199254740994' };
+    sampleA.quote.mockResolvedValue({ window, offer });
+    sampleB.quote.mockResolvedValue({ window, offer });
+    const selection = { ...reviewed, window, offer };
+    const receipt = await simulate(selection);
+    if (receipt.status !== 'SIMULATED') throw new Error('Missing second-day receipt');
+
+    jest.setSystemTime(new Date(window.validTo));
+    sampleA.quote.mockClear();
+    sampleB.quote.mockClear();
+    const replica = saleServices(restarted, undefined, quotes).service;
+    const read = (day?: string, choice?: string) =>
+      replica.recoverNewSale(assetId, undefined, choice, true, true, undefined, day);
+    const refused = { status: 'UNVERIFIED' };
+    await expect(asActor(actor, () => read())).resolves.toEqual(refused);
+    await expect(asActor(actor, () => read('2028-02-28'))).resolves.toEqual(refused);
+    const quoteDay = '2028-02-29';
+    const saved = await asActor(actor, () => read(quoteDay));
+    if (saved.status !== 'CHOICES' || !saved.choices[0]) throw new Error('Missing dated choice');
+    expect(saved.choices).toHaveLength(1);
+    const select = () => read(quoteDay, saved.choices[0]);
+    await expect(asActor({ ...actor, userId: id('USR') }, select)).resolves.toEqual(refused);
+    await expect(asActor(actor, select)).resolves.toEqual({
+      status: 'RECOVERED',
+      reference: receipt.reference,
+      selection,
+      ownershipBinding,
+    });
+    expect(sampleB.simulate).toHaveBeenCalledTimes(maxReceiptChoices + 2);
+    expect(sampleA.simulate).not.toHaveBeenCalled();
+    for (const adapter of [sampleA, sampleB]) {
+      expect(adapter.quote).not.toHaveBeenCalled();
+      expect(adapter.lookup).not.toHaveBeenCalled();
+    }
+    await expectNoPolicyEffects();
+  });
 
   it('recovers the signed review after a lost completion write, restart and UTC rollover', async () => {
     const { org, actor, where, assetId, expectNoPolicyEffects } = await seedSale();
