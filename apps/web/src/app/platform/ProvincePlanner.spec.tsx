@@ -1412,6 +1412,10 @@ it('rechecks required operations for file choices, replacement, prerequisite rep
 
 const supplierDirectory = ['/v1/suppliers', 'مشاهدهٔ فهرست تأمین‌کنندگان'] as const;
 const supplierRegistration = [supplierDirectory[0], 'ثبت تأمین‌کننده'] as const;
+const qualifiedSupplierDirectory = [
+  '/v1/suppliers/qualified',
+  'مشاهدهٔ تأمین‌کنندگان واجد صلاحیت در یک دستهٔ فعالیت',
+] as const;
 const supplierDetail = ['/v1/suppliers/sample', 'مشاهدهٔ جزئیات تأمین‌کننده'] as const;
 const supplierPerformance = [
   '/v1/suppliers/sample/performance',
@@ -1440,6 +1444,7 @@ const supplierOversight = [
 const supplierOperations = [
   supplierDirectory,
   supplierRegistration,
+  qualifiedSupplierDirectory,
   supplierDetail,
   supplierPerformance,
   ...supplierQualificationRequests,
@@ -1522,49 +1527,82 @@ it('checks all three credential picker routes in proposed and retained plans', a
   });
 });
 
+// Both providers normally expose these routes. Narrow one gate to isolate its effect.
+async function withRestrictedSupplierRoute(
+  closedPath: string,
+  check: () => Promise<void>,
+): Promise<void> {
+  const gate = jest.mocked(provinceApiAvailable);
+  const { provinceApiAvailable: available } =
+    jest.requireActual<typeof import('@/lib/province-api')>('@/lib/province-api');
+  gate.mockImplementation(
+    (path, hasModule, hasService) =>
+      available(path, hasModule, hasService) && (path !== closedPath || hasModule('parts')),
+  );
+  try {
+    boot(['parts', 'procurement']);
+    await expectLocalOnly(check);
+  } finally {
+    gate.mockImplementation(available);
+  }
+}
+
+it('blocks a required qualified directory independently of ordinary supplier listing', async () => {
+  const [path, label] = qualifiedSupplierDirectory;
+  await withRestrictedSupplierRoute(path, async () => {
+    toggle(supplierDirectory[1]);
+    toggle('سفارش مستقیم قطعات');
+    const retained = operationsReview().getByText('عملیاتی که فعال می‌مانند').nextElementSibling;
+    const blocked = operationsReview().getByText('عملیاتی که مسدود می‌شوند').nextElementSibling;
+    expect(retained?.textContent?.split('، ')).toEqual(
+      expect.arrayContaining([supplierDirectory[1], credentialPicker]),
+    );
+    expect(retained?.textContent?.split('، ')).not.toContain(label);
+    expect(blocked?.textContent?.split('، ')).toContain(label);
+    expect(JSON.parse(download()).modules).toEqual(['procurement']);
+
+    const qualified = requiredOperations().getByRole('checkbox', { name: label });
+    expect(qualified).toHaveAttribute('value', `GET ${path}`);
+    expect(qualified).not.toBeChecked();
+    fireEvent.click(qualified);
+    expectMissingSupplierOperations([qualifiedSupplierDirectory]);
+    expect(getPlan()).toBeNull();
+  });
+});
+
 it.each(['/v1/documents', supplierDirectory[0], supplierDetail[0]])(
   'blocks the credential picker when only %s closes despite an available qualification route',
   async (closedPath) => {
-    const gate = jest.mocked(provinceApiAvailable);
-    const { provinceApiAvailable: available } =
-      jest.requireActual<typeof import('@/lib/province-api')>('@/lib/province-api');
-    gate.mockImplementation(
-      (path, hasModule, hasService) =>
-        available(path, hasModule, hasService) && (path !== closedPath || hasModule('parts')),
-    );
-    try {
-      boot(['parts', 'procurement']);
-      await expectLocalOnly(async () => {
-        toggle(credentialPicker);
-        toggle('سفارش مستقیم قطعات');
-        const retained = screen.getByText('عملیاتی که فعال می‌مانند').nextElementSibling;
-        expect(retained).toHaveTextContent('ثبت یا اصلاح درخواست صلاحیت تأمین‌کننده');
-        expect(retained).not.toHaveTextContent(credentialPicker);
-        if (closedPath === supplierDirectory[0]) {
-          const blocked = screen.getByText('عملیاتی که مسدود می‌شوند').nextElementSibling;
-          expect(blocked?.textContent?.split('، ')).toEqual(
-            expect.arrayContaining([supplierDirectory[1], supplierRegistration[1]]),
-          );
-          expect(retained?.textContent?.split('، ')).toContain(supplierReceipts[0][1]);
-        }
-        if (closedPath === supplierDetail[0]) {
-          expect(retained).toHaveTextContent('مشاهدهٔ فهرست تأمین‌کنندگان');
-          expect(screen.getByText('عملیاتی که مسدود می‌شوند').nextElementSibling).toHaveTextContent(
-            supplierDetail[1],
-          );
-        }
-        expect(screen.getByRole('alert')).toHaveTextContent(credentialPicker);
-        expect(getPlan()).toBeNull();
-      });
-    } finally {
-      gate.mockImplementation(available);
-    }
+    await withRestrictedSupplierRoute(closedPath, async () => {
+      toggle(credentialPicker);
+      toggle('سفارش مستقیم قطعات');
+      const retained = screen.getByText('عملیاتی که فعال می‌مانند').nextElementSibling;
+      expect(retained).toHaveTextContent('ثبت یا اصلاح درخواست صلاحیت تأمین‌کننده');
+      expect(retained).not.toHaveTextContent(credentialPicker);
+      if (closedPath === supplierDirectory[0]) {
+        const blocked = screen.getByText('عملیاتی که مسدود می‌شوند').nextElementSibling;
+        expect(blocked?.textContent?.split('، ')).toEqual(
+          expect.arrayContaining([supplierDirectory[1], supplierRegistration[1]]),
+        );
+        expect(retained?.textContent?.split('، ')).toContain(supplierReceipts[0][1]);
+        expect(retained?.textContent?.split('، ')).toContain(qualifiedSupplierDirectory[1]);
+      }
+      if (closedPath === supplierDetail[0]) {
+        expect(retained).toHaveTextContent('مشاهدهٔ فهرست تأمین‌کنندگان');
+        expect(screen.getByText('عملیاتی که مسدود می‌شوند').nextElementSibling).toHaveTextContent(
+          supplierDetail[1],
+        );
+      }
+      expect(screen.getByRole('alert')).toHaveTextContent(credentialPicker);
+      expect(getPlan()).toBeNull();
+    });
   },
 );
 
 it.each([
   supplierDirectory,
   supplierRegistration,
+  qualifiedSupplierDirectory,
   supplierDetail,
   supplierPerformance,
   ...supplierQualificationRequests,
@@ -1711,6 +1749,7 @@ it.each([
     const required = [
       supplierDirectory,
       supplierRegistration,
+      qualifiedSupplierDirectory,
       supplierDetail,
       supplierPerformance,
       ...supplierQualificationRequests,
