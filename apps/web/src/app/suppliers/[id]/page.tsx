@@ -13,7 +13,7 @@ import { readFlash } from '@/server/flash';
 import { provincePageEnabled } from '@/server/province';
 import { RETURN_ORDER_ID_PATTERN } from '@/server/returns';
 import { fetchOwnPerformance, fetchSupplier } from '@/server/suppliers';
-import { isOwnCase, supplierActor } from '@/server/supplier-commands';
+import { canDecideAbout, isOwnCase, supplierActor } from '@/server/supplier-commands';
 import { fetchSupplierCredentialOptions } from '@/server/supplier-credential-options';
 import { supplierWriteScope } from '@/server/supplier-unresolved';
 import { readUnresolved } from '@/server/unresolved-request';
@@ -22,6 +22,7 @@ import { PortalTenantName } from '@/app/PortalTenantName';
 import { supplierStockReturn } from '@/app/inventory/InventoryScreen';
 import { supplierOffersReturn } from '@/app/marketplace/offers/offer-navigation';
 
+import { DecisionRecovery } from '../DecisionRecovery';
 import { SupplierPendingNotices } from '../UnresolvedSupplierNotice';
 import { decisionNotice } from '../supplier-decision-recovery';
 import { reviewOrigin, reviewsHref, supplierReviewsAvailable } from '../reviews/review-navigation';
@@ -30,13 +31,19 @@ import { verifiedBuyerOrderHref } from '../supplier-order-link';
 import {
   reviewedOfferTarget,
   supplierComparison,
+  supplierRecordHref,
   supplierRecordScope,
 } from '../supplier-record-link';
 import { SupplierDetailScreen } from './SupplierDetailScreen';
 import { canRetrySupplierRead } from './supplier-read-retry';
 import { actingOrganizationId, actingScope } from '@/server/session-organization';
 import { NO_COMMANDS, supplierCommandsFor } from './SupplierCommands';
-import { pageContext, pageParamsWithContext, type PageParams } from '@/server/page-context';
+import {
+  pageContext,
+  pageParamsWithContext,
+  personalNoticeHref,
+  type PageParams,
+} from '@/server/page-context';
 
 /**
  * The `/suppliers/[id]` route — پرونده‌ی تأمین‌کننده (docs/16 § ۱۶٫۶).
@@ -214,6 +221,16 @@ export default async function SupplierPage({
     canReturn && directoryLink ? supplierDirectoryHref(context, query) : '/suppliers';
 
   const held = unresolved?.kind !== 'NONE';
+  // Rebuild a private GET from the checked record and queue selection only.
+  // A rendered hold takes over recovery, even if the original action is still pending.
+  const decisionPath =
+    !held && result.kind === 'OK' && actor && canDecideAbout(actor, result.data.organizationId)
+      ? supplierRecordHref(scope, result.data)
+      : null;
+  const decisionHref = decisionPath
+    ? (personalNoticeHref(session, decisionPath, review) ??
+      contextHref(context, decisionPath, review, { bindPath: true }))
+    : null;
   const commands =
     result.kind === 'OK' ? supplierCommandsFor(session, result.data, held, actor) : NO_COMMANDS;
   let submit = commands.submit;
@@ -291,31 +308,37 @@ export default async function SupplierPage({
         </div>
       ) : null}
       <div className="mt-4">
-        <SupplierDetailScreen
-          result={result}
-          review={review}
-          ownReview={Boolean(
-            review && actor && result.kind === 'OK' && isOwnCase(actor, result.data.organizationId),
-          )}
-          retry={{
-            id,
-            context,
-            origin: stock?.origin ?? retryStockOrigin ?? offers?.origin ?? comparison ?? retryOrder,
-          }}
-          performance={performance}
-          offersLink={
-            ownerReview && offers
-              ? { href: offers.href, intent: manageOffers ? 'manage' : 'return' }
-              : undefined
-          }
-          notice={readFlash(
-            session,
-            typeof query[FLASH_PARAM] === 'string' ? query[FLASH_PARAM] : undefined,
-            id,
-            SUPPLIER_NOTICES,
-          )}
-          commands={{ ...commands, submit }}
-        />
+        <DecisionRecovery key={decisionHref} href={decisionHref}>
+          <SupplierDetailScreen
+            result={result}
+            review={review}
+            ownReview={Boolean(
+              review &&
+              actor &&
+              result.kind === 'OK' &&
+              isOwnCase(actor, result.data.organizationId),
+            )}
+            retry={{
+              id,
+              context,
+              origin:
+                stock?.origin ?? retryStockOrigin ?? offers?.origin ?? comparison ?? retryOrder,
+            }}
+            performance={performance}
+            offersLink={
+              ownerReview && offers
+                ? { href: offers.href, intent: manageOffers ? 'manage' : 'return' }
+                : undefined
+            }
+            notice={readFlash(
+              session,
+              typeof query[FLASH_PARAM] === 'string' ? query[FLASH_PARAM] : undefined,
+              id,
+              SUPPLIER_NOTICES,
+            )}
+            commands={{ ...commands, submit }}
+          />
+        </DecisionRecovery>
       </div>
     </AppShell>
   );

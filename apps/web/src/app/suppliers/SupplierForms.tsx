@@ -74,6 +74,7 @@ import {
   useCredentialPages,
   type CredentialPicker,
 } from './CredentialPicker';
+import { DecisionRecoveryContext, type BeginDecision } from './DecisionRecovery';
 import {
   submitApproveQualification,
   submitQualificationRequest,
@@ -1025,6 +1026,7 @@ function readDecision(
 function advanceDecision(
   current: DecisionStep,
   intent: DecisionIntent,
+  begin: BeginDecision | undefined,
 ): DecisionStep | Promise<DecisionStep> {
   const { command, identity } = intent;
   // Both disclosures share one queue. A second press from the same render can
@@ -1064,7 +1066,10 @@ function advanceDecision(
   if (current.review.note !== undefined) request.set('note', current.review.note);
   const send =
     command === 'REJECT_QUALIFICATION' ? submitRejectQualification : submitApproveQualification;
+  const finish = begin?.();
+  if (finish === null) return current;
   return send(identity.supplierId, IDLE_SUPPLIER_FORM, request).then((result) => {
+    finish?.(result.kind === 'UNCONFIRMED');
     const editor = decisionEditor(command, result);
     if (result.kind === 'INVALID' || decisionLocked(editor, command, identity)) return editor;
     // A known unwritten failure requires a new review, even if the draft is unchanged.
@@ -1077,7 +1082,12 @@ const DecisionContext = createContext<
 >(null);
 
 export function QualificationDecisionGroup({ children }: { children: ReactNode }): ReactNode {
-  const state = useActionState(advanceDecision, decisionEditor(null));
+  const recovery = useContext(DecisionRecoveryContext);
+  const state = useActionState(
+    (current: DecisionStep, intent: DecisionIntent) =>
+      advanceDecision(current, intent, recovery?.begin),
+    decisionEditor(null),
+  );
   const { reply } = state[0];
   return (
     <DecisionContext.Provider value={state}>
@@ -1098,18 +1108,20 @@ export function QualificationDecisionForm({
   readonly capabilityLabel: string;
 }): ReactNode {
   const context = useContext(DecisionContext);
+  const recovery = useContext(DecisionRecoveryContext);
   if (!context) return null;
   const [step, dispatch, pending] = context;
   const own = step.command === command ? step : decisionEditor(null);
   const { reply, values, review } = own;
   const errors = reply.kind === 'INVALID' ? reply.fieldErrors : {};
-  const disabled = pending || decisionLocked(step, command, identity);
+  const disabled = pending || recovery?.busy || decisionLocked(step, command, identity);
   const closed = decisionClosed(step.reply);
   const rejecting = command === 'REJECT_QUALIFICATION';
   const decision = rejecting ? 'رد صلاحیت' : 'تأیید صلاحیت';
   const submissionId = own.submissionId ?? identity.submissionId;
 
   function submit(form: FormData): void {
+    if (disabled) return;
     dispatch({ from: step, kind: 'SUBMIT', form, command, identity });
   }
 

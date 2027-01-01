@@ -14,6 +14,8 @@ import { openSupplierBaseline } from '@/server/supplier-commands';
 
 import { SupplierDetailScreen } from './[id]/SupplierDetailScreen';
 import { NO_COMMANDS, supplierCommandsFor } from './[id]/SupplierCommands';
+import { DecisionRecovery } from './DecisionRecovery';
+import { replaceDecisionPage } from './decision-navigation';
 import {
   QualificationDecisionForm,
   QualificationDecisionGroup,
@@ -33,8 +35,8 @@ import { pinnedOrganizationFor } from '@/server/session-organization';
 import { TEST_CONTEXT } from '@/test/page-context';
 
 /**
- * The supplier write screens with the real `useActionState`: only the server
- * actions are scripted. Every command's form in every state its action can
+ * The supplier write screens with the real `useActionState`: server actions
+ * and document navigation are scripted. Every command's form in every state its action can
  * answer, the drawing of each form from the token's roles and the record, and
  * `jest-axe` over all of it.
  */
@@ -43,6 +45,7 @@ import { TEST_CONTEXT } from '@/test/page-context';
 jest.setTimeout(20_000);
 
 const act_ = jest.fn<Promise<SupplierFormState<unknown, string>>, [string, FormData, string?]>();
+jest.mock('./decision-navigation', () => ({ replaceDecisionPage: jest.fn() }));
 jest.mock('./supplier-actions', () => {
   const named =
     (name: string) =>
@@ -840,6 +843,157 @@ function decisionPanel(summary: string, index = 0): HTMLElement {
 
 const publicReason = 'تصویر پروانه کسب خوانا نیست';
 const privateNote = 'پیگیری داخلی با بازبین دوم';
+
+describe('private decision recovery across cookie revalidation', () => {
+  const path = `/suppliers/${SUPPLIER_ID}`;
+  const target = `${path}?ctx=scope&noticeOwner=reviewer`;
+  const unknown = { kind: 'UNCONFIRMED', correlationId: 'corr-unknown' } as const;
+
+  function page(href: string | null = target) {
+    const session = sessionFor(tokenFor('ORG-UNION', ['UNION_ADMIN']));
+    return (
+      <DecisionRecovery key={href} href={href}>
+        <SupplierDetailScreen
+          result={{ kind: 'OK', data: DETAIL }}
+          commands={supplierCommandsFor(session, DETAIL, href === null)}
+        />
+      </DecisionRecovery>
+    );
+  }
+
+  beforeEach(() => {
+    jest.useFakeTimers({ doNotFake: ['queueMicrotask'] });
+    jest.mocked(replaceDecisionPage).mockClear();
+    window.history.replaceState(null, '', path);
+  });
+  afterEach(() => {
+    jest.useRealTimers();
+    window.history.replaceState(null, '', '/');
+  });
+
+  async function advance(ms: number): Promise<void> {
+    await act(async () => {
+      jest.advanceTimersByTime(ms);
+    });
+  }
+
+  async function confirm(reject = false) {
+    const decision = reject ? 'رد صلاحیت' : 'تأیید صلاحیت';
+    const panel = decisionPanel(`${decision}…`);
+    async function review(): Promise<void> {
+      if (reject) fireEvent.change(field(panel, 'reason'), { target: { value: publicReason } });
+      fireEvent.change(field(panel, 'note'), { target: { value: privateNote } });
+      await press(`بازبینی ${decision}`);
+    }
+    await review();
+    await press('لغو تصمیم');
+    await review();
+    await advance(20_000);
+    expect(replaceDecisionPage).not.toHaveBeenCalled();
+    expect(act_).not.toHaveBeenCalled();
+    let release!: (result: SupplierFormState<unknown, string>) => void;
+    act_.mockReturnValueOnce(
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+    );
+    const form = panel.querySelector('form')!;
+    await act(async () => {
+      fireEvent.submit(form);
+      fireEvent.submit(form);
+    });
+    expect(act_).toHaveBeenCalledTimes(1);
+    expect(act_.mock.calls[0]![0]).toBe(reject ? 'reject' : 'approve');
+    expect(act_.mock.calls[0]![1].get('note')).toBe(privateNote);
+    return release;
+  }
+
+  it.each([false, true])(
+    'recovers a stalled send once, even after a late reply (reject=%s)',
+    async (reject) => {
+      const view = render(page());
+      const release = await confirm(reject);
+      if (reject) view.rerender(page());
+      await advance(2_000);
+      expect(replaceDecisionPage).not.toHaveBeenCalled();
+      await advance(16_000);
+      expect(replaceDecisionPage).toHaveBeenCalledWith(target);
+      const link = screen.getByRole('link', { name: /بررسی وضعیت تصمیم/ });
+      expect(link).toHaveAttribute('href', target);
+      expect(link).toHaveAttribute('referrerpolicy', 'no-referrer');
+      await act(async () => release(unknown));
+      await advance(20_000);
+      expect(replaceDecisionPage).toHaveBeenCalledTimes(1);
+      expect(act_).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('keeps the send lock and reads after an unknown reply to a retired editor', async () => {
+    const view = render(page());
+    const release = await confirm();
+    view.rerender(page());
+    expect(screen.queryByText(privateNote)).toBeNull();
+    const reject = decisionPanel('رد صلاحیت…');
+    expect(field(reject, 'reason')).toBeDisabled();
+    await act(async () => {
+      fireEvent.submit(reject.querySelector('form')!);
+    });
+    await act(async () => release(unknown));
+    await advance(2_000);
+    expect(replaceDecisionPage).toHaveBeenCalledWith(target);
+    expect(act_).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels a scheduled read when the private hold renders just after the reply', async () => {
+    const view = render(page());
+    const release = await confirm();
+    await act(async () => release(unknown));
+    await advance(200);
+    view.rerender(page(null));
+    await advance(20_000);
+    expect(replaceDecisionPage).not.toHaveBeenCalled();
+    expect(act_).toHaveBeenCalledTimes(1);
+  });
+
+  it('never arms recovery for a confirmation with invalid CSRF proof', async () => {
+    render(page());
+    const panel = decisionPanel('تأیید صلاحیت…');
+    await press('بازبینی تأیید صلاحیت');
+    field(panel, CSRF_FIELD).value = 'invalid';
+    await act(async () => {
+      fireEvent.submit(panel.querySelector('form')!);
+    });
+    await advance(20_000);
+    expect(replaceDecisionPage).not.toHaveBeenCalled();
+    expect(act_).not.toHaveBeenCalled();
+  });
+
+  it.each(['unmount', 'hold', 'navigation', 'scope'])(
+    'does not follow a stale reply after %s',
+    async (change) => {
+      const view = render(page());
+      const release = await confirm(true);
+      if (change === 'unmount') view.unmount();
+      if (change === 'hold') view.rerender(page(null));
+      if (change === 'navigation') window.history.replaceState(null, '', `${path}?ctx=other`);
+      if (change === 'scope') view.rerender(page(`${path}?ctx=other`));
+      await act(async () => release(unknown));
+      await advance(20_000);
+      expect(replaceDecisionPage).not.toHaveBeenCalled();
+      expect(act_).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('leaves a known refusal editable without a recovery GET', async () => {
+    render(page());
+    const release = await confirm();
+    await act(async () => release({ kind: 'FAILED', status: 429, correlationId: 'corr-429' }));
+    await advance(20_000);
+    expect(field(decisionPanel('رد صلاحیت…'), 'reason')).toBeEnabled();
+    expect(replaceDecisionPage).not.toHaveBeenCalled();
+    expect(act_).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe.each([390, 1280])('qualification decisions at %i px', (width) => {
   beforeEach(() => {

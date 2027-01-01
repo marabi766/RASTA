@@ -74,6 +74,7 @@ type Page = (props: {
 }) => Promise<ReactElement>;
 const DetailPage = (require('./[id]/page') as { default: Page }).default;
 const ListPage = (require('./page') as { default: Page }).default;
+const { DecisionRecovery } = require('./DecisionRecovery') as typeof import('./DecisionRecovery');
 const { PortalSidebar } = require('../PortalSidebar') as typeof import('../PortalSidebar');
 const { UnresolvedSupplierNotice } =
   require('./UnresolvedSupplierNotice') as typeof import('./UnresolvedSupplierNotice');
@@ -188,6 +189,25 @@ describe('owner requests for qualification documents', () => {
     mockOwner = undefined;
     mockDetail.status = 'ACTIVE';
     mockDetail.id = SUPPLIER_ID;
+  });
+
+  it('only arms a private record GET for an external reviewer without a hold', async () => {
+    expect(props(await detailTree(), DecisionRecovery)[0]?.href).toBeNull();
+    mockOwner = SUPPLIER_ORG;
+    const reviewer = {
+      ...SESSION,
+      organizationId: 'ORG-UNION',
+      accessToken: actingAccessToken('ORG-UNION', ['UNION_ADMIN'], { sub: 'reviewer-1' }),
+    };
+    mockSession.current = reviewer;
+    const tree = await detailTree({ note: 'private', reason: 'public', pickEvidence: '1' });
+    const url = new URL(props(tree, DecisionRecovery)[0]!.href as string, 'https://portal.test');
+    expect(url.pathname).toBe(`/suppliers/${SUPPLIER_ID}`);
+    expect([...url.searchParams.keys()].sort()).toEqual(['ctx', 'noticeOwner']);
+    expect(url.searchParams.get('ctx')).toBe(boundQuery(reviewer).ctx);
+    expect(mockCredentialRead).not.toHaveBeenCalled();
+    await lose(supplierWriteScope(SUPPLIER_ID), 'sub_review', reviewer);
+    expect(props(await detailTree(), DecisionRecovery)[0]?.href).toBeNull();
   });
 
   it('only reads on explicit, context-bound detail requests, including a refresh', async () => {
