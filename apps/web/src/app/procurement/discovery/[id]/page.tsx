@@ -229,6 +229,10 @@ export default async function RfqPage(props: {
     result.kind === 'OK' && side === 'BUYER' && canReadRfqApprovalStatus(session, result.data);
   const canEvaluate =
     result.kind === 'OK' && side === 'BUYER' && canReadEvaluation(session, result.data);
+  const rejectedReviewKey =
+    canViewApprovals && canEvaluate && result.data.status === 'EVALUATED' && canIssueRfq(session)
+      ? reviewerKey(session, result.data, 'rejected-quotation')
+      : undefined;
   const evaluation =
     canEvaluate &&
     query.side === 'BUYER' &&
@@ -241,6 +245,7 @@ export default async function RfqPage(props: {
     query.assess === undefined
       ? await evaluationView({
           buyerPanelHref,
+          rejectedReviewKey,
           approvalPanelHref: canViewApprovals ? approvalPanelHref : null,
           session,
           rfq: result.data,
@@ -415,13 +420,15 @@ export default async function RfqPage(props: {
                         بازگشت به همهٔ درخواست‌های تأیید
                       </ButtonLink>
                     )}
-                    {await approvalProgress(
+                    {await approvalProgress({
                       session,
-                      result.data,
-                      approvalSelection,
+                      rfq: result.data,
+                      selection: approvalSelection,
                       approvalPanelHref,
-                      approvalRetryHref,
-                    )}
+                      retryHref: approvalRetryHref,
+                      buyerPanelHref,
+                      rejectedReviewKey,
+                    })}
                   </div>
                 ) : (
                   <ButtonLink href={approvalHref}>
@@ -480,13 +487,51 @@ function approvalChanges(
   );
 }
 
-async function approvalProgress(
-  session: WebSession,
+// A history link is neither a draft quotation tag nor evidence of authorization.
+// Rebuild it from the same visible snapshot after navigation, before reading bids.
+const REJECTED_REVIEW_PREFIX = 'v1.';
+type RejectedReview = { ranked: string; terms: NonNullable<ApprovalRound['terms']> };
+
+function rejectedReviews(
+  key: string | undefined,
   rfq: RfqDetail,
-  selection: string | string[],
-  approvalPanelHref: (approvals: string) => string,
-  retryHref: string | undefined,
-): Promise<React.JSX.Element> {
+  rounds: ApprovalRound[],
+): Map<number, RejectedReview> {
+  const reviews = new Map<number, RejectedReview>();
+  if (!key || rounds.some(({ status }) => status !== 'REJECTED')) return reviews;
+  const seen = new Set<string>();
+  // Newest first. An older revision must not reopen a newer bid with the same ID.
+  for (const { terms, requestNumber } of rounds) {
+    // A redacted newer request could have superseded any older quotation.
+    if (!terms) break;
+    if (seen.has(terms.quotationId)) continue;
+    seen.add(terms.quotationId);
+    if (terms.rfqVersion !== rfq.version) continue;
+    const tag = createHmac('sha256', key)
+      .update(JSON.stringify([rfq.aggregationId, rounds.length, requestNumber, terms]))
+      .digest('base64url');
+    reviews.set(requestNumber, { ranked: REJECTED_REVIEW_PREFIX + tag, terms });
+  }
+  return reviews;
+}
+
+async function approvalProgress({
+  session,
+  rfq,
+  selection,
+  approvalPanelHref,
+  retryHref,
+  buyerPanelHref,
+  rejectedReviewKey,
+}: {
+  session: WebSession;
+  rfq: RfqDetail;
+  selection: string | string[];
+  approvalPanelHref: (approvals: string) => string;
+  retryHref: string | undefined;
+  buyerPanelHref: BuyerPanelHref;
+  rejectedReviewKey: string | undefined;
+}): Promise<React.JSX.Element> {
   const result = await fetchRfqApprovalStatus(session, rfq, selection);
   if (result.kind === 'NOT_FOUND')
     return <Alert tone="warning">شرایط ثبت‌شده برای این رسید در دسترس نیست.</Alert>;
@@ -508,6 +553,19 @@ async function approvalProgress(
   if (result.kind !== 'OK')
     return <Alert tone="warning">دسترسی به مراحل تأیید این استعلام امکان‌پذیر نیست.</Alert>;
   if (!result.data.items.length) return <p>درخواست تأییدی برای این استعلام ثبت نشده است.</p>;
+  const reviews = rejectedReviews(rejectedReviewKey, rfq, result.data.items);
+  function reviewLink(requestNumber: number): React.JSX.Element | null {
+    const review = reviews.get(requestNumber);
+    if (!review) return null;
+    return (
+      <ButtonLink
+        tone="quiet"
+        href={buyerPanelHref({ evaluation: '1', ranked: review.ranked }) + '#rfq-ranked-quotation'}
+      >
+        بررسی دوباره پیشنهاد این درخواست (مشاهده ثبت می‌شود)
+      </ButtonLink>
+    );
+  }
   return (
     <div dir="rtl" className="space-y-4">
       {result.data.items.map(({ status, currentStepOrder, steps, terms, ...details }, index) => (
@@ -562,6 +620,7 @@ async function approvalProgress(
                   <bdi>{formatMoney(terms.amountMinor)}</bdi>
                 </Fact>
               </dl>
+              {reviewLink(details.requestNumber)}
             </>
           ) : (
             <p>شرایط مالی این درخواست برای شما قابل نمایش نیست.</p>
@@ -770,7 +829,7 @@ function selectionDraftKey(session: WebSession, rfq: RfqDetail, canDraft: boolea
 function reviewerKey(
   session: WebSession,
   rfq: RfqDetail,
-  purpose: 'evaluation' | 'finalization',
+  purpose: 'evaluation' | 'finalization' | 'rejected-quotation',
 ): string {
   const person = tokenPerson(session.accessToken);
   return createHmac('sha256', webServerEnv().WEB_SESSION_SECRET)
@@ -793,6 +852,7 @@ function reviewerKey(
 
 async function evaluationView({
   buyerPanelHref,
+  rejectedReviewKey,
   approvalPanelHref,
   session,
   rfq,
@@ -800,6 +860,7 @@ async function evaluationView({
   compare,
 }: {
   buyerPanelHref: BuyerPanelHref;
+  rejectedReviewKey: string | undefined;
   approvalPanelHref: ((approvals: string, resumeEvaluation?: string) => string) | null;
   session: WebSession;
   rfq: RfqDetail;
@@ -810,6 +871,22 @@ async function evaluationView({
     buyerPanelHref({ evaluation: mode });
   // Retry links omit fragments so clicking them makes a new request on the same panel URL.
   const comparisonHref = compare ? comparisonPanelHref(compare) : undefined;
+  let rejected: RejectedReview | undefined;
+  const unavailable = (
+    <Alert tone="warning">بررسی دوباره پیشنهاد این درخواست امکان‌پذیر نیست.</Alert>
+  );
+  if (typeof selection === 'string' && selection.startsWith(REJECTED_REVIEW_PREFIX)) {
+    if (!rejectedReviewKey) return { view: unavailable };
+    const history = await fetchRfqApprovalStatus(session, rfq);
+    if (history.kind === 'MALFORMED' || history.kind === 'UNAVAILABLE')
+      return {
+        view: <RfqReadFailure description="مراحل تأیید خوانده نشد." failure={history} />,
+      };
+    if (history.kind !== 'OK') return { view: unavailable };
+    const reviews = rejectedReviews(rejectedReviewKey, rfq, history.data.items);
+    rejected = [...reviews.values()].find(({ ranked }) => ranked === selection);
+    if (!rejected) return { view: unavailable };
+  }
   const result = await fetchBuyerEvaluation(session, rfq);
   if (result.kind === 'MALFORMED' || result.kind === 'UNAVAILABLE')
     return {
@@ -827,8 +904,11 @@ async function evaluationView({
   const frozen = rfq.status === 'EVALUATED';
   const selectedId =
     frozen && typeof selection === 'string'
-      ? rows.find(({ quotationId }) => rankedQuotationTag(rfq, quotationId) === selection)
-          ?.quotationId
+      ? rows.find(({ quotationId }) =>
+          rejected
+            ? quotationId === rejected.terms.quotationId
+            : rankedQuotationTag(rfq, quotationId) === selection,
+        )?.quotationId
       : undefined;
   const quotation =
     frozen && selection !== undefined
@@ -838,9 +918,22 @@ async function evaluationView({
   const comparison =
     comparable && compare ? await compareRankedPrices(session, rfq, rows) : undefined;
   const bid = quotation?.kind === 'OK' ? quotation.data : undefined;
+  if (rejected) {
+    if (quotation?.kind === 'MALFORMED' || quotation?.kind === 'UNAVAILABLE')
+      return {
+        view: <RfqReadFailure description="خواندن جزئیات پیشنهاد ممکن نشد." failure={quotation} />,
+      };
+    if (
+      !bid ||
+      bid.supplierOrganizationId !== rejected.terms.supplierOrganizationId ||
+      bid.unitPriceMinor !== rejected.terms.unitPriceMinor ||
+      bid.total.toString() !== rejected.terms.amountMinor
+    )
+      return { view: unavailable };
+  }
   // Sign only the mode or the opaque tag of a row we actually opened. Never copy query values.
   const panel: EvaluationReturn | undefined = bid
-    ? { evaluation: '1', ranked: rankedQuotationTag(rfq, bid.quotationId) }
+    ? { evaluation: '1', ranked: rejected?.ranked ?? rankedQuotationTag(rfq, bid.quotationId) }
     : comparison?.kind === 'OK' && compare
       ? { evaluation: compare }
       : undefined;
