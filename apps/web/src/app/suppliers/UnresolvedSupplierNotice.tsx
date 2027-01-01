@@ -25,10 +25,12 @@ import type { SubmissionNotice } from './supplier-submission-notice';
 import {
   QualificationDecisionReceipt,
   QualificationReceiptLookup,
+  RegistrationReceiptLookup,
   SupplierWriteWarning,
 } from './SupplierWriteWarning';
 
 type RegistrationReview = {
+  readonly pendingTag: string | null;
   readonly recordHref: string | null;
   readonly retryHref: string;
 };
@@ -67,6 +69,10 @@ export function UnresolvedSupplierNotice({
   decision?: DecisionNotice | null;
   submission?: SubmissionNotice | null;
 }): ReactElement {
+  const registration =
+    supplierId === null && !request.inFlight && !request.former
+      ? registrationReview?.pendingTag
+      : null;
   const review = supplierId && !request.inFlight && !request.former ? decision : null;
   const application =
     supplierId && !review && !request.inFlight && !request.former ? submission : null;
@@ -78,7 +84,7 @@ export function UnresolvedSupplierNotice({
             review?.correlationId ?? application?.correlationId ?? request.ref ?? request.key
           }
           inFlight={request.inFlight}
-          lookup={application ? 'qualification' : undefined}
+          lookup={application ? 'qualification' : registration ? 'registration' : undefined}
         />
         {review && supplierId ? (
           <QualificationDecisionReceipt
@@ -99,6 +105,13 @@ export function UnresolvedSupplierNotice({
           <p>سازمان این درخواست مشخص نیست. پیش از تأیید بررسی، نتیجه را با کد پیگیری دنبال کنید.</p>
         ) : supplierId === null && registrationReview ? (
           <>
+            {registration ? (
+              <RegistrationReceiptLookup
+                key={registration}
+                reference={{ pendingTag: registration }}
+                csrfToken={csrfToken}
+              />
+            ) : null}
             <p>
               {registrationReview.recordHref
                 ? 'اطلاعات پرونده را با درخواست ثبت مقایسه کنید و به این صفحه برگردید. وجود پرونده به‌تنهایی نتیجهٔ این درخواست را مشخص نمی‌کند.'

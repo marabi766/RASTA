@@ -70,6 +70,7 @@ import {
   type DecisionRead,
 } from './supplier-decision-recovery';
 import type { SupplierFormState } from './supplier-form-state';
+import { readHeldRegistration, type RegistrationReference } from './supplier-registration-notice';
 import { runOnSupplier, runRegister } from './supplier-runner';
 import { readHeldSubmission, type SubmissionReference } from './supplier-submission-notice';
 
@@ -87,22 +88,18 @@ import { readHeldSubmission, type SubmissionReference } from './supplier-submiss
 
 type State<V, F extends string> = SupplierFormState<V, F>;
 
-/** The signed reference identifies the original registration. No form data selects the record. */
+/** The reply token or the reloaded notice identifies the registration. Never accept an id. */
 export async function readSupplierRegistration(
-  recoveryToken: string,
+  reference: RegistrationReference,
   proof: FormData,
 ): Promise<RegistrationLookup> {
   try {
     const session = await currentSession();
-    if (
-      !session ||
-      !(proof instanceof FormData) ||
-      !verifyCsrf(session, proof).ok ||
-      typeof recoveryToken !== 'string'
-    ) {
+    if (!session || !(proof instanceof FormData) || !verifyCsrf(session, proof).ok) {
       return { kind: 'UNAVAILABLE' };
     }
-    return await lookupSupplierRegistration(session, recoveryToken);
+    if (typeof reference === 'string') return await lookupSupplierRegistration(session, reference);
+    return await readHeldRegistration(session, reference);
   } catch {
     return { kind: 'UNAVAILABLE' };
   }

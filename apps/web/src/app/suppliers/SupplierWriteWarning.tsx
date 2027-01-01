@@ -26,11 +26,12 @@ import {
   readSupplierSuspension,
 } from './supplier-actions';
 import type { DecisionRead } from './supplier-decision-recovery';
+import type { RegistrationReference } from './supplier-registration-notice';
 import type { SubmissionReference } from './supplier-submission-notice';
 
 const RECEIPT_WARNINGS = {
   registration:
-    'نتیجهٔ ثبت پروندهٔ تأمین‌کننده روشن نیست. پیش از تازه کردن صفحه، رسید را همین‌جا بررسی کنید.',
+    'هنگام ارسال، نتیجهٔ ثبت پروندهٔ تأمین‌کننده روشن نبود. رسید همین درخواست را اینجا بررسی کنید.',
   qualification:
     'هنگام ارسال، نتیجهٔ درخواست صلاحیت روشن نبود. رسید همین درخواست را اینجا بررسی کنید.',
   suspension:
@@ -95,18 +96,18 @@ function useReceipt<
 }
 
 export function RegistrationReceiptLookup({
-  recoveryToken,
+  reference,
   csrfToken,
 }: {
-  recoveryToken: string;
+  reference: RegistrationReference;
   csrfToken: string;
 }): ReactElement {
   const { result, pending, lookup } = useReceipt(csrfToken, (proof) =>
-    readSupplierRegistration(recoveryToken, proof),
+    readSupplierRegistration(reference, proof),
   );
 
   return (
-    <div className="flex min-w-0 flex-col gap-3">
+    <div className="flex min-w-0 flex-col gap-3" dir="rtl">
       <Button
         type="button"
         className="sm:self-start"
@@ -131,9 +132,11 @@ export function RegistrationReceiptLookup({
         ) : null}
       </div>
       <p className="text-sm text-content-muted">
-        با بررسی رسید، درخواست ثبت دوباره ارسال نمی‌شود. برای رفع محدودیت ارسال، صفحه را تازه کنید و
-        پروندهٔ سازمان خود را بررسی کنید. تنها پس از روشن شدن نتیجه، اجازهٔ ارسال تازه را تأیید
-        کنید.
+        با بررسی رسید، درخواست ثبت دوباره ارسال نمی‌شود.{' '}
+        {typeof reference === 'string'
+          ? 'برای رفع محدودیت ارسال، صفحه را تازه کنید و پروندهٔ سازمان خود را بررسی کنید.'
+          : 'محدودیت ارسال همچنان برقرار است.'}{' '}
+        تنها پس از روشن شدن نتیجه، اجازهٔ ارسال تازه را تأیید کنید.
       </p>
     </div>
   );

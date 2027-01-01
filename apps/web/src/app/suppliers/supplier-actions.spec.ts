@@ -71,6 +71,8 @@ Object.assign(process.env, {
 
 /* eslint-disable @typescript-eslint/no-require-imports */
 const actions = require('./supplier-actions') as typeof import('./supplier-actions');
+const { registrationNoticeTag } =
+  require('./supplier-registration-notice') as typeof import('./supplier-registration-notice');
 const { submissionNotice } =
   require('./supplier-submission-notice') as typeof import('./supplier-submission-notice');
 const { readUnresolved, releaseToken, useUnresolvedStore } =
@@ -1269,10 +1271,13 @@ describe('REGISTER — an unresolved write', () => {
       if (result.kind !== 'PENDING') throw new Error('missing hold');
       return result.request;
     };
-    const lookup = (token: string, csrf = owner.csrfToken) => {
+    const lookup = (
+      reference: Parameters<typeof actions.readSupplierRegistration>[0],
+      csrf = owner.csrfToken,
+    ) => {
       const proof = new FormData();
       proof.set(CSRF_FIELD, csrf);
-      return actions.readSupplierRegistration(token, proof);
+      return actions.readSupplierRegistration(reference, proof);
     };
 
     async function lostResponse() {
@@ -1290,6 +1295,74 @@ describe('REGISTER — an unresolved write', () => {
 
     afterEach(() => {
       jest.restoreAllMocks();
+    });
+
+    it('recovers without the reply token and keeps the same hold even after a failed lookup', async () => {
+      const { gateway, correlationId } = await lostResponse();
+      const before = await pendingRequest();
+      const pendingTag = registrationNoticeTag(owner, before);
+      if (!pendingTag) throw new Error('missing registration notice');
+      gateway.mockRejectedValueOnce(new Error('unavailable'));
+      expect(await lookup({ pendingTag })).toEqual(unavailable);
+      expect(await pendingRequest()).toEqual(before);
+
+      gateway.mockResolvedValueOnce(Response.json(receipt));
+      expect(await lookup({ pendingTag })).toEqual({ kind: 'FOUND', receipt });
+      expect(gateway).toHaveBeenCalledTimes(3);
+      for (const [path, init] of gateway.mock.calls.slice(1)) {
+        expect(String(path)).toBe('http://gateway.test:3000/v1/suppliers/registrations/lookup');
+        expect(init).toMatchObject({
+          method: 'POST',
+          cache: 'no-store',
+          body: JSON.stringify({ correlationId }),
+        });
+      }
+      expect(registerSupplier).toHaveBeenCalledTimes(1);
+      expect(await pendingRequest()).toEqual(before);
+    });
+
+    it('rejects stale notices, forged selectors and account changes before a gateway read', async () => {
+      const { gateway } = await lostResponse();
+      const before = await pendingRequest();
+      const pendingTag = registrationNoticeTag(owner, before);
+      if (!pendingTag) throw new Error('missing registration notice');
+      const reference = { pendingTag };
+      expect(await actions.readSupplierRegistration(reference, new FormData())).toEqual(
+        unavailable,
+      );
+      expect(await lookup(reference, 'wrong')).toEqual(unavailable);
+      expect(await lookup({ pendingTag: before.id })).toEqual(unavailable);
+      const injected = { ...reference, holdId: before.id };
+      expect(await lookup(injected)).toEqual(unavailable);
+      for (const caller of [
+        null,
+        { ...owner, csrfToken: 'new-login' },
+        { ...owner, accessTokenExpiresAt: 0 },
+        {
+          ...owner,
+          accessToken: actingAccessToken(owner.organizationId, ['OPERATOR'], {
+            sub: owner.subject,
+          }),
+        },
+        {
+          ...owner,
+          subject: 'user-2',
+          accessToken: actingAccessToken(owner.organizationId, ['SUPPLIER'], { sub: 'user-2' }),
+        },
+        {
+          ...owner,
+          organizationId: 'ORG-B',
+          accessToken: actingAccessToken('ORG-B', ['SUPPLIER'], { sub: owner.subject }),
+        },
+      ]) {
+        currentSession.mockResolvedValueOnce(caller);
+        expect(await lookup(reference, caller?.csrfToken)).toEqual(unavailable);
+      }
+      expect(await pendingRequest()).toEqual(before);
+      const release = await tokenFor(null, owner);
+      await redirectedTo(actions.reconcileSupplierWrite(null, reconcileForm(release)));
+      expect(await lookup(reference)).toEqual(unavailable);
+      expect(gateway).toHaveBeenCalledTimes(1);
     });
 
     it('reads the original registration without resending or releasing its hold', async () => {
