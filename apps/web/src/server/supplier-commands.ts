@@ -683,24 +683,32 @@ export const rejectQualification = (
 const receiptEpisode = z
   .object({
     id: receiptId,
+    suspendedBy: receiptId,
+    reason: z.string(),
     suspendedAt: utcInstant,
+    reinstatedBy: receiptId.nullable(),
+    reinstatementNote: z.string().nullable(),
     reinstatedAt: utcInstant.nullable(),
     open: z.boolean(),
   })
-  .refine(({ open, suspendedAt, reinstatedAt }) =>
-    reinstatedAt === null ? open : !open && compareInstants(reinstatedAt, suspendedAt) >= 0,
+  .refine(({ open, suspendedAt, reinstatedAt, reinstatedBy, reinstatementNote }) =>
+    reinstatedAt === null
+      ? open && reinstatedBy === null && reinstatementNote === null
+      : !open && compareInstants(reinstatedAt, suspendedAt) >= 0,
   );
 
 /**
  * The service reads the full detail after commit. A later transition can already
- * be visible, so only the immediate successor of the signed history is proof.
- * Keep private reasons and the history itself out of the action result.
+ * be visible. The immediate successor of the signed history must also match
+ * this reviewer's action and text. Only the supplier ID leaves the adapter.
  */
 function suspensionAnswer(
   supplierId: string,
   expected:
     | { status: 'SUSPENDED'; latestSuspensionId: string | null }
     | { status: 'ACTIVE'; suspensionId: string },
+  reviewerId: string | undefined,
+  submittedReason: string,
 ): z.ZodType<WrittenSupplier> {
   return z
     .object({
@@ -717,11 +725,21 @@ function suspensionAnswer(
         if (end === null || compareInstants(end, history[index]!.suspendedAt) > 0) return false;
       }
       const latest = history.at(-1);
-      if (!latest) return false;
+      if (!latest || !reviewerId) return false;
       if (expected.status === 'ACTIVE') {
-        return !latest.open && latest.id === expected.suspensionId;
+        return (
+          !latest.open &&
+          latest.id === expected.suspensionId &&
+          latest.reinstatedBy === reviewerId &&
+          latest.reinstatementNote === submittedReason
+        );
       }
-      return latest.open && (history.at(-2)?.id ?? null) === expected.latestSuspensionId;
+      return (
+        latest.open &&
+        (history.at(-2)?.id ?? null) === expected.latestSuspensionId &&
+        latest.suspendedBy === reviewerId &&
+        latest.reason === submittedReason
+      );
     })
     .transform(({ id }) => ({ id }));
 }
@@ -744,8 +762,8 @@ async function changeSuspension(
   fetchImpl?: typeof fetch,
 ): Promise<DecisionResult<ReasonField>> {
   const { command, body } = change;
-  const purpose = reviewerBinding(session, 'suspension')?.purpose;
-  const held = purpose ? await supplierHold(session, supplierId, PLATFORM_ROLES) : null;
+  const reviewer = reviewerBinding(session, 'suspension');
+  const held = reviewer ? await supplierHold(session, supplierId, PLATFORM_ROLES) : null;
   const suspending = command === 'SUSPEND';
   const suspensionId = suspending ? body.latestSuspensionId : body.suspensionId;
   const reserved =
@@ -760,12 +778,14 @@ async function changeSuspension(
       suspending
         ? { status: 'SUSPENDED', latestSuspensionId: body.latestSuspensionId }
         : { status: 'ACTIVE', suspensionId: body.suspensionId },
+      reviewer?.actorId,
+      body.reason,
     ),
     mapping: REASON_FIELD_MAPPING,
     fetchImpl,
   });
   if (
-    !purpose ||
+    !reviewer ||
     !reserved ||
     (result.kind !== 'UNKNOWN_OUTCOME' && result.kind !== 'IN_PROGRESS')
   ) {
@@ -781,7 +801,7 @@ async function changeSuspension(
   if (!reference.success) return result;
   return {
     ...result,
-    recoveryToken: signPayload(session, purpose, reference.data, BASELINE_TTL_SECONDS),
+    recoveryToken: signPayload(session, reviewer.purpose, reference.data, BASELINE_TTL_SECONDS),
   };
 }
 
