@@ -242,6 +242,8 @@ const SERVER_STORE: Readonly<
         'Signed cursor and supplier baseline read documents only. No reservation or domain write.',
       readQualificationSubmission:
         'A signed lookup reads the original applicant’s receipt through POST without submitting or releasing the pending request.',
+      readQualificationDecision:
+        'Reads the original reviewer’s private receipt through POST without deciding again, reserving a new request or releasing the hold.',
       reconcileSupplierWrite: 'Explicit reconciliation; compare-and-delete, no domain write.',
     },
     tests: 'app/suppliers/supplier-actions.spec.ts',
