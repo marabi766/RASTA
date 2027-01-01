@@ -55,6 +55,21 @@ function delayedFile(raw: string) {
   };
 }
 
+function delayNextByteRead(): () => Promise<void> {
+  let finish!: () => Promise<void>;
+  jest.spyOn(FileReader.prototype, 'readAsArrayBuffer').mockImplementationOnce(function (
+    this: FileReader,
+    part: Blob,
+  ) {
+    finish = () =>
+      new Promise<void>((done) => {
+        this.addEventListener('loadend', () => done(), { once: true });
+        this.readAsArrayBuffer(part);
+      });
+  });
+  return () => finish();
+}
+
 function open(active = profile) {
   jest.mocked(provinceProfile).mockReturnValue(active);
   const view = render(<ProvinceConfiguration />);
@@ -1542,21 +1557,6 @@ describe('province recovery evidence', () => {
         return { container, request, store, toggle, href };
       }
 
-      function delayNextByteRead(): () => Promise<void> {
-        let finish!: () => Promise<void>;
-        jest.spyOn(FileReader.prototype, 'readAsArrayBuffer').mockImplementationOnce(function (
-          this: FileReader,
-          part: Blob,
-        ) {
-          finish = () =>
-            new Promise<void>((done) => {
-              this.addEventListener('loadend', () => done(), { once: true });
-              this.readAsArrayBuffer(part);
-            });
-        });
-        return () => finish();
-      }
-
       it('requires the exact reverse JSON for the staged destination and rejects the forward direction and byte edits', async () => {
         const { container, request, store } = await openReverse();
         expect(screen.queryByLabelText(reversePicker)).toBeNull();
@@ -2486,18 +2486,20 @@ describe('province recovery evidence', () => {
     });
   });
 
-  function drillFiles(current = active) {
+  function drillFiles(current = active, services = [...provinceServices(current)]) {
     const profileDigest = hash(JSON.stringify([current.provinceId, [...current.modules].sort()]));
-    const requiredRestores: { service: string; database: string }[] = [
-      ...provinceServices(current),
-    ].map((service) => ({
+    const requiredRestores: { service: string; database: string }[] = services.map((service) => ({
       service,
       database: 'rasta_' + service.replaceAll('-', '_'),
     }));
     const databases = requiredRestores.map(({ database }) => database);
     const manifest = JSON.stringify({
       profileDigest,
-      dumps: databases.map((database) => ({ database, bytes: 42, sha256: hash(database) })),
+      dumps: databases.map((database) => ({
+        database,
+        bytes: Buffer.byteLength(database),
+        sha256: hash(database),
+      })),
     });
     const revision = 'f'.repeat(40);
     const recovery = {
@@ -2548,7 +2550,15 @@ describe('province recovery evidence', () => {
         target: { files: [file(report)] },
       });
     }
-    return { manifest, importReport, reportText, databases, recovery, restartRecommendation };
+    return {
+      manifest,
+      importReport,
+      reportText,
+      databases,
+      recovery,
+      restartRecommendation,
+      province,
+    };
   }
 
   async function openDrill(current = active) {
@@ -2558,6 +2568,207 @@ describe('province recovery evidence', () => {
     await screen.findByLabelText('انتخاب گزارش تمرین');
     return { container, select, ...drill };
   }
+
+  describe('retrying a shared build file', () => {
+    const sourceProfile = parseProvinceProfile({ ...active, provinceId: 'آزمایش' });
+    const candidate = { ...sourceProfile, modules: [...sourceProfile.modules, 'rewards'].sort() };
+    const { manifest, province, reportText } = drillFiles(
+      sourceProfile,
+      [...provinceServices(sourceProfile)].sort(),
+    );
+    const recovery = {
+      ...province.recovery,
+      rejected: {
+        ...province.recovery.rejected,
+        profileDigest: hash(JSON.stringify([candidate.provinceId, candidate.modules])),
+      },
+    };
+    const scenario = { ...province, recovery, candidateStatus: 200, failedRoute: '/v1/rewards/me' };
+    const inventory = JSON.stringify({
+      profileDigest: recovery.profileDigest,
+      targets: province.databases,
+    });
+    const standalonePicker = 'انتخاب گزارش مستقل بازگشت';
+    const sharedPrevious = previousFile + ' برای هر دو گزارش';
+    const sharedCandidate = 'انتخاب فایل چکیدهٔ ساخت پیشنهادی برای هر دو گزارش';
+    const download = { name: 'دریافت گزارش تطبیق بازگشت' };
+    const checklist = { name: 'دریافت چک‌لیست بازبینی بازیابی' };
+    const retryPrevious = {
+      name: 'تلاش دوباره برای خواندن فایل چکیدهٔ ساخت قبلی برای هر دو گزارش',
+    };
+    const retryCandidate = {
+      name: 'تلاش دوباره برای خواندن فایل چکیدهٔ ساخت پیشنهادی برای هر دو گزارش',
+    };
+    const previousStatus = (): HTMLElement => screen.getByRole('status', { name: 'ساخت قبلی' });
+    const candidateStatus = (): HTMLElement =>
+      screen.getByRole('status', { name: 'ساخت پیشنهادی' });
+
+    function rollbackReport(pin = recovery.pin): string {
+      return JSON.stringify({
+        ...scenario,
+        recovery: { ...recovery, pin },
+        databases: undefined,
+        mode: 'offline-recovery',
+        scenario: 'misrouted',
+        recheckedTenants: 2,
+      });
+    }
+
+    async function loadReports(rollbackPin = recovery.pin): Promise<HTMLElement> {
+      const { select, container } = open(sourceProfile);
+      select(file(manifest), file(inventory));
+      await screen.findByLabelText(reportPicker);
+      replace(reportPicker, file(reportText(scenario)));
+      await screen.findByText(matched);
+      fireEvent.click(screen.getByText('بررسی گزارش مستقل بازگشت'));
+      replace(standalonePicker, file(rollbackReport(rollbackPin)));
+      await screen.findByLabelText(sharedPrevious);
+      replace('انتخاب فایل نمایهٔ مبدأ', new File([JSON.stringify(sourceProfile)], 'source.json'));
+      await screen.findByText(/نمایهٔ مبدأ با محدودهٔ مجاز و فهرست پشتیبان هم‌خوان است/);
+      replace('انتخاب فایل نمایهٔ پیشنهادی', new File([JSON.stringify(candidate)], 'target.json'));
+      await screen.findByText(profileMatched);
+      return container;
+    }
+
+    function failNextRead(): void {
+      jest.spyOn(FileReader.prototype, 'readAsArrayBuffer').mockImplementationOnce(() => {
+        throw new Error('private-read-error');
+      });
+    }
+
+    function expectBlocked(): void {
+      expect(screen.queryByRole('link', download)).toBeNull();
+      expect(screen.queryByRole('link', checklist)).toBeNull();
+    }
+
+    it('rereads once for both reports, preserving the other build and blocking download until verified', async () => {
+      const container = await loadReports();
+      replace(
+        'انتخاب مجموعهٔ پشتیبان',
+        ...province.databases.map((database) => new File([database], database + '.dump')),
+      );
+      await screen.findByText(/یکپارچگی مجموعه نسبت به فهرست پشتیبان تأیید شد/);
+      const previous = digestFile(recovery.pin);
+      const next = digestFile(recovery.rejected.pin);
+      const readPrevious = jest.spyOn(previous, 'slice');
+      const readNext = jest.spyOn(next, 'slice');
+      replace(sharedCandidate, next);
+      replace(sharedPrevious, digestFile(recovery.pin));
+      expect(await screen.findByRole('link', download)).toBeVisible();
+      expect(screen.getByRole('link', checklist)).toBeVisible();
+
+      failNextRead();
+      replace(sharedPrevious, previous);
+      const retry = await screen.findByRole('button', retryPrevious);
+      expect(retry).toHaveAccessibleDescription(
+        /تمرین محلی — فایل خوانده نشد.*بازگشت مستقل — فایل خوانده نشد/,
+      );
+      expect(readPrevious).toHaveBeenCalledTimes(1);
+      expect(container.innerHTML).not.toContain('private-read-error');
+      expect(container.innerHTML).not.toContain(previous.name);
+      expectBlocked();
+      const finish = delayNextByteRead();
+      fireEvent.click(retry);
+      expect(screen.getByLabelText(sharedPrevious)).toHaveFocus();
+      expect(screen.queryByRole('button', retryPrevious)).toBeNull();
+      expect(previousStatus()).toHaveTextContent(
+        /تمرین محلی — در حال بررسی.*بازگشت مستقل — در حال بررسی/,
+      );
+      expectBlocked();
+      await act(finish);
+      expect(await screen.findByRole('link', download)).toBeVisible();
+      expect(screen.getByRole('link', checklist)).toBeVisible();
+      expect(screen.getAllByText(pinMatched)).toHaveLength(2);
+      expect(readPrevious).toHaveBeenCalledTimes(2);
+      expect(readNext).toHaveBeenCalledTimes(1);
+      expect(screen.queryByRole('button', retryPrevious)).toBeNull();
+      for (const secret of [previous.name, recovery.pin, recovery.rejected.pin])
+        expect(container.innerHTML).not.toContain(secret);
+    });
+
+    it('compares the single reread against each report’s own previous pin', async () => {
+      const otherPin = hash('different previous');
+      const container = await loadReports(otherPin);
+      const previous = digestFile(recovery.pin);
+      const read = jest.spyOn(previous, 'slice');
+      replace(sharedCandidate, digestFile(recovery.rejected.pin));
+      await waitFor(() =>
+        expect(candidateStatus()).toHaveTextContent(/بازگشت مستقل — فایل هم‌خوان است/),
+      );
+      failNextRead();
+      replace(sharedPrevious, previous);
+      fireEvent.click(await screen.findByRole('button', retryPrevious));
+      await screen.findByText(pinMismatch);
+      expect(previousStatus()).toHaveTextContent(/تمرین محلی — فایل هم‌خوان است/);
+      expect(previousStatus()).toHaveTextContent(/بازگشت مستقل — شناسه هم‌خوان نیست/);
+      expect(screen.queryByRole('button', retryPrevious)).toBeNull();
+      expect(read).toHaveBeenCalledTimes(2);
+      expect(container.innerHTML).not.toContain(otherPin);
+      expectBlocked();
+    });
+
+    it('keeps a newer independent file selection when a candidate retry finishes', async () => {
+      await loadReports();
+      replace(sharedPrevious, digestFile(recovery.pin));
+      await waitFor(() => expect(screen.getAllByText(pinMatched)).toHaveLength(2));
+      failNextRead();
+      replace(sharedCandidate, digestFile(recovery.rejected.pin));
+      const retry = await screen.findByRole('button', retryCandidate);
+      const finish = delayNextByteRead();
+      fireEvent.click(retry);
+      replace(candidateFile, digestFile(hash('newer independent file')));
+      await waitFor(() =>
+        expect(candidateStatus()).toHaveTextContent(/تمرین محلی — شناسه هم‌خوان نیست/),
+      );
+      await act(finish);
+      expect(candidateStatus()).toHaveTextContent(/تمرین محلی — شناسه هم‌خوان نیست/);
+      expect(candidateStatus()).toHaveTextContent(/بازگشت مستقل — فایل هم‌خوان است/);
+      expectBlocked();
+      replace(candidateFile, digestFile(recovery.rejected.pin));
+      expect(await screen.findByRole('link', download)).toBeVisible();
+    });
+
+    it('does not apply a pending retry to a replacement rollback report with identical pins', async () => {
+      await loadReports();
+      failNextRead();
+      replace(sharedPrevious, digestFile(recovery.pin));
+      const retry = await screen.findByRole('button', retryPrevious);
+      const finish = delayNextByteRead();
+      fireEvent.click(retry);
+      replace(standalonePicker, file(rollbackReport()));
+      expect(screen.queryByLabelText(sharedPrevious)).toBeNull();
+      await screen.findByLabelText(sharedPrevious);
+      await act(finish);
+      expect(previousStatus()).toHaveTextContent(/تمرین محلی — فایل هم‌خوان است/);
+      expect(previousStatus()).toHaveTextContent(/بازگشت مستقل — بررسی نشده/);
+      expect(screen.queryByRole('button', retryPrevious)).toBeNull();
+      expectBlocked();
+    });
+
+    it('keeps retries independent after a separate read of the same file fails', async () => {
+      await loadReports();
+      const previous = digestFile(recovery.pin);
+      failNextRead();
+      replace(sharedPrevious, previous);
+      await screen.findByRole('button', retryPrevious);
+      failNextRead();
+      replace(previousFile + ' در تمرین مستقل', previous);
+      await waitFor(() =>
+        expect(previousStatus()).toHaveTextContent(/بازگشت مستقل — فایل خوانده نشد/),
+      );
+      expect(screen.queryByRole('button', retryPrevious)).toBeNull();
+      const retryDrill = { name: 'تلاش دوباره برای خواندن فایل چکیدهٔ ساخت قبلی' };
+      failNextRead();
+      fireEvent.click(screen.getByRole('button', retryDrill));
+      fireEvent.click(await screen.findByRole('button', retryDrill));
+      await waitFor(() =>
+        expect(previousStatus()).toHaveTextContent(/تمرین محلی — فایل هم‌خوان است/),
+      );
+      expect(previousStatus()).toHaveTextContent(/بازگشت مستقل — فایل خوانده نشد/);
+      expect(screen.queryByRole('button', retryPrevious)).toBeNull();
+      expectBlocked();
+    });
+  });
 
   it.each(['backup', 'restore'])(
     'retains a separately selected %s until the matching inventory arrives',
