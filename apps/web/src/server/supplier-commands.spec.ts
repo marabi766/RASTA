@@ -938,6 +938,17 @@ describe('what is sent to the gateway', () => {
   const lifted = { ...opened, open: false, reinstatedAt: '2026-10-23T08:00:00.000Z' };
   const suspended = { ...OK, status: 'SUSPENDED', suspensions: [previous, opened] };
   const active = { ...OK, status: 'ACTIVE', suspensions: [lifted, previous] };
+  const reviewerId = 'USR_REVIEWER';
+  const reviewer = session(
+    tokenFor('ORG-A', ['UNION_ADMIN'], undefined, { sub: S.subject, rasta_uid: reviewerId }),
+  );
+  const rejectionReason = 'دلیل کافی نیست';
+  const decisionEvidence = (state: 'APPROVED' | 'REJECTED') => ({
+    decidedBy: reviewerId,
+    decidedAt: '2026-10-23T08:00:00.000Z',
+    rejectionReason: state === 'APPROVED' ? null : rejectionReason,
+    decisionNote: 'private',
+  });
 
   const CALLS: readonly {
     name: string;
@@ -972,14 +983,15 @@ describe('what is sent to the gateway', () => {
       decision: 'APPROVED',
       path: '/v1/suppliers/SUP_1/qualifications/QUA_1/approve',
       body: { note: 'خوب' },
-      run: (impl) => approveQualification(S, 'SUP_1', 'QUA_1', { note: 'خوب' }, impl),
+      run: (impl) => approveQualification(reviewer, 'SUP_1', 'QUA_1', { note: 'خوب' }, impl),
     },
     {
       name: 'reject',
       decision: 'REJECTED',
       path: '/v1/suppliers/SUP_1/qualifications/QUA_1/reject',
-      body: { reason: 'دلیل کافی نیست' },
-      run: (impl) => rejectQualification(S, 'SUP_1', 'QUA_1', { reason: 'دلیل کافی نیست' }, impl),
+      body: { reason: rejectionReason },
+      run: (impl) =>
+        rejectQualification(reviewer, 'SUP_1', 'QUA_1', { reason: rejectionReason }, impl),
     },
     {
       name: 'suspend',
@@ -1003,7 +1015,7 @@ describe('what is sent to the gateway', () => {
     '$name: POSTs the body to $path with the bearer token and no Idempotency-Key',
     async (call) => {
       const answer = call.decision
-        ? { id: 'QUA_1', state: call.decision, decisionNote: 'private' }
+        ? { id: 'QUA_1', state: call.decision, ...decisionEvidence(call.decision) }
         : (call.receipt ?? { ...OK, organizationId: S.organizationId });
       const { impl, seen } = gateway(200, answer);
       const result = await call.run(impl);
@@ -1016,7 +1028,8 @@ describe('what is sent to the gateway', () => {
       expect(seen[0]!.url).toBe(`http://gateway.test:3000${call.path}`);
       expect(seen[0]!.method).toBe('POST');
       expect(seen[0]!.body).toEqual(call.body);
-      expect(seen[0]!.headers.get('authorization')).toBe(`Bearer ${session().accessToken}`);
+      const sender = call.decision ? reviewer : S;
+      expect(seen[0]!.headers.get('authorization')).toBe(`Bearer ${sender.accessToken}`);
       expect(seen[0]!.headers.has('idempotency-key')).toBe(false);
     },
   );
@@ -1193,18 +1206,53 @@ describe('what is sent to the gateway', () => {
       { id: '   ', state: decision },
       { id: ' QUA_1 ', state: decision },
     ])(`${name}: leaves a mismatched decision %j unconfirmed without retry`, async (answer) => {
-      const { impl, seen } = gateway(200, answer);
+      const { impl, seen } = gateway(200, { ...decisionEvidence(decision), ...answer });
       expect(await run(impl)).toEqual({
         kind: 'UNKNOWN_OUTCOME',
         correlationId: expect.any(String),
       });
       expect(seen).toHaveLength(1);
     });
+
+    it.each([
+      ['missing reviewer', { decidedBy: undefined }],
+      ['null reviewer', { decidedBy: null }],
+      ['different reviewer', { decidedBy: 'USR_OTHER' }],
+      ['login subject', { decidedBy: reviewer.subject }],
+      ['missing timestamp', { decidedAt: undefined }],
+      ['null timestamp', { decidedAt: null }],
+      ['invalid timestamp', { decidedAt: 'invalid' }],
+      ['local timestamp', { decidedAt: '2026-10-23T08:00:00' }],
+      ['missing reason', { rejectionReason: undefined }],
+      ['unexpected reason', { rejectionReason: decision === 'APPROVED' ? rejectionReason : null }],
+      ['altered reason', { rejectionReason: `${rejectionReason} ` }],
+    ] as const)(
+      `${name}: leaves a decision with %s unconfirmed without retry`,
+      async (_, change) => {
+        const { impl, seen } = gateway(200, {
+          id: 'QUA_1',
+          state: decision,
+          ...decisionEvidence(decision),
+          ...change,
+        });
+        expect(await run(impl)).toEqual({
+          kind: 'UNKNOWN_OUTCOME',
+          correlationId: expect.any(String),
+        });
+        expect(seen).toHaveLength(1);
+      },
+    );
   }
 
   it('cannot confirm a blank qualification even if the answer echoes it', async () => {
-    const { impl } = gateway(200, { id: '   ', state: 'APPROVED' });
-    expect((await approveQualification(S, 'SUP_1', '   ', {}, impl)).kind).toBe('UNKNOWN_OUTCOME');
+    const { impl } = gateway(200, {
+      id: '   ',
+      state: 'APPROVED',
+      ...decisionEvidence('APPROVED'),
+    });
+    expect((await approveQualification(reviewer, 'SUP_1', '   ', {}, impl)).kind).toBe(
+      'UNKNOWN_OUTCOME',
+    );
   });
 
   it('refuses malformed path identifiers before sending a supplier-commands request', async () => {

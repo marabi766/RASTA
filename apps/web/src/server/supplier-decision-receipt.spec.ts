@@ -66,6 +66,19 @@ const receipt = {
   supplierStatus: 'ACTIVE',
   current: true,
 };
+const directApproval = {
+  id: qualificationId,
+  state: 'APPROVED',
+  decidedAt: receipt.decidedAt,
+  decidedBy: 'USR_ORIGINAL',
+  rejectionReason: null,
+  decisionNote: approval.note,
+};
+const directRejection = {
+  ...directApproval,
+  state: 'REJECTED',
+  rejectionReason: rejection.reason,
+};
 const unavailable = { kind: 'UNAVAILABLE' };
 const problem = (code: string) => ({
   code,
@@ -115,13 +128,12 @@ function gateway(status: number, answer: unknown, headers: Record<string, string
   return { calls, impl };
 }
 
-async function loseDecision(verb: 'approve' | 'reject' = 'approve') {
+async function loseDecision(verb: 'approve' | 'reject' = 'approve', write = gateway(0, null)) {
   const body = verb === 'approve' ? approval : rejection;
   const attempt = await begin(
     verb === 'approve' ? 'APPROVE_QUALIFICATION' : 'REJECT_QUALIFICATION',
     body,
   );
-  const write = gateway(0, null);
   const result =
     verb === 'approve'
       ? await approveQualification(session, supplierId, qualificationId, approval, write.impl)
@@ -140,10 +152,17 @@ async function loseDecision(verb: 'approve' | 'reject' = 'approve') {
   return { token: result.recoveryToken, correlationId: result.correlationId };
 }
 
-it.each(['approve', 'reject'] as const)(
-  'recovers the original %s decision without replay or release',
-  async (verb) => {
-    const { token, correlationId } = await loseDecision(verb);
+it.each([
+  ['approve', 'a lost response', 0, null],
+  ['reject', 'a lost response', 0, null],
+  ['approve', 'a lookup receipt in the write response', 200, receipt],
+  ['approve', 'a reviewer mismatch', 200, { ...directApproval, decidedBy: 'USR_OTHER' }],
+  ['reject', 'a missing timestamp', 200, { ...directRejection, decidedAt: null }],
+  ['reject', 'a reason mismatch', 200, { ...directRejection, rejectionReason: 'علت دیگری' }],
+] as const)(
+  'recovers the original %s decision after %s without replay or release',
+  async (verb, _, status, response) => {
+    const { token, correlationId } = await loseDecision(verb, gateway(status, response));
     const held = await readUnresolved(session, scope);
     if (held.kind !== 'PENDING') throw new Error(held.kind);
     const state = verb === 'approve' ? 'APPROVED' : 'REJECTED';
@@ -326,8 +345,26 @@ it('uses the sent correlation even on a conflict and waits for the runner to mar
   });
 });
 
+it('cannot confirm a decision using only the login subject without a platform identity', async () => {
+  const subjectOnly = reviewer(undefined, { rasta_uid: undefined });
+  const write = gateway(200, { ...directApproval, decidedBy: subjectOnly.subject });
+  expect(
+    await approveQualification(subjectOnly, supplierId, qualificationId, approval, write.impl),
+  ).toEqual({ kind: 'UNKNOWN_OUTCOME', correlationId: expect.any(String) });
+  expect(write.calls).toHaveLength(1);
+});
+
+it('confirms the reserved rejection without returning its private reason or note', async () => {
+  await begin('REJECT_QUALIFICATION', rejection);
+  const write = gateway(200, directRejection);
+  expect(
+    await rejectQualification(session, supplierId, qualificationId, rejection, write.impl),
+  ).toEqual({ kind: 'CREATED', data: { id: qualificationId }, correlationId: expect.any(String) });
+  expect(write.calls).toHaveLength(1);
+});
+
 it.each([
-  [201, receipt, 'CREATED'],
+  [201, directApproval, 'CREATED'],
   [403, problem('FORBIDDEN'), 'FORBIDDEN'],
 ] as const)('does not issue recovery on %s', async (status, answer, kind) => {
   await begin();
