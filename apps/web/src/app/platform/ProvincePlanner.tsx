@@ -522,6 +522,7 @@ function serviceNames(services: ServiceMap): string[] {
 const paymentReconciliation = '/v1/payment-intents/sample/reconciliation';
 const paymentResolution = `${paymentReconciliation}/resolutions/sample` as const;
 const supplierDirectoryPath = '/v1/suppliers';
+const supplierDetailPath = `${supplierDirectoryPath}/sample` as const;
 const ownerIssuancePath = '/v1/rewards/me/issuance';
 const ownerPurchasePath = '/v1/rewards/me/purchase';
 const purchaseReversalsPath = `${ownerPurchasePath}/reversals` as const;
@@ -557,6 +558,7 @@ const apiOperations = [
   [`${ownerIssuancePath}/revocations`, 'economic', 'فهرست ابطال‌های پیش از ثبت امتیاز صدور'],
   [`${ownerIssuancePath}/revocation`, 'economic', 'پیگیری یک ابطال پیش از ثبت امتیاز صدور'],
   [supplierDirectoryPath, 'supplier', 'مشاهدهٔ فهرست تأمین‌کنندگان'],
+  [supplierDetailPath, 'supplier', 'مشاهدهٔ جزئیات تأمین‌کننده'],
   ['/v1/suppliers/sample/performance', 'supplier', 'مشاهدهٔ عملکرد تأمین‌کنندهٔ سازمان خود'],
   ['/v1/suppliers/registrations/lookup', 'supplier', 'پیگیری رسید ثبت تأمین‌کننده'],
   ['/v1/suppliers/qualifications', 'supplier', 'مشاهدهٔ صف بررسی صلاحیت تأمین‌کنندگان'],
@@ -693,6 +695,7 @@ function effectiveApiAccess(
   }
   if (
     enabled.has(supplierDirectoryPath) &&
+    enabled.has(supplierDetailPath) &&
     provinceApiAvailable('/v1/documents', hasModule, hasService)
   ) {
     enabled.add(credentialPicker.id);
@@ -3561,8 +3564,9 @@ function PlannerEditor({
                     </p>
                     {access.includesCredentialPicker && (
                       <p className="text-sm leading-6 text-content-muted">
-                        برای انتخاب سند از فهرست، هر دو مسیر اسناد و تأمین‌کنندگان باید فعال باشند.
-                        مجوز دسترسی متقاضی به اسناد جداگانه بررسی می‌شود.
+                        برای انتخاب سند، دسترسی به فهرست تأمین‌کنندگان، جزئیات تأمین‌کننده و فهرست
+                        اسناد لازم است. نمایش دلیل رد درخواست برای اصلاح آن نیز به جزئیات
+                        تأمین‌کننده نیاز دارد. مجوز دسترسی متقاضی به اسناد جداگانه بررسی می‌شود.
                       </p>
                     )}
                     <dl>
