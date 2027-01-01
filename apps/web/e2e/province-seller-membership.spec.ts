@@ -15,6 +15,7 @@ import { actingAccessToken } from '../src/test/session-token';
 import { expect, test, type Locator, type Page } from './expect';
 import { listenOnLoopback } from './fixtures/loopback-http';
 import { localActionReply } from './fixtures/province-action';
+import { isHomeReceiptQueue } from './fixtures/province-receipt-queue';
 import { signInMember } from './fixtures/settlement-session';
 
 type GatewayListener = Parameters<typeof listenOnLoopback>[0];
@@ -128,7 +129,7 @@ function sellerGateway(): SellerFixture {
   }
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
-    const { pathname: path } = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const { pathname: path, searchParams } = new URL(req.url ?? '/', 'http://127.0.0.1');
     if (req.method !== 'GET') commands.push(req.method + ' ' + path);
     if (
       !active ||
@@ -166,6 +167,7 @@ function sellerGateway(): SellerFixture {
       if (path === '/v1/wallets/provider/disclosure') return respond(res, 200, { simulated: true });
       if (path === '/v1/suppliers' || path === '/v1/assets' || path === '/v1/returns')
         return list([]);
+      if (active === buyer && isHomeReceiptQueue(path, searchParams)) return list([]);
       if (path === offersPath) {
         offerReads.push(active.id);
         if (active === seller) {

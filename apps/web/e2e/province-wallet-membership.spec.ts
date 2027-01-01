@@ -11,6 +11,7 @@ import type { Wallet } from '../src/server/wallet';
 import { actingAccessToken } from '../src/test/session-token';
 import { expect, test, type Page } from './expect';
 import { listenOnLoopback } from './fixtures/loopback-http';
+import { isHomeReceiptQueue } from './fixtures/province-receipt-queue';
 import { signInMember } from './fixtures/settlement-session';
 
 const person = {
@@ -177,6 +178,9 @@ function walletGateway() {
     if (path === '/v1/wallets/provider/disclosure') return reply({ simulated: true });
     if (path === '/v1/assets') return reply(empty);
     if (path === '/v1/purchase-order-approvals' && !searchParams.size) {
+      return reply({ items: [], nextCursor: null });
+    }
+    if (active === member && isHomeReceiptQueue(path, searchParams)) {
       return reply({ items: [], nextCursor: null });
     }
     if (path === '/v1/returns' && active === member) {

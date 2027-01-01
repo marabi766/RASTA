@@ -16,6 +16,7 @@ import { COMPLETED_ORDER, ORDER_ID } from '../src/test/return-fixtures';
 import { actingAccessToken } from '../src/test/session-token';
 import { expect, test, type Locator, type Page } from './expect';
 import { listenOnLoopback } from './fixtures/loopback-http';
+import { isHomeReceiptQueue } from './fixtures/province-receipt-queue';
 import { signInMember } from './fixtures/settlement-session';
 
 type GatewayListener = Parameters<typeof listenOnLoopback>[0];
@@ -182,6 +183,8 @@ function sellerGateway() {
         return refuse(res, 403, 'FORBIDDEN');
       }
       if (active === seller) {
+        // This seller is also the administrator for its own organization's purchases.
+        if (isHomeReceiptQueue(path, searchParams)) return list([]);
         if (['/v1/returns', '/v1/shipments', '/v1/suppliers'].includes(path)) return list([]);
         if (path === '/v1/warehouses') return list([warehouse]);
         if (path === '/v1/warehouses/' + warehouse.id) return respond(res, 200, warehouse);
