@@ -356,6 +356,70 @@ describe('supplier lifecycle', () => {
     ).rejects.toMatchObject({ code: 'BUSINESS_RULE_VIOLATION' });
   });
 
+  it('pages past an ACTIVE goods seller with an open suspension until reinstatement', async () => {
+    async function registerSeller() {
+      const org = organization();
+      const supplier = await asSupplier(org, () =>
+        w.suppliers.register({ displayName: 'Parts seller', capabilities: ['GOODS_SUPPLY'] }),
+      );
+      const submitted = await asSupplier(org, () =>
+        w.qualifications.submit(supplier.id, {
+          capability: 'GOODS_SUPPLY',
+          evidence: [{ documentId: 'DOC_PRIVATE', label: 'Private licence' }],
+        }),
+      );
+      await asOperator(() =>
+        w.qualifications.approve(supplier.id, submitted.id, { note: 'Private reviewer note' }),
+      );
+      return supplier;
+    }
+    const [first, second] = [await registerSeller(), await registerSeller()].sort((a, b) =>
+      a.id.localeCompare(b.id),
+    );
+    const organizationId = [first.organizationId, second.organizationId];
+    const page = () =>
+      asOperator(() =>
+        w.suppliers.search({ organizationId, qualifiedFor: 'GOODS_SUPPLY', limit: 1 }),
+      );
+    const eligible = () =>
+      asSupplier(first.organizationId, () => w.repository.isEligibleForOrder(first.organizationId));
+    const suspended = await asOperator(() =>
+      w.suspensions.suspend(first.id, {
+        reason: 'Private investigation',
+        latestSuspensionId: null,
+      }),
+    );
+    // Reproduce stale denormalized status without changing the open episode.
+    const setFixtureStatus = (status: 'ACTIVE' | 'SUSPENDED') =>
+      asSupplier(first.organizationId, () =>
+        w.prisma.client.supplier.updateMany({
+          where: { id: first.id, organizationId: first.organizationId },
+          data: { status },
+        }),
+      );
+    expect(await setFixtureStatus('ACTIVE')).toEqual({ count: 1 });
+    expect(await eligible()).toBe(false);
+    const open = await page();
+    expect(open.items.map(({ id }) => id)).toEqual([second.id]);
+    expect(open).toMatchObject({ hasMore: false, nextCursor: null });
+    const general = await asOperator(() => w.suppliers.search({ organizationId, limit: 1 }));
+    expect(general.items[0]).toMatchObject({ id: first.id, status: 'ACTIVE', qualifiedFor: [] });
+
+    expect(await setFixtureStatus('SUSPENDED')).toEqual({ count: 1 });
+    await asOperator(() =>
+      w.suspensions.reinstate(first.id, {
+        suspensionId: suspended.suspensions[0].id,
+        reason: 'Private reinstatement',
+      }),
+    );
+    expect(await eligible()).toBe(true);
+    const restored = await page();
+    expect(restored.items).toHaveLength(1);
+    expect(restored.items[0]).toMatchObject({ id: first.id, qualifiedFor: ['GOODS_SUPPLY'] });
+    expect(restored).toMatchObject({ hasMore: true, nextCursor: first.id });
+    expect(JSON.stringify([general, open, restored])).not.toMatch(/DOC_PRIVATE|Private/);
+  });
+
   it('excludes a suspended supplier from ListQualifiedFor', async () => {
     const org = organization();
     const supplier = await asSupplier(org, () =>

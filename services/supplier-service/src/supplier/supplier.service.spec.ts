@@ -1,6 +1,6 @@
 import { isRastaError, runWithContext, type RequestContext } from '@rasta/nest-common';
 import { SupplierRepository } from './supplier.repository';
-import { orderEligibilitySchema } from './dto';
+import { orderEligibilitySchema, supplierDirectoryViewSchema } from './dto';
 import { SupplierService, toStandingSnapshotPage } from './supplier.service';
 import {
   aQualification,
@@ -451,9 +451,11 @@ describe('the standing reads check their caller in the service too, not only in 
 
     function harness() {
       const findFirst = jest.fn().mockResolvedValue(seller);
+      const findMany = jest.fn();
+      const findUnique = jest.fn();
       const clock = jest.fn().mockResolvedValue([{ now }]);
-      const tx = { supplier: { findFirst }, $queryRawUnsafe: clock };
-      const transaction = jest.fn((read: (client: typeof tx) => Promise<boolean>) => read(tx));
+      const tx = { supplier: { findFirst, findMany, findUnique }, $queryRawUnsafe: clock };
+      const transaction = jest.fn((read: (client: typeof tx) => Promise<unknown>) => read(tx));
       const prisma = new FakePrisma();
       const repository = new SupplierRepository({ client: { $transaction: transaction } } as never);
       const service = new SupplierService(
@@ -464,8 +466,178 @@ describe('the standing reads check their caller in the service too, not only in 
       );
       const read = () =>
         asService('marketplace-service', () => service.orderEligibility(), organizationId);
-      return { read, findFirst, clock, transaction };
+      return { read, service, findFirst, findMany, findUnique, clock, transaction };
     }
+
+    function candidate(id: string) {
+      const organizationId = `ORG-${id}`;
+      const claim = { capability: 'GOODS_SUPPLY', organizationId };
+      return {
+        ...seller,
+        id,
+        organizationId,
+        displayName: 'Parts seller',
+        status: 'ACTIVE',
+        capabilities: [claim],
+        qualifications: [{ ...claim, ...approval, state: 'APPROVED' }],
+      };
+    }
+
+    it('counts only eligible goods sellers for the page, lookahead and next cursor', async () => {
+      const { service, findMany, clock, transaction } = harness();
+      const first = candidate('SUP_A');
+      const second = candidate('SUP_B');
+      const third = candidate('SUP_C');
+      const episode = { organizationId: first.organizationId, suspendedAt, reinstatedAt: null };
+      findMany
+        .mockResolvedValueOnce([{ ...first, suspensions: [episode] }, second])
+        .mockResolvedValueOnce([third])
+        .mockResolvedValueOnce([third]);
+      const page = await asOperatorOf(OTHER_ORG, () =>
+        service.listQualifiedFor({ capability: 'GOODS_SUPPLY', limit: 1 }),
+      );
+      expect(page.items.map(({ id }) => id)).toEqual([second.id]);
+      expect(page.hasMore).toBe(true);
+      expect(page.nextCursor).toBe(second.id);
+      expect(transaction).toHaveBeenCalledWith(expect.any(Function), {
+        isolationLevel: 'RepeatableRead',
+      });
+      expect(clock).toHaveBeenCalledTimes(1);
+      const query = findMany.mock.calls[0][0];
+      expect(query).toMatchObject({
+        where: {
+          status: 'ACTIVE',
+          qualifications: {
+            some: { state: 'APPROVED', capability: 'GOODS_SUPPLY', decidedAt: { lte: now } },
+          },
+        },
+        take: 2,
+        orderBy: { id: 'asc' },
+      });
+      expect(query.select.qualifications.select).toEqual({
+        organizationId: true,
+        capability: true,
+        state: true,
+        submittedAt: true,
+        decidedAt: true,
+      });
+      expect(query.select.suspensions.select).toEqual({
+        organizationId: true,
+        suspendedAt: true,
+        reinstatedAt: true,
+      });
+      expect(findMany.mock.calls[1][0].where.id).toEqual({ gt: second.id });
+      const next = await asOperatorOf(OTHER_ORG, () =>
+        service.search({ qualifiedFor: 'GOODS_SUPPLY', cursor: second.id, limit: 1 }),
+      );
+      expect(findMany.mock.calls[2][0].where.id).toEqual({ gt: second.id });
+      expect(next.items.map(({ id }) => id)).toEqual([third.id]);
+      expect(next).toMatchObject({ hasMore: false, nextCursor: null });
+    });
+
+    it('scans past a whole batch of invalid histories and ignores foreign suspensions', async () => {
+      const { service, findMany } = harness();
+      const first = candidate('SUP_A');
+      const second = candidate('SUP_B');
+      const third = candidate('SUP_C');
+      const episode = { organizationId: second.organizationId, suspendedAt, reinstatedAt: now };
+      findMany
+        .mockResolvedValueOnce([
+          { ...first, qualifications: [...first.qualifications, ...first.qualifications] },
+          { ...second, suspensions: [episode, episode] },
+        ])
+        .mockResolvedValueOnce([{ ...third, suspensions: [{ ...episode, reinstatedAt: null }] }]);
+      const page = await asOperatorOf(OTHER_ORG, () =>
+        service.search({ qualifiedFor: 'GOODS_SUPPLY', limit: 1 }),
+      );
+      expect(findMany.mock.calls[0][0].where).not.toHaveProperty('suspensions');
+      expect(findMany.mock.calls[1][0].where.id).toEqual({ gt: second.id });
+      expect(page.items.map(({ id }) => id)).toEqual([third.id]);
+      expect(page).toMatchObject({ hasMore: false, nextCursor: null });
+    });
+
+    it('keeps claims visible and restores the badge only for a valid reinstatement', async () => {
+      const { service, findMany } = harness();
+      const first = candidate('SUP_A');
+      const episode = { organizationId: first.organizationId, suspendedAt, reason: 'PRIVATE' };
+      const browse = () => asOperatorOf(OTHER_ORG, () => service.search({ limit: 1 }));
+      for (const reinstatedAt of [null, future, submittedAt, now]) {
+        findMany.mockResolvedValueOnce([{ ...first, suspensions: [{ ...episode, reinstatedAt }] }]);
+        const [item] = (await browse()).items;
+        expect(supplierDirectoryViewSchema.parse(item)).toEqual(item);
+        expect(item.capabilities).toEqual(['GOODS_SUPPLY']);
+        expect(item.qualifiedFor).toEqual(reinstatedAt === now ? ['GOODS_SUPPLY'] : []);
+      }
+    });
+
+    it('cannot qualify a seller with a different organization’s approval', async () => {
+      const { service, findMany } = harness();
+      const first = candidate('SUP_A');
+      findMany.mockResolvedValueOnce([
+        { ...first, qualifications: candidate('SUP_B').qualifications },
+      ]);
+      const page = await asOperatorOf(OTHER_ORG, () =>
+        service.search({
+          qualifiedFor: 'GOODS_SUPPLY',
+          organizationId: [first.organizationId],
+          limit: 1,
+        }),
+      );
+      expect(findMany.mock.calls[0][0].where).toMatchObject({
+        organizationId: { in: [first.organizationId] },
+        suspensions: {
+          none: {
+            organizationId: first.organizationId,
+            OR: [{ reinstatedAt: null }, { reinstatedAt: { gt: now } }],
+          },
+        },
+      });
+      expect(page.items).toEqual([]);
+    });
+
+    it('uses only owner evidence for the private badge and excludes unrelated claims', async () => {
+      const { service, findUnique } = harness();
+      const owner = aSupplier();
+      const goods = { ...APPROVED, capability: 'GOODS_SUPPLY', ...approval };
+      const evidence = APPROVED.evidence.map((item) => ({ ...item, organizationId: OTHER_ORG }));
+      findUnique.mockResolvedValueOnce({
+        ...owner,
+        capabilities: [{ organizationId: OTHER_ORG, capability: 'WORKSHOP_SERVICE' }],
+        qualifications: [
+          { ...goods, evidence },
+          { ...goods, organizationId: OTHER_ORG, evidence },
+        ],
+        suspensions: [{ organizationId: OTHER_ORG, suspendedAt, reinstatedAt: null }],
+      });
+      const detail = await asOwner(() => service.get(owner.id));
+      expect(detail.capabilities).toEqual([]);
+      expect(detail.qualifiedFor).toEqual(['GOODS_SUPPLY']);
+      expect(detail.qualifications).toHaveLength(1);
+      expect(detail.qualifications[0]).toMatchObject({ current: true, evidence: [] });
+      expect(detail.suspensions).toEqual([]);
+    });
+
+    it('surfaces an unavailable directory clock instead of reporting an empty page', async () => {
+      const { service, clock, findMany } = harness();
+      clock.mockResolvedValueOnce([]);
+      await expect(
+        asOperatorOf(OTHER_ORG, () =>
+          service.listQualifiedFor({ capability: 'GOODS_SUPPLY', limit: 1 }),
+        ),
+      ).rejects.toThrow('did not return a timestamp');
+      expect(findMany).not.toHaveBeenCalled();
+    });
+
+    it('propagates an unavailable next batch without returning a partial page', async () => {
+      const { service, findMany } = harness();
+      const first = candidate('SUP_A');
+      findMany
+        .mockResolvedValueOnce([first, { ...candidate('SUP_B'), qualifications: [] }])
+        .mockRejectedValueOnce(new Error('read unavailable'));
+      await expect(
+        asOperatorOf(OTHER_ORG, () => service.search({ qualifiedFor: 'GOODS_SUPPLY', limit: 1 })),
+      ).rejects.toThrow('read unavailable');
+    });
 
     it('uses one database instant and only the signed active seller’s standing dates', async () => {
       const { read, findFirst, clock, transaction } = harness();

@@ -6,7 +6,12 @@ import { transactionNow } from '../shared/clock';
 import type { SupplierCapability } from './capabilities';
 import type { QualificationStateName } from './qualification.state-machine';
 import type { SupplierStatusName } from './suspension.state-machine';
-import type { QualificationRow } from './views';
+import {
+  currentlyQualifiedFor,
+  hasValidOrderStanding,
+  type DirectoryRow,
+  type QualificationRow,
+} from './views';
 
 /**
  * Every read and write of this service's own tables.
@@ -56,7 +61,7 @@ import type { QualificationRow } from './views';
  */
 
 /**
- * Everything the detail and directory projections read, in one shape.
+ * Private detail only. The directory has its own narrow selection below.
  *
  * `satisfies` rather than `as const`: the latter makes the `orderBy` arrays
  * readonly, and Prisma's generated input types require mutable ones. This still
@@ -68,18 +73,46 @@ import type { QualificationRow } from './views';
  * millisecond would render in an arbitrary order that changes between reads.
  */
 const SUPPLIER_INCLUDE = {
-  capabilities: { select: { capability: true } },
+  capabilities: { select: { organizationId: true, capability: true } },
   qualifications: {
     orderBy: [{ submittedAt: 'asc' }, { id: 'asc' }],
     include: {
       evidence: {
         orderBy: [{ attachedAt: 'asc' }, { id: 'asc' }],
-        select: { documentId: true, label: true },
+        select: { organizationId: true, documentId: true, label: true },
       },
     },
   },
   suspensions: { orderBy: [{ suspendedAt: 'desc' }, { id: 'desc' }] },
 } satisfies Prisma.SupplierInclude;
+
+const DIRECTORY_SELECT = {
+  id: true,
+  organizationId: true,
+  displayName: true,
+  status: true,
+  registeredAt: true,
+  capabilities: { select: { organizationId: true, capability: true } },
+  qualifications: {
+    where: { state: 'APPROVED' },
+    select: {
+      organizationId: true,
+      capability: true,
+      state: true,
+      submittedAt: true,
+      decidedAt: true,
+    },
+  },
+  suspensions: {
+    select: { organizationId: true, suspendedAt: true, reinstatedAt: true },
+  },
+} satisfies Prisma.SupplierSelect;
+
+// These relations join on the supplier/qualification id alone. Only the
+// seller's own organization can supply its claims and standing evidence.
+function belongsTo(organizationId: string): (row: { organizationId: string }) => boolean {
+  return (row) => row.organizationId === organizationId;
+}
 
 export interface CreateSupplierInput {
   id: string;
@@ -225,34 +258,7 @@ export class SupplierRepository {
             },
           },
         });
-        if (!row || row.organizationId !== organizationId || row.qualifications.length !== 1) {
-          return false;
-        }
-        const [approval] = row.qualifications;
-        if (
-          !approval?.decidedAt ||
-          !(
-            row.registeredAt <= approval.submittedAt &&
-            approval.submittedAt <= approval.decidedAt &&
-            approval.decidedAt <= asOf
-          )
-        ) {
-          return false;
-        }
-
-        // ACTIVE requires every suspension to have ended by asOf. A new
-        // suspension can start at the previous reinstatement, never before it.
-        let previousEnd = row.registeredAt;
-        for (const { suspendedAt, reinstatedAt } of row.suspensions) {
-          if (
-            !reinstatedAt ||
-            !(previousEnd <= suspendedAt && suspendedAt <= reinstatedAt && reinstatedAt <= asOf)
-          ) {
-            return false;
-          }
-          previousEnd = reinstatedAt;
-        }
-        return true;
+        return row?.organizationId === organizationId && hasValidOrderStanding(row, asOf);
       },
       { isolationLevel: 'RepeatableRead' },
     );
@@ -551,7 +557,25 @@ export class SupplierRepository {
    */
   async findSupplier(id: string) {
     return runUnscoped('a supplier is located before its owner is checked', () =>
-      this.prisma.client.supplier.findUnique({ where: { id }, include: SUPPLIER_INCLUDE }),
+      this.prisma.client.$transaction(
+        async (tx) => {
+          const asOf = await transactionNow(tx);
+          const row = await tx.supplier.findUnique({ where: { id }, include: SUPPLIER_INCLUDE });
+          if (!row) return null;
+          const owned = belongsTo(row.organizationId);
+          return {
+            ...row,
+            asOf,
+            capabilities: row.capabilities.filter(owned),
+            qualifications: row.qualifications.filter(owned).map((qualification) => ({
+              ...qualification,
+              evidence: qualification.evidence.filter(owned),
+            })),
+            suspensions: row.suspensions.filter(owned),
+          };
+        },
+        { isolationLevel: 'RepeatableRead' },
+      ),
     );
   }
 
@@ -729,11 +753,9 @@ export class SupplierRepository {
    * offset silently skips or duplicates rows when it does
    * (`packages/contracts/src/common/pagination.ts`).
    *
-   * `qualifiedFor` filters on an approved qualification **and** an unsuspended
-   * supplier, in the query, so the "a suspended supplier cannot be returned as
-   * currently qualified" rule is enforced before pagination rather than after —
-   * filtering a page afterwards would return short pages and eventually drop
-   * rows entirely.
+   * A batch of SQL candidates can contain invalid goods histories. Count
+   * only verified rows toward both the page and its one-row lookahead, and
+   * scan subsequent batches in the same snapshot using the last candidate's id.
    *
    * `qualifiedFor` therefore *implies* `status: ACTIVE`. The contradictory
    * combination — `?status=SUSPENDED&qualifiedFor=WORKSHOP_SERVICE` — cannot
@@ -741,37 +763,91 @@ export class SupplierRepository {
    * why, rather than letting one filter silently overwrite the other and answer
    * a question nobody asked.
    */
-  async searchDirectory(filter: DirectoryFilter) {
+  async searchDirectory(filter: DirectoryFilter): Promise<DirectoryRow[]> {
     const status = filter.qualifiedFor
       ? { status: 'ACTIVE' as const }
       : filter.status
         ? { status: filter.status }
         : {};
 
+    const goods = filter.qualifiedFor === 'GOODS_SUPPLY';
+    const organizationId =
+      filter.organizationIds?.length === 1 ? filter.organizationIds[0] : undefined;
+    const take = filter.limit + 1;
     return runUnscoped(
       'the supplier directory is an explicitly cross-tenant catalogue (docs/04 § 4.10); ' +
         'the projection in views.ts carries catalogue-safe fields only',
       () =>
-        this.prisma.client.supplier.findMany({
-          where: {
-            ...status,
-            ...(filter.capability
-              ? { capabilities: { some: { capability: filter.capability } } }
-              : {}),
-            ...(filter.qualifiedFor
-              ? {
-                  qualifications: { some: { capability: filter.qualifiedFor, state: 'APPROVED' } },
-                }
-              : {}),
-            ...(filter.organizationIds
-              ? { organizationId: { in: [...filter.organizationIds] } }
-              : {}),
-            ...(filter.cursor ? { id: { gt: filter.cursor } } : {}),
+        this.prisma.client.$transaction(
+          async (tx) => {
+            const asOf = await transactionNow(tx);
+            const where: Prisma.SupplierWhereInput = {
+              ...status,
+              ...(filter.capability
+                ? { capabilities: { some: { capability: filter.capability } } }
+                : {}),
+              ...(filter.qualifiedFor && {
+                qualifications: {
+                  some: {
+                    capability: filter.qualifiedFor,
+                    state: 'APPROVED',
+                    ...(goods && { decidedAt: { lte: asOf } }),
+                  },
+                },
+              }),
+              // A negative relation filter is safe only when we can bind it
+              // to the seller's tenant. Otherwise check ownership per row.
+              ...(goods &&
+                organizationId && {
+                  suspensions: {
+                    none: {
+                      organizationId,
+                      OR: [{ reinstatedAt: null }, { reinstatedAt: { gt: asOf } }],
+                    },
+                  },
+                }),
+              ...(filter.organizationIds && {
+                organizationId: { in: [...filter.organizationIds] },
+              }),
+            };
+            const rows: DirectoryRow[] = [];
+            let cursor = filter.cursor;
+            while (rows.length < take) {
+              const batch = await tx.supplier.findMany({
+                where: { ...where, ...(cursor && { id: { gt: cursor } }) },
+                select: DIRECTORY_SELECT,
+                orderBy: { id: 'asc' },
+                take,
+              });
+              for (const candidate of batch) {
+                cursor = candidate.id;
+                const owned = belongsTo(candidate.organizationId);
+                const row = {
+                  ...candidate,
+                  asOf,
+                  capabilities: candidate.capabilities.filter(owned),
+                  qualifications: candidate.qualifications.filter(owned),
+                  suspensions: candidate.suspensions.filter(owned),
+                };
+                if (
+                  filter.capability &&
+                  !row.capabilities.some((c) => c.capability === filter.capability)
+                )
+                  continue;
+                if (
+                  filter.qualifiedFor &&
+                  !currentlyQualifiedFor(row).includes(filter.qualifiedFor)
+                )
+                  continue;
+                rows.push(row);
+                if (rows.length === take) break;
+              }
+              if (batch.length < take) break;
+            }
+            return rows;
           },
-          include: SUPPLIER_INCLUDE,
-          orderBy: { id: 'asc' },
-          take: filter.limit + 1,
-        }),
+          { isolationLevel: 'RepeatableRead' },
+        ),
     );
   }
 

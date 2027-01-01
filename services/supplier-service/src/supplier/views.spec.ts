@@ -31,6 +31,7 @@ function row(overrides: Partial<SupplierRow> = {}): SupplierRow {
     status: 'ACTIVE',
     registeredBy: 'USR_OWNER',
     registeredAt: new Date('2026-01-01T00:00:00.000Z'),
+    asOf: new Date('2026-06-01T00:00:00.000Z'),
     capabilities: [{ capability: 'WORKSHOP_SERVICE' }, { capability: 'GOODS_SUPPLY' }],
     qualifications: [
       {
@@ -143,6 +144,35 @@ describe('what the directory must never leak', () => {
 });
 
 describe('qualifiedFor', () => {
+  it('withholds only the goods badge for an ACTIVE seller with an open episode', () => {
+    const workshop = row().qualifications[0];
+    const goods = { ...workshop, id: 'QLF_3', capability: 'GOODS_SUPPLY' as const };
+    const seller = row({ qualifications: [goods, workshop], suspensions: SUSPENDED.suspensions });
+    const directory = toDirectoryView(seller);
+    expect(directory.status).toBe('ACTIVE');
+    expect(directory.capabilities).toContain('GOODS_SUPPLY');
+    expect(directory.qualifiedFor).toEqual(['WORKSHOP_SERVICE']);
+    expect(toDetailView(seller, REVIEWER).qualifications[0]).toMatchObject({
+      state: 'APPROVED',
+      current: false,
+    });
+
+    const open = seller.suspensions[0];
+    const boundary = new Date('2026-05-01T00:00:00.000Z');
+    seller.suspensions = [
+      { ...open, id: 'SSP_2', suspendedAt: boundary, reinstatedAt: seller.asOf },
+      { ...open, reinstatedAt: boundary },
+    ];
+    const restored = toDirectoryView(seller);
+    expect(restored.qualifiedFor).toEqual(['GOODS_SUPPLY', 'WORKSHOP_SERVICE']);
+    expect(Object.keys(restored).sort()).toEqual([...DIRECTORY_VIEW_FIELDS].sort());
+    expect(JSON.stringify(restored)).not.toContain(open.reason);
+    expect(JSON.stringify(restored)).not.toContain('DOC_PRIVATE_LICENCE');
+    const detail = toDetailView(seller, REVIEWER);
+    expect(detail.qualifications[0].current).toBe(true);
+    expect(detail.suspensions.map(({ id }) => id)).toEqual(['SSP_2', 'SSP_1']);
+  });
+
   it('lists only approved capabilities, never submitted ones', () => {
     expect(toDirectoryView(row()).qualifiedFor).toEqual(['WORKSHOP_SERVICE']);
   });
