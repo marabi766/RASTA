@@ -3,7 +3,12 @@ import { contextTagFor } from '@/server/context-tag';
 import { webServerEnv } from '@/server/env';
 import { fetchStock, type StockItemSummary } from '@/server/inventory';
 import { inventoryReplayWindowSeconds } from '@/server/inventory-replay';
-import { mintReservationSubmission, type ReserveStockInput } from '@/server/inventory-reservations';
+import {
+  fetchActiveReservations,
+  mintReservationSubmission,
+  type ReserveStockInput,
+  type StockReservation,
+} from '@/server/inventory-reservations';
 import type { OrderDetail } from '@/server/orders';
 import type { WebSession } from '@/server/session';
 import { signPayload } from '@/server/signed-payload';
@@ -73,15 +78,18 @@ export function reservationOrderTag(order: OrderDetail): string {
   );
 }
 
-export function reservationLines(
-  warehouseId: string,
-  products: ShipmentStock | null,
-): {
+type ReservationSnapshot = {
+  entries: { balance: StockItemSummary; required: number }[];
   lines: ReserveStockInput['lines'];
   stockTag: string | null;
   balanceTag: string;
   heldTag: string;
-} | null {
+};
+
+export function reservationLines(
+  warehouseId: string,
+  products: ShipmentStock | null,
+): ReservationSnapshot | null {
   if (!products?.size) return null;
   const balances = new Map<string, { balance: StockItemSummary; required: number }>();
   let sufficient = true;
@@ -117,6 +125,7 @@ export function reservationLines(
       ]),
     );
   return {
+    entries,
     lines: entries.map(({ balance, required }) => ({
       stockItemId: balance.id,
       quantity: required,
@@ -127,14 +136,52 @@ export function reservationLines(
   };
 }
 
+// The adapter verifies tenant, holder, active status, stock item and order on every row.
+// Only a fully empty read permits a new request. A partial or ambiguous set needs review.
+export async function readOrderHolds(
+  session: WebSession,
+  orderId: string,
+  { entries }: ReservationSnapshot,
+): Promise<StockReservation[] | null> {
+  const holds: StockReservation[] = [];
+  const seen = new Set<string>();
+  for (let i = 0; i < entries.length; i += STOCK_READ_BATCH) {
+    const batch = entries.slice(i, i + STOCK_READ_BATCH);
+    const reads = await Promise.all(
+      batch.map(async ({ balance, required }) => ({
+        balance,
+        required,
+        result: await fetchActiveReservations(session, balance.id, undefined, orderId),
+      })),
+    );
+    for (const { balance, required, result } of reads) {
+      if (result.kind !== 'OK') return null;
+      const { items, hasMore, nextCursor } = result.data;
+      if (hasMore || nextCursor !== null || items.length > 1) return null;
+      const [hold] = items;
+      if (!hold) continue;
+      // This form always reserves the full quantity without an expiry.
+      if (
+        hold.warehouseId !== balance.warehouseId ||
+        hold.quantity !== required ||
+        hold.expiresAt !== null ||
+        balance.reservedQuantity < required ||
+        seen.has(hold.id)
+      )
+        return null;
+      seen.add(hold.id);
+      holds.push(hold);
+    }
+  }
+  return holds.length === 0 || holds.length === entries.length ? holds : null;
+}
+
 export function mintShipmentReservation(
   session: WebSession,
   order: OrderDetail,
   warehouseId: string,
-  products: ShipmentStock | null,
+  stockTag: string,
 ): string | null {
-  const snapshot = reservationLines(warehouseId, products);
-  if (!snapshot?.stockTag) return null;
   const submission = mintReservationSubmission(session, { action: 'reserve' });
   if (!submission) return null;
   return signPayload(
@@ -144,7 +191,7 @@ export function mintShipmentReservation(
       orderId: order.id,
       orderTag: reservationOrderTag(order),
       warehouseId,
-      stockTag: snapshot.stockTag,
+      stockTag,
       submission,
     },
     inventoryReplayWindowSeconds(),

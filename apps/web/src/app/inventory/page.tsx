@@ -55,7 +55,15 @@ import {
 import { ShipmentReservation } from './ShipmentReservation';
 import { mintPreparedShipment, readShipmentPreparation } from './shipment-preparation';
 import { shipmentReservationRetry } from './shipment-reservation-retry';
-import { mintShipmentReservation, readShipmentStock, type ShipmentStock } from './shipment-stock';
+import { signSelection } from './shipments/[id]/shipment-holds';
+import {
+  mintShipmentReservation,
+  readOrderHolds,
+  readShipmentStock,
+  reservationLines,
+  reservationOrderTag,
+  type ShipmentStock,
+} from './shipment-stock';
 import { shipmentNavigation } from './shipment-navigation';
 import { actingScope } from '@/server/session-organization';
 import {
@@ -296,7 +304,15 @@ async function prepareShipment(
 
   const products = await readShipmentStock(session, chosen, order.lines);
   const { pending, marker } = await shipmentReservationRetry(session, order.id, chosen);
-  const reservation = pending?.replay ?? mintShipmentReservation(session, order, chosen, products);
+  const snapshot = reservationLines(chosen, products);
+  const holds =
+    !pending && snapshot ? await readOrderHolds(session, order.id, snapshot) : undefined;
+  const reservation =
+    pending?.replay ??
+    (holds?.length === 0 && snapshot?.stockTag
+      ? mintShipmentReservation(session, order, chosen, snapshot.stockTag)
+      : null);
+  const orderTag = reservationOrderTag(order);
   const binding = submissionBinding(session);
   const scope = { kind: 'WAREHOUSE', warehouseId: chosen } as const;
   const shipmentOrder = {
@@ -325,6 +341,16 @@ async function prepareShipment(
             csrfToken={session.csrfToken}
             marker={marker}
             replay={reservation}
+            existing={
+              holds === null
+                ? null
+                : holds?.map((hold) => ({
+                    id: hold.id,
+                    stockItemId: hold.stockItemId,
+                    quantity: hold.quantity,
+                    select: signSelection(session, hold, orderTag),
+                  }))
+            }
             retryAfterSeconds={pending?.retryAfterSeconds}
             warehouseHref={shipmentOrder.warehouseHref}
           />
