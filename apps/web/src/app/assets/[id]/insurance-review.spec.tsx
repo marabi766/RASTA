@@ -1721,6 +1721,66 @@ describe('renewal after losing the tab receipt', () => {
     },
   );
 
+  it('shows the closed renewal window and still opens the selected saved receipt without reconciling', async () => {
+    const choices = ['sealed-earlier-price', 'sealed-later-price'];
+    const pendingOffer = { ...offer, premiumMinor: '9007199254740993' };
+    const saved = { kind: 'CHOICES', choices, unresolved: true } as const;
+    recovery
+      .mockResolvedValueOnce(saved)
+      .mockResolvedValueOnce({
+        kind: 'PENDING_REVIEW',
+        renewalWindowClosed: true,
+        sample: receipt.sample,
+        window: receipt.window,
+        offer: pendingOffer,
+      })
+      .mockResolvedValueOnce(saved)
+      .mockResolvedValueOnce({ ...receipt, unresolved: true });
+    const page = render(
+      <InsuranceReview {...renewalProps} review={renewal} renewalHref={renewalHref} />,
+    );
+    fireEvent.click(screen.getByRole('button', savedOnly));
+    const inspect = await screen.findByRole('button', inspectPending);
+    expectNoReceipt(policyId);
+    fireEvent.click(inspect);
+    const message = await screen.findByText(/بازهٔ تمدید این بیمه‌نامه بسته است/);
+    expect(message.closest('[dir]')).toHaveAttribute('dir', 'rtl');
+    expect(message).toHaveTextContent(/نتیجهٔ تمدید آزمایشی هنوز مشخص نیست/);
+    const pendingPrice = 'حق بیمهٔ نمونه ' + formatMoney(pendingOffer.premiumMinor);
+    expect(screen.getByText(pendingPrice)).toBeVisible();
+    expect(
+      screen
+        .queryAllByText(/ریال/)
+        .map((node) => node.textContent)
+        .filter((text) => text !== premiumLabel && text !== deductibleLabel),
+    ).toEqual([pendingPrice, 'فرانشیز نمونه ' + formatMoney(pendingOffer.deductibleMinor)]);
+    expect(screen.queryByRole('button', reconcilePending)).toBeNull();
+    expect(screen.queryByRole('button', policyLookup)).toBeNull();
+    expect(screen.queryByRole('heading', heading)).toBeNull();
+    expect(screen.queryByText(/^رسید شبیه‌سازی|هیچ پرداختی انجام نشد/)).toBeNull();
+    fireEvent.click(screen.getByRole('button', savedOnly));
+    fireEvent.click(await screen.findByRole('button', { name: 'نمایش رسید تمدید شمارهٔ ۲' }));
+    expect(await screen.findByRole('heading', heading)).toBeVisible();
+    expect(
+      screen.getByText('حق بیمهٔ نمونه ' + formatMoney(receipt.offer.premiumMinor)),
+    ).toBeVisible();
+    expect(screen.queryByText(pendingPrice)).toBeNull();
+    expect(screen.getByText(unanswered)).toBeVisible();
+    expect(screen.queryByRole('button', reconcilePending)).toBeNull();
+    expectReceiptRecord(policyId);
+    expect(recovery.mock.calls.map((call) => call[3])).toEqual([
+      'SAVED_CHOICES',
+      { inspectPending: choices[0] },
+      'SAVED_CHOICES',
+      { choice: choices[1] },
+    ]);
+    for (const token of choices) {
+      expect(page.container.innerHTML).not.toContain(token);
+      expect(JSON.stringify(sessionStorage)).not.toContain(token);
+    }
+    expect(action).not.toHaveBeenCalled();
+  });
+
   it('keeps an unanswered attempt visible while choosing the only saved simulation', async () => {
     const choice = 'sealed-saved-renewal';
     recovery

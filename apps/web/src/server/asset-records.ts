@@ -1616,6 +1616,7 @@ const recoveredReceipt = z.union([
   receiptChoices,
   pendingSaleTerms.extend({
     status: z.literal('PENDING_REVIEW'),
+    renewalWindowClosed: z.literal(true).optional(),
     reviewProof: opaqueBinding,
   }),
   simulationReceipt.options[0].extend({
@@ -2354,7 +2355,18 @@ export async function reviewInsuranceQuote(
 export type InsuranceRecoveryResult =
   | (VerifiedReceipt & { unresolved?: true })
   | { kind: 'CHOICES'; choices: string[]; unresolved?: boolean }
-  | (ReviewedTerms & { kind: 'PENDING_REVIEW'; reference: string; coverageOverlap?: true })
+  | (ReviewedTerms & {
+      kind: 'PENDING_REVIEW';
+      reference: string;
+      coverageOverlap?: true;
+      renewalWindowClosed?: never;
+    })
+  | (ReviewedTerms & {
+      kind: 'PENDING_REVIEW';
+      renewalWindowClosed: true;
+      reference?: never;
+      coverageOverlap?: never;
+    })
   | { kind: 'UNVERIFIED' }
   | { kind: 'EXPIRED' }
   | { kind: 'TERMS_CHANGED' }
@@ -2772,11 +2784,12 @@ async function recoverInsuranceReceipt(
       result.data.status !== 'PENDING_REVIEW' ||
       pendingAction !== 'INSPECT' ||
       !selected ||
+      (!renewal && result.data.renewalWindowClosed) ||
       (renewal &&
         (!source || !fresh.renewal || result.data.selection.coverageOverlap !== undefined))
     )
       return { kind: 'UNAVAILABLE' };
-    const { selection, ownershipBinding, reviewProof } = result.data;
+    const { selection, ownershipBinding, reviewProof, renewalWindowClosed } = result.data;
     const { sample, window, offer } = selection;
     if (fresh.renewal && Date.parse(window.validFrom) !== renewalStart(fresh.renewal.validTo))
       return { kind: 'UNAVAILABLE' };
@@ -2801,11 +2814,18 @@ async function recoverInsuranceReceipt(
           offer.premiumMinor,
           offer.deductibleMinor,
           ...(!renewal ? [selection.coverageOverlap === true] : []),
+          ...(renewalWindowClosed ? [true] : []),
         ]),
       )
       .digest('base64url');
     if (!timingSafeEqual(Buffer.from(proof), Buffer.from(reviewProof)))
       return { kind: 'UNAVAILABLE' };
+    // An inspection may cross the policy boundary in transit. Keep the signed
+    // terms visible without issuing a reference that could authorize a lookup.
+    if (renewalWindowClosed || (fresh.renewal && !canPreviewRenewal(fresh.renewal, new Date())))
+      return expired()
+        ? { kind: 'EXPIRED' }
+        : { kind: 'PENDING_REVIEW', renewalWindowClosed: true, sample, window, offer };
     // The owner must see these exact terms before a lookup. This reference
     // cannot authorize dispatch, open a saved receipt or extend the list's life.
     const reference = await new EncryptJWT({
