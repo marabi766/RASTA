@@ -31,6 +31,11 @@ const assetId = 'AST_01J00000000000000000000000';
 const now = new Date('2028-02-28T23:59:30Z');
 const tomorrow = new Date('2028-02-29T00:00:01Z');
 const opaqueSelection = /^[\w-]{43}$/;
+const sealedDraft = /^[\w-]+\.\.[\w-]+\.[\w-]+\.[\w-]+$/;
+const pairedDrafts = {
+  sampleA: expect.stringMatching(sealedDraft),
+  sampleB: expect.stringMatching(sealedDraft),
+};
 const window = fixtureSaleWindow(now);
 const policyScope = { organizationId: session.organizationId, assetId, deletedAt: null };
 const saleAttemptScope = {
@@ -219,6 +224,10 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
             sampleB: expect.stringMatching(opaqueSelection),
           }),
         },
+        ...(offers.sampleA.status === 'AVAILABLE' &&
+          offers.sampleB.status === 'AVAILABLE' && {
+            saleDrafts: pairedDrafts,
+          }),
       },
     });
     expectNotDisclosed(result, [
@@ -236,6 +245,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
           recoveryKey: z.string(),
           tokens: z.record(z.string(), z.string().min(1)),
           selections: z.record(z.string(), z.string().regex(opaqueSelection)),
+          saleDrafts: z.record(z.string(), z.string().regex(sealedDraft)).optional(),
         }),
       })
       .parse(result).review;
@@ -474,6 +484,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
         recoveryKey: expect.any(String),
         tokens: { sampleB: expect.any(String) },
         selections: { sampleB: expect.stringMatching(opaqueSelection) },
+        saleDrafts: { sampleB: expect.stringMatching(sealedDraft) },
       },
     });
     expectNotDisclosed(fresh, [
@@ -539,6 +550,57 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       ]);
     });
 
+    it('reopens a repriced unsubmitted choice for comparison and dispatches only a freshly confirmed sale once', async () => {
+      sampleA.quote.mockResolvedValue({ window, offer: first });
+      sampleB.quote.mockResolvedValue({ window, offer: second });
+      const saved = await comparison({ sampleA: first, sampleB: second });
+      const draft = z.string().regex(sealedDraft).parse(saved.saleDrafts?.sampleB);
+      const original = await reviewToken(saved.tokens.sampleB, second);
+      const current = { ...second, premiumMinor: first.premiumMinor };
+      sampleB.quote.mockResolvedValue({ window, offer: current });
+      const offers = { sampleA: first, sampleB: current };
+      const loaded = await comparison(offers);
+      const reopened = await portal.freshInsuranceComparison(
+        session,
+        assetId,
+        null,
+        loaded.recoveryKey,
+        draft,
+      );
+      expect(reopened).toEqual({
+        kind: 'COMPARISON',
+        previousSale: { sample: 'sampleB', window, offer: second },
+        quote: { source: 'FIXTURE', window, offers },
+        selections: loaded.selections,
+        tokens: { sampleA: expect.any(String), sampleB: expect.any(String) },
+        saleDrafts: pairedDrafts,
+      });
+      expectNotDisclosed(reopened, [
+        draft,
+        original.confirmation,
+        ...firstBindings,
+        ...bindings,
+        session.accessToken,
+      ]);
+      const { tokens } = z
+        .object({ tokens: z.object({ sampleB: z.string().min(1) }) })
+        .parse(reopened);
+      expect(tokens.sampleB).not.toBe(saved.tokens.sampleB);
+      await expect(confirm(draft)).resolves.toBeUndefined();
+      await expect(confirm(tokens.sampleB)).resolves.toBeUndefined();
+      await expect(confirm(original.confirmation)).resolves.toMatchObject({ kind: 'CHANGED' });
+      const fresh = await reviewToken(tokens.sampleB, current);
+      expect(fresh.confirmation).not.toBe(original.confirmation);
+      expect(posts).toHaveLength(0);
+      noDispatch();
+      expect(await attempts.findMany({ where: saleAttemptScope })).toEqual([]);
+      await expectIdempotentSimulation(fresh.confirmation, {}, bindings[0], current);
+      expect(await attempts.findMany({ where: saleAttemptScope })).toMatchObject([
+        { state: 'COMPLETED', responseBody: { status: 'SIMULATED' } },
+      ]);
+      expect(policies).toEqual([]);
+    });
+
     it.each(['price', 'expiry', 'ownership'])(
       'retires the saved choice after a change in %s without recording an attempt',
       async (change) => {
@@ -564,12 +626,20 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
           saved.tokens.sampleB,
         );
         expect(changed).toMatchObject({ kind: 'CHANGED' });
+        await expect(confirm(original.confirmation)).resolves.toMatchObject({ kind: 'CHANGED' });
         if (change === 'price') {
           expect(changed).toHaveProperty('restartSelection', loaded.selections.sampleB);
         } else {
           expect(changed).not.toHaveProperty('restartSelection');
+          const draft = z.string().regex(sealedDraft).parse(saved.saleDrafts?.sampleB);
+          sampleB.quote.mockImplementation(async (window) => ({
+            window,
+            offer: { ...second, premiumMinor: first.premiumMinor },
+          }));
+          await expect(
+            portal.freshInsuranceComparison(session, assetId, null, loaded.recoveryKey, draft),
+          ).resolves.toBeUndefined();
         }
-        await expect(confirm(original.confirmation)).resolves.toMatchObject({ kind: 'CHANGED' });
         expect(posts).toHaveLength(0);
         noDispatch();
         expect(await attempts.findMany({ where: saleAttemptScope })).toEqual([]);
@@ -755,6 +825,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
               sampleA: expect.stringMatching(opaqueSelection),
               ...(!withdrawn && { sampleB: expect.stringMatching(opaqueSelection) }),
             },
+            ...(!withdrawn && { saleDrafts: pairedDrafts }),
           },
         });
         const proof = z
@@ -888,6 +959,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
                 },
                 restartToken: expect.any(String),
                 restartSelection: expect.stringMatching(opaqueSelection),
+                restartDraft: expect.stringMatching(sealedDraft),
               },
         );
         expect(posts).toHaveLength(1);

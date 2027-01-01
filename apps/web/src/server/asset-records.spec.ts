@@ -1153,6 +1153,7 @@ describe('reading', () => {
       const binding = 'A'.repeat(43);
       const saleBindings = { sampleA: binding, sampleB: 'B'.repeat(43) };
       const opaqueSelection = expect.stringMatching(/^[\w-]{43}$/);
+      const sealedDraft = expect.stringMatching(/^[\w-]+\.\.[\w-]+\.[\w-]+\.[\w-]+$/);
       const paired = { ...both, saleBindings };
       const repricedSale = { ...repriced, saleBindings };
       const renewing = {
@@ -1271,6 +1272,79 @@ describe('reading', () => {
         form.set(CSRF_FIELD, manager.csrfToken);
         return { key, form };
       }
+
+      it('reopens only a scoped repriced choice with one fresh read and no confirmation', async () => {
+        const page = await withFetch(answering(paired).impl, () =>
+          fetchInsuranceQuotes(manager, ASSET),
+        );
+        const draft = page?.review?.saleDrafts?.sampleB;
+        const key = page?.review?.recoveryKey;
+        const reviewToken = page?.review?.tokens.sampleB;
+        const otherAsset = 'AST_01J00000000000000000000001';
+        const otherPage = await withFetch(answering(paired).impl, () =>
+          fetchInsuranceQuotes(manager, otherAsset),
+        );
+        const otherKey = otherPage?.review?.recoveryKey;
+        if (!draft || !key || !reviewToken || !otherKey) throw new Error('Missing sale draft');
+        expect(draft).toEqual(sealedDraft);
+        for (const value of [selected.premiumMinor, saleBindings.sampleB, ASSET, reviewToken]) {
+          expect(draft).not.toContain(value);
+        }
+        const form = new FormData();
+        const refresh = (reference = draft) =>
+          refreshInsuranceComparison(ASSET, null, key, form, reference);
+        const unavailable = { kind: 'UNAVAILABLE' };
+        const gateway = answering(repricedSale);
+        const opened = await withFetch(gateway.impl, async () => {
+          expect(await refresh()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+          form.set(CSRF_FIELD, manager.csrfToken);
+          jest
+            .mocked(currentSession)
+            .mockResolvedValueOnce(SESSION)
+            .mockResolvedValueOnce({ ...manager, subject: 'USR_2' })
+            .mockResolvedValueOnce({
+              ...manager,
+              organizationId: 'ORG_2',
+              accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+            });
+          expect(await refresh()).toEqual(unavailable);
+          expect(await refresh()).toEqual(unavailable);
+          expect(await refresh()).toEqual(unavailable);
+          expect(await refresh(draft.slice(0, -4))).toEqual(unavailable);
+          expect(await refresh(reviewToken)).toEqual(unavailable);
+          expect(await refreshInsuranceComparison(otherAsset, null, otherKey, form, draft)).toEqual(
+            unavailable,
+          );
+          expect(gateway.urls).toEqual([]);
+          return refresh();
+        });
+        expect(gateway.urls).toEqual([
+          `http://gateway.test:3000/v1/assets/${ASSET}/insurance-quotes?includeOverlap=true`,
+        ]);
+        expect(opened).toEqual({
+          kind: 'COMPARISON',
+          quote: repriced,
+          previousSale: { sample: 'sampleB', window: both.window, offer: selected },
+          tokens: { sampleA: expect.any(String), sampleB: expect.any(String) },
+          selections: { sampleA: opaqueSelection, sampleB: opaqueSelection },
+          saleDrafts: { sampleA: sealedDraft, sampleB: sealedDraft },
+        });
+        for (const changed of [
+          paired,
+          { ...repricedSale, saleBindings: { ...saleBindings, sampleB: 'C'.repeat(43) } },
+          { ...repricedSale, coverageOverlap: true },
+          { ...repricedSale, offers: { ...repriced.offers, sampleA: { status: 'UNAVAILABLE' } } },
+        ]) {
+          expect(await withFetch(answering(changed).impl, () => refresh())).toEqual(unavailable);
+        }
+        jest.setSystemTime(new Date('2027-01-11T00:00:01Z'));
+        const nextDay = answering({ ...repricedSale, window: renewing.window });
+        expect(await withFetch(nextDay.impl, () => refresh())).toEqual(unavailable);
+        expect(nextDay.urls).toHaveLength(1);
+        jest.setSystemTime(new Date('2037-01-01T00:00:00Z'));
+        expect(await withFetch(gateway.impl, () => refresh())).toEqual(unavailable);
+        expect(gateway.urls).toHaveLength(1);
+      });
 
       it('keeps only a retry scope through a total sale outage and rejects a stale recovered token', async () => {
         const unavailable = { status: 'UNAVAILABLE' };
@@ -5415,7 +5489,8 @@ describe('reading', () => {
             const result = await withFetch(read, () => submit(form, ASSET, policy));
             expect(methods).toEqual(policy ? ['GET', 'GET'] : ['GET']);
             if (result.kind !== 'CHANGED') throw new Error('Expected fresh review');
-            const { repricing, restartToken, restartSelection, ...recovery } = result;
+            const { repricing, restartToken, restartSelection, restartDraft, ...recovery } = result;
+            expect(restartDraft).toEqual(policy ? undefined : sealedDraft);
             expect(restartSelection).toEqual(
               policy ? undefined : expect.stringMatching(/^[\w-]{43}$/),
             );
@@ -6071,6 +6146,7 @@ describe('reading', () => {
             quote,
             tokens: { sampleB: expect.any(String) },
             selections: { sampleB: opaqueSelection },
+            saleDrafts: { sampleB: sealedDraft },
           });
           if (result.kind !== 'COMPARISON' || !result.tokens.sampleB)
             throw new Error('Missing recovered signature');
@@ -6402,6 +6478,7 @@ describe('reading', () => {
               comparisonHref: expect.any(String),
               restartToken: expect.any(String),
               restartSelection: opaqueSelection,
+              restartDraft: sealedDraft,
               repricing: { sample: 'sampleB', original, fresh },
             });
             const changed = answering({
@@ -6632,6 +6709,7 @@ describe('reading', () => {
                 quote: repriced,
                 tokens: { sampleA: expect.any(String), sampleB: expect.any(String) },
                 selections: { sampleA: opaqueSelection, sampleB: opaqueSelection },
+                saleDrafts: { sampleA: sealedDraft, sampleB: sealedDraft },
               },
             });
             if (refused.kind !== 'CHANGED' || !refused.replacement?.tokens.sampleB)
@@ -6842,6 +6920,7 @@ describe('reading', () => {
             repricing: { sample: 'sampleB', original, fresh: { ...original, ...change } },
             restartToken: expect.any(String),
             restartSelection: expect.stringMatching(/^[\w-]{43}$/),
+            restartDraft: sealedDraft,
             comparisonHref: expect.any(String),
           });
           if (result.kind !== 'CHANGED' || !result.restartToken) throw new Error('Missing restart');
@@ -6898,7 +6977,9 @@ describe('reading', () => {
             const second = await replay();
             for (const result of [first, second]) {
               if (result.kind !== 'CHANGED') throw new Error('Expected fresh selection');
-              const { repricing, restartToken, restartSelection, ...recovery } = result;
+              const { repricing, restartToken, restartSelection, restartDraft, ...recovery } =
+                result;
+              expect(restartDraft).toEqual(sealedDraft);
               expect(restartToken).toEqual(expect.any(String));
               expect(restartSelection).toEqual(expect.stringMatching(/^[\w-]{43}$/));
               expect(repricing).toEqual({
@@ -7025,6 +7106,7 @@ describe('reading', () => {
           repricing: { sample: 'sampleB', original: fresh, fresh: original },
           restartToken: expect.any(String),
           restartSelection: expect.stringMatching(/^[\w-]{43}$/),
+          restartDraft: sealedDraft,
           comparisonHref: expect.any(String),
         });
         expect(methods).toEqual(['GET', 'GET', 'GET']);
