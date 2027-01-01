@@ -3554,6 +3554,165 @@ describe('resuming a new sale before confirmation', () => {
   const reference = 'header..iv.ciphertext.tag';
   const compareDraft = { name: 'مقایسهٔ انتخاب قبلی با پیشنهادهای تازه' };
 
+  it('retains only a sealed comparison through sibling outages and saves the new command before dispatch', async () => {
+    const first = render(
+      <InsuranceReview
+        {...choiceProps}
+        canRefreshSale
+        requireSelection
+        review={{ ...sale, saleDrafts: { sampleB: reference } }}
+      />,
+    );
+    fireEvent.click(screen.getByRole('radio', radioB));
+    first.unmount();
+    const outage = render(individualPage());
+    const retry = `compare:${reference}`;
+    expect(sessionStorage.getItem(draft)).toBe(retry);
+    expect(screen.getByRole('radio', radioB)).not.toBeChecked();
+    expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    outage.unmount();
+
+    const { container, unmount } = render(individualPage());
+    refreshOffers.mockResolvedValueOnce({
+      kind: 'COMPARISON',
+      quote: {
+        source: 'FIXTURE',
+        window: coverageWindow,
+        offers: { sampleA: { status: 'UNAVAILABLE' }, sampleB: freshSecond.offer },
+      },
+      tokens: individualSale.tokens,
+      selections: individualSale.selections,
+      retrySaleComparison: true,
+    });
+    fireEvent.click(screen.getByRole('button', compareDraft));
+    expect(await screen.findByRole('radio', radioB)).not.toBeChecked();
+    expect(screen.queryByRole('region', previousComparison)).toBeNull();
+    expect(sessionStorage.getItem(draft)).toBe(retry);
+    const updated = { ...freshSecond.offer, premiumMinor: '510001', deductibleMinor: '35001' };
+    refreshOffers.mockResolvedValueOnce({
+      kind: 'COMPARISON',
+      quote: {
+        source: 'FIXTURE',
+        window: coverageWindow,
+        offers: { sampleA: offer, sampleB: updated },
+      },
+      selections: { ...selections, sampleB: 'c'.repeat(43) },
+      previousSale: { sample: 'sampleB', window: coverageWindow, offer: freshSecond.offer },
+      tokens: { ...sale.tokens, sampleB: 'restored-b' },
+    });
+    fireEvent.click(screen.getByRole('button', compareDraft));
+    const previous = await screen.findByRole('region', previousComparison);
+    for (const terms of [freshSecond.offer, updated]) {
+      expect(previous).toHaveTextContent(formatMoney(terms.premiumMinor));
+      expect(previous).toHaveTextContent(formatMoney(terms.deductibleMinor));
+    }
+    const read = [sale.assetId, null, sale.recoveryKey, [CSRF_FIELD, sale.csrfToken], retry];
+    expect(
+      refreshOffers.mock.calls.map(([asset, policy, key, form, ref]) => [
+        asset,
+        policy,
+        key,
+        ...form,
+        ref,
+      ]),
+    ).toEqual([read, read]);
+    expect(container.innerHTML).not.toContain(reference);
+    expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+    expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', selectFreshSecond));
+    expect(sessionStorage.getItem(draft)).toBe('c'.repeat(43));
+    action.mockResolvedValueOnce({ ...freshSecond, offer: updated });
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    const confirmation = await screen.findByRole('button', confirm);
+    expect([...reviewCall(0)[3]]).toEqual([
+      [CSRF_FIELD, sale.csrfToken],
+      [BASELINE_FIELD, 'restored-b'],
+    ]);
+    const commands: (string | null)[] = [];
+    action.mockImplementationOnce(async () => {
+      commands.push(sessionStorage.getItem(slot));
+      throw new Error('interrupted');
+    });
+    await act(async () => {
+      fireEvent.click(confirmation);
+      fireEvent.click(confirmation);
+    });
+    expect(commands).toEqual([freshSecond.recoveryReference]);
+    expect(action).toHaveBeenCalledTimes(2);
+    expect([...reviewCall(1)[3]]).toEqual([
+      [CSRF_FIELD, sale.csrfToken],
+      [SUBMISSION_FIELD, freshSecond.confirmation],
+    ]);
+    expect(sessionStorage.getItem(slot)).toBe(freshSecond.recoveryReference);
+    expect(sessionStorage.getItem(draft)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+
+    unmount();
+    render(<InsuranceReview {...choiceProps} canRefreshSale requireSelection review={sale} />);
+    expect(screen.getByRole('button', { name: 'بررسی وضعیت شبیه‌سازی' })).toBeEnabled();
+    expect(screen.queryByRole('button', compareDraft)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(sessionStorage.getItem(slot)).toBe(freshSecond.recoveryReference);
+    expect(action).toHaveBeenCalledTimes(2);
+  });
+
+  it('never resumes the original hint even if both prices return before a comparison retry', async () => {
+    sessionStorage.setItem(draft, `${selections.sampleB}:${reference}`);
+    render(individualPage()).unmount();
+    render(
+      <InsuranceReview {...choiceProps} canRefreshSale requireSelection={false} review={sale} />,
+    );
+    expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+    expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+    refreshOffers.mockResolvedValueOnce({
+      kind: 'COMPARISON',
+      quote: { ...choiceProps.newSale, source: 'FIXTURE' },
+      selections,
+      previousSale: { sample: 'sampleB', window: coverageWindow, offer: freshSecond.offer },
+      tokens: sale.tokens,
+    });
+    fireEvent.click(screen.getByRole('button', compareDraft));
+    await screen.findByRole('region', previousComparison);
+    expect(screen.getByText(/مبالغ انتخاب قبلی تغییری نکرده‌اند/)).toBeVisible();
+    expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('keeps the protected retry after an interruption and discards a rejected reference', async () => {
+    sessionStorage.setItem(draft, `${selections.sampleB}:${reference}`);
+    render(individualPage());
+    refreshOffers.mockRejectedValueOnce(new Error('interrupted'));
+    fireEvent.click(screen.getByRole('button', compareDraft));
+    await screen.findByText(/دریافت پیشنهادهای تازه ممکن نشد/);
+    expect(sessionStorage.getItem(draft)).toBe(`compare:${reference}`);
+    refreshOffers.mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+    fireEvent.click(screen.getByRole('button', compareDraft));
+    await screen.findByRole('button', refreshComparison);
+    expect(sessionStorage.getItem(draft)).toBeNull();
+    expect(screen.queryByRole('button', compareDraft)).toBeNull();
+    expect(screen.queryByRole('region', previousComparison)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+  });
+
+  it('supersedes the protected retry when the user explicitly chooses the individual offer', () => {
+    sessionStorage.setItem(draft, `${selections.sampleB}:${reference}`);
+    render(individualPage());
+    expect(screen.getByRole('button', compareDraft)).toBeEnabled();
+    fireEvent.click(screen.getByRole('radio', radioB));
+    expect(sessionStorage.getItem(draft)).toBe(individualSale.selections.sampleB);
+    expect(screen.queryByRole('button', compareDraft)).toBeNull();
+    expect(screen.getByRole('button', reviewSecond)).toBeEnabled();
+    expect(refreshOffers).not.toHaveBeenCalled();
+    expect(action).not.toHaveBeenCalled();
+  });
+
   it('reopens a repriced draft on demand and requires a fresh selection, review and confirmation', async () => {
     const first = render(
       <InsuranceReview

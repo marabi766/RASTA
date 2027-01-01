@@ -919,7 +919,13 @@ function OfferSession({
     select(undefined);
     const existing = restore(slot);
     if (existing.kind !== 'IDLE' && existing.kind !== 'SAVED_RECEIPT') return;
-    rememberSaleSelection(slot, props.review, undefined);
+    const retryDraft =
+      request.origin === 'SALE' && request.saleDraft?.startsWith(`${SALE_COMPARISON}:`)
+        ? request.saleDraft
+        : undefined;
+    if (retryDraft) {
+      if (readSaleSelection(slot) !== retryDraft) return;
+    } else rememberSaleSelection(slot, props.review, undefined);
     // The server already read the replacement under the active session.
     // Discard the whole previous form, even when just one offer remains.
     if (replacement && request.origin === 'REVIEW') {
@@ -943,6 +949,7 @@ function OfferSession({
     }
     setRead(request);
     let result: ComparisonState;
+    let interrupted = false;
     try {
       result = await readFreshOffers(
         props.review,
@@ -950,25 +957,45 @@ function OfferSession({
         request.origin === 'SALE' ? request.saleDraft : undefined,
       );
     } catch {
+      // A transport interruption cannot invalidate the sealed comparison.
+      interrupted = true;
       result = { kind: 'UNAVAILABLE' };
     }
+    if (retryDraft && readSaleSelection(slot) !== retryDraft) result = { kind: 'UNAVAILABLE' };
     if (request.origin === 'SALE' && request.saleDraft && result.kind === 'COMPARISON') {
       const previous = result.previousSale;
       const updated = previous && comparableOffer(result.quote, previous);
       if (
         renewalPolicyId === null &&
         !result.current &&
+        offerPair(result.quote) &&
         previous &&
         updated &&
         result.tokens[previous.sample] &&
-        !sameAmounts(previous.offer, updated)
+        (retryDraft || !sameAmounts(previous.offer, updated))
       ) {
         const next: RefreshedComparison = { origin: 'REVIEW', previous, result };
         setRead((current) => (current === request ? next : current));
         return;
       }
-      result = { kind: 'UNAVAILABLE' };
+      // During a continuing outage only the newly signed individual offer
+      // may be reviewed. Never treat a partial read as a restored comparison.
+      if (
+        !retryDraft ||
+        !result.retrySaleComparison ||
+        previous ||
+        result.current ||
+        offerPair(result.quote)
+      )
+        result = { kind: 'UNAVAILABLE' };
     }
+    if (
+      !interrupted &&
+      retryDraft &&
+      result.kind !== 'COMPARISON' &&
+      readSaleSelection(slot) === retryDraft
+    )
+      rememberSaleSelection(slot, props.review, undefined);
     if (saved && !checkComparisonHistory(slot, saved.references)) result = { kind: 'UNAVAILABLE' };
     // Discard the whole response, including all tokens, when the policy or period changes.
     const receiptSample = saved?.renewal ? request.previous?.sample : undefined;
@@ -1078,6 +1105,9 @@ function receiptSlot(slot: string): string {
 // A pending attempt always wins. Never persist a review or confirmation token here.
 const SALE_SELECTION = /^[\w-]{43}$/;
 const SALE_DRAFT = /^[\w-]+\.\.[\w-]+\.[\w-]+\.[\w-]+$/;
+// A read-only retry replaces the equality hint so a restored price cannot
+// silently reactivate the old choice, even on a subsequent page load.
+const SALE_COMPARISON = 'compare';
 
 function selectionSlot(slot: string): string {
   return `${slot}:selection`;
@@ -1092,8 +1122,13 @@ function rememberSaleSelection(
   if (!slot || review.renewalPolicyId !== null) return;
   const key = selectionSlot(slot);
   try {
-    if (hint && SALE_SELECTION.test(hint)) {
-      const value = isReference(draft) && SALE_DRAFT.test(draft) ? `${hint}:${draft}` : hint;
+    const sealed = isReference(draft) && SALE_DRAFT.test(draft);
+    if (hint === SALE_COMPARISON && sealed) {
+      const value = `${hint}:${draft}`;
+      if (value.length <= REFERENCE_LIMIT) sessionStorage.setItem(key, value);
+      else sessionStorage.removeItem(key);
+    } else if (hint && SALE_SELECTION.test(hint)) {
+      const value = sealed ? `${hint}:${draft}` : hint;
       sessionStorage.setItem(key, value.length <= REFERENCE_LIMIT ? value : hint);
     } else sessionStorage.removeItem(key);
   } catch {
@@ -1108,10 +1143,11 @@ function readSaleSelection(slot: string | undefined): string | undefined {
     if (raw === null) return;
     if (raw.length > REFERENCE_LIMIT) return '';
     const [hint, draft, ...extra] = raw.split(':');
-    return hint &&
-      SALE_SELECTION.test(hint) &&
-      !extra.length &&
-      (draft === undefined || (isReference(draft) && SALE_DRAFT.test(draft)))
+    if (!hint || extra.length) return '';
+    if (draft === undefined) return SALE_SELECTION.test(hint) ? raw : '';
+    return (hint === SALE_COMPARISON || SALE_SELECTION.test(hint)) &&
+      isReference(draft) &&
+      SALE_DRAFT.test(draft)
       ? raw
       : '';
   } catch {
@@ -1654,11 +1690,13 @@ function ComparisonRefresh({
   previousWindow,
   samples,
   onRetry,
+  compareDraft,
 }: {
   result: ComparisonState | undefined;
   previousWindow: Quote['window'] | undefined;
   samples: Labels;
   onRetry: (() => void) | undefined;
+  compareDraft?: boolean;
 }): ReactElement {
   const canRetry =
     !result ||
@@ -1682,14 +1720,18 @@ function ComparisonRefresh({
       {canRetry && onRetry && (
         <>
           <p>
-            {previousWindow
-              ? 'سقف‌های واردشده حفظ می‌شوند. برای ادامه باید یک پیشنهاد تازه انتخاب کنید و شرایط آن را بررسی کنید.'
-              : 'با دریافت دوباره، سقف‌های واردشده حفظ می‌شوند و باید پیشنهاد را دوباره انتخاب کنید.'}
+            {compareDraft
+              ? 'انتخاب قبلی فقط برای مقایسه نگه داشته شده است. پس از دریافت هر دو پیشنهاد، دوباره انتخاب و بررسی کنید.'
+              : previousWindow
+                ? 'سقف‌های واردشده حفظ می‌شوند. برای ادامه باید یک پیشنهاد تازه انتخاب کنید و شرایط آن را بررسی کنید.'
+                : 'با دریافت دوباره، سقف‌های واردشده حفظ می‌شوند و باید پیشنهاد را دوباره انتخاب کنید.'}
           </p>
           <Button type="button" tone="secondary" onClick={onRetry}>
-            {previousWindow
-              ? 'دریافت پیشنهادهای تازه برای مقایسه'
-              : 'دریافت دوبارهٔ پیشنهادهای بیمه'}
+            {compareDraft
+              ? 'مقایسهٔ انتخاب قبلی با پیشنهادهای تازه'
+              : previousWindow
+                ? 'دریافت پیشنهادهای تازه برای مقایسه'
+                : 'دریافت دوبارهٔ پیشنهادهای بیمه'}
           </Button>
         </>
       )}
@@ -5520,26 +5562,47 @@ function OfferReview({
   const saved = references ?? [];
   const [initial] = useState(() => restore(slot));
   const unavailableSibling = unavailableSaleSibling(review, newSale);
-  const [storedSelection] = useState(() =>
-    !revision &&
-    !refreshed &&
-    review.renewalPolicyId === null &&
-    (initial.kind === 'IDLE' || initial.kind === 'SAVED_RECEIPT')
-      ? readSaleSelection(slot)
-      : undefined,
-  );
+  const [storedSelection] = useState(() => {
+    if (
+      review.renewalPolicyId !== null ||
+      (initial.kind !== 'IDLE' && initial.kind !== 'SAVED_RECEIPT')
+    )
+      return;
+    if (!revision && !refreshed) return readSaleSelection(slot);
+    if (
+      !picked &&
+      refreshed?.origin === 'SALE' &&
+      refreshed.saleDraft?.startsWith(`${SALE_COMPARISON}:`) &&
+      readSaleSelection(slot) === refreshed.saleDraft
+    )
+      return refreshed.saleDraft;
+  });
   const [savedSelection, saleDraft] = storedSelection?.split(':') ?? [];
+  const retryDraft =
+    saleDraft && (unavailableSibling || savedSelection === SALE_COMPARISON)
+      ? `${SALE_COMPARISON}:${saleDraft}`
+      : undefined;
   useLayoutEffect(() => {
     // A changed comparison invalidates the old choice, even if a price later
     // reverts. Don't erase a newer choice written by another mounted view.
     if (
       savedSelection !== undefined &&
+      savedSelection !== SALE_COMPARISON &&
       newSale &&
       (unavailableSibling || !SAMPLES.some((id) => review.selections?.[id] === savedSelection)) &&
       readSaleSelection(slot) === storedSelection
     )
-      rememberSaleSelection(slot, review, undefined);
-  }, [newSale, review, savedSelection, slot, storedSelection, unavailableSibling]);
+      rememberSaleSelection(slot, review, retryDraft ? SALE_COMPARISON : undefined, saleDraft);
+  }, [
+    newSale,
+    review,
+    retryDraft,
+    saleDraft,
+    savedSelection,
+    slot,
+    storedSelection,
+    unavailableSibling,
+  ]);
   function select(change: SelectionChange): void {
     rememberSaleSelection(
       slot,
@@ -5674,9 +5737,10 @@ function OfferReview({
   );
   const choices = comparison.matches.filter((id) => eligible.includes(id));
   const resuming = !unavailableSibling && savedSelection !== undefined && !limits && !refreshed;
-  const resumed = resuming
-    ? choices.find((id) => savedSelection && review.selections?.[id] === savedSelection)
-    : undefined;
+  const resumed =
+    resuming && !retryDraft
+      ? choices.find((id) => savedSelection && review.selections?.[id] === savedSelection)
+      : undefined;
   const explicit =
     !!unavailableSibling ||
     resuming ||
@@ -5893,8 +5957,10 @@ function OfferReview({
       <div dir="rtl" className="flex flex-col gap-2">
         {choosing && refreshed?.result.kind === 'COMPARISON' && refreshed.result.previousSale && (
           <Alert tone="info">
-            مبالغ انتخاب قبلی تغییر کرده‌اند. برای شبیه‌سازی، پیشنهاد تازه‌ای انتخاب کنید و پس از
-            بررسی دوباره آن را تأیید کنید.
+            {matchesQuote(refreshed.result.quote, refreshed.result.previousSale)
+              ? 'مبالغ انتخاب قبلی تغییری نکرده‌اند. '
+              : 'مبالغ انتخاب قبلی تغییر کرده‌اند. '}
+            برای شبیه‌سازی، پیشنهاد تازه‌ای انتخاب کنید و پس از بررسی دوباره آن را تأیید کنید.
           </Alert>
         )}
         {choosing && refreshed?.afterRefusal && (
@@ -6035,13 +6101,14 @@ function OfferReview({
         result={refreshed?.result}
         previousWindow={completeWindow}
         samples={samples}
+        compareDraft={!!retryDraft && !!saleWindow}
         onRetry={
           saleWindow && !canRefreshSale
             ? undefined
             : () =>
                 refreshOffers(
                   saleWindow
-                    ? { origin: 'SALE', originalWindow: saleWindow }
+                    ? { origin: 'SALE', originalWindow: saleWindow, saleDraft: retryDraft }
                     : { origin: completeWindow ? 'RENEWAL' : 'PARTIAL' },
                 )
         }
@@ -6171,7 +6238,7 @@ function OfferReview({
       )}
       {chooseOffer && choices.length > 0 && !message && !restored && !restarted ? (
         <>
-          {resuming && choosing && !pending && (
+          {resuming && !retryDraft && choosing && !pending && (
             <Alert tone="info">
               {resumed ? (
                 'انتخاب قبلی این زبانه بازیابی شد. برای شبیه‌سازی، شرایط را دوباره بررسی و تأیید کنید.'

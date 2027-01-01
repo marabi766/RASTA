@@ -1532,9 +1532,11 @@ const reviewSelection = z.object({
   source: opaqueBinding.optional(),
   sample: z.enum(['sampleA', 'sampleB']),
   terms: z.string(),
+  saleView: z.enum(['PAIR', 'INDIVIDUAL']).optional(),
   original: sampleAmounts.optional(),
 });
 type Sample = z.infer<typeof reviewSelection>['sample'];
+const SALE_COMPARISON_PREFIX = 'compare:';
 const saleDraft = z.strictObject({
   sample: reviewSelection.shape.sample,
   selection: opaqueBinding,
@@ -1821,6 +1823,12 @@ function termsDigest(
     .digest('base64url');
 }
 
+function saleView(data: InsuranceQuoteResponse): 'PAIR' | 'INDIVIDUAL' {
+  return Object.values(data.offers).some((offer) => offer.status === 'UNAVAILABLE')
+    ? 'INDIVIDUAL'
+    : 'PAIR';
+}
+
 // Keep readable review tokens out of tab storage. Only an owner- and
 // adapter-bound sale has enough information to recognize the same terms.
 function saleSelectionHint(
@@ -1831,9 +1839,9 @@ function saleSelectionHint(
   original?: SampleAmounts,
 ): string | undefined {
   if (!selectedAdapter(data, sample)) return undefined;
-  // A tab choice made with both offers visible cannot stand in for an
-  // individual choice (or vice versa). Only the hint depends on the outage.
-  const individual = Object.values(data.offers).some((offer) => offer.status === 'UNAVAILABLE');
+  // Only paired choices carry sealed amounts. Reconstruct their original
+  // hint even if just one offer is currently available for a separate review.
+  const individual = !original && saleView(data) === 'INDIVIDUAL';
   return insuranceDigest(
     individual ? 'individual-sale-selection' : 'sale-selection',
     session,
@@ -1852,11 +1860,7 @@ async function sealSaleDraft(
   selection: string,
 ): Promise<string | undefined> {
   const offer = data.offers[sample];
-  if (
-    offer.status !== 'AVAILABLE' ||
-    Object.values(data.offers).some((o) => o.status !== 'AVAILABLE')
-  )
-    return undefined;
+  if (offer.status !== 'AVAILABLE' || saleView(data) !== 'PAIR') return undefined;
   return new EncryptJWT({ sample, selection, original: amountsOf(offer) })
     .setProtectedHeader(RECOVERY_HEADER)
     .setExpirationTime(
@@ -1924,6 +1928,7 @@ function signReviewSelection(
       renewalPolicyId: renewal?.id ?? null,
       ...(renewal && { source: renewalSourceDigest(session, assetId, renewal) }),
       sample,
+      ...(!renewal && { saleView: saleView(data) }),
       terms: termsDigest(data, sample, renewal),
       // Signed payloads are readable. Keep current policy terms in the digest only.
       original: amountsOf(offer),
@@ -2201,6 +2206,7 @@ type FreshComparison = {
   tokens: InsuranceReviewForm['tokens'];
   selections?: InsuranceReviewForm['selections'];
   saleDrafts?: InsuranceReviewForm['saleDrafts'];
+  retrySaleComparison?: true;
   previousSale?: ReviewedTerms;
   current?: ReturnType<typeof currentTerms>;
 };
@@ -2238,8 +2244,15 @@ export async function freshInsuranceComparison(
   )
     return undefined;
   if (draftReference !== undefined) {
-    if (renewalPolicyId !== null) return undefined;
-    const draft = await openSaleDraft(session, assetId, draftReference);
+    if (renewalPolicyId !== null || typeof draftReference !== 'string') return undefined;
+    // The prefix requests a read after loss of a sibling, never proof of
+    // selection. Only the scoped, unexpired draft can supply prior terms.
+    const retry = draftReference.startsWith(SALE_COMPARISON_PREFIX);
+    const draft = await openSaleDraft(
+      session,
+      assetId,
+      retry ? draftReference.slice(SALE_COMPARISON_PREFIX.length) : draftReference,
+    );
     if (!draft) return undefined;
     const quotes = await readInsuranceQuotes(session, assetId);
     if (quotes?.kind !== 'OK') return undefined;
@@ -2247,15 +2260,17 @@ export async function freshInsuranceComparison(
     const { data } = quotes;
     const offer = data.offers[sample];
     // Reconstruct the bound choice by substituting only its authenticated
-    // amounts. A transfer, adapter change, outage or new UTC window invalidates it.
+    // amounts. A transfer, adapter change or new UTC window invalidates it.
+    const individual = saleView(data) === 'INDIVIDUAL';
     if (
       offer.status !== 'AVAILABLE' ||
       saleSelectionHint(session, assetId, data, sample, original) !== selection ||
-      saleSelectionHint(session, assetId, data, sample) === selection
+      (!retry && (individual || saleSelectionHint(session, assetId, data, sample) === selection))
     )
       return undefined;
     const fresh = comparisonForReview(await presentInsuranceQuotes(session, assetId, quotes));
     if (!fresh?.tokens[sample]) return undefined;
+    if (individual) return { ...fresh, retrySaleComparison: true };
     return {
       ...fresh,
       previousSale: { sample, window: data.window, offer: { ...offer, ...original } },
@@ -2306,6 +2321,10 @@ export async function reviewInsuranceQuote(
   if (!matchesReview(session, selection, result.data, renewal)) {
     return changedQuote(session, result.data, selection, renewal);
   }
+  // A read may still review the surviving offer. Once the pair is back,
+  // an individual choice cannot stand in for a selection from that pair.
+  if (!renewal && selection.saleView === 'INDIVIDUAL' && saleView(result.data) === 'PAIR')
+    return { kind: 'CHANGED' };
   const { window, ownershipBinding, coverageOverlap } = result.data;
   const reviewed = { kind: 'REVIEWED' as const, sample, window, offer };
   if (renewal && !ownershipBinding) return reviewed;
@@ -2341,6 +2360,7 @@ export async function reviewInsuranceQuote(
       SIMULATION_PURPOSE,
       {
         ...command,
+        ...(!renewal && { saleView: saleView(result.data) }),
         original: amountsOf(offer),
         // A lost reply can leave only the signed confirmation in memory.
         // Keep the ownership binding inside the encrypted status reference.
@@ -3174,6 +3194,15 @@ export async function confirmInsuranceSimulation(
       ? changedQuote(session, data, selection, renewal)
       : { kind: 'STATUS_TERMS_CHANGED', confirmation: token };
   }
+
+  // A reviewed individual offer and a paired comparison require separate
+  // confirmations. Status lookups still follow the original bound submission.
+  if (
+    operation === 'CONFIRM' &&
+    !renewal &&
+    (!('offers' in data) || selection.saleView !== saleView(data))
+  )
+    return { kind: 'CHANGED' };
 
   const reviewed = { sample, window: data.window, offer };
   const coverageOverlap = !renewal && 'coverageOverlap' in data && data.coverageOverlap;
