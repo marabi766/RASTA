@@ -19,8 +19,7 @@ type Props = {
   blocked: boolean;
   sourceVerified: boolean;
   buildFiles: ReactNode;
-  restoreFiles: ReactNode;
-  children: ReactNode;
+  children: (enabled: boolean) => ReactNode;
 };
 
 export function ProvinceDrillComparison({
@@ -30,20 +29,19 @@ export function ProvinceDrillComparison({
   blocked,
   sourceVerified,
   buildFiles,
-  restoreFiles,
   children,
 }: Props): ReactElement {
   const comparison = drill?.compareRollback(rollback);
   const labels = new Map(services.map(({ service, label }) => [service, label]));
   const names = (ids: string[]): string => ids.map((id) => labels.get(id) ?? id).join('، ');
   const incomplete = drill?.kind === 'incomplete';
-  const matches =
+  const reportsMatch =
     comparison &&
-    !blocked &&
     !incomplete &&
     !comparison.differences.length &&
     !comparison.missing.length &&
     !comparison.extra.length;
+  const matches = reportsMatch && !blocked;
   const status = (
     <div
       dir="rtl"
@@ -119,18 +117,8 @@ export function ProvinceDrillComparison({
           <div className="grid gap-3 md:grid-cols-2">{buildFiles}</div>
         </fieldset>
       )}
-      {matches && restoreFiles && (
-        <fieldset dir="rtl" className="min-w-0 space-y-2 rounded-md border border-border p-3">
-          <legend className="px-1 font-semibold">بررسی پشتیبان‌های لازم برای بازیابی</legend>
-          <p className="text-content-muted">
-            فقط فایل‌های لازم برای بازیابی در این دو گزارش با فهرست پشتیبان تمرین محلی سنجیده
-            می‌شوند. این تطبیق جایگزین بررسی کل مجموعهٔ پشتیبان نیست و مجوز بازیابی یا استقرار
-            نمی‌دهد.
-          </p>
-          {restoreFiles}
-        </fieldset>
-      )}
-      {matches && children}
+      {/* Reading a profile or build hides the review without replacing the report pair. */}
+      {reportsMatch && children(!blocked)}
     </>
   );
 }

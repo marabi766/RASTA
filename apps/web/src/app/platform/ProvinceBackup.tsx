@@ -28,6 +28,7 @@ import {
   verifyDestinationSet,
   verifyDump,
   verifyDumpSet,
+  verifyRestoreSet,
   type BackupTarget,
   type DestinationCheck,
   type DestinationInspection,
@@ -324,13 +325,13 @@ const reviewCopy = {
   rollback: {
     label: 'انتخاب گزارش قبلی تطبیق بازگشت',
     retryLabel: 'تلاش دوباره برای خواندن گزارش تطبیق بازگشت',
-    hint: 'پس از تطبیق نمایهٔ مبدأ با فهرست پشتیبان و تطبیق نمایهٔ پیشنهادی و چکیده‌های هر دو ساخت با هر دو گزارش، فایل متنی تطبیق بازگشت را بدون ویرایش انتخاب کنید.',
+    hint: 'پس از تطبیق نمایهٔ مبدأ با فهرست پشتیبان و تطبیق نمایهٔ پیشنهادی و چکیده‌های هر دو ساخت با هر دو گزارش، فایل متنی تطبیق بازگشت را بدون ویرایش انتخاب کنید. اگر گزارش قبلی شامل تطبیق پشتیبان‌هاست، ابتدا همان فایل‌های لازم برای بازیابی را دوباره بررسی کنید.',
     messages: {
       reading: 'در حال تطبیق گزارش قبلی بازگشت…',
       'choose-one': 'فقط یک فایل گزارش تطبیق بازگشت انتخاب کنید.',
       unreadable: 'خواندن گزارش تطبیق بازگشت ممکن نشد.',
       mismatch:
-        'گزارش قبلی تطبیق بازگشت با شواهد فعلی یکسان نیست. هر دو فهرست، گزارش‌های اصلی، فایل‌های نمایهٔ مبدأ و پیشنهادی و فایل‌های چکیدهٔ همان دو ساخت را بررسی کنید.',
+        'گزارش قبلی تطبیق بازگشت با شواهد فعلی یکسان نیست. هر دو فهرست، گزارش‌های اصلی، فایل‌های نمایهٔ مبدأ و پیشنهادی و فایل‌های چکیدهٔ همان دو ساخت را بررسی کنید. وضعیت تطبیق فایل‌های لازم برای بازیابی هم باید یکسان باشد.',
       match:
         'تمام محتوای گزارش قبلی تطبیق بازگشت با نتیجهٔ فعلی یکسان است. این تطبیق اصالت یا تازگی شواهد و آمادگی بازیابی را ثابت نمی‌کند.',
     },
@@ -684,9 +685,13 @@ function DumpPicker({
   );
 }
 
-function restoreDumpMessage(result: DumpSetCheck, count: number): string {
-  if (result.kind === 'match')
-    return `اندازه و اثر انگشت هر ${fa.format(count)} فایل لازم برای بازیابی با فهرست پشتیبان تمرین محلی هم‌خوان است.`;
+function restoreDumpMatch(count: number): string {
+  return `اندازه و اثر انگشت هر ${fa.format(count)} فایل لازم برای بازیابی با فهرست پشتیبان تمرین محلی هم‌خوان است.`;
+}
+
+function restoreDumpError(result: DumpSetCheck, count: number): string {
+  if (result.kind === 'unbound')
+    return 'محاسبهٔ شناسهٔ تطبیق پشتیبان‌ها ممکن نشد. فایل‌ها را دوباره انتخاب کنید.';
   if (result.kind === 'repair') {
     const { index, issue } = result.failed;
     return `${result.entries[index].label} — ${dumpMessages[issue]}`;
@@ -694,17 +699,25 @@ function restoreDumpMessage(result: DumpSetCheck, count: number): string {
   return dumpSetMessage(result, count);
 }
 
-function RestoreDumpVerification({
+type RollbackReviewProps = {
+  drill: MatchedDrill & Selection;
+  rollback: StandaloneRollback & Selection;
+  sourceReference: string | null;
+};
+
+function RollbackReview({
+  enabled,
   entries,
-  requiredRestores,
-}: {
-  entries: readonly DumpEntry[];
-  requiredRestores: MatchedDrill['requiredRestores'];
-}): ReactElement {
-  const targets = restoreDumpEntries(entries, requiredRestores);
+  ...review
+}: RollbackReviewProps & { enabled: boolean; entries: readonly DumpEntry[] }): ReactElement | null {
+  const { drill, rollback } = review;
+  const targets = restoreDumpEntries(entries, drill.requiredRestores);
   const ticket = useRef(0);
   const [status, setStatus] = useState<
-    { kind: 'reading'; current?: number } | { kind: 'result'; message: string } | null
+    | { kind: 'reading'; current?: number }
+    | { kind: 'match'; reference: string | null }
+    | { kind: 'failed'; message: string }
+    | null
   >(null);
   useEffect(
     () => () => {
@@ -713,6 +726,7 @@ function RestoreDumpVerification({
     [],
   );
 
+  if (!enabled) return null;
   if (!targets)
     return <p role="status">نیازهای بازیابی با فهرست پشتیبان تمرین محلی هم‌خوان نیست.</p>;
 
@@ -721,28 +735,52 @@ function RestoreDumpVerification({
     const run = ++ticket.current;
     const isCurrent = (): boolean => run === ticket.current;
     setStatus({ kind: 'reading' });
-    const result = await verifyDumpSet(files, targets, isCurrent, (current) =>
-      setStatus({ kind: 'reading', current }),
+    const result = await verifyRestoreSet(
+      files,
+      targets,
+      { drillReference: drill.reference, rollbackReference: rollback.reference },
+      isCurrent,
+      (current) => setStatus({ kind: 'reading', current }),
     );
-    // Keep only local feedback, never repair files or a full-set checklist result.
-    if (result && isCurrent())
-      setStatus({ kind: 'result', message: restoreDumpMessage(result, targets.length) });
+    if (!result || !isCurrent()) return;
+    // Never retain repair files or credit the separate full-set checklist.
+    if (result.kind === 'linked' || result.kind === 'match')
+      setStatus({ kind: 'match', reference: result.kind === 'linked' ? result.reference : null });
+    else setStatus({ kind: 'failed', message: restoreDumpError(result, targets.length) });
   };
 
   return (
     <>
-      <p className="break-words">
-        فایل‌های سرویس‌های <bdi>{targets.map(({ label }) => label).join('، ')}</bdi> را انتخاب کنید.
-      </p>
-      <DumpPicker
-        label="انتخاب فایل‌های لازم برای بازیابی"
-        count={targets.length}
-        disabled={status?.kind === 'reading'}
-        onSelect={check}
-      />
-      <p role="status" aria-label="نتیجهٔ بررسی پشتیبان‌های لازم برای بازیابی" aria-atomic="true">
-        {status?.kind === 'reading' ? dumpSetMessage(status, targets.length) : status?.message}
-      </p>
+      <fieldset dir="rtl" className="min-w-0 space-y-2 rounded-md border border-border p-3">
+        <legend className="px-1 font-semibold">بررسی پشتیبان‌های لازم برای بازیابی</legend>
+        <p className="text-content-muted">
+          فقط فایل‌های لازم برای بازیابی در این دو گزارش با فهرست پشتیبان تمرین محلی سنجیده می‌شوند.
+          این تطبیق جایگزین بررسی کل مجموعهٔ پشتیبان نیست و مجوز بازیابی یا استقرار نمی‌دهد.
+        </p>
+        <p className="break-words">
+          فایل‌های سرویس‌های <bdi>{targets.map(({ label }) => label).join('، ')}</bdi> را انتخاب
+          کنید.
+        </p>
+        <DumpPicker
+          label="انتخاب فایل‌های لازم برای بازیابی"
+          count={targets.length}
+          disabled={status?.kind === 'reading'}
+          onSelect={check}
+        />
+        <p role="status" aria-label="نتیجهٔ بررسی پشتیبان‌های لازم برای بازیابی" aria-atomic="true">
+          {status?.kind === 'reading' && dumpSetMessage(status, targets.length)}
+          {status?.kind === 'match' && restoreDumpMatch(targets.length)}
+          {status?.kind === 'failed' && status.message}
+        </p>
+        {status && status.kind !== 'reading' && (
+          <Button type="button" tone="secondary" onClick={() => setStatus(null)}>
+            بازگشت به گزارش بدون تطبیق فایل‌های پشتیبان
+          </Button>
+        )}
+      </fieldset>
+      {(!status || status.kind === 'match') && (
+        <RollbackReviewFile {...review} dumpReference={status?.reference ?? null} />
+      )}
     </>
   );
 }
@@ -2061,15 +2099,12 @@ function checkedBuilds({ comparisons }: Selection): boolean {
   );
 }
 
-function RollbackReview({
+function RollbackReviewFile({
   drill,
   rollback,
   sourceReference,
-}: {
-  drill: MatchedDrill & Selection;
-  rollback: StandaloneRollback & Selection;
-  sourceReference: string | null;
-}): ReactElement {
+  dumpReference,
+}: RollbackReviewProps & { dumpReference: string | null }): ReactElement {
   const hint = useId();
   const candidate = candidateBuildLabel(rollback.kind);
   // A read started against a previous rollback cannot verify its replacement,
@@ -2117,8 +2152,11 @@ function RollbackReview({
 
   const limit =
     'این گزارش فقط برای بازبینی تمرین با داده‌های ساختگی است. در این بررسی هیچ بازیابی‌ای انجام نمی‌شود و نتیجه مجوز راه‌اندازی یا استقرار نیست.';
+  const dumpStatus = dumpReference
+    ? 'نتیجهٔ تطبیق فایل‌های لازم برای بازیابی در این گزارش ثبت شده است. این بررسی آمادگی بازیابی را ثابت نمی‌کند.'
+    : 'تطبیق فایل‌های پشتیبان لازم برای بازیابی در این گزارش ثبت نشده است.';
   const contents = [
-    'گزارش تطبیق بازگشت مستقل با تمرین محلی رستا — نسخهٔ ۳',
+    `گزارش تطبیق بازگشت مستقل با تمرین محلی رستا — نسخهٔ ${dumpReference ? '۴' : '۳'}`,
     limit,
     rollback.kind === 'offline-rollback'
       ? 'طبق هر دو گزارش، بازگشت به ساخت قبلی برنامه‌ریزی‌شده بود.'
@@ -2135,6 +2173,15 @@ function RollbackReview({
     sourceReference,
     'شناسهٔ تطبیق فایل نمایهٔ پیشنهادی با هر دو گزارش (SHA-256)',
     profileReference,
+    dumpStatus,
+    ...(dumpReference
+      ? [
+          restoreDumpMatch(rollback.requiredRestores.length),
+          'شناسهٔ تطبیق فایل‌های لازم برای بازیابی با فهرست پشتیبان و هر دو گزارش (SHA-256)',
+          dumpReference,
+          'پیش از تطبیق این گزارش، همان فایل‌های لازم برای بازیابی را دوباره بررسی کنید. این تطبیق جایگزین بررسی کل مجموعهٔ پشتیبان نیست.',
+        ]
+      : []),
     'برای بازبینی، هر دو فهرست و هر دو گزارش اصلی را انتخاب کنید. همان فایل‌های نمایهٔ مبدأ و پیشنهادی را بدون تغییر در بخش «بررسی پوشش پشتیبان» انتخاب کنید. فایل‌های چکیدهٔ هر دو ساخت را با هر دو گزارش بسنجید و سپس این فایل را بدون ویرایش انتخاب کنید.',
     'فایل‌های پشتیبان، اصالت و تازگی شواهد و مجوزها را جداگانه بررسی کنید.',
   ].join('\n');
@@ -2144,7 +2191,9 @@ function RollbackReview({
         فایل نمایهٔ مبدأ با فهرست پشتیبان و فایل نمایهٔ پیشنهادی با اثر انگشت مقصد در هر دو گزارش
         مطابقت دارند.
       </p>
-      <p id={hint}>{limit}</p>
+      <p id={hint}>
+        {dumpStatus} {limit}
+      </p>
       <ButtonLink
         tone="secondary"
         href={'data:text/plain;charset=utf-8,' + encodeURIComponent(contents)}
@@ -2154,7 +2203,11 @@ function RollbackReview({
         <Download size={17} aria-hidden />
         دریافت گزارش تطبیق بازگشت
       </ButtonLink>
-      <ReviewImport key={sourceReference + profileReference} scope="rollback" contents={contents} />
+      <ReviewImport
+        key={sourceReference + profileReference + (dumpReference ?? '')}
+        scope="rollback"
+        contents={contents}
+      />
     </div>
   );
 }
@@ -2303,17 +2356,6 @@ function StandaloneReview({
             services={services}
             blocked={comparisonBlocked(evidence) || (!!drill && comparisonBlocked(drill))}
             sourceVerified={sourceReference !== null}
-            restoreFiles={
-              drill &&
-              drill.kind !== 'incomplete' &&
-              entries && (
-                <RestoreDumpVerification
-                  key={`${drill.selection}-${evidence.selection}`}
-                  entries={entries}
-                  requiredRestores={drill.requiredRestores}
-                />
-              )
-            }
             buildFiles={
               drill &&
               drill.kind !== 'incomplete' && (
@@ -2328,9 +2370,20 @@ function StandaloneReview({
               )
             }
           >
-            {drill && drill.kind !== 'incomplete' && (
-              <RollbackReview drill={drill} rollback={evidence} sourceReference={sourceReference} />
-            )}
+            {(enabled) =>
+              drill &&
+              drill.kind !== 'incomplete' &&
+              entries && (
+                <RollbackReview
+                  key={`${drill.selection}-${evidence.selection}`}
+                  enabled={enabled}
+                  entries={entries}
+                  drill={drill}
+                  rollback={evidence}
+                  sourceReference={sourceReference}
+                />
+              )
+            }
           </ProvinceDrillComparison>
         )}
       </div>

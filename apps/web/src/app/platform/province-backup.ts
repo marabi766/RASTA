@@ -545,6 +545,37 @@ export async function verifyDumpSet(
   return checkDumpFiles(files, entries, isCurrent, onProgress, scope);
 }
 
+const ROLLBACK_DUMPS = 'rasta-rollback-dumps-v1';
+
+export async function verifyRestoreSet(
+  files: readonly File[],
+  entries: readonly DumpEntry[],
+  pair: { drillReference: string | null; rollbackReference: string | null },
+  isCurrent: () => boolean,
+  onProgress: (current: number) => void,
+): Promise<DumpSetCheck | { kind: 'linked'; reference: string } | null> {
+  const result = await verifyDumpSet(files, entries, isCurrent, onProgress);
+  if (!isCurrent()) return null;
+  // Without both references the check is still useful on screen, but cannot travel.
+  if (result?.kind !== 'match' || !pair.drillReference || !pair.rollbackReference) return result;
+  try {
+    // The drill reference covers the exact manifest, restore list and local report.
+    // Hash the checked rows in drill order so the picker order never affects the review.
+    const rows = entries.map(({ database, bytes, sha256 }) => [database, bytes, sha256]);
+    const review = JSON.stringify([
+      ROLLBACK_DUMPS,
+      pair.drillReference,
+      pair.rollbackReference,
+      rows,
+    ]);
+    const reference = await sha256(new TextEncoder().encode(review));
+    if (!isCurrent()) return null;
+    return digest.test(reference) ? { kind: 'linked', reference } : { kind: 'unbound' };
+  } catch {
+    return { kind: 'unbound' };
+  }
+}
+
 const REVERSE_REVIEW = 'rasta-province-reverse-review-v1';
 export type DestinationCheck =
   DumpSetCheck | { kind: 'linked'; planDigest: string; reference: string };
