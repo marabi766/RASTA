@@ -50,6 +50,15 @@ const FIFTH_PAGE = {
   kind: 'OK',
   data: { items: [ITEMS[1]!, ITEMS[5]!], truncated: false },
 } as const;
+const REFRESHED_WINDOW = {
+  kind: 'OK',
+  data: { ...FIRST_WINDOW.data, nextCursor: 'fresh-first-cursor' },
+} as const;
+const INTERRUPTED_CURSOR = 'interrupted-cursor';
+const DEVICES = [
+  { device: 'desktop', width: 1280 },
+  { device: 'mobile', width: 390 },
+];
 const CORRECTIONS = [
   { id: 'QUA_A', capability: 'GOODS_SUPPLY', reason: 'تاریخ گذشته', previousDocuments: ['DOC_1'] },
 ] as const;
@@ -80,14 +89,35 @@ function choice(index: number): string {
   return `انتخاب سند گواهی ${index}.pdf، DOC_${index}`;
 }
 
+function activateOn(device: string): (name: string) => Promise<void> {
+  return async (name) => {
+    const control = screen.getByRole('button', { name });
+    expect(control).toBeEnabled();
+    await act(async () => {
+      if (device === 'mobile') {
+        fireEvent.touchStart(control);
+        fireEvent.touchEnd(control);
+      } else {
+        control.focus();
+        expect(control).toHaveFocus();
+      }
+      fireEvent.click(control);
+    });
+  };
+}
+
 // A read returns a new server render with newly issued write proofs.
 // It must neither post the form nor carry the earlier proofs into the new editor.
 function ReadPage({
   result,
   corrections,
+  refreshed = result,
+  refreshedContext = PICKER.context,
 }: {
   result: SupplierCredentialOptionsResult;
   corrections?: typeof CORRECTIONS;
+  refreshed?: SupplierCredentialOptionsResult;
+  refreshedContext?: string;
 }): ReactNode {
   const [href, setHref] = useState<string>();
   const [revision, setRevision] = useState(0);
@@ -102,11 +132,57 @@ function ReadPage({
       baseline={href ? `proof-${stamp}` : BOUND.baseline}
       picker={{
         ...PICKER,
+        context: revision ? refreshedContext : PICKER.context,
         capability: PICKER.links.find((link) => link.href === href)?.capability,
-        result: href ? result : null,
+        result: href ? (revision ? refreshed : result) : null,
       }}
     />
   );
+}
+
+async function interruptSearch({
+  activate = press,
+  correction = true,
+  refreshedContext,
+}: {
+  activate?: (name: string) => Promise<void>;
+  correction?: boolean;
+  refreshedContext?: string;
+} = {}): Promise<HTMLElement> {
+  const { container } = render(
+    <ReadPage
+      result={FIRST_WINDOW}
+      corrections={correction ? CORRECTIONS : undefined}
+      refreshed={REFRESHED_WINDOW}
+      refreshedContext={refreshedContext}
+    />,
+  );
+  mockReadMore
+    .mockResolvedValueOnce({
+      kind: 'OK',
+      data: { ...FIFTH_PAGE.data, truncated: true, nextCursor: 'filtered-cursor' },
+    })
+    .mockResolvedValueOnce({
+      kind: 'OK',
+      data: { items: [], truncated: true, nextCursor: INTERRUPTED_CURSOR },
+    })
+    .mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+  await act(async () => change('capability', 'GOODS_SUPPLY'));
+  await activate(REQUEST);
+  await activate(choice(2));
+  await activate(MORE);
+  await activate(choice(6));
+  change('evidenceLabel_1', 'برچسب خصوصی');
+  change('evidenceDocumentId_2', 'DOC_Manual');
+  change('statement', 'توضیح اصلاح');
+  await activate(MORE);
+  await activate(MORE);
+  expect(mockReadMore.mock.calls.map(([, cursor]) => cursor)).toEqual([
+    FIRST_WINDOW.data.nextCursor,
+    'filtered-cursor',
+    INTERRUPTED_CURSOR,
+  ]);
+  return container;
 }
 
 beforeEach(() => {
@@ -117,27 +193,11 @@ beforeEach(() => {
 });
 
 describe('private supplier credentials', () => {
-  it.each([
-    { device: 'desktop', width: 1280 },
-    { device: 'mobile', width: 390 },
-  ])(
+  it.each(DEVICES)(
     'selects fifth-page correction evidence once on $device through review and edit',
     async ({ device, width }) => {
       const viewport = jest.replaceProperty(window, 'innerWidth', width);
-      async function activate(name: string): Promise<void> {
-        const control = screen.getByRole('button', { name });
-        expect(control).toBeEnabled();
-        await act(async () => {
-          if (device === 'mobile') {
-            fireEvent.touchStart(control);
-            fireEvent.touchEnd(control);
-          } else {
-            control.focus();
-            expect(control).toHaveFocus();
-          }
-          fireEvent.click(control);
-        });
-      }
+      const activate = activateOn(device);
 
       try {
         mockReadMore.mockResolvedValueOnce(FIFTH_PAGE);
@@ -275,6 +335,162 @@ describe('private supplier credentials', () => {
     expect(field('evidenceDocumentId_2')).toHaveValue('DOC_6');
     expect(mockWrite).not.toHaveBeenCalled();
   });
+
+  it.each(DEVICES)(
+    'resumes the interrupted correction window with fresh proof on $device',
+    async ({ device, width }) => {
+      const viewport = jest.replaceProperty(window, 'innerWidth', width);
+      const activate = activateOn(device);
+      try {
+        const container = await interruptSearch({ activate });
+        expect(screen.getByRole('status')).toHaveTextContent('دریافت فهرست اسناد ممکن نشد');
+        expect(screen.queryByRole('button', { name: MORE })).toBeNull();
+        expect(container.innerHTML).not.toMatch(/گواهی \d\.pdf|interrupted-cursor|filtered-cursor/);
+        await activate(REFRESH);
+        expect(mockRouter.refresh).toHaveBeenCalledTimes(1);
+        expect(mockRouter.replace).toHaveBeenCalledTimes(1);
+        expect(mockRouter.replace).toHaveBeenCalledWith(PICKER.links[0]!.href, { scroll: false });
+        expect(mockReadMore).toHaveBeenCalledTimes(3);
+        expect(screen.getByRole('status')).toHaveTextContent('برای ادامه از محل توقف');
+        expect(field('capability')).toHaveValue('GOODS_SUPPLY');
+        expect(field('statement')).toHaveValue('توضیح اصلاح');
+        expect(field('evidenceDocumentId_0')).toHaveValue('DOC_2');
+        expect(field('evidenceDocumentId_1')).toHaveValue('DOC_6');
+        expect(field('evidenceLabel_1')).toHaveValue('برچسب خصوصی');
+        expect(field('evidenceDocumentId_2')).toHaveValue('DOC_Manual');
+        expect(screen.queryByText('گواهی 6.pdf')).toBeNull();
+        mockReadMore.mockResolvedValueOnce({
+          kind: 'OK',
+          data: {
+            items: [ITEMS[1], { ...ITEMS[5], documentId: 'DOC_7', filename: 'گواهی 7.pdf' }],
+            truncated: false,
+          },
+        });
+        await activate(MORE);
+        expect(mockReadMore).toHaveBeenCalledTimes(4);
+        expect(mockReadMore).toHaveBeenLastCalledWith(
+          BOUND.supplierId,
+          INTERRUPTED_CURSOR,
+          expect.any(FormData),
+          'GOODS_SUPPLY',
+        );
+        const proof = mockReadMore.mock.calls[3]![2] as FormData;
+        expect([...proof.entries()]).toEqual([
+          [CSRF_FIELD, BOUND.csrfToken],
+          [BASELINE_FIELD, 'proof-retry-1'],
+        ]);
+        expect(screen.queryByRole('button', { name: MORE })).toBeNull();
+        expect(screen.getByRole('status')).toHaveTextContent('۶ سند');
+        expect(screen.getByRole('status')).toHaveTextContent('جست‌وجو از محل توقف ادامه یافت');
+        expect(container.innerHTML).not.toMatch(
+          /گواهی 6\.pdf|interrupted-cursor|fresh-first-cursor/,
+        );
+        await activate(choice(7));
+        await activate(REVIEW);
+        expect(screen.getByText('گواهی 7.pdf')).toBeInTheDocument();
+        expect(screen.queryByText('گواهی 6.pdf')).toBeNull();
+        expect(mockWrite).not.toHaveBeenCalled();
+        mockWrite.mockResolvedValueOnce({ kind: 'NOT_CHECKED' });
+        await activate(CONFIRM);
+        expect(mockWrite).toHaveBeenCalledTimes(1);
+        expect([...(mockWrite.mock.calls[0]![2] as FormData).entries()]).toEqual([
+          [CSRF_FIELD, BOUND.csrfToken],
+          [SUBMISSION_FIELD, 'sub_retry-1'],
+          [BASELINE_FIELD, 'proof-retry-1'],
+          ['capability', 'GOODS_SUPPLY'],
+          ['statement', 'توضیح اصلاح'],
+          ['evidenceDocumentId_0', 'DOC_2'],
+          ['evidenceDocumentId_1', 'DOC_6'],
+          ['evidenceLabel_1', 'برچسب خصوصی'],
+          ['evidenceDocumentId_2', 'DOC_Manual'],
+          ['evidenceDocumentId_3', 'DOC_7'],
+        ]);
+      } finally {
+        viewport.restore();
+      }
+    },
+  );
+
+  it('keeps only the interrupted position across a second outage, then advances normally', async () => {
+    const container = await interruptSearch();
+    await press(REFRESH);
+    mockReadMore.mockRejectedValueOnce(new Error('private transport details'));
+    await press(MORE);
+    expect(container.innerHTML).not.toMatch(/گواهی \d\.pdf|private transport|interrupted-cursor/);
+    await press(REFRESH);
+    expect(field('statement')).toHaveValue('توضیح اصلاح');
+    mockReadMore
+      .mockResolvedValueOnce({
+        kind: 'OK',
+        data: { items: [], truncated: true, nextCursor: 'following-cursor' },
+      })
+      .mockResolvedValueOnce(FIFTH_PAGE);
+    await press(MORE);
+    await press(MORE);
+    expect(mockReadMore.mock.calls.slice(3).map(([, cursor]) => cursor)).toEqual([
+      INTERRUPTED_CURSOR,
+      INTERRUPTED_CURSOR,
+      'following-cursor',
+    ]);
+    expect((mockReadMore.mock.calls[4]![2] as FormData).get(BASELINE_FIELD)).toBe('proof-retry-2');
+    expect(mockWrite).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [{ kind: 'FORBIDDEN' }, 'دیگر مجاز نیست'],
+    [{ kind: 'SUSPENDED' }, 'تعلیق شده است'],
+    [{ kind: 'INVALID_QUERY' }, 'دیگر معتبر نیست'],
+    [
+      { kind: 'OK', data: { ...FIRST_WINDOW.data, nextCursor: INTERRUPTED_CURSOR } },
+      'دیگر معتبر نیست',
+    ],
+    [REFRESHED_WINDOW, 'دیگر معتبر نیست'],
+  ] as const)(
+    'retires the interrupted cursor and draft on retry refusal %j',
+    async (reply, message) => {
+      const container = await interruptSearch();
+      await press(REFRESH);
+      mockReadMore.mockResolvedValueOnce(reply);
+      await press(MORE);
+      expect(mockReadMore.mock.calls[3]?.[1]).toBe(INTERRUPTED_CURSOR);
+      expect(screen.getByRole('alert')).toHaveTextContent(message);
+      expect(container.querySelector('form')).toBeNull();
+      expect(container.innerHTML).not.toMatch(/گواهی \d|DOC_6|برچسب خصوصی|interrupted-cursor/);
+      await press('دریافت دوباره پرونده');
+      expect(field('statement')).toHaveValue('');
+      mockReadMore.mockResolvedValueOnce(FIFTH_PAGE);
+      await press(MORE);
+      expect(mockReadMore.mock.calls[4]?.[1]).toBe(REFRESHED_WINDOW.data.nextCursor);
+      expect(mockWrite).not.toHaveBeenCalled();
+    },
+  );
+
+  it('discards the interrupted position and private draft when refresh changes authority', async () => {
+    const container = await interruptSearch({ refreshedContext: 'other-organization' });
+    await press(REFRESH);
+    expect(field('statement')).toHaveValue('');
+    expect(field('evidenceDocumentId_0')).toHaveValue('');
+    expect(container.innerHTML).not.toMatch(/گواهی 6|DOC_6|برچسب خصوصی|ادامه از محل توقف/);
+    mockReadMore.mockResolvedValueOnce(FIFTH_PAGE);
+    await press(MORE);
+    expect(mockReadMore.mock.calls[3]?.[1]).toBe(REFRESHED_WINDOW.data.nextCursor);
+    expect(mockWrite).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])(
+    'allows an ordinary restart with the draft intact (correction %s)',
+    async (correction) => {
+      await interruptSearch({ correction });
+      await press(REFRESH);
+      if (correction) await press(REFRESH);
+      expect(screen.getByRole('status')).not.toHaveTextContent('ادامه از محل توقف');
+      expect(field('statement')).toHaveValue('توضیح اصلاح');
+      mockReadMore.mockResolvedValueOnce(FIFTH_PAGE);
+      await press(MORE);
+      expect(mockReadMore.mock.calls[3]?.[1]).toBe(REFRESHED_WINDOW.data.nextCursor);
+      expect(mockWrite).not.toHaveBeenCalled();
+    },
+  );
 
   it('drops names and cursors on every capability switch, including a return to the original one', async () => {
     render(<ReadPage result={FIRST_WINDOW} />);

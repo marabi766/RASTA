@@ -531,6 +531,7 @@ function qualificationDraft(form: FormData, rows: number): SubmitFormValues {
 interface DraftTransfer {
   readonly audience: string;
   readonly draft: SubmitFormValues;
+  readonly interruptedCursor?: string;
 }
 
 export function SubmitQualificationForm(props: QualificationProps): ReactNode {
@@ -546,8 +547,8 @@ export function SubmitQualificationForm(props: QualificationProps): ReactNode {
     props.corrections,
     picker?.context,
   ]);
-  // A fresh server render mints new proofs. Only carry unreviewed fields across
-  // an explicit list read for the same authority and unchanged offer.
+  // The server mints fresh proofs. Transfer the unreviewed draft and interrupted
+  // position only on an explicit read for the same authority and unchanged offer.
   const result = picker?.result;
   const scope = JSON.stringify([
     audience,
@@ -557,14 +558,15 @@ export function SubmitQualificationForm(props: QualificationProps): ReactNode {
     result?.kind,
     result?.kind === 'OK' ? result.data.nextCursor : undefined,
   ]);
-  const initialDraft =
+  const restored =
     transfer?.audience === audience &&
     transfer.draft.capability === (picker?.capability ?? '') &&
     (result?.kind === 'OK' || result?.kind === 'UNAVAILABLE')
-      ? transfer.draft
-      : picker?.capability
-        ? { ...EMPTY_SUBMIT_FORM, capability: picker.capability }
-        : undefined;
+      ? transfer
+      : undefined;
+  const initialDraft =
+    restored?.draft ??
+    (picker?.capability ? { ...EMPTY_SUBMIT_FORM, capability: picker.capability } : undefined);
   useEffect(() => {
     if (!reading && transfer) setTransfer(null);
   }, [reading, transfer]);
@@ -575,10 +577,11 @@ export function SubmitQualificationForm(props: QualificationProps): ReactNode {
       {...props}
       picker={picker}
       initialDraft={initialDraft}
+      interruptedCursor={restored?.interruptedCursor}
       focusResult={!reading && transfer?.audience === audience}
       reading={reading}
-      onRead={(draft, navigate) => {
-        setTransfer({ audience, draft });
+      onRead={(draft, navigate, interruptedCursor) => {
+        setTransfer({ audience, draft, interruptedCursor });
         startRead(navigate);
       }}
     />
@@ -591,15 +594,17 @@ function QualificationSteps({
   children,
   picker,
   initialDraft,
+  interruptedCursor,
   focusResult,
   reading: refreshing,
   onRead,
   ...identity
 }: QualificationProps & {
   initialDraft?: SubmitFormValues;
+  interruptedCursor?: string;
   focusResult: boolean;
   reading: boolean;
-  onRead: (draft: SubmitFormValues, navigate: () => void) => void;
+  onRead: (draft: SubmitFormValues, navigate: () => void, interruptedCursor?: string) => void;
 }): ReactNode {
   const [rows, setRows] = useState(
     Math.max(INITIAL_EVIDENCE_ROWS, initialDraft?.evidence.length ?? 0),
@@ -730,12 +735,17 @@ function QualificationSteps({
     qualificationEditor(IDLE_SUPPLIER_FORM, identity.submissionId, initialDraft),
   );
   const { reply, values, errors, review, switchTo } = step;
-  const pages = useCredentialPages(retired ? undefined : picker, identity, values.capability);
+  const correction = correctionFor(values.capability);
+  const pages = useCredentialPages(
+    retired ? undefined : picker,
+    identity,
+    values.capability,
+    correction ? { interruptedCursor } : undefined,
+  );
   const reading = refreshing || pages.reading;
   const disabled = reading || pending || blocked(identity, reply);
   const available = pages.picker;
   const documents = !reading && available?.result?.kind === 'OK' ? available.result.data.items : [];
-  const correction = correctionFor(values.capability);
   const correctionNotice = correction ? (
     <div className="flex flex-col gap-2 rounded-md border border-border p-4 text-sm">
       <p className="font-bold">اصلاح درخواست {supplierCapabilityLabel(correction.capability)}</p>
@@ -751,7 +761,7 @@ function QualificationSteps({
     if (disabled || review || switchTo !== null || !editorRef.current) return;
     const draft = qualificationDraft(new FormData(editorRef.current), rows);
     if (draft.capability !== values.capability) return;
-    onRead(draft, navigate);
+    onRead(draft, navigate, pages.interruptedCursor);
   }
 
   function selectCategory(capability: string): void {
