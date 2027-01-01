@@ -84,7 +84,11 @@ import {
   submitSuspendSupplier,
 } from './supplier-actions';
 import { IDLE_SUPPLIER_FORM, type SupplierFormState } from './supplier-form-state';
-import { QualificationReceiptLookup, SupplierWriteWarning } from './SupplierWriteWarning';
+import {
+  QualificationReceiptLookup,
+  RegistrationReceiptLookup,
+  SupplierWriteWarning,
+} from './SupplierWriteWarning';
 
 /**
  * The six supplier commands use server actions (docs/16 § ۱۶٫۲). Registration,
@@ -340,6 +344,23 @@ function RegistrationSteps(identity: SupplierIdentity): ReactNode {
 
   function submit(form: FormData): void {
     dispatch({ from: step, kind: 'SUBMIT', form });
+  }
+
+  if (reply.kind === 'UNCONFIRMED' && reply.recoveryToken) {
+    return (
+      <div className="flex min-w-0 flex-col gap-4" dir="rtl">
+        <h3 ref={focusStep} tabIndex={-1} className="font-bold">
+          پیگیری ثبت تأمین‌کننده
+        </h3>
+        <Alert tone="warning">
+          <SupplierWriteWarning correlationId={reply.correlationId} lookup="registration" />
+        </Alert>
+        <RegistrationReceiptLookup
+          csrfToken={identity.csrfToken}
+          recoveryToken={reply.recoveryToken}
+        />
+      </div>
+    );
   }
 
   if (review) {
@@ -770,7 +791,7 @@ function QualificationSteps({
           پیگیری درخواست صلاحیت
         </h3>
         <Alert tone="warning">
-          <SupplierWriteWarning correlationId={reply.correlationId} lookupAvailable />
+          <SupplierWriteWarning correlationId={reply.correlationId} lookup="qualification" />
         </Alert>
         <QualificationReceiptLookup
           supplierId={identity.supplierId}

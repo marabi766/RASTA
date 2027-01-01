@@ -1068,6 +1068,150 @@ describe('REGISTER — an unresolved write', () => {
     actions.submitRegisterSupplier(IDLE_SUPPLIER_FORM as never, form(fields, submission));
   const VALID = { displayName: 'تعمیرگاه البرز', capabilities: 'WORKSHOP_SERVICE' };
 
+  describe('registration receipt', () => {
+    const owner = {
+      ...SESSION,
+      accessToken: actingAccessToken(SESSION.organizationId, ['SUPPLIER'], {
+        sub: SESSION.subject,
+      }),
+    };
+    const receipt = {
+      supplierId: SUPPLIER_ID,
+      registeredAt: '2026-10-23T08:00:00.000Z',
+      supplierStatus: 'ACTIVE',
+    };
+    const unavailable = { kind: 'UNAVAILABLE' };
+    const held = () => readUnresolved(owner, supplierWriteScope(null));
+    const pendingRequest = async () => {
+      const result = await held();
+      if (result.kind !== 'PENDING') throw new Error('missing hold');
+      return result.request;
+    };
+    const lookup = (token: string, csrf = owner.csrfToken) => {
+      const proof = new FormData();
+      proof.set(CSRF_FIELD, csrf);
+      return actions.readSupplierRegistration(token, proof);
+    };
+
+    async function lostResponse() {
+      currentSession.mockResolvedValue(owner);
+      const real = jest.requireActual<typeof import('@/server/supplier-commands')>(
+        '@/server/supplier-commands',
+      );
+      registerSupplier.mockImplementationOnce(real.registerSupplier);
+      const gateway = jest.spyOn(globalThis, 'fetch').mockRejectedValue(new Error('lost response'));
+      const reply = await submit(VALID, mintSubmissionId(owner));
+      if (reply.kind !== 'UNCONFIRMED' || !reply.recoveryToken)
+        throw new Error('missing reference');
+      return { gateway, token: reply.recoveryToken, correlationId: reply.correlationId };
+    }
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
+    it('reads the original registration without resending or releasing its hold', async () => {
+      const { gateway, token, correlationId } = await lostResponse();
+      const before = await pendingRequest();
+      const release = await tokenFor(null, owner);
+      gateway.mockResolvedValueOnce(Response.json(receipt));
+      expect(await lookup(token)).toEqual({ kind: 'FOUND', receipt });
+      expect(String(gateway.mock.calls[1]![0])).toBe(
+        'http://gateway.test:3000/v1/suppliers/registrations/lookup',
+      );
+      expect(gateway.mock.calls[1]![1]).toMatchObject({
+        method: 'POST',
+        cache: 'no-store',
+        body: JSON.stringify({ correlationId }),
+      });
+      await redirectedTo(actions.reconcileSupplierWrite(null, reconcileForm(token)));
+      expect(await pendingRequest()).toEqual(before);
+      expect(await submit(VALID)).toMatchObject({ kind: 'UNCONFIRMED' });
+      expect(registerSupplier).toHaveBeenCalledTimes(1);
+      await redirectedTo(actions.reconcileSupplierWrite(null, reconcileForm(release)));
+      expect(await held()).toEqual({ kind: 'NONE' });
+      expect(await lookup(token)).toEqual(unavailable);
+      expect(gateway).toHaveBeenCalledTimes(2);
+    });
+
+    it('offers an in-progress reference only to the original submitter, never to a blocked retry', async () => {
+      currentSession.mockResolvedValue(owner);
+      const submission = mintSubmissionId(owner);
+      registerSupplier.mockResolvedValueOnce({
+        kind: 'IN_PROGRESS',
+        retryAfterSeconds: 1,
+        correlationId: 'corr-reg',
+        recoveryToken: 'signed-reference',
+      });
+      expect(await submit(VALID, submission)).toEqual({
+        kind: 'UNCONFIRMED',
+        correlationId: 'corr-reg',
+        recoveryToken: 'signed-reference',
+      });
+      expect(await submit(VALID, mintSubmissionId(owner))).toEqual({
+        kind: 'UNCONFIRMED',
+        correlationId: submission,
+      });
+      expect(registerSupplier).toHaveBeenCalledTimes(1);
+    });
+
+    it('refuses expired, foreign and invalid proofs identically without a gateway read', async () => {
+      const { gateway, token } = await lostResponse();
+      const before = await pendingRequest();
+      expect(await actions.readSupplierRegistration(token, new FormData())).toEqual(unavailable);
+      expect(await lookup(token, 'wrong')).toEqual(unavailable);
+      expect(await lookup(withForgedMac(token))).toEqual(unavailable);
+      expect(await lookup(await tokenFor(null, owner))).toEqual(unavailable);
+      const nextLogin = { ...owner, csrfToken: 'next-login' };
+      currentSession.mockResolvedValueOnce(nextLogin);
+      expect(await lookup(token, nextLogin.csrfToken)).toEqual(unavailable);
+      for (const caller of [
+        null,
+        {
+          ...owner,
+          accessToken: actingAccessToken(owner.organizationId, ['OPERATOR'], {
+            sub: owner.subject,
+          }),
+        },
+        {
+          ...owner,
+          subject: 'user-2',
+          accessToken: actingAccessToken(owner.organizationId, ['SUPPLIER'], { sub: 'user-2' }),
+        },
+        {
+          ...owner,
+          organizationId: 'ORG-B',
+          accessToken: actingAccessToken('ORG-B', ['SUPPLIER'], { sub: owner.subject }),
+        },
+      ]) {
+        currentSession.mockResolvedValueOnce(caller);
+        expect(await lookup(token)).toEqual(unavailable);
+      }
+      expect(await pendingRequest()).toEqual(before);
+      const later = Date.now() + 31 * 60_000;
+      currentSession.mockResolvedValueOnce({
+        ...owner,
+        accessTokenExpiresAt: Math.floor(later / 1000) + 600,
+      });
+      jest.spyOn(Date, 'now').mockReturnValue(later);
+      expect(await lookup(token)).toEqual(unavailable);
+      expect(gateway).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps the hold and discloses nothing on missing, malformed or failed reads', async () => {
+      const { gateway, token } = await lostResponse();
+      const before = await pendingRequest();
+      gateway.mockResolvedValueOnce(new Response(null, { status: 404 }));
+      expect(await lookup(token)).toEqual(unavailable);
+      gateway.mockResolvedValueOnce(Response.json({ ...receipt, displayName: VALID.displayName }));
+      expect(await lookup(token)).toEqual(unavailable);
+      gateway.mockRejectedValueOnce(new Error('lookup failed'));
+      expect(await lookup(token)).toEqual(unavailable);
+      expect(gateway).toHaveBeenCalledTimes(4);
+      expect(await pendingRequest()).toEqual(before);
+    });
+  });
+
   it('keeps its warning through an invalid post and is released by reconciliation', async () => {
     const first = mintSubmissionId(SESSION);
     registerSupplier.mockResolvedValue({ kind: 'UNKNOWN_OUTCOME', correlationId: 'corr-reg' });

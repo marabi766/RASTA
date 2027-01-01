@@ -298,6 +298,16 @@ export async function runRegister(
       ),
     );
   }
+  if (
+    (result.kind === 'UNKNOWN_OUTCOME' || result.kind === 'IN_PROGRESS') &&
+    result.recoveryToken
+  ) {
+    return {
+      kind: 'UNCONFIRMED',
+      correlationId: result.correlationId,
+      recoveryToken: result.recoveryToken,
+    };
+  }
   return failure(result, gated.submissionId, values);
 }
 
