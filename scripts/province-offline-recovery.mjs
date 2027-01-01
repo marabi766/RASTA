@@ -277,6 +277,9 @@ export function returnJourney(organizationId, i, amountMinor, purchaseFulfilment
 /** @param {string} organizationId @param {number} i @returns {(FixtureRow & Record<string, unknown>)[]} */
 export function supplierJourney(organizationId, i) {
   const supplierId = 'supplier-' + i;
+  const qualificationId = 'qualification-' + i;
+  const submittedBy = 'applicant-' + i;
+  const submittedAt = '2026-11-02T00:00:00.000Z';
   const rejected = i === 1;
   // Supplier status is independent of the qualification decision.
   const suspended = i === 0;
@@ -313,13 +316,22 @@ export function supplierJourney(organizationId, i) {
     {
       organizationId,
       supplierId,
-      id: 'qualification-' + i,
+      id: qualificationId,
       capability: 'GOODS_SUPPLY',
       state: rejected ? 'REJECTED' : 'APPROVED',
       statement: 'درخواست آزمایشی ' + i,
-      submittedBy: 'applicant-' + i,
-      submittedAt: '2026-11-02T00:00:00.000Z',
+      submittedBy,
+      submittedAt,
       submittedCorrelationId: 'submission-' + i,
+      evidence: [0, 1].map((index) => ({
+        id: 'attachment-' + i + '-' + index,
+        organizationId,
+        qualificationId,
+        documentId: 'private-document-' + i + '-' + index,
+        label: index === 0 ? 'برچسب خصوصی مدرک آزمایشی ' + i : null,
+        attachedBy: submittedBy,
+        attachedAt: submittedAt,
+      })),
       decidedBy: 'reviewer-' + i,
       decidedAt: '2026-11-03T00:00:00.000Z',
       decidedCorrelationId: 'decision-' + i,
@@ -649,10 +661,34 @@ function checkSuspensions(supplier, episodes) {
   if (!closed || supplier.status !== (open ? 'SUSPENDED' : 'ACTIVE')) throw new Error();
 }
 
+// The supplier service writes references in the submission transaction.
+// Pin those local rows only. Never resolve a document or expose its label.
+/** @param {FixtureRow & Record<string, unknown>} submission @param {Set<string>} evidenceIds @returns {void} */
+function checkQualificationEvidence(submission, evidenceIds) {
+  const { evidence } = submission;
+  if (!Array.isArray(evidence) || !evidence.length) throw new Error();
+  const documents = new Set();
+  for (const row of evidence) {
+    if (
+      !tenantRow(row, submission.organizationId) ||
+      row.qualificationId !== submission.id ||
+      evidenceIds.has(row.id) ||
+      !nonempty(row.documentId) ||
+      documents.has(row.documentId) ||
+      (row.label !== null && !nonempty(row.label)) ||
+      row.attachedBy !== submission.submittedBy ||
+      row.attachedAt !== submission.submittedAt
+    )
+      throw new Error();
+    evidenceIds.add(row.id);
+    documents.add(row.documentId);
+  }
+}
+
 // Exactly one submission per synthetic tenant. It must carry a complete
 // decision, even if its supplier still has an active registration.
-/** @param {string} organizationId @param {FixtureTable[]} tables @returns {string[]} */
-function supplierEvidence(organizationId, tables) {
+/** @param {string} organizationId @param {FixtureTable[]} tables @param {Set<string>} evidenceIds @returns {string[]} */
+function supplierEvidence(organizationId, tables, evidenceIds) {
   const [supplier, qualification, ...episodes] = tables;
   if (
     !tenantRow(supplier, organizationId) ||
@@ -670,6 +706,7 @@ function supplierEvidence(organizationId, tables) {
   )
     throw new Error();
   checkSuspensions(supplier, episodes);
+  checkQualificationEvidence(qualification, evidenceIds);
   const decision = [
     organizationId,
     supplier.id,
@@ -1135,13 +1172,16 @@ function fingerprints(
   deliveries,
 ) {
   if (database === ASSET) return insuranceFingerprints(records);
+  if (database === SUPPLIER) {
+    const evidenceIds = new Set();
+    return records.map((tables, index) => supplierEvidence(TENANTS[index], tables, evidenceIds));
+  }
   const ledger =
     database === ECONOMIC
       ? ledgerFingerprints(records.map((tables) => tables?.[LEDGER_INDEX]))
       : [];
   return records.map((tables, index) => {
     const organizationId = TENANTS[index];
-    if (database === SUPPLIER) return supplierEvidence(organizationId, tables);
     if (database === INVENTORY)
       return [organizationId, ...inventoryEvidence(organizationId, tables, deliveries)];
     if (database === MARKETPLACE) {

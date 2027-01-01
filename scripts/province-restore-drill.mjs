@@ -130,6 +130,7 @@ export function provinceRestoreFailure({ phase, database }, cleaned = false) {
       ...(phase === TRANSACTION_CHECK && database === SUPPLIER
         ? [
             'Check each tenant’s supplier and qualification against the pinned submission and decision, including the reviewer and decision time. Never replay registration, submission or review.',
+            'Check each submission’s local attachment rows against the pinned snapshot. Keep document identifiers and labels private. Never fetch the documents.',
             'Compare supplier status with the pinned suspension and reinstatement history. Never replay either action or copy private reasons into the report.',
           ]
         : []),
@@ -613,7 +614,9 @@ FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
 // may remain open. Include private reasons in the hash, never in the output.
 // A human decision lives on the qualification itself. Pin all submissions
 // (including pending ones) and require at least one decided record per tenant.
-// Keep private notes inside the digest, bound to the reviewed submission.
+// Require attachments on each rehearsal submission. Hash the entire tenant's
+// evidence set with the submissions, including the parent links. A left join
+// keeps orphaned rows visible to validation. Only digests leave the database.
 const SUPPLIER_SQL = `
 SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
   (SELECT CASE WHEN btrim(t.id) <> ''
@@ -650,6 +653,11 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
          WHERE s.organization_id = t.organization_id AND s.id = t.supplier_id
        )
        AND (
+         SELECT count(*) > 0 AND count(DISTINCT d.document_id) = count(*)
+         FROM public.qualification_evidence d
+         WHERE d.organization_id = t.organization_id AND d.qualification_id = t.id
+       )
+       AND (
          (t.state = 'SUBMITTED' AND t.decided_by IS NULL AND t.decided_at IS NULL
            AND t.decided_correlation_id IS NULL AND t.decision_note IS NULL AND t.rejection_reason IS NULL)
          OR (t.state IN ('APPROVED', 'REJECTED') AND btrim(t.decided_by) <> ''
@@ -658,7 +666,17 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
            AND (t.state = 'REJECTED' OR t.rejection_reason IS NULL))
        )
      ) IS TRUE)
-     THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
+     THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text || (
+       SELECT CASE WHEN count(DISTINCT e.id) = count(*) AND bool_and((
+         btrim(e.id) <> '' AND btrim(e.document_id) <> ''
+         AND (e.label IS NULL OR btrim(e.label) <> '')
+         AND e.attached_by = q.submitted_by AND e.attached_at = q.submitted_at
+       ) IS TRUE)
+       THEN jsonb_agg(to_jsonb(e) ORDER BY e.id COLLATE "C") END
+       FROM public.qualification_evidence e
+       LEFT JOIN public.qualification q ON q.organization_id = e.organization_id AND q.id = e.qualification_id
+       WHERE e.organization_id = tenant
+     )::text, 'UTF8')), 'hex') END
      FROM public.qualification t WHERE t.organization_id = tenant),
   (SELECT encode(sha256(convert_to(jsonb_agg(jsonb_build_array(
        q.organization_id, q.supplier_id, q.id, q.capability, q.state, q.decided_by,
