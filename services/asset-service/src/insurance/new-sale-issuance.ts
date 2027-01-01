@@ -66,6 +66,7 @@ export type Recovery = Recovered | Extract<Simulation, { status: 'UNVERIFIED' }>
 // Never offer a truncated set. Bound both the response and the sealed reads
 // performed when several purchases share a coverage window.
 export const maxReceiptChoices = 20;
+export const saleQuoteDaySchema = z.iso.date();
 export const saleChoiceSchema = z.string().regex(/^sc1_[a-f0-9]{64}$/);
 export const saleChoicesSchema = z.array(saleChoiceSchema).min(2).max(maxReceiptChoices);
 // Publish UTC strings in the API and still apply the full midnight and duration checks.
@@ -541,14 +542,18 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     includePriceChoices?: true,
     savedOnly?: true,
     pendingReview?: PendingSaleReview,
+    quoteDay?: string,
   ): Promise<NewSaleRecovery> {
     const { organizationId, userId, authType } = getContext();
     if (authType !== 'USER' || !organizationId || !userId) throw RastaError.forbidden();
     const target = reviewedNewSale.optional().safeParse(review);
     const request = pendingSaleReviewSchema.optional().safeParse(pendingReview);
+    const day = saleQuoteDaySchema.optional().safeParse(quoteDay);
     if (
       !target.success ||
       !request.success ||
+      !day.success ||
+      (day.data !== undefined && target.data) ||
       (request.data && (includePriceChoices !== true || savedOnly || choice !== undefined)) ||
       (includePriceChoices && target.data) ||
       (savedOnly && includePriceChoices !== true) ||
@@ -581,6 +586,9 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
     if (!bindings) return unverified;
     const reviewed = target.data?.selection;
     const selected = reviewed && hashRequest(reviewed);
+    // Filter the verified window, never an unverified claim timestamp. Coverage
+    // starts at the next UTC midnight, even for a quote made exactly at midnight.
+    const quotedWindow = day.data && fixtureSaleWindow(new Date(`${day.data}T00:00:00.000Z`));
     // A retired sample has no live binding. Use the reviewed binding only
     // to reconstruct its original request hash, never to select a provider.
     const retired =
@@ -594,7 +602,8 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
           kind: 'newSale',
           tag: (key) => recoveryTag(key, userId, assetId, ownershipBinding),
           acceptsReview: (candidate) =>
-            selected === undefined || hashRequest(candidate) === selected,
+            (!quotedWindow || sameInsuranceWindow(candidate.window, quotedWindow)) &&
+            (selected === undefined || hashRequest(candidate) === selected),
           matches: ({ key, requestHash, createdAt }, protectedOffer) => {
             const offer = protectedOffer
               ? restoreOffer('newSale', protectedOffer, ownershipBinding, requestHash)
@@ -678,6 +687,7 @@ export class NewSaleIssuanceAdapter extends FixtureIssuanceAdapter<
           userId,
           assetId,
           ownershipBinding,
+          ...(day.data && { quoteDay: day.data }),
           ...((savedOnly || requested) && { savedOnly: true }),
           selected,
           snapshot,

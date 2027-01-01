@@ -18,6 +18,7 @@ import { NewSaleAttemptStore } from './new-sale-attempt-store';
 import {
   FixtureNewSaleProvider,
   InMemoryFixtureAcknowledgements,
+  maxReceiptChoices,
   NewSaleIssuanceAdapter,
   type FixtureDispatchScenario,
   type FixtureReply,
@@ -114,9 +115,18 @@ function setup(
     choice?: string,
     includePriceChoices?: true,
     savedOnly?: true,
+    quoteDay?: string,
   ) =>
     runWithContext({ ...actor, ...context }, () =>
-      adapter.recover(command.assetId, review, choice, includePriceChoices, savedOnly),
+      adapter.recover(
+        command.assetId,
+        review,
+        choice,
+        includePriceChoices,
+        savedOnly,
+        undefined,
+        quoteDay,
+      ),
     );
   return {
     issue,
@@ -1449,6 +1459,108 @@ describe('isolated new-sale simulation', () => {
     expect(adapters.sampleB.lookup).not.toHaveBeenCalled();
   });
 
+  it('limits verified attempts per original UTC quote day without truncating or redispatching', async () => {
+    const { issue, input, adapters, idempotencyKey: attempts } = await pairedSale();
+    const { sampleA, sampleB } = adapters;
+    const { insurance, findFirst } = setup(undefined, undefined, adapters, attempts);
+    const record = jest.spyOn(insurance, 'recordPolicy');
+    const simulations = new InsuranceSimulations(insurance);
+    const request = {
+      operation: 'NEW_SALE_RECOVERY',
+      receipt: 'BOUND_V1',
+      includePriceChoices: true,
+    };
+    const read = async (
+      quoteDay?: string,
+      choice?: string,
+      savedOnly?: true,
+      context: Partial<RequestContext> = {},
+    ) => {
+      const body = simulationRequestSchema.parse({ ...request, quoteDay, choice, savedOnly });
+      const result = await runWithContext({ ...actor, ...context }, () =>
+        simulations.run(command.assetId, 'day-read', body, 'test-token'),
+      );
+      return simulationResponseSchema.parse(result);
+    };
+    for (const quoteDay of ['', null, '2027-02-29', '2028-2-29', window.validFrom]) {
+      expect(simulationRequestSchema.safeParse({ ...request, quoteDay }).success).toBe(false);
+    }
+    const firstDay = '2028-02-28';
+    const leapDay = '2028-02-29';
+    const refused = { status: 'UNVERIFIED' };
+    expect(maxReceiptChoices).toBe(20);
+    for (let i = 0; i < maxReceiptChoices; i++) {
+      await expect(issue({ ...input, idempotencyKey: `day-sale-${i}` })).resolves.toMatchObject({
+        status: 'SIMULATED',
+      });
+    }
+    const full = await read(firstDay);
+    if (full.status !== 'CHOICES') throw new Error('Missing full day');
+    expect(new Set(full.choices).size).toBe(maxReceiptChoices);
+    await expect(read(undefined, full.choices[0])).resolves.toEqual(refused);
+    await expect(issue({ ...input, idempotencyKey: 'overflow' })).resolves.toMatchObject({
+      status: 'SIMULATED',
+    });
+
+    jest.setSystemTime(new Date(window.validFrom));
+    const nextWindow = fixtureSaleWindow(new Date());
+    sampleB.quote.mockResolvedValue({ window: nextWindow, offer: offers.sampleB });
+    const purchase = async (premiumMinor: string) => {
+      const offer = { ...input.selection.offer, premiumMinor };
+      sampleA.quote.mockResolvedValue({ window: nextWindow, offer });
+      const selection = { ...input.selection, window: nextWindow, offer };
+      const receipt = await issue({ ...input, selection, idempotencyKey: `leap-${premiumMinor}` });
+      if (receipt.status !== 'SIMULATED') throw new Error('Missing stored sale');
+      return { reference: receipt.reference, selection: { offer, window: nextWindow } };
+    };
+    const earlier = await purchase('9007199254740992');
+    jest.setSystemTime(new Date('2028-02-29T23:59:59.999Z'));
+    const later = await purchase('9007199254740993');
+    jest.setSystemTime(new Date(nextWindow.validTo));
+    sampleA.quote.mockClear();
+    sampleB.quote.mockClear();
+    const writes = jest.spyOn(attempts, 'updateMany');
+    const claims = jest.spyOn(attempts, 'createMany');
+    for (const savedOnly of [undefined, true] as const) {
+      await expect(read(undefined, undefined, savedOnly)).resolves.toEqual(refused);
+      await expect(read(firstDay, undefined, savedOnly)).resolves.toEqual(refused);
+      await expect(read(firstDay, full.choices[0], savedOnly)).resolves.toEqual(refused);
+      await expect(read('2028-03-01', undefined, savedOnly)).resolves.toEqual(refused);
+      const list = await read(leapDay, undefined, savedOnly);
+      if (list.status !== 'CHOICES') throw new Error('Missing filtered choices');
+      expect(list.choices).toHaveLength(2);
+      const [first, last] = list.choices;
+      await expect(read(leapDay, last, savedOnly)).resolves.toMatchObject({
+        status: 'RECOVERED',
+        ...later,
+      });
+      await expect(read(leapDay, first, savedOnly)).resolves.toMatchObject({
+        status: 'RECOVERED',
+        ...earlier,
+      });
+      await expect(read(leapDay, last, savedOnly, { userId: 'USR-OTHER' })).resolves.toEqual(
+        refused,
+      );
+      await expect(
+        read(leapDay, last, savedOnly, { organizationId: 'ORG-B' }),
+      ).rejects.toMatchObject({ status: 404 });
+      await expect(read(leapDay, last, savedOnly, { roles: ['DRIVER'] })).rejects.toMatchObject({
+        status: 403,
+      });
+      findFirst.mockResolvedValueOnce(returnedAsset);
+      await expect(read(leapDay, last, savedOnly)).resolves.toEqual(refused);
+    }
+    expect(sampleA.simulate).toHaveBeenCalledTimes(maxReceiptChoices + 3);
+    expect(sampleB.simulate).not.toHaveBeenCalled();
+    for (const adapter of [sampleA, sampleB]) {
+      expect(adapter.quote).not.toHaveBeenCalled();
+      expect(adapter.lookup).not.toHaveBeenCalled();
+    }
+    expect(record).not.toHaveBeenCalled();
+    expect(writes).not.toHaveBeenCalled();
+    expect(claims).not.toHaveBeenCalled();
+  });
+
   it('binds saved-only choices to the owner and every attempt including a repriced timeout', async () => {
     const { issue, input, adapters, idempotencyKey: attempts } = await pairedSale();
     const { sampleA, sampleB } = adapters;
@@ -1802,6 +1914,33 @@ describe('isolated new-sale simulation', () => {
     expect(sampleA.lookup).not.toHaveBeenCalled();
   });
 
+  it('reconciles only a timeout from the requested quote day after UTC rollover', async () => {
+    const { restart, history, sampleA, accepted, lost, other, sealed } = await twoPricedSales();
+    const { recover } = restart();
+    const before = await history();
+    await expect(recover(undefined, {}, undefined, true, undefined, '2028-02-29')).resolves.toEqual(
+      {
+        ...sealed,
+        status: 'RECOVERED',
+        ...other,
+      },
+    );
+    await expect(
+      recover(other, {}, undefined, undefined, undefined, '2028-02-29'),
+    ).rejects.toMatchObject({ status: 400 });
+    expect(sampleA.lookup).not.toHaveBeenCalled();
+    await expect(history()).resolves.toEqual(before);
+    const original = accepted.mock.calls[0]![0];
+    const receipt = { status: 'RECOVERED', reference: `SIM-${original.reference}`, ...lost };
+    for (const replica of [recover, restart().recover]) {
+      await expect(
+        replica(undefined, {}, undefined, true, undefined, '2028-02-28'),
+      ).resolves.toEqual(receipt);
+    }
+    expect(sampleA.lookup.mock.calls).toEqual([[original.binding]]);
+    expect(sampleA.simulate).toHaveBeenCalledTimes(2);
+  });
+
   it('recovers only the explicitly reviewed sale across two persisted price windows', async () => {
     const { restart, history, sampleA, sampleB, accepted, lost, other, sealed } =
       await twoPricedSales();
@@ -1920,6 +2059,9 @@ describe('isolated new-sale simulation', () => {
       }),
     ).resolves.toEqual({ count: 1 });
     await expect(restart().recover(lost)).resolves.toEqual({ status: 'UNVERIFIED' });
+    await expect(
+      restart().recover(undefined, {}, undefined, true, undefined, '2028-02-28'),
+    ).resolves.toEqual({ status: 'UNVERIFIED' });
     expect(sampleA.lookup).not.toHaveBeenCalled();
     expect(sampleA.simulate).toHaveBeenCalledTimes(2);
   });

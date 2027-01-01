@@ -441,6 +441,7 @@ export class InsuranceService {
     includePriceChoices?: true,
     savedOnly?: true,
     pendingReview?: PendingSaleReview,
+    quoteDay?: string,
   ): Promise<NewSaleRecovery> {
     if (review === undefined)
       return this.auditNewSale(assetId, 'NEW_SALE_RECOVERY', () =>
@@ -451,6 +452,7 @@ export class InsuranceService {
           includePriceChoices,
           savedOnly,
           pendingReview,
+          quoteDay,
         ),
       );
 
@@ -458,6 +460,7 @@ export class InsuranceService {
       const target = newSaleReviewSchema.safeParse(review);
       if (
         pendingReview ||
+        quoteDay !== undefined ||
         savedOnly ||
         includePriceChoices ||
         !target.success ||

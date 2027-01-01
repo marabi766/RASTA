@@ -166,9 +166,10 @@ export async function submitNewSaleRecovery(
   recoveryKey: string,
   form: FormData,
   mode: SaleReceiptMode = 'PRICE_CHOICES',
+  quoteDay?: string,
 ): Promise<InsuranceRecoveryState> {
   return submitReceiptRead(form, (session) =>
-    recoverInsuranceNewSale(session, assetId, recoveryKey, mode),
+    recoverInsuranceNewSale(session, assetId, recoveryKey, mode, quoteDay),
   );
 }
 

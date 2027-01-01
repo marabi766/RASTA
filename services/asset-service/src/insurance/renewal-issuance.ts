@@ -37,6 +37,7 @@ import {
   restoreOffer,
   saleChoiceSchema,
   saleChoicesSchema,
+  saleQuoteDaySchema,
   simulationSelection as selection,
   type NewSaleProvider,
   type Operation,
@@ -602,6 +603,7 @@ export const simulationRequestSchema = z.union([
   z
     .strictObject({
       operation: z.literal('NEW_SALE_RECOVERY'),
+      quoteDay: saleQuoteDaySchema.optional(),
       choice: saleChoiceSchema.optional(),
       includePriceChoices: z.literal(true).optional(),
       savedOnly: z.literal(true).optional(),
@@ -762,6 +764,7 @@ export class InsuranceSimulations {
               body.operation === 'NEW_SALE_RECOVERY' ? body.includePriceChoices : undefined,
               body.operation === 'NEW_SALE_RECOVERY' ? body.savedOnly : undefined,
               body.operation === 'NEW_SALE_RECOVERY' ? body.pendingReview : undefined,
+              body.operation === 'NEW_SALE_RECOVERY' ? body.quoteDay : undefined,
             )
           : await this.insurance.simulateNewSale(
               assetId,
@@ -770,6 +773,8 @@ export class InsuranceSimulations {
               'operation' in body ? body.operation : undefined,
             );
     const pending = 'pendingReview' in body ? body.pendingReview : undefined;
+    // Keep the original proof tuple for unfiltered recovery and renewals.
+    const dayScope = 'quoteDay' in body && body.quoteDay ? [body.quoteDay] : [];
     if (result.status === 'PENDING_REVIEW') {
       if (!token || pending?.action !== 'INSPECT') throw RastaError.forbidden();
       const renewal = 'renewalPolicyId' in body;
@@ -793,6 +798,7 @@ export class InsuranceSimulations {
             assetId,
             ...(renewal ? [body.renewalPolicyId] : []),
             idempotencyKey,
+            ...dayScope,
             pending.choice,
             result.ownershipBinding,
             sample,
@@ -836,6 +842,7 @@ export class InsuranceSimulations {
             ...(renewal ? [body.renewalPolicyId] : []),
             ...(body.operation === 'RENEWAL_REVIEW_RECOVERY' ? [body.review.ownershipBinding] : []),
             idempotencyKey,
+            ...dayScope,
             ...(terms
               ? [
                   terms.sample,
@@ -895,6 +902,7 @@ export class InsuranceSimulations {
             assetId,
             ...(renewal ? [body.renewalPolicyId] : []),
             idempotencyKey,
+            ...dayScope,
             result.reference,
             result.ownershipBinding,
             sample,
