@@ -521,6 +521,7 @@ function serviceNames(services: ServiceMap): string[] {
 // Representative API paths only. No user identifiers, requests or role decisions.
 const paymentReconciliation = '/v1/payment-intents/sample/reconciliation';
 const paymentResolution = `${paymentReconciliation}/resolutions/sample` as const;
+const supplierDirectoryPath = '/v1/suppliers';
 const apiOperations = [
   ['/v1/orders', 'marketplace', 'ثبت سفارش مستقیم قطعات'],
   ['/v1/aggregations', 'procurement', 'تجمیع نیازهای خرید گروهی'],
@@ -528,7 +529,7 @@ const apiOperations = [
   ['/v1/warehouses', 'inventory', 'مشاهدهٔ انبارها'],
   ['/v1/return-shipments', 'inventory', 'پیگیری حمل مرجوعی قطعات'],
   ['/v1/rewards/me', 'economic', 'مشاهدهٔ پاداش‌ها'],
-  ['/v1/suppliers', 'supplier', 'مشاهدهٔ فهرست تأمین‌کنندگان'],
+  [supplierDirectoryPath, 'supplier', 'مشاهدهٔ فهرست تأمین‌کنندگان'],
   ['/v1/suppliers/registrations/lookup', 'supplier', 'پیگیری رسید ثبت تأمین‌کننده'],
   ['/v1/suppliers/qualifications', 'supplier', 'مشاهدهٔ صف بررسی صلاحیت تأمین‌کنندگان'],
   ['/v1/suppliers/sample/qualifications', 'supplier', 'ثبت یا اصلاح درخواست صلاحیت تأمین‌کننده'],
@@ -571,6 +572,15 @@ const apiOperations = [
   ['/v1/assets/sample', 'asset', 'مشاهدهٔ مشخصات دارایی'],
 ] as const satisfies readonly [string, ProvinceService, string][];
 
+// Documents are shared. Restoring the picker requires a supplier provider.
+const credentialPicker = {
+  id: 'supplier-credential-picker',
+  owner: 'supplier',
+  label: 'مسیر انتخاب سند برای درخواست صلاحیت تأمین‌کننده',
+  required: undefined,
+  history: false,
+} as const;
+
 const historyLabels = {
   WALLET_TOP_UP: 'سوابق شارژ کیف پول',
   MARKETPLACE_ORDER: 'سوابق سفارش مستقیم قطعات',
@@ -588,6 +598,7 @@ const operations = [
     required: provinceApiModule(id),
     history: false,
   })),
+  credentialPicker,
   ...provinceTransactionRules.map(({ id, required }) => ({
     id,
     owner: 'economic' as const,
@@ -610,6 +621,7 @@ interface ApiImpact {
   readonly operations: AccessChanges;
   readonly history: AccessChanges;
   readonly missing: Operation[];
+  readonly includesCredentialPicker: boolean;
 }
 
 function missingCompanionModules(
@@ -650,6 +662,12 @@ function effectiveApiAccess(
     if (!hasService(owner)) return null;
     enabled.add(path);
   }
+  if (
+    enabled.has(supplierDirectoryPath) &&
+    provinceApiAvailable('/v1/documents', hasModule, hasService)
+  ) {
+    enabled.add(credentialPicker.id);
+  }
   if (provinceApiAvailable('/v1/transactions', hasModule, hasService)) {
     const { types, lines } = provinceTransactionScope(hasModule);
     for (const id of [...types, ...lines]) enabled.add(id);
@@ -667,6 +685,7 @@ function reviewApiAccess(
     operations: { blocked: [], retained: [], added: [] },
     history: { blocked: [], retained: [], added: [] },
     missing: operations.filter(({ id }) => required.has(id) && !after.has(id)),
+    includesCredentialPicker: before.has(credentialPicker.id) || after.has(credentialPicker.id),
   };
   for (const operation of operations) {
     const { id, label, history } = operation;
@@ -3492,6 +3511,12 @@ function PlannerEditor({
                       نقش و سازمان او بستگی دارد. این بررسی هیچ پرداخت یا بازپرداختی را اجرا یا
                       تأیید نمی‌کند.
                     </p>
+                    {access.includesCredentialPicker && (
+                      <p className="text-sm leading-6 text-content-muted">
+                        برای انتخاب سند از فهرست، هر دو مسیر اسناد و تأمین‌کنندگان باید فعال باشند.
+                        مجوز دسترسی متقاضی به اسناد جداگانه بررسی می‌شود.
+                      </p>
+                    )}
                     <dl>
                       {changes(
                         'عملیاتی که مسدود می‌شوند',
