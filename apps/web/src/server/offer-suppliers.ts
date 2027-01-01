@@ -14,7 +14,7 @@ import type { WebSession } from './session';
  * `organizationId`, at most {@link DIRECTORY_BATCH_SIZE} per call) instead of
  * walking it. Whatever it did not get — an id that is not a canonical
  * organization id (never sent: one would 400 its whole batch), a failed batch,
- * a batch whose pages did not end within the bound, an organization with no
+ * an organization beyond the request limit, an organization with no
  * profile or multiple directory entries — is simply absent from the map, and
  * `offerSupplierStanding` renders an absent supplier as unknown.
  */
@@ -22,13 +22,13 @@ import type { WebSession } from './session';
 /** The service's own per-call maximum (`supplier-service` dto.ts). */
 export const DIRECTORY_BATCH_SIZE = 200;
 /**
- * Pages followed within one batch. An organization has at most one profile, so
- * a batch fits one page of {@link DIRECTORY_BATCH_SIZE}; the second page is
- * only a margin, and a batch still "more" after it leaves the rest unknown.
+ * A batch normally fits one page of {@link DIRECTORY_BATCH_SIZE}. Its second
+ * call can follow a cursor or retry a first-page 503. Unread rows stay unknown.
  */
 export const MAX_PAGES_PER_BATCH = 2;
 /** Batches per page render: offers come one marketplace page at a time. */
 export const MAX_BATCHES = 5;
+const HTTP_SERVICE_UNAVAILABLE = 503;
 
 export async function fetchOfferSuppliers(
   session: WebSession,
@@ -44,7 +44,10 @@ export async function fetchOfferSuppliers(
 
   const found = new Map<string, SupplierSummary>();
   const seen = new Set<string>();
-  const results = await Promise.all(batches.map((batch) => readBatch(session, batch)));
+  // The seller performance panel requests only its own organization. Decide
+  // once for the selection so even a comparison's last batch can retry.
+  const comparison = wanted.some((id) => id !== session.organizationId);
+  const results = await Promise.all(batches.map((batch) => readBatch(session, batch, comparison)));
   for (const entries of results) {
     for (const supplier of entries) {
       const { organizationId } = supplier;
@@ -63,18 +66,27 @@ export async function fetchOfferSuppliers(
 async function readBatch(
   session: WebSession,
   batch: readonly string[],
+  retryFirstPage: boolean,
 ): Promise<SupplierSummary[]> {
   const asked = new Set(batch);
   const entries: SupplierSummary[] = [];
   let cursor: string | undefined;
 
-  for (let page = 0; page < MAX_PAGES_PER_BATCH; page += 1) {
-    // An enrichment: any failure leaves the rest unknown, it never fails the offers page.
+  for (let call = 0; call < MAX_PAGES_PER_BATCH; call += 1) {
     const result = await fetchSuppliers(session, {
       limit: DIRECTORY_BATCH_SIZE,
       organizationIds: batch,
       cursor,
     }).catch(() => null);
+    if (
+      retryFirstPage &&
+      call === 0 &&
+      result?.kind === 'UNAVAILABLE' &&
+      result.status === HTTP_SERVICE_UNAVAILABLE
+    ) {
+      continue;
+    }
+    // A failed directory read leaves the remaining suppliers unknown.
     if (result?.kind !== 'OK') break;
     // Only what was asked for: an entry for another organization is not trusted.
     for (const supplier of result.data.items) {
