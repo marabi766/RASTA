@@ -11,6 +11,9 @@ import {
   TopBar,
 } from '@/ui';
 import { currentSession } from '@/server/current-session';
+import { fetchDemoMode } from '@/server/demo-mode';
+import { fetchOrders } from '@/server/orders';
+import type { WebSession } from '@/server/session';
 import { CONTEXT_PARAM } from '@/lib/page-context';
 import { pageContext, pageHref } from '@/server/page-context';
 import { provinceDiscoveryEnabled } from '@/server/province';
@@ -20,7 +23,7 @@ import { fetchAssets } from '@/server/assets';
 import { fetchShipments, fetchWarehouses } from '@/server/inventory';
 import { inventoryCallerOf, mayOperateInventory, shipmentMovesFor } from '@/server/inventory-commands';
 import { fetchProjects } from '@/server/projects';
-import { fetchReturns } from '@/server/returns';
+import { fetchReturns, RETURN_ORDER_ID_PATTERN } from '@/server/returns';
 import { EVALUATION_DISCREPANCY, fetchMyRewards, POINT_DISCREPANCY, PURCHASE_HISTORY } from '@/server/rewards';
 import { roleLabel, userStatusLabel } from '@/lib/organization-fields';
 import { displayName, fetchCurrentUser, membershipIn } from '@/server/identity';
@@ -47,11 +50,14 @@ import {
   portalNavAppearance,
 } from './nav';
 import { MembershipRecovery, OrganizationActions } from './OrganizationActions';
+import { receiptQueueOrders } from './orders/OrdersScreen';
 import styles from './workspace-home.module.css';
 
 const PLATFORM_WORK = ['/platform', '/platform/organizations', '/work-report', '/organizations', '/help'] as const;
 const HOME_SHORTCUT_LIMIT = 6;
 const BUYER_RECEIPTS = 'buyer-receipts';
+const BUYER_RECEIPT_REVIEW = 'buyer-receipt-review';
+const RECEIPT_QUEUE = { role: 'BUYER', status: 'AWAITING_RECEIPT_CONFIRMATION' } as const;
 const BUYER_RETURNS = 'buyer-returns';
 const SUPPLIER_CONFIRMATIONS = 'supplier-confirmations';
 const SUPPLIER_DISPATCHES = 'supplier-dispatches';
@@ -86,7 +92,7 @@ const PURCHASE_FILTERS = [
   { destination: OUTSIDE_EVALUATION, discrepancy: EVALUATION_DISCREPANCY, label: 'خریدهای دارای پاداش خارج از ارزیابی' },
 ] as const;
 const ORGANIZATION_WORK = [
-  '/marketplace', '/orders', BUYER_RECEIPTS, BUYER_RETURNS, SUPPLIER_CONFIRMATIONS, SUPPLIER_DISPATCHES,
+  '/marketplace', '/orders', BUYER_RECEIPTS, BUYER_RECEIPT_REVIEW, BUYER_RETURNS, SUPPLIER_CONFIRMATIONS, SUPPLIER_DISPATCHES,
   SUPPLIER_RETURNS, SELLER_OFFERS, SELLER_LOW_STOCK, OUTBOUND_SHIPMENT,
   '/procurement/demands', AGGREGATIONS, PENDING_APPROVALS, BUYER_RFQS, EVALUATED_RFQS,
   SUPPLIER_INVITATIONS, PUBLISHED_INVITATIONS,
@@ -110,6 +116,7 @@ const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)
   '/marketplace': 'جست‌وجوی قطعات و مقایسهٔ پیشنهادها',
   '/orders': 'مشاهده و پیگیری سفارش‌ها',
   [BUYER_RECEIPTS]: 'بررسی سفارش‌های ارسال‌شده پیش از تأیید دریافت قطعات',
+  [BUYER_RECEIPT_REVIEW]: 'اقلام و تعداد آن‌ها را با سفارش مقایسه کنید. باز کردن جزئیات، دریافت کالا را ثبت نمی‌کند.',
   [BUYER_RETURNS]: 'برای پیگیری اعتبار، جزئیات بازگشت را ببینید. تعیین تکلیف کالا به معنی بازپرداخت وجه نیست.',
   [SUPPLIER_CONFIRMATIONS]: 'بررسی سفارش‌های دریافتی قطعات پیش از تأیید یا رد',
   [SUPPLIER_DISPATCHES]: 'پیگیری سفارش‌های پذیرفته‌شده و ثبت ارسال قطعات',
@@ -135,6 +142,29 @@ const WORK_DESCRIPTION: Record<(typeof PLATFORM_WORK | typeof ORGANIZATION_WORK)
   '/drivers': 'راننده‌ها و تخصیص ماشین‌آلات',
   '/help': 'راهنمای کار با بخش‌های سامانه',
 };
+
+async function receiptReviewId(session: WebSession): Promise<string | null> {
+  const result = await fetchOrders(session, RECEIPT_QUEUE);
+  // Check the entire queue before filtering so a second row cannot be hidden by ineligibility.
+  if (result.kind !== 'OK' || result.data.nextCursor !== null || result.data.items.length !== 1) {
+    return null;
+  }
+  const [order] = result.data.items;
+  if (
+    !order ||
+    !RETURN_ORDER_ID_PATTERN.test(order.id) ||
+    !/^\S+$/.test(order.supplierOrganizationId) ||
+    order.supplierOrganizationId === order.buyerOrganizationId ||
+    order.completedAt !== null ||
+    order.cancelledAt !== null ||
+    order.cancellationReason !== null ||
+    order.failureReason !== null
+  ) {
+    return null;
+  }
+  const [eligible] = receiptQueueOrders(result.data, await fetchDemoMode(session));
+  return eligible?.id ?? null;
+}
 
 export const dynamic = 'force-dynamic';
 
@@ -173,6 +203,7 @@ export default async function HomePage() {
   const visibleDestinations = new Set(navigation.map(({ destination, href }) => destination ?? href));
   const seller = visibleDestinations.has(SELLER_OFFERS);
   const buyer = canPlaceOrder(roles);
+  const ordersVisible = actingOrganization && visibleDestinations.has('/orders');
   const returnQueues = actingOrganization && visibleDestinations.has('/returns')
     ? RETURN_QUEUES.filter(({ filter }) => filter.role === 'BUYER' ? buyer : seller)
     : [];
@@ -185,7 +216,9 @@ export default async function HomePage() {
     {href:'/projects', label:'پروژه‌های عمرانی', read:fetchProjects},
     {href:'/inventory', label:'انبارها', read:fetchWarehouses},
   ].filter(({ href }) => visibleDestinations.has(href)) : [];
-  const [province, overview, returns, rewards, discrepancies, shipments, hasPendingApprovals] = await Promise.all([
+  const [
+    province, overview, returns, rewards, discrepancies, shipments, hasPendingApprovals, reviewOrderId,
+  ] = await Promise.all([
     isPlatform ? fetchProvinceSnapshot(session) : null,
     Promise.all(overviewRequests.map(async ({ href, label, read }) => {
       const response = await read(session);
@@ -224,6 +257,7 @@ export default async function HomePage() {
       ? readApproverInbox(session, { kind: 'bare', params: {} })
           .then(inbox => inbox.kind === 'OK' && inbox.items.length > 0)
       : false,
+    ordersVisible && buyer ? receiptReviewId(session) : null,
   ]);
   const membershipName = membership?.organizationName ?? null;
   const organization =
@@ -241,12 +275,18 @@ export default async function HomePage() {
       label: 'کارتابل تأیید سفارش خرید',
     });
   }
-  if (actingOrganization && visibleDestinations.has('/orders')) {
+  if (ordersVisible) {
     if (buyer) {
       queues.set(BUYER_RECEIPTS, {
-        href: pageHref(session, '/orders', { role: 'BUYER', status: 'AWAITING_RECEIPT_CONFIRMATION' }),
+        href: pageHref(session, '/orders', RECEIPT_QUEUE),
         label: 'سفارش‌های در انتظار تأیید دریافت',
       });
+      if (reviewOrderId) {
+        queues.set(BUYER_RECEIPT_REVIEW, {
+          href: pageHref(session, `/orders/${encodeURIComponent(reviewOrderId)}`, RECEIPT_QUEUE),
+          label: 'بررسی سفارش پیش از تأیید دریافت',
+        });
+      }
     }
     if (seller) {
       queues.set(SUPPLIER_CONFIRMATIONS, {
@@ -428,7 +468,11 @@ export default async function HomePage() {
                 <li key={destination}>
                   <Link
                     href={href}
-                    prefetch={destination === PENDING_APPROVALS ? false : null}
+                    prefetch={
+                      destination === PENDING_APPROVALS || destination === BUYER_RECEIPT_REVIEW
+                        ? false
+                        : null
+                    }
                     className={styles.shortcut}
                     aria-label={label}
                     aria-describedby={descriptionId}
