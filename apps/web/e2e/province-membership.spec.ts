@@ -10,6 +10,7 @@ import type { CurrentUser } from '../src/server/identity';
 import { actingAccessToken } from '../src/test/session-token';
 import { expect, test, type Locator, type Page } from './expect';
 import { listenOnLoopback } from './fixtures/loopback-http';
+import { isHomeReceiptQueue } from './fixtures/province-receipt-queue';
 import { signInMember } from './fixtures/settlement-session';
 
 type GatewayListener = Parameters<typeof listenOnLoopback>[0];
@@ -168,6 +169,9 @@ function membershipGateway(member?: Account) {
       // The home page also reads the fleet and role-specific inboxes.
       if (path === '/v1/assets') {
         return respond(res, 200, { items: [], nextCursor: null, hasMore: false });
+      }
+      if (canBuy && isHomeReceiptQueue(path, url.searchParams)) {
+        return respond(res, 200, { items: [], nextCursor: null });
       }
       if (path === '/v1/returns') {
         const role = url.searchParams.get('role');

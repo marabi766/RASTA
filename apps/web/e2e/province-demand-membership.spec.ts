@@ -23,6 +23,7 @@ import { actingAccessToken } from '../src/test/session-token';
 import { expect, test, type Locator, type Page } from './expect';
 import { localActionReply } from './fixtures/province-action';
 import { listenOnLoopback } from './fixtures/loopback-http';
+import { isHomeReceiptQueue } from './fixtures/province-receipt-queue';
 import { signInMember } from './fixtures/settlement-session';
 
 type GatewayListener = Parameters<typeof listenOnLoopback>[0];
@@ -354,6 +355,7 @@ function demandGateway({ catalogue = false }: { catalogue?: boolean } = {}) {
           (path === '/v1/rfqs' && searchParams.get('side') === 'BUYER')
         )
           return list([]);
+        if (isHomeReceiptQueue(path, searchParams)) return list([]);
         if (catalogue) {
           if (path === '/v1/aggregation-settings' && !searchParams.size) {
             return respond(res, 200, {
