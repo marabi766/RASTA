@@ -49,8 +49,8 @@ export class ShipmentController {
     summary:
       'List shipments leaving or sent to the organization the request acts for, newest first',
     description:
-      'Optionally by `side` (`origin` | `consignee`) and by `status`. Each side is listed only ' +
-      'as far as the caller’s roles open it. ' +
+      'Optionally by `side` (`origin` | `consignee`), `status` and exact `orderReference`. ' +
+      'Each side is listed only as far as the caller’s roles open it. ' +
       SHIPMENT_READ_NOTE,
   })
   async list(

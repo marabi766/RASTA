@@ -263,10 +263,20 @@ export class ShipmentRepository {
   /** Newest first, `limit + 1` rows so the caller can tell whether there is more. */
   async listVisible(
     reader: Visibility,
-    filter: { side?: ShipmentSide; status?: ShipmentStatus; cursor?: string; limit: number },
+    filter: {
+      side?: ShipmentSide;
+      orderReference?: string;
+      status?: ShipmentStatus;
+      cursor?: string;
+      limit: number;
+    },
   ): Promise<ShipmentRow[]> {
-    const visible = visibleTo(reader, filter.side);
-    if (visible === null) return [];
+    const scope = visibleTo(reader, filter.side);
+    if (scope === null) return [];
+    const visible =
+      filter.orderReference === undefined
+        ? scope
+        : Prisma.sql`${scope} AND "order_reference" = ${filter.orderReference}`;
     const status =
       filter.status === undefined ? Prisma.empty : Prisma.sql`AND "status" = ${filter.status}`;
     const after =

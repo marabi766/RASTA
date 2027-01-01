@@ -9,7 +9,9 @@ import {
   fetchStock,
   fetchWarehouse,
   fetchWarehouses,
+  readOrderShipmentBatch,
   readOrderShipments,
+  SHIPMENTS_PER_PAGE,
   shipmentFilter,
 } from './inventory';
 import type { WebSession } from './session';
@@ -517,12 +519,131 @@ describe('order shipment routing', () => {
       },
       () => readOrderShipments(session, order),
     );
-    expect(urls).toEqual([`${ENV.API_GATEWAY_URL}/v1/shipments?limit=20&side=${side}`]);
+    expect(urls).toEqual([
+      `${ENV.API_GATEWAY_URL}/v1/shipments?limit=20&side=${side}&orderReference=${order.id}`,
+    ]);
     expect(tenants).toEqual([organizationId]);
     expect(result).toMatchObject({
       complete: true,
       items: [{ id: shipment.id, status: shipment.status }],
     });
+  });
+
+  const dispatched = {
+    ...shipment,
+    status: 'DISPATCHED',
+    dispatchedAt: WAREHOUSE.updatedAt,
+    version: 2,
+  };
+  const anotherOrder = { ...order, id: 'ORD_01J0000000000000000000000B' };
+
+  it.each([
+    { organizationId: buyer, side: 'consignee', foreign: { organizationId: third } },
+    { organizationId: supplier, side: 'origin', foreign: { consigneeOrganizationId: third } },
+  ])(
+    'finds an older $side dispatch past five unrelated pages and skips a foreign counterparty',
+    async ({ organizationId, side, foreign }) => {
+      const session = { ...SESSION, organizationId, accessToken };
+      // Over five pages of other orders, then one page with the same opaque reference
+      // but a different counterparty. Only the oldest dispatch belongs to this order.
+      const newer = Array.from({ length: 6 * SHIPMENTS_PER_PAGE + 1 }, (_, i) => ({
+        ...shipment,
+        id: `SHP_02J${String(i).padStart(23, '0')}`,
+        ...(i < SHIPMENTS_PER_PAGE ? foreign : { orderReference: anotherOrder.id }),
+      })).reverse();
+      const rows = [...newer, dispatched];
+      const requests: string[] = [];
+      const result = await withFetch(
+        (url) => {
+          const { searchParams, search } = new URL(String(url));
+          requests.push(search);
+          const reference = searchParams.get('orderReference');
+          const cursor = searchParams.get('cursor');
+          const candidates = rows.filter(
+            (row) =>
+              (!reference || row.orderReference === reference) && (!cursor || row.id < cursor),
+          );
+          const items = candidates.slice(0, SHIPMENTS_PER_PAGE);
+          return answering(
+            page(items, candidates.length > items.length ? items.at(-1)?.id : null),
+          ).impl(url);
+        },
+        () => readOrderShipments(session, order),
+      );
+      const filter = `?limit=20&side=${side}&orderReference=${order.id}`;
+      expect(requests).toEqual([filter, `${filter}&cursor=${newer.at(-1)?.id}`]);
+      expect(result).toEqual({
+        complete: true,
+        items: [
+          {
+            id: dispatched.id,
+            status: dispatched.status,
+            href: expect.stringContaining(dispatched.id),
+          },
+        ],
+      });
+    },
+  );
+
+  it('keeps one shared read for the multi-order list', async () => {
+    const session = { ...SESSION, organizationId: buyer, accessToken };
+    const { impl, urls } = answering(page([shipment]));
+    const batch = await withFetch(impl, () =>
+      readOrderShipmentBatch(session, [order, anotherOrder], 'consignee'),
+    );
+    expect(urls).toEqual([`${ENV.API_GATEWAY_URL}/v1/shipments?limit=20&side=consignee`]);
+    expect(batch?.get(order.id)?.items).toHaveLength(1);
+    expect(batch?.get(anotherOrder.id)).toEqual({ complete: true, items: [] });
+  });
+
+  it.each([
+    {
+      reason: 'foreign consignee',
+      body: page([
+        {
+          ...shipment,
+          id: 'SHP_01J0000000000000000000000B',
+          consigneeOrganizationId: third,
+        },
+      ]),
+      status: 200,
+    },
+    { reason: 'outage', body: {}, status: 503 },
+  ])('discards earlier evidence on a later $reason', async ({ body, status }) => {
+    const session = { ...SESSION, organizationId: buyer, accessToken };
+    const first = answering(page([dispatched], 'next'));
+    const second = answering(body, status);
+    const result = await withFetch(
+      (url) => (first.urls.length ? second : first).impl(url),
+      () => readOrderShipments(session, order),
+    );
+    expect(second.urls).toHaveLength(1);
+    expect(result).toEqual({ complete: false, items: [] });
+  });
+
+  it.each([403, 404])('withholds the shipment list on a %s response', async (status) => {
+    const session = { ...SESSION, organizationId: buyer, accessToken };
+    const { impl } = answering({}, status);
+    expect(await withFetch(impl, () => readOrderShipments(session, order))).toBeNull();
+  });
+
+  it('rejects a malformed order reference before reading shipments', async () => {
+    const session = { ...SESSION, organizationId: buyer, accessToken };
+    const { impl, urls } = answering(page([]));
+    const invalid = { ...order, id: order.id + '&side=origin' };
+    expect(await withFetch(impl, () => readOrderShipments(session, invalid))).toBeNull();
+    expect(urls).toEqual([]);
+  });
+
+  it('keeps a bounded filtered read incomplete while the order has more pages', async () => {
+    const session = { ...SESSION, organizationId: supplier, accessToken };
+    let reads = 0;
+    const result = await withFetch(
+      (url) => answering(page(reads === 0 ? [dispatched] : [], `next-${++reads}`)).impl(url),
+      () => readOrderShipments(session, order),
+    );
+    expect(reads).toBe(5);
+    expect(result).toMatchObject({ complete: false, items: [{ id: dispatched.id }] });
   });
 
   it.each([

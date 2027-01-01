@@ -43,6 +43,62 @@ function insert(
   return new ShipmentRepository({} as PrismaService).insertTrackingEvent(tx, command);
 }
 
+describe('ShipmentRepository.listVisible', () => {
+  const reader = { organizationId: input.organizationId, asOrigin: true, asConsignee: true };
+  const orderReference = 'ORD_01JBQ8ZZZZZZZZZZZZZZZZZZZZ';
+
+  it.each([
+    { side: 'origin', predicate: '("organization_id" = ?)', tenants: [reader.organizationId] },
+    {
+      side: 'consignee',
+      predicate: '("consignee_organization_id" = ?)',
+      tenants: [reader.organizationId],
+    },
+    {
+      side: undefined,
+      predicate: '("organization_id" = ? OR "consignee_organization_id" = ?)',
+      tenants: [reader.organizationId, reader.organizationId],
+    },
+  ] as const)(
+    'narrows the entire $side visibility predicate before pagination',
+    async ({ side, predicate, tenants }) => {
+      const query = jest.fn(async (strings: TemplateStringsArray, ...args: unknown[]) => {
+        const statement = Prisma.sql(strings, ...args);
+        expect(statement.sql.replace(/\s+/g, ' ')).toContain(
+          `WHERE ${predicate} AND "order_reference" = ? AND "status" = ? AND "id" < ? ORDER BY "id" DESC LIMIT ?`,
+        );
+        expect(statement.values).toEqual([...tenants, orderReference, 'DISPATCHED', 'cursor', 21]);
+        return [];
+      });
+      const repository = new ShipmentRepository({
+        client: { $queryRaw: query },
+      } as unknown as PrismaService);
+      await repository.listVisible(reader, {
+        ...(side === undefined ? {} : { side }),
+        orderReference,
+        status: 'DISPATCHED',
+        cursor: 'cursor',
+        limit: 20,
+      });
+      expect(query).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('does not open a closed side even with an exact reference', async () => {
+    const query = jest.fn();
+    const repository = new ShipmentRepository({
+      client: { $queryRaw: query },
+    } as unknown as PrismaService);
+    await expect(
+      repository.listVisible(
+        { ...reader, asOrigin: false },
+        { side: 'origin', orderReference, limit: 20 },
+      ),
+    ).resolves.toEqual([]);
+    expect(query).not.toHaveBeenCalled();
+  });
+});
+
 describe('ShipmentRepository.insertTrackingEvent', () => {
   it.each([
     { type: 'CREATED', shipmentVersion: 1 },

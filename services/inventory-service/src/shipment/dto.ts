@@ -34,6 +34,8 @@ export const consigneeOrganizationIdSchema = z
 
 export const shipmentIdSchema = z.string().regex(/^SHP_[0-9A-HJKMNP-TV-Z]{26}$/);
 
+const orderReferenceSchema = z.string().regex(/^(ORD|PO)_[0-9A-HJKMNP-TV-Z]{26}$/);
+
 const legSchema = z
   .object({
     carrierName: plainText()
@@ -59,9 +61,7 @@ export const createShipmentSchema = z
         'A shipment always leaves a warehouse of this platform (ADR-056 § 2).',
     ),
     consigneeOrganizationId: consigneeOrganizationIdSchema,
-    orderReference: z
-      .string()
-      .regex(/^(ORD|PO)_[0-9A-HJKMNP-TV-Z]{26}$/)
+    orderReference: orderReferenceSchema
       .optional()
       .describe('Optional opaque `ORD_`/`PO_` reference of the order it is for. Never resolved.'),
     legs: z
@@ -101,6 +101,9 @@ export const listShipmentsQuerySchema = cursorPaginationSchema
           'open each side.',
       ),
     status: z.enum(SHIPMENT_STATES).optional(),
+    orderReference: orderReferenceSchema
+      .optional()
+      .describe('Match the exact opaque `ORD_`/`PO_` reference within visible shipments.'),
   })
   .strict();
 export type ListShipmentsQuery = z.infer<typeof listShipmentsQuerySchema>;

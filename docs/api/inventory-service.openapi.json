@@ -3002,7 +3002,7 @@
     },
     "/v1/shipments": {
       "get": {
-        "description": "Optionally by `side` (`origin` | `consignee`) and by `status`. Each side is listed only as far as the caller’s roles open it. Closed by default (S-02). Read by the two organizations of a shipment (ADR-056 § 5): the owner of its origin warehouse — a role of INVENTORY_READER_ROLES or INVENTORY_OPERATOR_ROLES (Q-103) — and its consignee — a role of INVENTORY_CONSIGNEE_READER_ROLES (Q-113); all three ORGANIZATION_ADMIN by default, held in the organization the request acts for. Any other organization, or a side the caller’s roles do not open, gets 404, never 403 (S-03). No user id is shown. AUDITOR, SYSTEM_ADMIN and service tokens are refused (403).",
+        "description": "Optionally by `side` (`origin` | `consignee`), `status` and exact `orderReference`. Each side is listed only as far as the caller’s roles open it. Closed by default (S-02). Read by the two organizations of a shipment (ADR-056 § 5): the owner of its origin warehouse — a role of INVENTORY_READER_ROLES or INVENTORY_OPERATOR_ROLES (Q-103) — and its consignee — a role of INVENTORY_CONSIGNEE_READER_ROLES (Q-113); all three ORGANIZATION_ADMIN by default, held in the organization the request acts for. Any other organization, or a side the caller’s roles do not open, gets 404, never 403 (S-03). No user id is shown. AUDITOR, SYSTEM_ADMIN and service tokens are refused (403).",
         "operationId": "ShipmentController_list_v1",
         "parameters": [
           {
@@ -3042,6 +3042,16 @@
             "schema": {
               "type": "string",
               "enum": ["CREATED", "DISPATCHED", "DELIVERED"]
+            }
+          },
+          {
+            "name": "orderReference",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "pattern": "^(ORD|PO)_[0-9A-HJKMNP-TV-Z]{26}$",
+              "description": "Match the exact opaque `ORD_`/`PO_` reference within visible shipments."
             }
           }
         ],

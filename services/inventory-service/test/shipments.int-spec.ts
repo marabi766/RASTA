@@ -406,6 +406,43 @@ describe('shipments', () => {
       expect(next.items.map((s: { id: string }) => s.id)).toEqual([first.shipmentId]);
       expect((await owner.get('/v1/shipments?side=elsewhere')).status).toBe(400);
     });
+
+    it('filters by exact order before paging on either visible side without opening a third tenant', async () => {
+      const supplier = client(api, orgAdmin(org()));
+      const buyerId = org();
+      const buyer = client(api, orgAdmin(buyerId));
+      const outsider = client(api, orgAdmin(org()));
+      const warehouseId = (await supplier.createWarehouse()).body.id as string;
+      const orderReference = newOrderReference();
+      const dispatch = await supplier.createShipment(warehouseId, buyerId, { orderReference });
+      expect(dispatch.status).toBe(201);
+      const id = dispatch.body.id as string;
+      expect((await supplier.dispatch(id)).status).toBe(200);
+
+      // At limit 1 even five unfiltered pages cannot reach the dispatch.
+      for (let i = 0; i < 6; i++) {
+        const newer = await supplier.createShipment(warehouseId, buyerId, {
+          orderReference: newOrderReference(),
+        });
+        expect(newer.status).toBe(201);
+      }
+      const path = `/v1/shipments?limit=1&orderReference=${orderReference}`;
+      for (const [reader, side] of [
+        [supplier, 'origin'],
+        [buyer, 'consignee'],
+      ] as const) {
+        const response = await reader.get(`${path}&side=${side}`);
+        expect(response.status).toBe(200);
+        expect(response.body).toMatchObject({
+          items: [{ id, orderReference, status: 'DISPATCHED' }],
+          hasMore: false,
+        });
+      }
+      const hidden = await outsider.get(path);
+      expect(hidden.status).toBe(200);
+      expect(hidden.body).toMatchObject({ items: [], hasMore: false });
+      expect((await buyer.get(`${path}%25`)).status).toBe(400);
+    });
   });
 
   describe('one effect per key, and under concurrency', () => {
