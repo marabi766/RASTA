@@ -529,14 +529,16 @@ const decisionReference = supplierReference.extend({
 
 // The service records rasta_uid. Bind it even if the login subject stays the
 // same on refresh, without putting the reviewer in the readable payload.
-function reviewerPurpose(
+function reviewerBinding(
   session: WebSession,
   decision: 'qualification-decision' | 'suspension' = 'qualification-decision',
-): string | null {
+): { actorId: string; purpose: string } | null {
   const person = tokenPerson(session.accessToken);
-  return person?.platformUser && person.actorId
-    ? `supplier-${decision}-lookup:${person.actorId}`
-    : null;
+  if (!person?.platformUser || !person.actorId) return null;
+  return {
+    actorId: person.actorId,
+    purpose: `supplier-${decision}-lookup:${person.actorId}`,
+  };
 }
 
 export async function pendingQualificationDecision(
@@ -545,7 +547,7 @@ export async function pendingQualificationDecision(
   qualificationId: string,
   recoveryToken: unknown,
 ): Promise<{ path: string; correlationId: string; state: 'APPROVED' | 'REJECTED' } | null> {
-  const purpose = reviewerPurpose(session);
+  const purpose = reviewerBinding(session)?.purpose;
   if (!purpose) return null;
   const reference = verifyPayload(session, purpose, recoveryToken, decisionReference);
   if (
@@ -564,15 +566,21 @@ export async function pendingQualificationDecision(
   };
 }
 
-// Only the signed target in the requested terminal state can clear the write hold.
+// Check the reviewer's private decision evidence before reducing the view to its ID.
 function decisionAnswer(
   qualificationId: string,
   state: 'APPROVED' | 'REJECTED',
+  reviewerId: string | undefined,
+  submittedReason: string | null,
 ): z.ZodType<WrittenSupplier> {
   return z
     .object({
       id: z.literal(qualificationId).refine((id) => id.trim().length > 0),
       state: z.literal(state),
+      decidedBy: receiptId.refine((id) => id === reviewerId),
+      decidedAt: utcInstant,
+      rejectionReason:
+        state === 'APPROVED' ? z.null() : z.string().refine((reason) => reason === submittedReason),
     })
     .transform(({ id }) => ({ id }));
 }
@@ -585,25 +593,32 @@ async function decideQualification<F extends ApproveField | RejectField>(
   session: WebSession,
   supplierId: string,
   qualificationId: string,
-  command: 'APPROVE_QUALIFICATION' | 'REJECT_QUALIFICATION',
-  body: ApproveBody | RejectBody,
+  change:
+    | { command: 'APPROVE_QUALIFICATION'; body: ApproveBody }
+    | { command: 'REJECT_QUALIFICATION'; body: RejectBody },
   mapping: FieldMapping<F>,
   fetchImpl?: typeof fetch,
 ): Promise<DecisionResult<F>> {
+  const { command, body } = change;
   const approving = command === 'APPROVE_QUALIFICATION';
   const state = approving ? 'APPROVED' : 'REJECTED';
-  const purpose = reviewerPurpose(session);
-  const held = purpose ? await supplierHold(session, supplierId, PLATFORM_ROLES) : null;
+  const reviewer = reviewerBinding(session);
+  const held = reviewer ? await supplierHold(session, supplierId, PLATFORM_ROLES) : null;
   const result = await writeThroughGateway(session, {
     path: decisionPath(supplierId, qualificationId, approving ? 'approve' : 'reject'),
     body,
     idempotency: 'NONE',
-    schema: decisionAnswer(qualificationId, state),
+    schema: decisionAnswer(
+      qualificationId,
+      state,
+      reviewer?.actorId,
+      approving ? null : body.reason,
+    ),
     mapping,
     fetchImpl,
   });
   if (
-    !purpose ||
+    !reviewer ||
     !held?.inFlight ||
     (result.kind !== 'UNKNOWN_OUTCOME' && result.kind !== 'IN_PROGRESS')
   ) {
@@ -629,7 +644,7 @@ async function decideQualification<F extends ApproveField | RejectField>(
   if (!reference.success) return result;
   return {
     ...result,
-    recoveryToken: signPayload(session, purpose, reference.data, BASELINE_TTL_SECONDS),
+    recoveryToken: signPayload(session, reviewer.purpose, reference.data, BASELINE_TTL_SECONDS),
   };
 }
 
@@ -644,8 +659,7 @@ export const approveQualification = (
     session,
     supplierId,
     qualificationId,
-    'APPROVE_QUALIFICATION',
-    body,
+    { command: 'APPROVE_QUALIFICATION', body },
     APPROVE_FIELD_MAPPING,
     fetchImpl,
   );
@@ -661,8 +675,7 @@ export const rejectQualification = (
     session,
     supplierId,
     qualificationId,
-    'REJECT_QUALIFICATION',
-    body,
+    { command: 'REJECT_QUALIFICATION', body },
     REJECT_FIELD_MAPPING,
     fetchImpl,
   );
@@ -731,7 +744,7 @@ async function changeSuspension(
   fetchImpl?: typeof fetch,
 ): Promise<DecisionResult<ReasonField>> {
   const { command, body } = change;
-  const purpose = reviewerPurpose(session, 'suspension');
+  const purpose = reviewerBinding(session, 'suspension')?.purpose;
   const held = purpose ? await supplierHold(session, supplierId, PLATFORM_ROLES) : null;
   const suspending = command === 'SUSPEND';
   const suspensionId = suspending ? body.latestSuspensionId : body.suspensionId;
@@ -819,7 +832,7 @@ export async function lookupSupplierSuspension(
 ): Promise<SuspensionLookup> {
   const parsed = suspensionTarget.safeParse(target);
   const actor = supplierActor(session);
-  const purpose = reviewerPurpose(session, 'suspension');
+  const purpose = reviewerBinding(session, 'suspension')?.purpose;
   if (
     !parsed.success ||
     !purpose ||
