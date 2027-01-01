@@ -71,6 +71,7 @@ import {
 } from './supplier-decision-recovery';
 import type { SupplierFormState } from './supplier-form-state';
 import { runOnSupplier, runRegister } from './supplier-runner';
+import { readHeldSubmission, type SubmissionReference } from './supplier-submission-notice';
 
 /**
  * The six supplier commands. They run through `supplier-runner.ts`.
@@ -107,10 +108,10 @@ export async function readSupplierRegistration(
   }
 }
 
-/** Only the signed reference can identify the submission. A read never clears the hold. */
+/** Signed response and reloaded notice are separate proofs. A read never clears the hold. */
 export async function readQualificationSubmission(
   supplierId: string,
-  recoveryToken: string,
+  reference: SubmissionReference,
   proof: FormData,
 ): Promise<QualificationLookup> {
   try {
@@ -119,12 +120,14 @@ export async function readQualificationSubmission(
       !session ||
       !(proof instanceof FormData) ||
       !verifyCsrf(session, proof).ok ||
-      typeof supplierId !== 'string' ||
-      typeof recoveryToken !== 'string'
+      typeof supplierId !== 'string'
     ) {
       return { kind: 'UNAVAILABLE' };
     }
-    return await lookupQualificationSubmission(session, supplierId, recoveryToken);
+    if (typeof reference === 'string') {
+      return await lookupQualificationSubmission(session, supplierId, reference);
+    }
+    return await readHeldSubmission(session, supplierId, reference);
   } catch {
     return { kind: 'UNAVAILABLE' };
   }

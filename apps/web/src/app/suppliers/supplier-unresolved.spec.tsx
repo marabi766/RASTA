@@ -159,6 +159,62 @@ describe.each([390, 1280])('private receipt at %ipx', (width) => {
     });
   }
 
+  it('checks only the selected applicant notice after reload and clears the receipt when it changes', async () => {
+    const viewport = jest.replaceProperty(window, 'innerWidth', width);
+    const tag = 'a'.repeat(43);
+    const draw = (reference: string) => (
+      <div dir="rtl">
+        <UnresolvedSupplierNotice
+          request={{
+            id: 'a'.repeat(32),
+            key: 'sub_x',
+            digest: 'd',
+            deadline: null,
+            ref: null,
+            inFlight: false,
+          }}
+          supplierId={BOUND.supplierId}
+          csrfToken={BOUND.csrfToken}
+          releaseToken="signed-release-token"
+          submission={{ tag: reference, correlationId: 'corr-submission' }}
+        />
+        {FORMS.submit(true)}
+      </div>
+    );
+    try {
+      const { container, rerender } = render(draw(tag));
+      const control = screen.getByRole('button', { name: button });
+      expect(control).toHaveAttribute('type', 'button');
+      expect(control.closest('form')).toBeNull();
+      expect(screen.getByText('corr-submission')).toBeInTheDocument();
+      expect(container.innerHTML).not.toContain(tag);
+      expect(lookup).not.toHaveBeenCalled();
+      lookup.mockResolvedValueOnce(found);
+      await activate(button);
+      const [supplierId, reference, proof] = lookup.mock.calls[0]!;
+      expect([supplierId, reference, ...proof.entries()]).toEqual([
+        BOUND.supplierId,
+        { pendingTag: tag },
+        [CSRF_FIELD, BOUND.csrfToken],
+      ]);
+      expect(screen.getByText(found.receipt.id)).toHaveAttribute('dir', 'ltr');
+      expect(screen.getByText(/در انتظار بررسی است/)).toBeInTheDocument();
+      expect(screen.getByText(/بررسی خود را جداگانه تأیید کنید/)).toBeInTheDocument();
+      rerender(draw('b'.repeat(43)));
+      expect(screen.queryByText(found.receipt.id)).toBeNull();
+      lookup.mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+      await activate(button);
+      expect(screen.getByText(/درخواست را دوباره نفرستید/)).toBeInTheDocument();
+      expect(screen.getByRole('checkbox', { name: /پرونده را دوباره خواندم/ })).not.toBeChecked();
+      expect(screen.getByRole('button', { name: 'بازبینی درخواست صلاحیت' })).toBeDisabled();
+      expect(nonStandardSpelling(container.textContent ?? '')).toBeNull();
+      expect(act_).not.toHaveBeenCalled();
+      expect(reconcile).not.toHaveBeenCalled();
+    } finally {
+      viewport.restore();
+    }
+  });
+
   it.each(['suspend', 'reinstate'] as const)(
     'recovers the original %s episode separately from the later standing and keeps the hold',
     async (verb) => {

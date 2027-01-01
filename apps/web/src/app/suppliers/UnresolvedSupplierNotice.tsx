@@ -21,7 +21,12 @@ import { ReleaseFeedback } from '@/app/ReleaseFeedback';
 
 import { reconcileSupplierWrite } from './supplier-actions';
 import type { DecisionNotice } from './supplier-decision-recovery';
-import { QualificationDecisionReceipt, SupplierWriteWarning } from './SupplierWriteWarning';
+import type { SubmissionNotice } from './supplier-submission-notice';
+import {
+  QualificationDecisionReceipt,
+  QualificationReceiptLookup,
+  SupplierWriteWarning,
+} from './SupplierWriteWarning';
 
 type RegistrationReview = {
   readonly recordHref: string | null;
@@ -50,6 +55,7 @@ export function UnresolvedSupplierNotice({
   releaseToken: held,
   registrationReview = null,
   decision = null,
+  submission = null,
 }: {
   request: UnresolvedRequest;
   /** The supplier the write was about; null for the registration. */
@@ -59,20 +65,33 @@ export function UnresolvedSupplierNotice({
   releaseToken: string;
   registrationReview?: RegistrationReview | null;
   decision?: DecisionNotice | null;
+  submission?: SubmissionNotice | null;
 }): ReactElement {
   const review = supplierId && !request.inFlight && !request.former ? decision : null;
+  const application =
+    supplierId && !review && !request.inFlight && !request.former ? submission : null;
   return (
     <Alert tone="warning">
       <div className="flex flex-col gap-3" data-testid="unresolved-supplier-write">
         <SupplierWriteWarning
-          correlationId={review?.correlationId ?? request.ref ?? request.key}
+          correlationId={
+            review?.correlationId ?? application?.correlationId ?? request.ref ?? request.key
+          }
           inFlight={request.inFlight}
+          lookup={application ? 'qualification' : undefined}
         />
         {review && supplierId ? (
           <QualificationDecisionReceipt
             key={review.tag}
             supplierId={supplierId}
             tag={review.tag}
+            csrfToken={csrfToken}
+          />
+        ) : application && supplierId ? (
+          <QualificationReceiptLookup
+            key={application.tag}
+            supplierId={supplierId}
+            recoveryToken={{ pendingTag: application.tag }}
             csrfToken={csrfToken}
           />
         ) : null}
@@ -141,6 +160,7 @@ export function SupplierPendingNotices({
   query,
   registrationReview = null,
   decision = null,
+  submission = null,
 }: {
   session: WebSession;
   pending: UnresolvedRead;
@@ -149,6 +169,7 @@ export function SupplierPendingNotices({
   query: Readonly<Record<string, string | string[] | undefined>>;
   registrationReview?: RegistrationReview | null;
   decision?: DecisionNotice | null;
+  submission?: SubmissionNotice | null;
 }): ReactElement {
   const outcome = readReleaseFeedback(
     session,
@@ -172,6 +193,7 @@ export function SupplierPendingNotices({
           supplierId={supplierId}
           registrationReview={registrationReview}
           decision={decision}
+          submission={submission}
           csrfToken={session.csrfToken}
           releaseToken={releaseToken(session, supplierWriteScope(supplierId), pending.request)}
         />
