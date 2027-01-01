@@ -142,7 +142,7 @@ export async function submitShipmentReservation(
   // A single atomic inventory command. Never reserve a subset or create a shipment here.
   const result = await reserveStock(
     session,
-    { orderReference: order.id, lines: snapshot.lines },
+    { orderReference: order.id, requireUnreservedOrder: true, lines: snapshot.lines },
     stamp.submission,
   ).catch(() => null);
   if (

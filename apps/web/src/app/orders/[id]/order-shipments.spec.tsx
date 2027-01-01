@@ -2150,6 +2150,7 @@ describe('reserving confirmed order stock from the selected warehouse', () => {
       expect(request.body).toEqual({
         holderOrganizationId: SUPPLIER,
         orderReference: ORDER_ID,
+        requireUnreservedOrder: true,
         lines,
       });
       expect(credentialHeaders(request.credential)).toEqual({
@@ -2166,6 +2167,43 @@ describe('reserving confirmed order stock from the selected warehouse', () => {
     });
     return (result.props as { children: ReactNode }).children;
   }
+
+  it('requires one active full-order hold when two tabs confirm before either sees the receipt', async () => {
+    const { link } = await startPreparation((id) => page([balance(id, 10)]), oneItem);
+    const tab = async () => {
+      const view = within(render(<>{await drawPreparation(link)}</>).container);
+      return new FormData(view.getByRole<HTMLFormElement>('form', formName));
+    };
+    const first = await tab();
+    const second = await tab();
+    const requestLines = [{ stockItemId: balance(productA, 10).id, quantity }];
+    expectedWrites = 2;
+    write.mockResolvedValueOnce(accepted(requestLines)).mockRejectedValueOnce(
+      new GatewayRequestError(409, 'held', {
+        code: 'INVALID_STATE_TRANSITION',
+        message: 'private',
+        details: [{ path: 'reservation', code: 'ORDER_ALREADY_RESERVED', message: 'private' }],
+      }),
+    );
+    const replies = await Promise.all([
+      submitShipmentReservation(first),
+      submitShipmentReservation(second),
+    ]);
+    for (const [request] of write.mock.calls) {
+      expect(request.body).toEqual({
+        holderOrganizationId: SUPPLIER,
+        orderReference: ORDER_ID,
+        requireUnreservedOrder: true,
+        lines: requestLines,
+      });
+    }
+    expect(replies.map((reply) => reply.kind).sort()).toEqual(['RECEIPT', 'REFUSED']);
+    expect(replies).toContainEqual({
+      kind: 'REFUSED',
+      message: 'برای دست‌کم یکی از اقلام این سفارش رزرو فعال وجود دارد.',
+    });
+    expect(mockCookies.size).toBe(0);
+  });
 
   it('reopens the original five of ten across tabs and reloads while the receipt stays open', async () => {
     const receipts = new Map<string, ReturnType<typeof accepted>>();
@@ -2309,6 +2347,7 @@ describe('reserving confirmed order stock from the selected warehouse', () => {
       expect(first.body).toEqual({
         holderOrganizationId: SUPPLIER,
         orderReference: ORDER_ID,
+        requireUnreservedOrder: true,
         lines: requestLines,
       });
       expect(write.mock.calls[1]![0]).toMatchObject({
@@ -2600,6 +2639,7 @@ describe('reserving confirmed order stock from the selected warehouse', () => {
     expect(write.mock.calls[0]?.[0].body).toEqual({
       holderOrganizationId: SUPPLIER,
       orderReference: ORDER_ID,
+      requireUnreservedOrder: true,
       lines: combined,
     });
     expect(gateway.mock.calls.filter(([r]) => r.path.startsWith('/v1/stock?'))).toHaveLength(1);
