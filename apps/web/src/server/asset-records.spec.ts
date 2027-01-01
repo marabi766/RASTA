@@ -6155,6 +6155,171 @@ describe('reading', () => {
           expect(methods).toEqual(['GET', 'GET', 'GET', 'GET']);
         });
 
+        it('reconstructs prior terms after a sibling outage and dispatches once with a fresh review', async () => {
+          const page = await withFetch(answering(paired).impl, () =>
+            fetchInsuranceQuotes(manager, ASSET),
+          );
+          const key = page?.review?.recoveryKey;
+          const draft = page?.review?.saleDrafts?.sampleB;
+          if (!key || !draft) throw new Error('Missing sale draft');
+          const form = new FormData();
+          form.set(CSRF_FIELD, manager.csrfToken);
+          const retry = () =>
+            refreshInsuranceComparison(ASSET, null, key, form, `compare:${draft}`);
+          const outage = {
+            ...both,
+            offers: { ...both.offers, sampleA: { status: 'UNAVAILABLE' } },
+          };
+          const partial = answering({ ...outage, saleBindings });
+          const stale = await confirmationForm();
+          expectRecovery(await withFetch(partial.impl, () => submit(stale)), 'CHANGED');
+          const individual = await withFetch(partial.impl, retry);
+          expect(individual).toEqual({
+            kind: 'COMPARISON',
+            quote: outage,
+            tokens: { sampleB: expect.any(String) },
+            selections: { sampleB: opaqueSelection },
+            retrySaleComparison: true,
+          });
+          const quoteUrl = endpoint + '/insurance-quotes?includeOverlap=true';
+          expect(partial.urls).toEqual([quoteUrl, quoteUrl]);
+          if (individual.kind !== 'COMPARISON' || !individual.tokens.sampleB)
+            throw new Error('Missing individual baseline');
+          const baseline = new FormData();
+          baseline.set(CSRF_FIELD, manager.csrfToken);
+          baseline.set(BASELINE_FIELD, individual.tokens.sampleB);
+          const reviewed = await withFetch(partial.impl, () => submit(baseline));
+          if (reviewed.kind !== 'REVIEWED' || !reviewed.confirmation)
+            throw new Error('Missing individual confirmation');
+          const previousSale = { sample: 'sampleB', window: both.window, offer: selected };
+          const unchanged = answering(paired);
+          expectRecovery(await withFetch(unchanged.impl, () => submit(baseline)), 'CHANGED');
+          baseline.delete(BASELINE_FIELD);
+          baseline.set(SUBMISSION_FIELD, reviewed.confirmation);
+          expectRecovery(await withFetch(unchanged.impl, () => submit(baseline)), 'CHANGED');
+          expect(await withFetch(unchanged.impl, retry)).toMatchObject({
+            kind: 'COMPARISON',
+            quote: both,
+            previousSale,
+          });
+          expect(unchanged.urls).toEqual([quoteUrl, quoteUrl, quoteUrl]);
+
+          const restored = answering(repricedSale);
+          const comparison = await withFetch(restored.impl, retry);
+          expect(comparison).toEqual({
+            kind: 'COMPARISON',
+            quote: repriced,
+            previousSale,
+            tokens: { sampleA: expect.any(String), sampleB: expect.any(String) },
+            selections: { sampleA: opaqueSelection, sampleB: opaqueSelection },
+            saleDrafts: { sampleA: sealedDraft, sampleB: sealedDraft },
+          });
+          if (comparison.kind !== 'COMPARISON' || !comparison.tokens.sampleB)
+            throw new Error('Missing restored baseline');
+          expect(await withFetch(restored.impl, () => submit(stale))).toMatchObject({
+            kind: 'CHANGED',
+            repricing: { sample: 'sampleB', original, fresh },
+          });
+          form.set(BASELINE_FIELD, comparison.tokens.sampleB);
+          const next = await withFetch(restored.impl, () => submit(form));
+          if (next.kind !== 'REVIEWED' || !next.confirmation || !next.recoveryReference)
+            throw new Error('Missing restored confirmation');
+          expect(next.offer).toEqual(repriced.offers.sampleB);
+          expect(next.recoveryReference).not.toBe(stale.recoveryReference);
+          expect(restored.urls).toEqual([quoteUrl, quoteUrl, quoteUrl]);
+          form.delete(BASELINE_FIELD);
+          form.set(SUBMISSION_FIELD, next.confirmation);
+          const posts: unknown[] = [];
+          const result = await withFetch(
+            async (url, init) => {
+              if (init?.method === 'GET') return restored.impl(url, init);
+              const headers = new Headers(init?.headers);
+              posts.push({
+                url: String(url),
+                method: init?.method,
+                key: headers.get('Idempotency-Key'),
+                organization: headers.get('X-Organization-Id'),
+                body: JSON.parse(String(init?.body)),
+              });
+              return answering({}, 503).impl(url, init);
+            },
+            () => submit(form),
+          );
+          expect(result).toEqual({ kind: 'RETRY', confirmation: next.confirmation });
+          expect(restored.urls).toEqual([quoteUrl, quoteUrl, quoteUrl, quoteUrl]);
+          expect(posts).toEqual([
+            {
+              url: endpoint + '/insurance-simulations',
+              method: 'POST',
+              key: expect.any(String),
+              organization: manager.organizationId,
+              body: {
+                selection: {
+                  kind: 'REVIEWED',
+                  sample: 'sampleB',
+                  window: both.window,
+                  offer: repriced.offers.sampleB,
+                  adapterBinding: saleBindings.sampleB,
+                },
+                receipt: 'BOUND_V1',
+              },
+            },
+          ]);
+        });
+
+        it('rejects a changed owner, asset, actor, scope or expired comparison without dispatch', async () => {
+          const page = await withFetch(answering(paired).impl, () =>
+            fetchInsuranceQuotes(manager, ASSET),
+          );
+          const key = page?.review?.recoveryKey;
+          const draft = page?.review?.saleDrafts?.sampleB;
+          const otherAsset = 'AST_01J00000000000000000000001';
+          const other = await withFetch(answering(paired).impl, () =>
+            fetchInsuranceQuotes(manager, otherAsset),
+          );
+          const otherKey = other?.review?.recoveryKey;
+          if (!key || !draft || !otherKey) throw new Error('Missing scoped sale drafts');
+          const stale = await confirmationForm();
+          const retry = `compare:${draft}`;
+          const form = new FormData();
+          const read = () => refreshInsuranceComparison(ASSET, null, key, form, retry);
+          const denied = { kind: 'UNAVAILABLE' };
+          const changed = answering({
+            ...paired,
+            saleBindings: { ...saleBindings, sampleB: 'C'.repeat(43) },
+          });
+          await withFetch(changed.impl, async () => {
+            expect(await read()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+            form.set(CSRF_FIELD, manager.csrfToken);
+            jest
+              .mocked(currentSession)
+              .mockResolvedValueOnce(SESSION)
+              .mockResolvedValueOnce({ ...manager, subject: 'USR_2' })
+              .mockResolvedValueOnce({
+                ...manager,
+                organizationId: 'ORG_2',
+                accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+              });
+            expect(await read()).toEqual(denied);
+            expect(await read()).toEqual(denied);
+            expect(await read()).toEqual(denied);
+            expect(
+              await refreshInsuranceComparison(otherAsset, null, otherKey, form, retry),
+            ).toEqual(denied);
+            expect(
+              await refreshInsuranceComparison(ASSET, null, key, form, retry.slice(0, -4)),
+            ).toEqual(denied);
+            expect(await submit(stale, otherAsset)).toEqual(denied);
+            expect(changed.urls).toEqual([]);
+            expect(await read()).toEqual(denied);
+            expectRecovery(await submit(stale), 'CHANGED');
+            jest.setSystemTime(new Date('2037-01-01T00:00:00Z'));
+            expect(await read()).toEqual(denied);
+          });
+          const quoteUrl = endpoint + '/insurance-quotes?includeOverlap=true';
+          expect(changed.urls).toEqual([quoteUrl, quoteUrl]);
+        });
+
         it('hands off only freshly signed terms after a comparison-only sale outage', async () => {
           const saleCapabilities = { sampleA: 'COMPARISON_ONLY', sampleB: 'SIMULATION' } as const;
           const bindings = { ...saleBindings, sampleA: saleCapabilities.sampleA };
