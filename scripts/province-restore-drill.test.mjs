@@ -2529,6 +2529,10 @@ test('purchase reward readback stops at the economic database when only one tena
   );
 });
 
+const saleEndpoint = 'insurance:new-sale:fixture:v1';
+const renewalEndpoint = 'insurance:renewal:fixture:v1';
+const insuranceEndpoints = [saleEndpoint, renewalEndpoint];
+
 function insuranceAttempts() {
   return [...insuranceAttemptsFor('v2'), ...insuranceAttemptsFor('v3')];
 }
@@ -2547,27 +2551,31 @@ function insuranceAttemptsFor(kind) {
   const hash = (value) => createHash('sha256').update(JSON.stringify(value)).digest('hex');
   const reviewed = kind !== 'v2';
   const statuses = kind === 'unfinished' ? ['IN_PROGRESS'] : ['SIMULATED', 'TIMED_OUT'];
-  const endpoints = ['insurance:new-sale:fixture:v1'];
-  if (!reviewed) endpoints.push('insurance:renewal:fixture:v1');
+  if (kind === 'v3') statuses.push('UNVERIFIED');
   return tenants.flatMap((organizationId, tenant) =>
-    endpoints.flatMap((endpoint, renewal) =>
+    insuranceEndpoints.flatMap((endpoint, endpointId) =>
       statuses.map((status, index) => {
+        const renewal = endpoint === renewalEndpoint;
         // Reuse the same input key across tenants and endpoints, then scope each digest.
         const key = hash({ key: (reviewed ? 'reviewed-' : 'drill-') + status, organizationId });
+        // Opaque fixture bytes stand in for the store's protected amounts.
         const offer = reviewed
           ? Buffer.alloc(
               44,
-              Buffer.from([0xfb, 0xff, tenant, kind === 'unfinished' ? 2 : index]),
+              Buffer.from([0xfb, 0xff, tenant, endpointId, index, Number(kind === 'unfinished')]),
             ).toString('base64url')
           : undefined;
         const requestHash = hash({ endpoint, key });
-        const recoveryTag = hash({
+        const tag = hash({
           assetId: 'asset-' + tenant,
           key,
           ownershipBinding: 'generation-' + tenant,
           renewalPolicyId: renewal ? 'policy-' + tenant : undefined,
           userId: 'user-' + tenant,
         });
+        // A priced renewal also binds the adapter review to the ownership receipt.
+        const recoveryTag =
+          reviewed && renewal ? hash({ receiptBinding: 'receipt-' + tenant, tag }) : tag;
         const scope = {
           organization_id: organizationId,
           endpoint,
@@ -2577,7 +2585,7 @@ function insuranceAttemptsFor(kind) {
           expires_at: '9999-12-31T23:59:59.999Z',
         };
         if (status === 'IN_PROGRESS') {
-          const nonce = '00000000-0000-4000-8000-00000000000' + tenant;
+          const nonce = '00000000-0000-4000-8000-0000000000' + tenant + endpointId;
           return {
             ...scope,
             claim_token: `v3.${recoveryTag}.${offer}.${nonce}`,
@@ -2590,7 +2598,7 @@ function insuranceAttemptsFor(kind) {
           status === 'SIMULATED'
             ? {
                 reference:
-                  'SIM-00000000-0000-4000-8000-0000000000' + tenant + (reviewed ? 2 : renewal),
+                  'SIM-00000000-0000-4000-8000-000000000' + tenant + endpointId + Number(reviewed),
                 status,
               }
             : { status };
@@ -2878,49 +2886,57 @@ test('claim pins cover only retained completed submissions, ordered by key withi
   }
 });
 
-test('completed reviewed-price sales require a seal alongside legacy sale and renewal claims', () => {
+test('completed priced sales and renewals require seals with or without legacy claims', () => {
   const check = TRANSACTION_CHECKS.get('rasta_asset');
   assert.ok(check);
   const tables = insuranceTables();
   const legacy = insuranceAttemptsFor('v2');
-  const [sale, otherSale] = insuranceAttemptsFor('v3');
-  const [, tag, offer, seal] = sale.claim_token.split('.');
+  const priced = insuranceAttemptsFor('v3');
   /** @param {typeof legacy} rows */
   const read = (rows) => insuranceReadback(check.sql, tables.rasta_asset, rows);
   assert.deepEqual(read(legacy), transactionEvidence(tables, legacy).rasta_asset);
-  const mixed = [...legacy, sale];
-  const trusted = transactionEvidence(tables, mixed).rasta_asset;
-  assert.deepEqual(read(mixed), trusted);
+  assert.deepEqual(read(priced), transactionEvidence(tables, priced).rasta_asset);
+  for (const endpoint of insuranceEndpoints) {
+    const [attempt, other] = priced.filter((row) => row.endpoint === endpoint);
+    const [, tag, offer, seal] = attempt.claim_token.split('.');
+    const mixed = [...legacy, attempt];
+    const trusted = transactionEvidence(tables, mixed).rasta_asset;
+    assert.deepEqual(read(mixed), trusted);
 
-  // A different well-formed offer passes the shape check but must change the pin.
-  const swapped = sale.claim_token.replace(offer, otherSale.claim_token.split('.')[2]);
-  const altered = read([...legacy, { ...sale, claim_token: swapped }]);
-  assert.match(altered[0][1] ?? '', /^[0-9a-f]{64}$/);
-  assert.notEqual(altered[0][1], trusted[0][1]);
-  assert.deepEqual(altered[1], trusted[1]);
+    // Both endpoints share the wire format. Relabeling still breaks the pinned identity.
+    for (const change of [
+      { endpoint: endpoint === saleEndpoint ? renewalEndpoint : saleEndpoint },
+      { claim_token: attempt.claim_token.replace(offer, other.claim_token.split('.')[2]) },
+    ]) {
+      const altered = read([...legacy, { ...attempt, ...change }]);
+      assert.match(altered[0][1] ?? '', /^[0-9a-f]{64}$/);
+      assert.notEqual(altered[0][1], trusted[0][1]);
+      assert.deepEqual(altered[1], trusted[1]);
+    }
 
-  for (const change of [
-    { endpoint: 'insurance:renewal:fixture:v1' },
-    { claim_token: seal },
-    { claim_token: `v4.${tag}.${offer}.${seal}` },
-    { claim_token: `v3.${tag.slice(1)}.${offer}.${seal}` },
-    { claim_token: `v3.G${tag.slice(1)}.${offer}.${seal}` },
-    { claim_token: `v3.${tag}.${seal}` },
-    { claim_token: `v3.${tag}.${offer.slice(1)}.${seal}` },
-    { claim_token: `v3.${tag}.${offer}A.${seal}` },
-    { claim_token: `v3.${tag}./${offer.slice(1)}.${seal}` },
-    { claim_token: `v3.${tag}.${offer.slice(1)}=.${seal}` },
-    { claim_token: `v3.${tag}.${offer}.00000000-0000-4000-8000-000000000000` },
-    { claim_token: `v3.${tag}.${offer}.g${seal.slice(1)}` },
-    { claim_token: `${sale.claim_token}.extra` },
-  ]) {
-    const damaged = read([...legacy, { ...sale, ...change }]);
-    assert.equal(damaged[0][1], null);
-    assert.deepEqual(damaged[1], trusted[1]);
+    for (const change of [
+      { claim_token: seal },
+      { claim_token: `v4.${tag}.${offer}.${seal}` },
+      { claim_token: `v3.${tag.slice(1)}.${offer}.${seal}` },
+      { claim_token: `v3.G${tag.slice(1)}.${offer}.${seal}` },
+      { claim_token: `v3.${tag}.${seal}` },
+      { claim_token: `v3.${tag}.${offer.slice(1)}.${seal}` },
+      { claim_token: `v3.${tag}.${offer}A.${seal}` },
+      { claim_token: `v3.${tag}./${offer.slice(1)}.${seal}` },
+      { claim_token: `v3.${tag}.${offer.slice(1)}=.${seal}` },
+      { claim_token: `v3.${tag}.${offer.slice(0, -1)}B.${seal}` },
+      { claim_token: `v3.${tag}.${offer}.00000000-0000-4000-8000-000000000000` },
+      { claim_token: `v3.${tag}.${offer}.g${seal.slice(1)}` },
+      { claim_token: `${attempt.claim_token}.extra` },
+    ]) {
+      const damaged = read([...legacy, { ...attempt, ...change }]);
+      assert.equal(damaged[0][1], null);
+      assert.deepEqual(damaged[1], trusted[1]);
+    }
   }
 });
 
-test('insurance pins include protected unfinished sales but still require both completed endpoints per tenant', () => {
+test('unfinished sales and renewals never substitute for either completed endpoint per tenant', () => {
   const check = TRANSACTION_CHECKS.get('rasta_asset');
   assert.ok(check);
   const tables = insuranceTables();
@@ -2938,20 +2954,17 @@ test('insurance pins include protected unfinished sales but still require both c
     ]),
     trusted,
   );
-  for (const [tenant, sale] of unfinished.entries()) {
+  for (const attempt of unfinished) {
+    const tenant = tenants.indexOf(attempt.organization_id);
     const other = 1 - tenant;
-    const renewal = 'insurance:renewal:fixture:v1';
-    for (const endpoint of [sale.endpoint, renewal]) {
-      const remaining = completed.filter(
-        (row) => row.organization_id !== sale.organization_id || row.endpoint !== endpoint,
-      );
-      const missing = read([...remaining, ...unfinished]);
-      assert.equal(missing[tenant][1], null);
-      assert.deepEqual(missing[other], trusted[other]);
-    }
-    const [, tag, offer, nonce] = sale.claim_token.split('.');
+    const remaining = completed.filter(
+      (row) => row.organization_id !== attempt.organization_id || row.endpoint !== attempt.endpoint,
+    );
+    const missing = read([...remaining, ...unfinished]);
+    assert.equal(missing[tenant][1], null);
+    assert.deepEqual(missing[other], trusted[other]);
+    const [, tag, offer, nonce] = attempt.claim_token.split('.');
     for (const change of [
-      { endpoint: renewal },
       { key: null },
       { request_hash: 'invalid' },
       { claim_token: null },
@@ -2961,16 +2974,16 @@ test('insurance pins include protected unfinished sales but still require both c
       { claim_token: `v3.${tag}.${offer.slice(1)}.${nonce}` },
       { claim_token: `v3.${tag}./${offer.slice(1)}.${nonce}` },
       { claim_token: `v3.${tag}.${offer.slice(0, -1)}B.${nonce}` },
-      { claim_token: `v3.${tag}.${offer}.${sale.request_hash}` },
-      { claim_token: sale.claim_token.replace('-4000-', '-1000-') },
-      { claim_token: sale.claim_token.replace('-8000-', '-c000-') },
-      { claim_token: sale.claim_token + '.extra' },
+      { claim_token: `v3.${tag}.${offer}.${attempt.request_hash}` },
+      { claim_token: attempt.claim_token.replace('-4000-', '-1000-') },
+      { claim_token: attempt.claim_token.replace('-8000-', '-c000-') },
+      { claim_token: attempt.claim_token + '.extra' },
       { state: null },
       { response_status: 200 },
       { response_body: { status: 'SIMULATED' } },
       { state: 'COMPLETED', response_status: 200, response_body: { status: 'TIMED_OUT' } },
     ]) {
-      const damaged = read(attempts.map((row) => (row === sale ? { ...row, ...change } : row)));
+      const damaged = read(attempts.map((row) => (row === attempt ? { ...row, ...change } : row)));
       assert.equal(damaged[tenant][1], null);
       assert.deepEqual(damaged[other], trusted[other]);
     }
@@ -2995,40 +3008,66 @@ function privateClaimFailure(error) {
   assert.deepEqual(error.provinceFailure, insuranceFailure.provinceFailure);
   assert.doesNotMatch(
     JSON.stringify(error),
-    /fixture-submission|claim-v1|claim-[01]|ORG-DRILL-|2026-|[0-9a-f]{64}|response_body|IN_PROGRESS|[A-Za-z0-9_-]{59}|[0-9a-f-]{36}/,
+    /fixture-submission|claim-v1|claim-[01]|ORG-DRILL-|2026-|[0-9a-f]{64}|response_body|IN_PROGRESS|SIM-|TIMED_OUT|UNVERIFIED|[A-Za-z0-9_-]{59}|[0-9a-f-]{36}/,
   );
   return true;
 }
 
-test('disposable insurance restore preserves unfinished sales and rejects loss, alteration or tenant swaps without replay', async (t) => {
+/** @param {ReturnType<typeof insuranceAttempts>} attempts */
+function* alteredInsuranceAttempts(attempts) {
+  for (const state of ['COMPLETED', 'IN_PROGRESS']) {
+    const priced = attempts.filter(
+      (row) => row.state === state && row.claim_token.startsWith('v3.'),
+    );
+    for (const endpoint of insuranceEndpoints) {
+      const [a, b] = tenants.map((org) => {
+        const row = priced.find((r) => r.organization_id === org && r.endpoint === endpoint);
+        assert.ok(row);
+        return row;
+      });
+      const [, tag, offer, sealOrNonce] = a.claim_token.split('.');
+      const [, otherTag, otherOffer, otherSealOrNonce] = b.claim_token.split('.');
+      /** @param {string} claim_token */
+      const replaceToken = (claim_token) =>
+        attempts.with(attempts.indexOf(a), { ...a, claim_token });
+      yield attempts.filter((row) => row !== a);
+      yield attempts.with(attempts.indexOf(b), { ...b, request_hash: a.request_hash });
+      yield replaceToken(a.claim_token.replace(tag, otherTag));
+      yield replaceToken(a.claim_token.replace(offer, otherOffer));
+      yield replaceToken(a.claim_token.replace(sealOrNonce, otherSealOrNonce));
+      yield attempts
+        .with(attempts.indexOf(a), { ...a, organization_id: b.organization_id })
+        .with(attempts.indexOf(b), { ...b, organization_id: a.organization_id });
+    }
+    // Switch endpoints in pairs so the tenant, endpoint and key still form a unique tuple.
+    for (const org of tenants) {
+      yield attempts.map((row) =>
+        row.organization_id === org && priced.includes(row)
+          ? { ...row, endpoint: row.endpoint === saleEndpoint ? renewalEndpoint : saleEndpoint }
+          : row,
+      );
+    }
+  }
+}
+
+test('disposable restore preserves priced and unfinished sales and renewals and rejects tampering without replay', async (t) => {
   const tables = insuranceTables();
-  const completed = insuranceAttempts();
-  const [a, b] = insuranceAttemptsFor('unfinished');
-  /** @param {typeof completed} pending */
-  const snapshot = (pending) =>
-    fixture(t, 'clean', insured, true, tables, claimReceipts(), [...completed, ...pending]);
-  const source = snapshot([a, b]);
+  const attempts = [...insuranceAttempts(), ...insuranceAttemptsFor('unfinished')];
+  /** @param {typeof attempts} rows */
+  const snapshot = (rows) => fixture(t, 'clean', insured, true, tables, claimReceipts(), rows);
+  const source = snapshot(attempts);
   const restored = await disposable(source).restore(recoveryPlan(insured));
   const file = join(source.root, 'rasta_asset');
   const raw = readFileSync(file, 'utf8');
   const original = JSON.parse(raw);
-  assert.deepEqual(original.attempts, [...completed, a, b]);
+  assert.deepEqual(original.attempts, attempts);
   await restored.recheck('insurance');
   await restored.recheck();
   assert.equal(readFileSync(file, 'utf8'), raw);
 
-  const nonce = a.claim_token.split('.')[3];
-  for (const pending of [
-    [b],
-    [a, { ...b, request_hash: a.request_hash }],
-    [{ ...a, claim_token: a.claim_token.replace(nonce, b.claim_token.split('.')[3]) }, b],
-    [
-      { ...a, organization_id: b.organization_id },
-      { ...b, organization_id: a.organization_id },
-    ],
-  ]) {
+  for (const rows of alteredInsuranceAttempts(attempts)) {
     // Repack the altered archive but keep the independently pinned transaction evidence.
-    const changed = snapshot(pending);
+    const changed = snapshot(rows);
     const manifest = JSON.parse(changed.bundle.restoreManifest);
     manifest.transactions.rasta_asset = JSON.parse(
       source.bundle.restoreManifest,
@@ -3037,7 +3076,7 @@ test('disposable insurance restore preserves unfinished sales and rejects loss, 
     await assert.rejects(disposable(changed).restore(recoveryPlan(insured)), privateClaimFailure);
     assert.deepEqual(changed.state.restores, ['rasta_asset']);
 
-    const altered = JSON.stringify({ ...original, attempts: [...completed, ...pending] });
+    const altered = JSON.stringify({ ...original, attempts: rows });
     writeFileSync(file, altered);
     const before = source.state.calls;
     for (const scope of /** @type {const} */ (['insurance', undefined]))
@@ -3106,7 +3145,7 @@ test('insurance rechecks reject missing or swapped recovery bindings privately w
     swapTags(0, 2), // simulated sale and renewal with the same key
     swapTags(1, 5), // timed-out sales across tenants
     swapTags(3, 7), // timed-out renewals across tenants
-    attempts.with(reviewed, { ...sale, endpoint: 'insurance:renewal:fixture:v1' }),
+    attempts.with(reviewed, { ...sale, endpoint: renewalEndpoint }),
     attempts.with(reviewed, {
       ...sale,
       claim_token: sale.claim_token.replace(offer, offer.slice(1)),
@@ -3166,6 +3205,8 @@ test('intact insurance passes both readbacks and swapped policy, claim, document
   assert.match(guidance, /missing or swapped insurance policy and claim/);
   assert.match(guidance, /sale and renewal idempotency records and recovery bindings/);
   assert.match(guidance, /Keep unfinished sales unresolved\. They do not prove issuance\./);
+  assert.match(guidance, /Keep unfinished renewals unresolved/);
+  assert.match(guidance, /completed evidence for both endpoints in each tenant/);
   assert.match(guidance, /claim submission receipts retained at snapshot time/);
   assert.match(guidance, /Never resubmit a request, even after a timeout/);
   assert.match(guidance, /claim document fingerprints, including removal timestamps/);

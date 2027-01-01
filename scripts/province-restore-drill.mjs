@@ -99,7 +99,7 @@ const DATABASE_CHECKS = new Map([
   ],
   [
     INSURANCE_CHECK,
-    'Check both tenants for missing or swapped insurance policy and claim fingerprints against the pinned snapshot. Check sale and renewal idempotency records and recovery bindings included in each policy fingerprint. Keep unfinished sales unresolved. They do not prove issuance. Check the claim submission receipts retained at snapshot time in each claim fingerprint. Never resubmit a request, even after a timeout. Check claim document fingerprints, including removal timestamps. Check referenced asset fingerprints, owners and ownership generations. Verify each claim links to a policy and each document to a claim for the same tenant and asset. Never rebuild evidence from the restored database.',
+    'Check both tenants for missing or swapped insurance policy and claim fingerprints against the pinned snapshot. Check sale and renewal idempotency records and recovery bindings included in each policy fingerprint. Keep unfinished sales unresolved. They do not prove issuance. Keep unfinished renewals unresolved as well. Require completed evidence for both endpoints in each tenant. Check the claim submission receipts retained at snapshot time in each claim fingerprint. Never resubmit a request, even after a timeout. Check claim document fingerprints, including removal timestamps. Check referenced asset fingerprints, owners and ownership generations. Verify each claim links to a policy and each document to a claim for the same tenant and asset. Never rebuild evidence from the restored database.',
   ],
 ]);
 const RECOVERY_CHECKS = new Map([
@@ -560,16 +560,17 @@ export const CLAIM_SUBMISSION_ENDPOINT = 'POST /v1/assets/{id}/insurance-claims'
 
 // The 44-byte protected offer has two zero padding bits in its last base64url
 // character. An open v3 claim ends in a UUIDv4 nonce until the outcome is sealed.
-const UNFINISHED_SALE_CLAIM =
-  '^v3[.][0-9a-f]{64}[.][A-Za-z0-9_-]{58}[AEIMQUYcgkosw048][.]' +
-  '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$';
+const PRICED_CLAIM_PREFIX = '^v3[.][0-9a-f]{64}[.][A-Za-z0-9_-]{58}[AEIMQUYcgkosw048][.]';
+const COMPLETED_PRICED_CLAIM = PRICED_CLAIM_PREFIX + '[0-9a-f]{64}$';
+const UNFINISHED_PRICED_CLAIM =
+  PRICED_CLAIM_PREFIX + '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$';
 
 // Ownership never transfers in this fixture. Check every policy against its
 // asset, then hash each referenced asset once even if multiple policies use it.
 // A broken link invalidates the entire child digest. Include document_removed_at
 // on retained references to deleted files.
 // Both fixture endpoints need completed evidence per tenant. An unfinished
-// reviewed sale keeps its v3 protected offer and UUIDv4 nonce in the digest.
+// sale or renewal keeps its v3 protected offer and UUIDv4 nonce in the digest.
 // Hash whole rows in primary-key order so swapping a well-formed recovery tag,
 // offer, nonce, seal or outcome changes the pin without disclosing any of them.
 // Claims outlive their submission receipts. Bind exactly the completed rows
@@ -597,12 +598,11 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
               AND i.response_body->>'status' IN ('SIMULATED', 'TIMED_OUT', 'UNVERIFIED')
               AND (
                 i.claim_token COLLATE "C" ~ '^v2[.][0-9a-f]{64}[.][0-9a-f]{64}$'
-                OR (i.endpoint = 'insurance:new-sale:fixture:v1'
-                    AND i.claim_token COLLATE "C" ~ '^v3[.][0-9a-f]{64}[.][A-Za-z0-9_-]{59}[.][0-9a-f]{64}$')
+                OR i.claim_token COLLATE "C" ~ '${COMPLETED_PRICED_CLAIM}'
               ))
-             OR (i.state = 'IN_PROGRESS' AND i.endpoint = 'insurance:new-sale:fixture:v1'
+             OR (i.state = 'IN_PROGRESS'
                  AND i.response_status IS NULL AND i.response_body IS NULL
-                 AND i.claim_token COLLATE "C" ~ '${UNFINISHED_SALE_CLAIM}')
+                 AND i.claim_token COLLATE "C" ~ '${UNFINISHED_PRICED_CLAIM}')
            )
          ) IS TRUE)
      ), 'UTF8')), 'hex') END
