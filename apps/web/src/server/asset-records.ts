@@ -2315,12 +2315,22 @@ export async function freshInsuranceComparison(
   return comparisonForReview(result, context.renewal);
 }
 
+// A price can remain available for comparison after the adapter stops accepting sales.
+// Only a bound sale read can replace the selection, never a legacy unbound quote.
+function needsSaleReselection(data: InsuranceQuoteResponse, sample: Sample): boolean {
+  return (
+    !!data.saleBindings &&
+    (data.offers[sample].status === 'UNAVAILABLE' ||
+      data.saleCapabilities?.[sample] === COMPARISON_ONLY)
+  );
+}
+
 export async function reviewInsuranceQuote(
   session: WebSession,
   assetId: string,
   renewalPolicyId: string | null,
   token: unknown,
-  onWithdrawal?: 'COMPARE',
+  onSaleChange?: 'COMPARE',
 ): Promise<InsuranceReviewResult | undefined> {
   const selection = verifyPayload(session, REVIEW_PURPOSE, token, reviewSelection);
   if (
@@ -2342,12 +2352,9 @@ export async function reviewInsuranceQuote(
   if (result?.kind !== 'OK') return { kind: 'UNAVAILABLE' };
   const { sample } = selection;
   const offer = result.data.offers[sample];
-  if (offer.status !== 'AVAILABLE') {
-    // Reuse the scoped read. Only an interactive sale can hand off to a new selection.
-    if (onWithdrawal === 'COMPARE' && !renewal && result.data.saleBindings)
-      return changedSaleComparison(session, selection, result);
-    return { kind: 'UNAVAILABLE' };
-  }
+  if (onSaleChange === 'COMPARE' && !renewal && needsSaleReselection(result.data, sample))
+    return changedSaleComparison(session, selection, result);
+  if (offer.status !== 'AVAILABLE') return { kind: 'UNAVAILABLE' };
   const adapterBinding = selectedAdapter(result.data, sample);
   // An unbound quote is still comparable, but cannot authorize a new sale.
   if (!renewal && !adapterBinding) return { kind: 'CHANGED' };
@@ -3200,13 +3207,12 @@ export async function confirmInsuranceSimulation(
     )
       return { kind: 'UNAVAILABLE' };
     if (quotes.kind !== 'OK') return readFailure;
-    // Reuse the scoped read that proved withdrawal before dispatch. The new
+    // Reuse the scoped read that ruled out dispatch of the selected sale. The new
     // tokens authorize review only, even when just one alternative remains.
     if (
       reviewAction === 'CONFIRM' &&
       !renewal &&
-      quotes.data.saleBindings &&
-      quotes.data.offers[selection.sample].status === 'UNAVAILABLE'
+      needsSaleReselection(quotes.data, selection.sample)
     )
       return changedSaleComparison(session, selection, quotes);
     data = quotes.data;

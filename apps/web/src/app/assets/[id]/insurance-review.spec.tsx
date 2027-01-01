@@ -6623,6 +6623,70 @@ describe('new sale refusal at review or confirmation', () => {
   } as const;
   const reviewFirst = { name: `بررسی پیشنهاد ${samples.sampleA}` };
 
+  it.each(['review', 'confirmation'] as const)(
+    'requires a fresh choice and consent when the selected offer becomes comparison-only at %s',
+    async (stage) => {
+      const first = {
+        ...freshSecond,
+        sample: 'sampleA',
+        offer,
+        confirmation: 'new-a',
+        recoveryReference: 'status-a',
+      } as const;
+      const offset = stage === 'confirmation' ? 1 : 0;
+      if (stage === 'confirmation') action.mockResolvedValueOnce(freshSecond);
+      action
+        .mockResolvedValueOnce({
+          kind: 'CHANGED',
+          replacement: {
+            kind: 'COMPARISON',
+            quote: {
+              source: 'FIXTURE',
+              window: coverageWindow,
+              offers: preview.offers,
+              saleCapabilities: { sampleA: 'SIMULATION', sampleB: 'COMPARISON_ONLY' },
+            },
+            tokens: { sampleA: 'fresh-a' },
+          },
+        })
+        .mockResolvedValueOnce(first)
+        .mockResolvedValueOnce({ kind: 'UNVERIFIED', confirmation: first.confirmation });
+      const { container } = render(salePage(preview.offers, false));
+      fireEvent.click(screen.getByRole('button', reviewSecond));
+      if (stage === 'confirmation') fireEvent.click(await screen.findByRole('button', confirm));
+      const only = await screen.findByRole('radio', { name: samples.sampleA });
+      expect(screen.getAllByRole('radio')).toHaveLength(1);
+      expect(only).not.toBeChecked();
+      expect(screen.getByText(/پیشنهاد انتخابی اکنون فقط برای مقایسه است/)).toBeVisible();
+      const previous = screen.getByRole('region', previousComparison);
+      expect(previous).toHaveTextContent(`پیشنهاد تازهٔ ${samples.sampleB} فقط برای مقایسه است`);
+      expect(previous).toHaveTextContent(formatMoney(freshSecond.offer.premiumMinor));
+      expect(container).toHaveTextContent(formatMoney(offer.premiumMinor));
+      expect(screen.queryByRole('button', reviewFirst)).toBeNull();
+      expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(refreshOffers).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem(slot)).toBeNull();
+
+      fireEvent.click(only);
+      expect(action).toHaveBeenCalledTimes(offset + 1);
+      fireEvent.click(screen.getByRole('button', reviewFirst));
+      const reconfirm = await screen.findByRole('button', confirm);
+      expect([...reviewCall(offset + 1)[3]]).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [BASELINE_FIELD, 'fresh-a'],
+      ]);
+      expect(sessionStorage.getItem(slot)).toBeNull();
+      fireEvent.click(reconfirm);
+      expect(await screen.findByRole('button', lookup)).toBeEnabled();
+      expect([...reviewCall(offset + 2)[3]]).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [SUBMISSION_FIELD, first.confirmation],
+      ]);
+      expect(sessionStorage.getItem(slot)).toBe(first.recoveryReference);
+    },
+  );
+
   const refusedTerms = {
     sample: freshSecond.sample,
     window: freshSecond.window,

@@ -5365,13 +5365,15 @@ async function submitWithRecovery(
         const priorOffer = newSale?.offers[sample];
         if (
           result.kind === 'CHANGED' &&
-          result.replacement?.quote.offers[sample].status === 'UNAVAILABLE' &&
+          result.replacement &&
+          (result.replacement.quote.offers[sample].status === 'UNAVAILABLE' ||
+            result.replacement.quote.saleCapabilities?.[sample] === 'COMPARISON_ONLY') &&
           review.renewalPolicyId === null &&
           newSale &&
           priorOffer?.status === 'AVAILABLE' &&
           isActive()
         ) {
-          // Retain only the displayed terms of the withdrawn offer. No command was issued.
+          // Keep the displayed terms for comparison only. No command was issued.
           const terms = retry?.previousTerms ?? {
             sample,
             window: newSale.window,
@@ -5931,6 +5933,12 @@ function OfferReview({
       ? SAMPLES.find((id) => id !== repricing.sample)
       : undefined;
   const previousSample = refreshed?.previous?.sample;
+  const comparisonOnly =
+    !renewal &&
+    (refreshed?.afterRefusal === 'REVIEW' || refreshed?.afterRefusal === 'CONFIRM') &&
+    previousSample &&
+    refreshedQuote?.offers[previousSample].status === 'AVAILABLE' &&
+    refreshedQuote.saleCapabilities?.[previousSample] === 'COMPARISON_ONLY';
   // The request only identifies which fresh terms to highlight. It never selects an offer.
   const alternative =
     choosing && previousSample
@@ -5939,6 +5947,7 @@ function OfferReview({
             id !== previousSample &&
             id !== savedChoice?.second?.previous.sample &&
             (id === requestedAlternative ||
+              comparisonOnly ||
               refreshedQuote?.offers[previousSample].status === 'UNAVAILABLE'),
         )
       : undefined;
@@ -5974,11 +5983,13 @@ function OfferReview({
           <Alert tone="info">
             {review.renewalPolicyId
               ? 'مبلغ پیشنهاد تمدید پیش از ثبت درخواست تغییر کرد. '
-              : refreshed.afterRefusal === 'REVIEW'
-                ? 'پیشنهاد انتخابی هنگام بررسی دیگر در دسترس نبود. '
-                : refreshed.afterRefusal === 'STATUS'
-                  ? 'بررسی وضعیت نشان داد درخواست قبلی پیش از ارسال به شبیه‌ساز رد شد. '
-                  : 'پیشنهاد هنگام تأیید تغییر کرد یا دیگر در دسترس نبود. '}
+              : comparisonOnly
+                ? 'پیشنهاد انتخابی اکنون فقط برای مقایسه است. '
+                : refreshed.afterRefusal === 'REVIEW'
+                  ? 'پیشنهاد انتخابی هنگام بررسی دیگر در دسترس نبود. '
+                  : refreshed.afterRefusal === 'STATUS'
+                    ? 'بررسی وضعیت نشان داد درخواست قبلی پیش از ارسال به شبیه‌ساز رد شد. '
+                    : 'پیشنهاد هنگام تأیید تغییر کرد یا دیگر در دسترس نبود. '}
             {choices.length
               ? 'برای شبیه‌سازی، پیشنهاد تازه‌ای انتخاب کنید و پس از بررسی دوباره تأیید کنید.'
               : 'فعلاً پیشنهادی برای انتخاب نیست. می‌توانید پیشنهادها را دوباره دریافت کنید.'}

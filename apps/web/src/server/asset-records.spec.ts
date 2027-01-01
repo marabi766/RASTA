@@ -6155,13 +6155,14 @@ describe('reading', () => {
           },
         );
 
+        const saleCapabilities = { sampleA: 'COMPARISON_ONLY', sampleB: 'SIMULATION' } as const;
+        const mixed = {
+          ...paired,
+          saleCapabilities,
+          saleBindings: { ...saleBindings, sampleA: saleCapabilities.sampleA },
+        };
+
         it('compares both prices but signs only the capable provider and refuses stale selections', async () => {
-          const saleCapabilities = { sampleA: 'COMPARISON_ONLY', sampleB: 'SIMULATION' } as const;
-          const mixed = {
-            ...paired,
-            saleCapabilities,
-            saleBindings: { ...saleBindings, sampleA: saleCapabilities.sampleA },
-          };
           const page = await withFetch(answering(mixed).impl, () =>
             fetchInsuranceQuotes(manager, ASSET),
           );
@@ -6188,6 +6189,59 @@ describe('reading', () => {
             expect(gateway.urls).toEqual([endpoint + '/insurance-quotes?includeOverlap=true']);
           }
         });
+
+        it.each(['review', 'confirmation'] as const)(
+          'returns both prices when the selected sale becomes comparison-only at %s',
+          async (stage) => {
+            const form =
+              stage === 'review'
+                ? await selection(false, 'sampleA')
+                : await confirmationForm('sampleA');
+            const gateway = answering(mixed);
+            const changed = await withFetch(gateway.impl, () => submit(form));
+            if (changed.kind !== 'CHANGED') throw new Error('Expected a changed sale');
+            const { replacement, ...recovery } = changed;
+            expectRecovery(recovery, 'CHANGED');
+            expect(replacement).toEqual({
+              kind: 'COMPARISON',
+              quote: { ...both, saleCapabilities },
+              tokens: { sampleB: expect.any(String) },
+              selections: { sampleB: opaqueSelection },
+              saleDrafts: { sampleB: sealedDraft },
+            });
+            if (!replacement?.tokens.sampleB) throw new Error('Missing alternative');
+            const next = new FormData();
+            next.set(CSRF_FIELD, manager.csrfToken);
+            next.set(SUBMISSION_FIELD, replacement.tokens.sampleB);
+            expect(await withFetch(gateway.impl, () => submit(next))).toEqual({
+              kind: 'UNAVAILABLE',
+            });
+            const quoteUrl = endpoint + '/insurance-quotes?includeOverlap=true';
+            expect(gateway.urls).toEqual([quoteUrl]);
+            next.delete(SUBMISSION_FIELD);
+            next.set(BASELINE_FIELD, replacement.tokens.sampleB);
+            const reviewed = await withFetch(gateway.impl, () => submit(next));
+            expect(reviewed).toMatchObject({
+              kind: 'REVIEWED',
+              sample: 'sampleB',
+              window: both.window,
+              offer: selected,
+              confirmation: expect.any(String),
+            });
+            expect(gateway.urls).toEqual([quoteUrl, quoteUrl]);
+            if (reviewed.kind !== 'REVIEWED' || !reviewed.confirmation)
+              throw new Error('Missing fresh confirmation');
+            next.delete(BASELINE_FIELD);
+            next.set(SUBMISSION_FIELD, reviewed.confirmation);
+            const stale = answering({
+              ...mixed,
+              saleBindings: { ...mixed.saleBindings, sampleB: 'C'.repeat(43) },
+            });
+            expectRecovery(await withFetch(stale.impl, () => submit(next)), 'CHANGED');
+            expect(stale.urls).toEqual([quoteUrl]);
+            await expectBoundSimulation(next, mixed);
+          },
+        );
 
         it('rejects missing, unknown or contradictory sale capabilities and bindings', async () => {
           const saleCapabilities = { sampleA: 'COMPARISON_ONLY', sampleB: 'SIMULATION' };
@@ -6517,6 +6571,13 @@ describe('reading', () => {
           const form = await confirmationForm();
           form.set('adapterBinding', saleBindings.sampleA);
           const current = { ...paired, saleBindings: { ...saleBindings, sampleA: 'C'.repeat(43) } };
+          await expectBoundSimulation(form, current);
+        });
+
+        async function expectBoundSimulation(
+          form: FormData,
+          current: typeof paired,
+        ): Promise<void> {
           const posts: unknown[] = [];
           const result = await withFetch(
             async (url, init) => {
@@ -6548,7 +6609,7 @@ describe('reading', () => {
               receipt: 'BOUND_V1',
             },
           ]);
-        });
+        }
 
         it('fails closed on malformed or ambiguous sale bindings and bindings on a renewal', async () => {
           for (const invalid of [

@@ -292,9 +292,9 @@ async function attemptReview(
     return { kind: 'UNAVAILABLE' };
   // Recovery before dispatch can only read the signed sale baseline. Never
   // let a substituted confirmation or client-supplied terms enter this path.
-  const cleanSelection =
-    selections.length === 1 &&
-    Array.from(form.keys()).every((key) => key === CSRF_FIELD || key === BASELINE_FIELD);
+  const hasOnlyField = (field: string): boolean =>
+    Array.from(form.keys()).every((key) => key === CSRF_FIELD || key === field);
+  const cleanSelection = selections.length === 1 && hasOnlyField(BASELINE_FIELD);
   if (
     saleRead !== undefined &&
     (renewalPolicyId !== null ||
@@ -309,16 +309,14 @@ async function attemptReview(
     // A receipt lookup accepts one reference for this operation, never issuance inputs.
     const field = renewalPolicyId === null ? NEW_SALE_STATUS_FIELD : RENEWAL_STATUS_FIELD;
     const reference = form.get(field);
-    if (
-      typeof reference !== 'string' ||
-      !reference ||
-      Array.from(form.keys()).some((key) => key !== CSRF_FIELD && key !== field)
-    )
+    if (typeof reference !== 'string' || !reference || !hasOnlyField(field))
       return { kind: 'UNAVAILABLE' };
     pendingSale = saleRead === 'COMPARE' && ENCRYPTED_SALE_REFERENCE.test(reference);
   }
-  // Issue replacement choices only for a clean baseline. Extra client-supplied
-  // terms or adapter hints must never qualify a withdrawal for this handoff.
+  // Extra terms or adapter hints cannot opt a sale into replacement choices.
+  // The signed confirmation remains the only authority for dispatch.
+  const confirmationAction =
+    renewalPolicyId !== null || hasOnlyField(SUBMISSION_FIELD) ? 'CONFIRM' : undefined;
   const result = selections.length
     ? await reviewInsuranceQuote(
         session,
@@ -338,7 +336,7 @@ async function attemptReview(
             ? 'RENEWAL_STATUS'
             : saleChecks.length
               ? 'NEW_SALE_STATUS'
-              : 'CONFIRM',
+              : confirmationAction,
       );
   if (!result) return { kind: 'UNAVAILABLE' };
   if (result.kind !== 'CHANGED' && result.kind !== 'UNAVAILABLE') return result;
