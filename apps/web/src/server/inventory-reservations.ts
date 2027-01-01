@@ -37,15 +37,18 @@ const line = z.strictObject({
   stockItemId: z.string().regex(STOCK_ITEM_ID_PATTERN),
   quantity: z.number().int().positive().max(MAX_STOCK_QUANTITY),
 });
-const request = z.strictObject({
-  lines: z
-    .array(line)
-    .min(1)
-    .max(MAX_LINES)
-    .refine((lines) => new Set(lines.map((item) => item.stockItemId)).size === lines.length),
-  orderReference: orderReferenceSchema.optional(),
-  expiresAt: utcInstant.optional(),
-});
+const request = z
+  .strictObject({
+    lines: z
+      .array(line)
+      .min(1)
+      .max(MAX_LINES)
+      .refine((lines) => new Set(lines.map((item) => item.stockItemId)).size === lines.length),
+    orderReference: orderReferenceSchema.optional(),
+    requireUnreservedOrder: z.literal(true).optional(),
+    expiresAt: utcInstant.optional(),
+  })
+  .refine((value) => !value.requireUnreservedOrder || value.orderReference !== undefined);
 export type ReserveStockInput = z.input<typeof request>;
 
 // Project away actors and extra fields before returning a view or signing a form.
@@ -245,6 +248,7 @@ export const inventoryReservationMapping: FieldMapping<string> = {
     INSUFFICIENT_AVAILABLE_STOCK: 'موجودی آزاد برای رزرو همهٔ اقلام کافی نیست.',
     LINES_SPAN_WAREHOUSES: 'همهٔ اقلام رزرو باید از یک انبار باشند.',
     EXPIRY_OUT_OF_RANGE: 'زمان انقضای رزرو خارج از بازهٔ مجاز است.',
+    ORDER_ALREADY_RESERVED: 'برای دست‌کم یکی از اقلام این سفارش رزرو فعال وجود دارد.',
     RESERVATION_NOT_ACTIVE: 'رزرو دیگر فعال نیست. وضعیت آن را دوباره بررسی کنید.',
   },
   fallback: TEXT.FALLBACK,

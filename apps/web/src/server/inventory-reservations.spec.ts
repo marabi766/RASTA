@@ -496,6 +496,67 @@ it.each([0, -1, 1.5, Number.NaN, Infinity, MAX_STOCK_QUANTITY + 1])(
   },
 );
 
+it('forwards the full-order guard only when explicitly requested, with the verified owner', async () => {
+  const orderReference = `ORD_${ULID}1`;
+  const batch = { ...input, orderReference };
+  const row = { ...held, orderReference };
+  const calls = gateway(receipt(row), receipt(row));
+  expect(await reserveStock(session, batch, mint())).toMatchObject({ kind: 'CREATED' });
+  expect(
+    await reserveStock(session, { ...batch, requireUnreservedOrder: true }, mint()),
+  ).toMatchObject({
+    kind: 'CREATED',
+  });
+  expect(calls.map(route)).toEqual([`POST ${PATH}`, `POST ${PATH}`]);
+  const body = { ...batch, holderOrganizationId: OWNER };
+  expect(await Promise.all(calls.map((call) => call.json()))).toEqual([
+    body,
+    { ...body, requireUnreservedOrder: true },
+  ]);
+});
+
+it.each([
+  [409, 'INVALID_STATE_TRANSITION', 'ORDER_ALREADY_RESERVED', 'رزرو فعال'],
+  [400, 'VALIDATION_FAILED', 'UNKNOWN_FIELD', 'پذیرفته نشد'],
+] as const)(
+  'never retries a refused full-order hold without its guard (%i)',
+  async (status, code, reason, text) => {
+    const calls = gateway(
+      Response.json(
+        {
+          code,
+          message: 'private',
+          details: [{ path: 'reservation', code: reason, message: 'private' }],
+        },
+        { status },
+      ),
+    );
+    const result = await reserveStock(
+      session,
+      { ...input, orderReference: `ORD_${ULID}1`, requireUnreservedOrder: true },
+      mint(),
+    );
+    expect(result).toMatchObject({ kind: 'INVALID', message: expect.stringContaining(text) });
+    expect(JSON.stringify(result)).not.toContain('private');
+    expect(calls).toHaveLength(1);
+    expect(await calls[0]?.json()).toMatchObject({ requireUnreservedOrder: true });
+  },
+);
+
+it.each([false, 'true', 1, null])(
+  'rejects an invalid full-order guard (%p) locally',
+  async (value) => {
+    const calls = gateway();
+    const invalid = {
+      ...input,
+      orderReference: `ORD_${ULID}1`,
+      requireUnreservedOrder: value,
+    } as unknown as Parameters<typeof reserveStock>[1];
+    expect(await reserveStock(session, invalid, mint())).toMatchObject({ kind: 'INVALID_INPUT' });
+    expect(calls).toHaveLength(0);
+  },
+);
+
 it('rejects invalid batches, tenant injection and untrusted paths locally', async () => {
   const calls = gateway();
   const lines = Array.from({ length: 51 }, (_, i) => ({
@@ -509,6 +570,8 @@ it('rejects invalid batches, tenant injection and untrusted paths locally', asyn
     { lines: [{ ...item, stockItemId: '../foreign' }] },
     { ...input, holderOrganizationId: OTHER },
     { ...input, orderReference: 'free text' },
+    { ...input, requireUnreservedOrder: true as const },
+    { ...input, orderReference: 'free text', requireUnreservedOrder: true as const },
     { ...input, expiresAt: 'tomorrow' },
   ]) {
     expect(await reserveStock(session, invalid, mint())).toMatchObject({
