@@ -4,6 +4,7 @@ import { CheckCircle2, Download, Files, RotateCcw, ShieldCheck } from 'lucide-re
 import {
   useEffect,
   useId,
+  useMemo,
   useRef,
   useState,
   type ChangeEvent,
@@ -39,6 +40,8 @@ import {
   type DumpSetCheck,
   type Inventory,
   type InventoryPair,
+  type RestoreRepair,
+  type RestoreSetCheck,
 } from './province-backup';
 import {
   compareTargetFile,
@@ -636,20 +639,29 @@ function DumpPicker({
   label,
   count,
   replacementRow,
+  replacementService,
   disabled,
   onSelect,
 }: {
   label: string;
   count: number;
   replacementRow?: number;
+  replacementService?: string;
   disabled: boolean;
   onSelect: (files: readonly File[]) => Promise<void>;
 }): ReactElement {
   const picker = useId();
+  const multiple = replacementRow === undefined && replacementService === undefined;
   return (
     <>
       <p id={picker + '-hint'} className="text-content-muted">
-        {replacementRow === undefined ? (
+        {replacementService !== undefined ? (
+          <>
+            فقط فایل سرویس <bdi>{replacementService}</bdi> را با نام اصلی از همین بسته انتخاب کنید.
+            از فایل‌های منطبق فقط نتیجهٔ بررسی نگه داشته می‌شود و نیازی به انتخاب دوبارهٔ آن‌ها
+            نیست.
+          </>
+        ) : replacementRow === undefined ? (
           <>
             هر {fa.format(count)} فایل <bdi dir="ltr">.dump</bdi> را با نام اصلی و به هر ترتیبی
             انتخاب کنید. اندازه و اثر انگشت <bdi dir="ltr">SHA-256</bdi> فایل‌ها یکی‌یکی در همین
@@ -670,15 +682,13 @@ function DumpPicker({
         <input
           id={picker}
           type="file"
-          multiple={replacementRow === undefined}
+          multiple={multiple}
           accept=".dump"
           aria-labelledby={picker + '-label'}
           aria-describedby={picker + '-hint'}
           disabled={disabled}
           className="sr-only"
-          onChange={(event) =>
-            onSelect(takeFiles(event.currentTarget, replacementRow === undefined ? count : 1))
-          }
+          onChange={(event) => onSelect(takeFiles(event.currentTarget, multiple ? count : 1))}
         />
       </label>
     </>
@@ -689,7 +699,10 @@ function restoreDumpMatch(count: number): string {
   return `اندازه و اثر انگشت هر ${fa.format(count)} فایل لازم برای بازیابی با فهرست پشتیبان تمرین محلی هم‌خوان است.`;
 }
 
-function restoreDumpError(result: DumpSetCheck, count: number): string {
+function restoreDumpError(
+  result: Exclude<RestoreSetCheck, { kind: 'linked' }>,
+  count: number,
+): string {
   if (result.kind === 'unbound')
     return 'محاسبهٔ شناسهٔ تطبیق پشتیبان‌ها ممکن نشد. فایل‌ها را دوباره انتخاب کنید.';
   if (result.kind === 'repair') {
@@ -705,16 +718,46 @@ type RollbackReviewProps = {
   sourceReference: string | null;
 };
 
-function RollbackReview({
-  enabled,
+export function RollbackReview({
   entries,
   ...review
-}: RollbackReviewProps & { enabled: boolean; entries: readonly DumpEntry[] }): ReactElement | null {
+}: RollbackReviewProps & { enabled: boolean; entries: readonly DumpEntry[] }): ReactElement {
   const { drill, rollback } = review;
-  const targets = restoreDumpEntries(entries, drill.requiredRestores);
+  const targets = useMemo(
+    () => restoreDumpEntries(entries, drill.requiredRestores),
+    [entries, drill.requiredRestores],
+  );
+
+  // Reset pending reads and verified rows together on either report selection
+  // or a changed manifest. Build and profile checks can temporarily hide the UI.
+  return (
+    <RollbackDumpReview
+      key={JSON.stringify([
+        drill.selection,
+        drill.reference,
+        rollback.selection,
+        rollback.reference,
+        targets,
+      ])}
+      {...review}
+      targets={targets}
+    />
+  );
+}
+
+function RollbackDumpReview({
+  enabled,
+  targets,
+  ...review
+}: RollbackReviewProps & {
+  enabled: boolean;
+  targets: readonly DumpEntry[] | null;
+}): ReactElement | null {
+  const { drill, rollback } = review;
   const ticket = useRef(0);
   const [status, setStatus] = useState<
     | { kind: 'reading'; current?: number }
+    | RestoreRepair
     | { kind: 'match'; reference: string | null }
     | { kind: 'failed'; message: string }
     | null
@@ -730,7 +773,7 @@ function RollbackReview({
   if (!targets)
     return <p role="status">نیازهای بازیابی با فهرست پشتیبان تمرین محلی هم‌خوان نیست.</p>;
 
-  const check = async (files: readonly File[]): Promise<void> => {
+  const check = async (files: readonly File[], repair?: RestoreRepair): Promise<void> => {
     if (status?.kind === 'reading') return;
     const run = ++ticket.current;
     const isCurrent = (): boolean => run === ticket.current;
@@ -741,11 +784,12 @@ function RollbackReview({
       { drillReference: drill.reference, rollbackReference: rollback.reference },
       isCurrent,
       (current) => setStatus({ kind: 'reading', current }),
+      repair,
     );
     if (!result || !isCurrent()) return;
-    // Never retain repair files or credit the separate full-set checklist.
     if (result.kind === 'linked' || result.kind === 'match')
       setStatus({ kind: 'match', reference: result.kind === 'linked' ? result.reference : null });
+    else if (result.kind === 'repair') setStatus(result);
     else setStatus({ kind: 'failed', message: restoreDumpError(result, targets.length) });
   };
 
@@ -769,9 +813,19 @@ function RollbackReview({
         />
         <p role="status" aria-label="نتیجهٔ بررسی پشتیبان‌های لازم برای بازیابی" aria-atomic="true">
           {status?.kind === 'reading' && dumpSetMessage(status, targets.length)}
+          {status?.kind === 'repair' && restoreDumpError(status, targets.length)}
           {status?.kind === 'match' && restoreDumpMatch(targets.length)}
           {status?.kind === 'failed' && status.message}
         </p>
+        {status?.kind === 'repair' && (
+          <DumpPicker
+            label="جایگزینی فایل پشتیبان لازم برای بازیابی"
+            count={1}
+            replacementService={status.entries[status.failed.index].label}
+            disabled={false}
+            onSelect={(files) => check(files, status)}
+          />
+        )}
         {status && status.kind !== 'reading' && (
           <Button type="button" tone="secondary" onClick={() => setStatus(null)}>
             بازگشت به گزارش بدون تطبیق فایل‌های پشتیبان
@@ -2375,7 +2429,6 @@ function StandaloneReview({
               drill.kind !== 'incomplete' &&
               entries && (
                 <RollbackReview
-                  key={`${drill.selection}-${evidence.selection}`}
                   enabled={enabled}
                   entries={entries}
                   drill={drill}

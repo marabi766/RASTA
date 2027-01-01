@@ -3,9 +3,9 @@ import { parseProvinceProfile, provinceServices } from '@rasta/config';
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 import { provinceProfile } from '@/server/province';
-import { DestinationBackup } from './ProvinceBackup';
+import { DestinationBackup, RollbackReview } from './ProvinceBackup';
 import { ProvinceConfiguration } from './ProvinceConfiguration';
-import { inspectBackup, MAX_DUMP_BYTES, MAX_LIST_BYTES } from './province-backup';
+import { inspectBackup, MAX_DUMP_BYTES, MAX_LIST_BYTES, verifyRestoreSet } from './province-backup';
 
 jest.mock('@/server/province', () => ({ provinceProfile: jest.fn() }));
 
@@ -355,6 +355,194 @@ describe('province recovery evidence', () => {
     if (originalSubtle) Object.defineProperty(crypto, 'subtle', originalSubtle);
     else Reflect.deleteProperty(crypto, 'subtle');
     jest.restoreAllMocks();
+  });
+
+  describe('repairing only the required rollback dumps', () => {
+    const select = 'انتخاب فایل‌های لازم برای بازیابی';
+    const repair = 'جایگزینی فایل پشتیبان لازم برای بازیابی';
+    const download = { name: 'دریافت گزارش تطبیق بازگشت' };
+    const changed = /اندازهٔ فایل یکسان است، اما اثر انگشت آن/;
+    const verified = /اندازه و اثر انگشت هر ۲ فایل لازم برای بازیابی/;
+    const contents = ['aa', 'bb'];
+    const entries = contents.map((text, index) => ({
+      database: targets[index],
+      label: services[index].label,
+      bytes: text.length,
+      sha256: hash(text),
+    }));
+    const dump = (index: number, text = contents[index]): File =>
+      new File([text], entries[index].database + '.dump');
+    const pair = { drillReference: hash('drill'), rollbackReference: hash('rollback') };
+    const common = {
+      requiredRestores: entries.map(({ database }, i) => ({
+        database,
+        service: services[i].service,
+      })),
+      comparePreviousPin: jest.fn(),
+      compareCandidatePin: jest.fn(),
+      comparisons: {
+        comparePreviousPin: 'build-file-match',
+        compareCandidatePin: 'build-file-match',
+      } as const,
+      retainedFiles: {},
+    };
+    const props: Parameters<typeof RollbackReview>[0] = {
+      enabled: true,
+      entries,
+      sourceReference: hash('source'),
+      drill: {
+        ...common,
+        kind: 'planned',
+        selection: 1,
+        reference: pair.drillReference,
+        profileBinding: { rollbackSelection: 2, reference: hash('profile') },
+        compareRollback: jest.fn(),
+        compareCandidateProfileDigest: jest.fn(),
+      },
+      rollback: {
+        ...common,
+        kind: 'offline-rollback',
+        selection: 2,
+        reference: pair.rollbackReference,
+        matchesRevision: jest.fn(),
+        compareRollbackProfileDigest: jest.fn(),
+      },
+    };
+    const report = (): string => {
+      const href = screen.getByRole('link', download).getAttribute('href')!;
+      return decodeURIComponent(href.slice(href.indexOf(',') + 1));
+    };
+    const blocked = (): void => {
+      expect(screen.queryByRole('link', download)).toBeNull();
+      expect(screen.queryByLabelText('انتخاب گزارش قبلی تطبیق بازگشت')).toBeNull();
+    };
+
+    it('binds a single repair to both reports without rereading or exporting the other dump', async () => {
+      const { container } = render(<RollbackReview {...props} />);
+      const sibling = dump(1);
+      const read = jest.spyOn(sibling, 'slice');
+      replace(select, sibling, dump(0, 'xx'));
+      blocked();
+      expect(await screen.findByText(changed)).toHaveTextContent(entries[0].label);
+      expect(screen.getByLabelText(repair)).not.toHaveAttribute('multiple');
+      expect(read).toHaveBeenCalledTimes(1);
+      blocked();
+      replace(repair, dump(0), sibling);
+      await screen.findByText(/فقط یک فایل پشتیبان انتخاب کنید/);
+      blocked();
+      replace(repair, sibling);
+      await screen.findByText(/نام فایل با سرویس مشخص‌شده هم‌خوان نیست/);
+      blocked();
+      replace(repair, dump(0, 'x'));
+      await screen.findByText(/اندازهٔ فایل با اندازهٔ ثبت‌شده/);
+      blocked();
+      replace(repair, dump(0, contents[1]));
+      await screen.findByText(changed);
+      blocked();
+      replace(repair, dump(0));
+      blocked();
+      await screen.findByText(verified);
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(screen.queryByLabelText(repair)).toBeNull();
+      const checked = report();
+      const rows = entries.map(({ database, bytes, sha256 }) => [database, bytes, sha256]);
+      expect(checked).toContain('نسخهٔ ۴');
+      expect(checked).toContain(
+        hash(
+          JSON.stringify([
+            'rasta-rollback-dumps-v1',
+            pair.drillReference,
+            pair.rollbackReference,
+            rows,
+          ]),
+        ),
+      );
+      for (const { database, sha256 } of entries) {
+        expect(container.innerHTML).not.toContain(database);
+        expect(checked).not.toContain(database);
+        expect(checked).not.toContain(sha256);
+      }
+      replace(select, dump(0), dump(1));
+      await screen.findByText(verified);
+      expect(report()).toBe(checked);
+    });
+
+    it('requires both swapped contents to be repaired and still enforces the profile gate', async () => {
+      const { rerender } = render(<RollbackReview {...props} sourceReference={null} />);
+      replace(select, dump(0, contents[1]), dump(1, contents[0]));
+      expect(await screen.findByText(changed)).toHaveTextContent(entries[0].label);
+      replace(repair, dump(0));
+      expect(await screen.findByText(changed)).toHaveTextContent(entries[1].label);
+      blocked();
+      rerender(<RollbackReview {...props} enabled={false} sourceReference={null} />);
+      expect(screen.queryByLabelText(repair)).toBeNull();
+      blocked();
+      rerender(<RollbackReview {...props} sourceReference={null} />);
+      replace(repair, dump(1));
+      await screen.findByText(verified);
+      blocked();
+      rerender(<RollbackReview {...props} />);
+      expect(report()).toContain('نسخهٔ ۴');
+    });
+
+    it('retains only verified rows and refuses to reuse them with a changed manifest or report', async () => {
+      const current = (): boolean => true;
+      const result = await verifyRestoreSet(
+        [dump(0, 'x'), dump(1)],
+        entries,
+        pair,
+        current,
+        jest.fn(),
+      );
+      expect(result).toStrictEqual({
+        kind: 'repair',
+        entries,
+        pair,
+        verified: new Set([entries[1]]),
+        failed: { index: 0, issue: 'size-mismatch' },
+        remaining: [],
+      });
+      if (result?.kind !== 'repair') throw new Error('Expected a rollback repair');
+      const next = [entries[0], { ...entries[1], sha256: hash('cc') }];
+      const other = { ...pair, drillReference: hash('other') };
+      const file = dump(0);
+      const read = jest.spyOn(file, 'slice');
+      await expect(
+        verifyRestoreSet([file], next, pair, current, jest.fn(), result),
+      ).resolves.toEqual({ kind: 'unbound' });
+      await expect(
+        verifyRestoreSet([file], entries, other, current, jest.fn(), result),
+      ).resolves.toEqual({ kind: 'unbound' });
+      expect(read).not.toHaveBeenCalled();
+    });
+
+    it('discards repair state on changed evidence and ignores late reads after report reselection', async () => {
+      const { rerender } = render(<RollbackReview {...props} />);
+      replace(select, dump(0, 'xx'), dump(1));
+      await screen.findByLabelText(repair);
+      const next = [entries[0], { ...entries[1], sha256: hash('cc') }];
+      rerender(<RollbackReview {...props} entries={next} />);
+      expect(screen.queryByLabelText(repair)).toBeNull();
+      expect(report()).toContain('نسخهٔ ۳');
+      replace(select, dump(0), dump(1));
+      expect(await screen.findByText(changed)).toHaveTextContent(entries[1].label);
+      let finish!: (value: ArrayBuffer) => void;
+      const pending = new Promise<ArrayBuffer>((resolve) => {
+        finish = resolve;
+      });
+      const hashing = jest.spyOn(crypto.subtle, 'digest').mockReturnValueOnce(pending);
+      replace(repair, dump(1, 'cc'));
+      await waitFor(() => expect(hashing).toHaveBeenCalledTimes(1));
+      blocked();
+      rerender(
+        <RollbackReview {...props} entries={next} drill={{ ...props.drill, selection: 3 }} />,
+      );
+      await act(async () => finish(Uint8Array.from(Buffer.from(next[1].sha256, 'hex')).buffer));
+      expect(hashing).toHaveBeenCalledTimes(1);
+      expect(screen.queryByLabelText(repair)).toBeNull();
+      expect(screen.queryByText(verified)).toBeNull();
+      expect(report()).toContain('نسخهٔ ۳');
+    });
   });
 
   describe('local integrity of selected dumps', () => {

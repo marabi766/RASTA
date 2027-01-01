@@ -466,7 +466,7 @@ async function checkDumpFiles(
   entries: readonly DumpEntry[],
   isCurrent: () => boolean,
   onProgress: (current: number) => void,
-  scope: 'source' | 'destination',
+  policy: { scope: 'source' | 'destination' } | { scope: 'restore'; verified: Set<DumpEntry> },
 ): Promise<DumpSetCheck | null> {
   // The validated inventory has exactly one entry per expected service. Require
   // the bundle's original filenames and check every size before reading bytes.
@@ -490,7 +490,7 @@ async function checkDumpFiles(
     const retained = files.filter((file) => file !== plan[failed.index].file);
     return { kind: 'repair', entries, retained, failed, remaining: [] };
   }
-  if (scope === 'source') {
+  if (policy.scope === 'source') {
     for (const [index, { issue }] of plan.entries()) {
       if (issue) return sourceRepair({ index, issue });
     }
@@ -504,8 +504,10 @@ async function checkDumpFiles(
     onProgress(index + 1);
     const kind = issue ?? (await verifyDump(file, entry, isCurrent));
     if (!isCurrent()) return null;
-    if (kind === 'match') retained.push(file);
-    else if (scope === 'source') return sourceRepair({ index, issue: kind });
+    if (kind === 'match') {
+      if (policy.scope === 'restore') policy.verified.add(entry);
+      else retained.push(file);
+    } else if (policy.scope === 'source') return sourceRepair({ index, issue: kind });
     else failures.push({ index, issue: kind });
   }
   const [failed, ...remainingFailures] = failures;
@@ -542,22 +544,71 @@ export async function verifyDumpSet(
     // final set, which must pass the same checks as a fresh selection.
     files = [...repair.retained, file];
   }
-  return checkDumpFiles(files, entries, isCurrent, onProgress, scope);
+  return checkDumpFiles(files, entries, isCurrent, onProgress, { scope });
 }
 
 const ROLLBACK_DUMPS = 'rasta-rollback-dumps-v1';
 
+type RestorePair = { drillReference: string | null; rollbackReference: string | null };
+export type RestoreRepair = Omit<DumpRepair, 'retained'> & {
+  pair: RestorePair;
+  verified: ReadonlySet<DumpEntry>;
+};
+export type RestoreSetCheck =
+  Exclude<DumpSetCheck, DumpRepair> | RestoreRepair | { kind: 'linked'; reference: string };
+
 export async function verifyRestoreSet(
   files: readonly File[],
   entries: readonly DumpEntry[],
-  pair: { drillReference: string | null; rollbackReference: string | null },
+  pair: RestorePair,
   isCurrent: () => boolean,
   onProgress: (current: number) => void,
-): Promise<DumpSetCheck | { kind: 'linked'; reference: string } | null> {
-  const result = await verifyDumpSet(files, entries, isCurrent, onProgress);
+  repair?: RestoreRepair,
+): Promise<RestoreSetCheck | null> {
+  if (repair) {
+    if (
+      repair.entries !== entries ||
+      repair.pair.drillReference !== pair.drillReference ||
+      repair.pair.rollbackReference !== pair.rollbackReference
+    )
+      return { kind: 'unbound' };
+    const { index } = repair.failed;
+    const entry = entries[index];
+    if (files.length !== 1) return { ...repair, failed: { index, issue: 'choose-one' } };
+    if (files[0].name !== `${entry.database}.dump`)
+      return { ...repair, failed: { index, issue: 'name-mismatch' } };
+    onProgress(index + 1);
+    const issue = await verifyDump(files[0], entry, isCurrent);
+    if (!isCurrent()) return null;
+    if (issue !== 'match') return { ...repair, failed: { index, issue } };
+    const verified = new Set(repair.verified).add(entry);
+    const [failed, ...remaining] = repair.remaining;
+    if (failed) return { ...repair, verified, failed, remaining };
+    if (!entries.every((row) => verified.has(row))) return { kind: 'unbound' };
+  } else {
+    // Keep only immutable rows whose size and digest actually matched. A
+    // failed row must not prevent verification of later siblings.
+    const verified = new Set<DumpEntry>();
+    const result = await checkDumpFiles(files, entries, isCurrent, onProgress, {
+      scope: 'restore',
+      verified,
+    });
+    if (!result || !isCurrent()) return null;
+    if (result.kind === 'repair') {
+      return {
+        kind: 'repair',
+        entries,
+        pair,
+        verified,
+        failed: result.failed,
+        remaining: result.remaining,
+      };
+    }
+    if (result.kind !== 'match') return result;
+  }
   if (!isCurrent()) return null;
   // Without both references the check is still useful on screen, but cannot travel.
-  if (result?.kind !== 'match' || !pair.drillReference || !pair.rollbackReference) return result;
+  if (!pair.drillReference || !pair.rollbackReference) return { kind: 'match' };
   try {
     // The drill reference covers the exact manifest, restore list and local report.
     // Hash the checked rows in drill order so the picker order never affects the review.
