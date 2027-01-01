@@ -11,7 +11,8 @@ import { prospectivePortalNavigation } from '@/app/PortalSidebar';
 import { currentSession } from '@/server/current-session';
 import { callGateway } from '@/server/gateway';
 import { provinceProfile } from '@/server/province';
-import { actingAccessToken } from '@/test/session-token';
+import { canActAsSupplier, supplierActor } from '@/server/supplier-commands';
+import { actingAccessToken, pinnedTokens } from '@/test/session-token';
 
 import PlatformPage from './page';
 import { ProvinceConfiguration } from './ProvinceConfiguration';
@@ -238,6 +239,47 @@ describe('planner scope within the same province and modules', () => {
     draftWithoutRfq();
     rerender(<ProvinceConfiguration navigation={[discovery]} />);
     expectFreshPlanner();
+  });
+
+  it('retains private supplier performance across a provider switch without granting authority', () => {
+    const modules = ['insurance', 'parts'];
+    jest.mocked(provinceProfile).mockReturnValue(parseProvinceProfile({ provinceId, modules }));
+    jest.mocked(callGateway).mockClear();
+    const running = provinceProfile();
+    const performance = 'مشاهدهٔ عملکرد تأمین‌کنندهٔ سازمان خود';
+    function expectOwnerScope(): void {
+      const owner = supplierActor(pinnedTokens(actingAccessToken('ORG-A', ['SUPPLIER'])));
+      const admin = supplierActor(
+        pinnedTokens(
+          actingAccessToken('ORG-A', ['OPERATOR'], { realm_access: { roles: ['SYSTEM_ADMIN'] } }),
+        ),
+      );
+      expect(owner && canActAsSupplier(owner, 'ORG-A')).toBe(true);
+      expect(owner && canActAsSupplier(owner, 'ORG-B')).toBe(false);
+      expect(admin && canActAsSupplier(admin, 'ORG-A')).toBe(false);
+    }
+
+    expectOwnerScope();
+    render(<ProvinceConfiguration />);
+    openPlanner();
+    fireEvent.click(screen.getByRole('checkbox', { name: performance }));
+    fireEvent.click(screen.getByRole('checkbox', { name: 'سفارش مستقیم قطعات' }));
+    expect(screen.getByRole('alert')).toHaveTextContent(performance);
+    expect(screen.queryByRole('button', download)).toBeNull();
+
+    fireEvent.click(screen.getByRole('checkbox', { name: 'تجمیع تقاضاها' }));
+    const review = screen.getByRole('group', { name: 'اثر طرح بر عملیات استان' });
+    expect(review).toHaveAttribute('dir', 'rtl');
+    expect(review).toHaveTextContent('مجوز هر کاربر همچنان به نقش و سازمان او بستگی دارد.');
+    expect(
+      within(review).getByText('عملیاتی که فعال می‌مانند').nextElementSibling,
+    ).toHaveTextContent(performance);
+    expect(screen.getByRole('checkbox', { name: performance })).toBeChecked();
+    expect(JSON.parse(proposal()).modules).toEqual(['insurance', 'procurement']);
+    expect(provinceProfile()).toBe(running);
+    expect(running.modules).toEqual(modules);
+    expectOwnerScope();
+    expect(callGateway).not.toHaveBeenCalled();
   });
 
   it('previews new insurance operations without granting access or changing the active profile', () => {

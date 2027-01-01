@@ -544,6 +544,7 @@ const apiOperations = [
   [`${ownerIssuancePath}/revocations`, 'economic', 'فهرست ابطال‌های پیش از ثبت امتیاز صدور'],
   [`${ownerIssuancePath}/revocation`, 'economic', 'پیگیری یک ابطال پیش از ثبت امتیاز صدور'],
   [supplierDirectoryPath, 'supplier', 'مشاهدهٔ فهرست تأمین‌کنندگان'],
+  ['/v1/suppliers/sample/performance', 'supplier', 'مشاهدهٔ عملکرد تأمین‌کنندهٔ سازمان خود'],
   ['/v1/suppliers/registrations/lookup', 'supplier', 'پیگیری رسید ثبت تأمین‌کننده'],
   ['/v1/suppliers/qualifications', 'supplier', 'مشاهدهٔ صف بررسی صلاحیت تأمین‌کنندگان'],
   ['/v1/suppliers/sample/qualifications', 'supplier', 'ثبت یا اصلاح درخواست صلاحیت تأمین‌کننده'],
