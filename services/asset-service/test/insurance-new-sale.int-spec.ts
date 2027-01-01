@@ -491,6 +491,9 @@ describe('durable fixture issuance', () => {
     }).service;
     const review = { selection: reviewed, attemptReference: hashRequest({ ...where, key }) };
     const readSaved = () => retired.recoverNewSale(assetId, review);
+    await expect(
+      asActor(actor, () => retired.recoverNewSale(assetId, { selection: reviewed })),
+    ).resolves.toEqual({ status: 'UNVERIFIED' });
     await expect(asActor({ ...actor, organizationId: org.b }, readSaved)).rejects.toMatchObject({
       status: 404,
     });
@@ -533,6 +536,9 @@ describe('durable fixture issuance', () => {
     await expect(asActor(otherActor, () => recover())).resolves.toEqual(unknown);
     await expect(
       asActor(actor, () => recover({ ...review, selection: repriced })),
+    ).resolves.toEqual(unknown);
+    await expect(
+      asActor(actor, () => comparisonOnly.recoverNewSale(assetId, { selection: repriced })),
     ).resolves.toEqual(unknown);
     await expect(
       asActor(actor, () =>
@@ -625,10 +631,29 @@ describe('durable fixture issuance', () => {
       selection: reviewed,
       ownershipBinding,
     });
+    const retired = saleServices(restarted, undefined, {
+      sampleA,
+      sampleB: {
+        adapterId: sampleB.adapterId,
+        quote: sampleB.quote,
+        capability: 'COMPARISON_ONLY',
+      },
+    }).service;
+    const recoverRetired = () => retired.recoverNewSale(assetId, { selection: reviewed });
+    await expect(asActor(actor, recoverRetired)).resolves.toEqual({
+      ...sealed,
+      status: 'RECOVERED',
+      selection: reviewed,
+      ownershipBinding,
+    });
+    await expect(
+      asActor(actor, () => retired.recoverNewSale(assetId, { selection: { ...reviewed, offer } })),
+    ).resolves.toEqual(refused);
     await expect(attempts()).resolves.toEqual(before);
     await expectNoPolicyEffects();
     await transferAndReturn(saleServices(first));
     await expect(asActor(actor, recover)).resolves.toEqual(refused);
+    await expect(asActor(actor, recoverRetired)).resolves.toEqual(refused);
     await expect(attempts()).resolves.toEqual(before);
     expect(sampleA.simulate).not.toHaveBeenCalled();
     expect(sampleB.simulate).toHaveBeenCalledTimes(2);
