@@ -163,14 +163,14 @@ async function read<S extends z.ZodTypeAny>(
   session: WebSession,
   path: string,
   schema: S,
-  request?: { correlationId: string; fetchImpl?: typeof fetch },
+  correlationId?: string,
 ): Promise<ReadResult<z.infer<S>>> {
   try {
     const response = await callGateway<unknown>({
       baseUrl: webServerEnv().API_GATEWAY_URL,
       path,
       credential: tenantCredential(session),
-      ...request,
+      correlationId,
     });
 
     const parsed = schema.safeParse(response.data);
@@ -259,7 +259,6 @@ export async function checkQualificationDecision(
   session: WebSession,
   supplierId: string,
   qualificationId: string,
-  fetchImpl?: typeof fetch,
 ): Promise<QualificationAccess> {
   const correlationId = randomUUID();
   const actor = supplierActor(session);
@@ -279,10 +278,7 @@ export async function checkQualificationDecision(
     return { kind: 'FORBIDDEN', correlationId };
   }
 
-  const detail = await read(session, supplierPath(supplierId), decisionDetailSchema, {
-    correlationId,
-    fetchImpl,
-  });
+  const detail = await read(session, supplierPath(supplierId), decisionDetailSchema, correlationId);
   if (detail.kind === 'FORBIDDEN' || detail.kind === 'NOT_FOUND')
     return { ...detail, correlationId };
   if (detail.kind === 'UNAVAILABLE') return { ...detail, correlationId, neverSent: true };

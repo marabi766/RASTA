@@ -390,7 +390,23 @@ async function lose(
   verb: Verb = 'reject',
   record = supplier,
 ): Promise<{ notice: DecisionNotice; request: UnresolvedRequest }> {
+  // The live preflight must see the independent application before the reply
+  // to the decision is lost. Later receipt reads observe the decided record.
+  const application = {
+    ...original,
+    state: 'SUBMITTED',
+    submittedBy: 'USR_APPLICANT',
+    decidedAt: null,
+    decidedBy: null,
+    decisionNote: null,
+    rejectionReason: null,
+  };
+  const pendingDetail = { ...supplier, qualifiedFor: [], qualifications: [application] };
+  const preflight = jest.fn(async () => answer(pendingDetail));
+  jest.spyOn(globalThis, 'fetch').mockImplementationOnce(preflight);
   const state = await submit(verb);
+  expect(preflight).toHaveBeenCalledTimes(1);
+  expect(preflight).toHaveBeenCalledWith(path, expect.objectContaining({ method: 'GET' }));
   const [url, init] = gateway.mock.calls.at(-1)!;
   const correlationId = new Headers(init?.headers).get('x-correlation-id');
   expect(url).toBe(`${decisionPath}/${verb}`);

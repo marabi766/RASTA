@@ -754,7 +754,7 @@ async function decideQualification<F extends ApproveField | RejectField>(
   const reviewer = reviewerBinding(session);
   const binding = decisionBinding(session);
   const held = binding ? await supplierHold(session, supplierId, PLATFORM_ROLES) : null;
-  const access = await checkQualificationDecision(session, supplierId, qualificationId, fetchImpl);
+  const access = await checkQualificationDecision(session, supplierId, qualificationId);
   if (access.kind !== 'ALLOWED') return access;
   // Never use a different credential or login for the POST than for the private read.
   if (session.accessToken !== accessToken || decisionBinding(session) !== binding) {

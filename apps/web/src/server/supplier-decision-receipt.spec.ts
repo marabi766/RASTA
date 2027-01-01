@@ -4,7 +4,7 @@
 import { actingAccessToken } from '@/test/session-token';
 
 import type { WebSession } from './session';
-import { withIndependentApplication } from './__fixtures__/supplier-decision';
+import { independentApplication } from './__fixtures__/supplier-decision';
 import { checkQualificationDecision } from './suppliers';
 import {
   approveQualification,
@@ -120,6 +120,7 @@ const problem = (code: string) => ({
 
 beforeEach(() => {
   jest.clearAllMocks();
+  jest.spyOn(globalThis, 'fetch').mockImplementation(independentApplication);
   lookupEntries.clear();
   useUnresolvedStore(memoryUnresolvedStore());
 });
@@ -160,7 +161,7 @@ function gateway(status: number, answer: unknown, headers: Record<string, string
       headers: { 'content-type': 'application/json', ...headers },
     });
   };
-  return { calls, impl: withIndependentApplication(impl) };
+  return { calls, impl };
 }
 
 async function loseDecision(verb: 'approve' | 'reject' = 'approve', write = gateway(0, null)) {

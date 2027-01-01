@@ -61,7 +61,7 @@ import {
   registerSupplier,
 } from './supplier-commands';
 import { actingAccessToken } from '@/test/session-token';
-import { withIndependentApplication } from './__fixtures__/supplier-decision';
+import { independentApplication } from './__fixtures__/supplier-decision';
 
 /**
  * What the supplier write screens depend on, pinned to supplier-service's
@@ -570,7 +570,12 @@ describe('what the service refuses with a sentence, and how the portal says it',
     expect(view).toContain('rejectionReason:z.string().nullable()');
   });
 
+  afterEach(() => {
+    jest.restoreAllMocks();
+  });
+
   it('a decision names its qualification in the path, never in the body', async () => {
+    jest.spyOn(globalThis, 'fetch').mockImplementation(independentApplication);
     const seen: string[] = [];
     const impl = (async (url: RequestInfo | URL, init?: RequestInit) => {
       seen.push(`${String(url)} ${String(init?.body)}`);
@@ -596,7 +601,7 @@ describe('what the service refuses with a sentence, and how the portal says it',
       'SUP_1',
       'QUA_1',
       {},
-      withIndependentApplication(impl),
+      impl,
     );
     expect(seen).toEqual([
       'http://gateway.test:3000/v1/suppliers/SUP_1/qualifications/QUA_1/approve {}',
