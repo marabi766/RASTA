@@ -179,6 +179,48 @@ describe('an applicant recovering a rejected qualification', () => {
     }
   });
 
+  describe('after a token refresh switches the active organization', () => {
+    const memberships = ['ORG_OWNER', 'ORG_OTHER'];
+    const grants = ['ORG_OWNER:SUPPLIER', 'ORG_OTHER:SUPPLIER'];
+
+    function refreshed(orgIds: readonly string[], orgRoles: readonly string[]): WebSession {
+      return {
+        ...applicant,
+        accessToken: actingAccessToken('ORG_OTHER', [], {
+          ...claims,
+          org_ids: orgIds,
+          org_roles: orgRoles,
+        }),
+      };
+    }
+
+    it.each<[string, string | null]>([
+      ['ORG_OWNER', first.rejectionReason],
+      ['ORG_OTHER', null],
+    ])('checks the response from %s against the pin', async (organizationId, expected) => {
+      const session = refreshed(memberships, grants);
+      const request = jest.fn(answering({ ...detail, organizationId }).impl);
+      expect(await withFetch(request, () => resolve(found, session))).toBe(expected);
+      expect(request).toHaveBeenCalledTimes(1);
+      const headers = new Headers(request.mock.calls[0]?.[1]?.headers);
+      expect(headers.get('authorization')).toBe(`Bearer ${session.accessToken}`);
+      expect(headers.get('x-organization-id')).toBe(detail.organizationId);
+    });
+
+    it.each<[string, WebSession]>([
+      ['membership is revoked despite a stale grant', refreshed(['ORG_OTHER'], grants)],
+      ['all pinned roles are lost', refreshed(memberships, ['ORG_OTHER:SUPPLIER'])],
+      [
+        'only the active organization grants a supplier role',
+        refreshed(memberships, ['ORG_OWNER:OPERATOR', 'ORG_OTHER:SUPPLIER']),
+      ],
+    ])('skips the detail request when %s', async (_, session) => {
+      const { impl, urls } = answering(detail);
+      expect(await withFetch(impl, () => resolve(found, session))).toBeNull();
+      expect(urls).toEqual([]);
+    });
+  });
+
   it('distinguishes two submissions even when the capability, actor and instant coincide', async () => {
     const other = { ...later, submittedAt: first.submittedAt };
     const { impl } = answering({ ...detail, qualifications: [other, first] });
