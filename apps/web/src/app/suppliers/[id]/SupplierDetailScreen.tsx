@@ -22,12 +22,7 @@ import {
 } from '@/lib/supplier-fields';
 import { SUPPLIER_NOTICE_TEXT, type SupplierNotice } from '@/lib/supplier-commands';
 import type { SupplierComparison } from '../supplier-record-link';
-import {
-  qualificationTarget,
-  reviewProfileHref,
-  reviewsHref,
-  type ReviewOrigin,
-} from '../reviews/review-navigation';
+import { qualificationTarget, reviewsHref, type ReviewOrigin } from '../reviews/review-navigation';
 import { NO_COMMANDS, OWN_CASE_NOTE, type SupplierCommandsView } from './SupplierCommands';
 import {
   CorrectQualificationButton,
@@ -81,15 +76,16 @@ export interface SupplierDetailScreenProps {
    */
   readonly notice?: SupplierNotice;
   readonly commands?: SupplierCommandsView;
+  readonly retryDecisions?: ReadonlySet<string>;
   readonly review?: ReviewOrigin | undefined;
   readonly ownReview?: boolean;
 }
 
-function matchesReview(application: QualificationRecord, review: ReviewOrigin): boolean {
+export function matchesReview(application: QualificationRecord, review?: ReviewOrigin): boolean {
   if (
-    application.state !== review.state ||
+    (review && (application.id !== review.fromReview || application.state !== review.state)) ||
     !isSupplierCapability(application.capability) ||
-    (review.capability !== undefined && application.capability !== review.capability)
+    (review?.capability !== undefined && application.capability !== review.capability)
   ) {
     return false;
   }
@@ -111,6 +107,7 @@ export function SupplierDetailScreen({
   performance,
   offersLink,
   commands = NO_COMMANDS,
+  retryDecisions,
   review,
   ownReview = false,
 }: SupplierDetailScreenProps): React.ReactElement {
@@ -127,15 +124,18 @@ export function SupplierDetailScreen({
     );
   }
 
-  // Both GETs re-enter the record page under the current session. Only the
-  // projected origin travels with the tag, never a write acknowledgement.
+  // Keep the checked selection in the query, without the queue's fragment.
+  // A same-document fragment link could scroll instead of retrying the GET.
   const retryHref =
     retry?.context && SUPPLIER_ID_PATTERN.test(retry.id)
-      ? review
-        ? reviewProfileHref(retry.context, retry.id, review)
-        : contextHref(retry.context, `/suppliers/${encodeURIComponent(retry.id)}`, retry.origin, {
+      ? contextHref(
+          retry.context,
+          `/suppliers/${encodeURIComponent(retry.id)}`,
+          review ?? retry.origin,
+          {
             bindPath: true,
-          })
+          },
+        )
       : undefined;
 
   if (result.kind === 'UNAVAILABLE' || result.kind === 'MALFORMED') {
@@ -166,7 +166,24 @@ export function SupplierDetailScreen({
     selected?.state === 'SUBMITTED' && !changed && !ownReview
       ? ownValue(commands.decisions, selected.id)
       : null;
-  const decisions = review ? { [review.fromReview]: selectedDecision } : commands.decisions;
+  function decisionFor(id: string): ReactNode {
+    if (review && (id !== selected?.id || changed || ownReview)) return null;
+    if (retryDecisions?.has(id) && retryHref) {
+      return (
+        <Alert
+          tone="warning"
+          actions={
+            <ButtonLink href={retryHref} tone="secondary" referrerPolicy="no-referrer">
+              تلاش دوباره برای بررسی دسترسی
+            </ButtonLink>
+          }
+        >
+          بررسی دسترسی به تأیید یا رد این درخواست ممکن نشد.
+        </Alert>
+      );
+    }
+    return review ? selectedDecision : ownValue(commands.decisions, id);
+  }
   const queueReturn =
     review && !selectedDecision && retry?.id === supplier.id && retry.context ? (
       <ButtonLink
@@ -237,7 +254,7 @@ export function SupplierDetailScreen({
       <QualificationsSection
         supplierId={supplier.id}
         qualifications={supplier.qualifications}
-        decisions={decisions}
+        decisionFor={decisionFor}
         submit={commands.submit}
         selected={selected}
         selectionNotice={
@@ -374,14 +391,14 @@ function qualificationOptions(
 function QualificationsSection({
   supplierId,
   qualifications,
-  decisions,
+  decisionFor,
   submit,
   selected,
   selectionNotice,
 }: {
   supplierId: string;
   qualifications: readonly QualificationRecord[];
-  decisions: Readonly<Record<string, ReactNode>>;
+  decisionFor: (id: string) => ReactNode;
   submit: ReactNode;
   selected: QualificationRecord | undefined;
   selectionNotice: ReactNode;
@@ -399,7 +416,7 @@ function QualificationsSection({
             key={qualification.id}
             qualification={qualification}
             owner={Boolean(submit)}
-            decision={ownValue(decisions, qualification.id) ?? null}
+            decision={decisionFor(qualification.id)}
             selectionNotice={qualification === selected ? selectionNotice : null}
           />
         ))}
