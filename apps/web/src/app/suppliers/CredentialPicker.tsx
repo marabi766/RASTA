@@ -33,6 +33,8 @@ interface CredentialView {
   /** A null target refreshes the URL that supplied this scope. */
   readonly href: string | null;
   readonly result: SupplierCredentialOptionsResult | null;
+  readonly interrupted: boolean;
+  readonly resumed?: boolean;
 }
 
 const PAGE_SIZE = 5;
@@ -46,19 +48,23 @@ interface CredentialPages {
   readonly reading: boolean;
   readonly resume?: Resume;
   readonly refusal?: Refusal;
+  readonly interruptedCursor?: string;
 }
 
 // Keep the list in the scoped qualification editor, including during review.
-// Only an explicit refresh starts from the beginning with new write proofs.
+// Only the interrupted position can travel with a draft across a refresh.
 export function useCredentialPages(
   picker: CredentialPicker | undefined,
   identity: { csrfToken: string; baseline: string },
   capability: string,
+  correction?: { readonly interruptedCursor?: string },
 ): CredentialPages {
   const [chain, setChain] = useState<{
     capability: string;
     continued?: SupplierCredentialOptionsResult | null;
-  }>({ capability });
+    interruptedCursor?: string;
+    resumed?: boolean;
+  }>({ capability, interruptedCursor: correction?.interruptedCursor });
   const [reading, startRead] = useTransition();
   // Even switching back to the original capability requires a new first window.
   if (chain.capability !== capability) {
@@ -74,16 +80,40 @@ export function useCredentialPages(
   }
   const loaded = picker.result !== null && picker.capability === link?.capability;
   const result = continued !== undefined ? continued : loaded ? picker.result : null;
+  const interrupted = chain.interruptedCursor !== undefined;
   const current = {
     reading,
-    picker: { href: loaded ? null : (link?.href ?? picker.href), result },
+    picker: {
+      href: loaded ? null : (link?.href ?? picker.href),
+      result,
+      interrupted,
+      resumed: chain.resumed,
+    },
   };
+  if (result?.kind === 'UNAVAILABLE')
+    return { ...current, interruptedCursor: chain.interruptedCursor };
   if (result?.kind !== 'OK' || !result.data.truncated || !result.data.nextCursor) return current;
   const { items, nextCursor } = result.data;
+  const cursor = chain.interruptedCursor ?? nextCursor;
   const { supplierId } = picker;
 
   function setContinued(next: SupplierCredentialOptionsResult): void {
-    setChain((active) => (active === chain ? { capability, continued: next } : active));
+    // A fresh first window already provides the first continuation. For deeper
+    // reads retry the signed cursor directly, even after a filtered-empty window.
+    const retry =
+      correction !== undefined &&
+      next.kind === 'UNAVAILABLE' &&
+      (continued?.kind === 'OK' || interrupted);
+    setChain((active) =>
+      active === chain
+        ? {
+            capability,
+            continued: next,
+            interruptedCursor: retry ? cursor : undefined,
+            resumed: next.kind === 'OK' && (chain.resumed || interrupted),
+          }
+        : active,
+    );
   }
 
   function resume(showPage: (page: number) => void): void {
@@ -94,7 +124,7 @@ export function useCredentialPages(
       proof.set(BASELINE_FIELD, identity.baseline);
       let next: SupplierCredentialOptionsResult;
       try {
-        next = await readMoreSupplierCredentials(supplierId, nextCursor, proof, link?.capability);
+        next = await readMoreSupplierCredentials(supplierId, cursor, proof, link?.capability);
       } catch {
         next = { kind: 'UNAVAILABLE' };
       }
@@ -102,7 +132,7 @@ export function useCredentialPages(
         setContinued(next);
         return;
       }
-      if (next.data.nextCursor === nextCursor) {
+      if (next.data.nextCursor === cursor || next.data.nextCursor === nextCursor) {
         setContinued({ kind: 'INVALID_QUERY' });
         return;
       }
@@ -208,6 +238,8 @@ function CredentialList({
           'دسترسی به فهرست اسناد برای شما مجاز نیست.'
         ) : result.kind === 'SUSPENDED' ? (
           'در زمان تعلیق تأمین‌کننده، فهرست اسناد در دسترس نیست.'
+        ) : result.kind === 'UNAVAILABLE' && picker.interrupted ? (
+          'دریافت فهرست اسناد ممکن نشد. برای ادامه از محل توقف، فهرست اسناد را به‌روز کنید.'
         ) : result.kind !== 'OK' ? (
           'دریافت فهرست اسناد ممکن نشد. دوباره تلاش کنید یا شناسه را دستی وارد کنید.'
         ) : (
@@ -220,12 +252,22 @@ function CredentialList({
                 محتوای آن نیست.
               </p>
             )}
-            {result.data.truncated ? (
+            {picker.interrupted && resume ? (
+              <p>
+                برای ادامه از محل توقف، «دریافت اسناد بیشتر» را بزنید. برای شروع از ابتدا، فهرست را
+                دوباره به‌روز کنید.
+              </p>
+            ) : result.data.truncated ? (
               <p>
                 فهرست کامل نیست.{' '}
                 {resume
                   ? 'برای دیدن ادامه فهرست، «دریافت اسناد بیشتر» را بزنید.'
                   : 'اگر سند خود را نمی‌بینید، شناسه را دستی وارد کنید.'}
+              </p>
+            ) : null}
+            {picker.resumed ? (
+              <p>
+                جست‌وجو از محل توقف ادامه یافت. برای دیدن اسناد بخش‌های قبلی، فهرست را به‌روز کنید.
               </p>
             ) : null}
             {full ? <p>برای انتخاب سند دیگر، ابتدا یک ردیف را خالی کنید.</p> : null}
