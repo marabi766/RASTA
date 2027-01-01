@@ -241,12 +241,12 @@ describe('planner scope within the same province and modules', () => {
     expectFreshPlanner();
   });
 
-  it('retains private supplier performance across a provider switch without granting authority', () => {
+  it('retains private supplier detail and performance across a provider switch without granting authority', () => {
     const modules = ['insurance', 'parts'];
     jest.mocked(provinceProfile).mockReturnValue(parseProvinceProfile({ provinceId, modules }));
     jest.mocked(callGateway).mockClear();
     const running = provinceProfile();
-    const performance = 'مشاهدهٔ عملکرد تأمین‌کنندهٔ سازمان خود';
+    const required = ['مشاهدهٔ جزئیات تأمین‌کننده', 'مشاهدهٔ عملکرد تأمین‌کنندهٔ سازمان خود'];
     function expectOwnerScope(): void {
       const owner = supplierActor(pinnedTokens(actingAccessToken('ORG-A', ['SUPPLIER'])));
       const admin = supplierActor(
@@ -262,19 +262,20 @@ describe('planner scope within the same province and modules', () => {
     expectOwnerScope();
     render(<ProvinceConfiguration />);
     openPlanner();
-    fireEvent.click(screen.getByRole('checkbox', { name: performance }));
+    for (const name of required) fireEvent.click(screen.getByRole('checkbox', { name }));
     fireEvent.click(screen.getByRole('checkbox', { name: 'سفارش مستقیم قطعات' }));
-    expect(screen.getByRole('alert')).toHaveTextContent(performance);
+    for (const name of required) expect(screen.getByRole('alert')).toHaveTextContent(name);
     expect(screen.queryByRole('button', download)).toBeNull();
 
     fireEvent.click(screen.getByRole('checkbox', { name: 'تجمیع تقاضاها' }));
     const review = screen.getByRole('group', { name: 'اثر طرح بر عملیات استان' });
     expect(review).toHaveAttribute('dir', 'rtl');
     expect(review).toHaveTextContent('مجوز هر کاربر همچنان به نقش و سازمان او بستگی دارد.');
-    expect(
-      within(review).getByText('عملیاتی که فعال می‌مانند').nextElementSibling,
-    ).toHaveTextContent(performance);
-    expect(screen.getByRole('checkbox', { name: performance })).toBeChecked();
+    const retained = within(review).getByText('عملیاتی که فعال می‌مانند').nextElementSibling;
+    for (const name of required) {
+      expect(retained).toHaveTextContent(name);
+      expect(screen.getByRole('checkbox', { name })).toBeChecked();
+    }
     expect(JSON.parse(proposal()).modules).toEqual(['insurance', 'procurement']);
     expect(provinceProfile()).toBe(running);
     expect(running.modules).toEqual(modules);

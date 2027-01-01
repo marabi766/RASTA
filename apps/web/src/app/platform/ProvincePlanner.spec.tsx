@@ -951,6 +951,7 @@ it('rechecks required operations for file choices, replacement, prerequisite rep
   });
 });
 
+const supplierDetail = ['/v1/suppliers/sample', 'مشاهدهٔ جزئیات تأمین‌کننده'] as const;
 const supplierPerformance = [
   '/v1/suppliers/sample/performance',
   'مشاهدهٔ عملکرد تأمین‌کنندهٔ سازمان خود',
@@ -976,6 +977,7 @@ const supplierOversight = [
 ] as const;
 
 const supplierOperations = [
+  supplierDetail,
   supplierPerformance,
   ...supplierQualificationRequests,
   ['/v1/suppliers/sample/qualifications/lookup', 'پیگیری درخواست صلاحیت تأمین‌کننده'],
@@ -991,10 +993,11 @@ function expectCredentialRoutes(modules: ProvinceModule[], suppliers: boolean): 
   withDeploymentGates(JSON.stringify({ provinceId, modules }), (gates) => {
     expect(gates.provinceApiEnabled('/v1/documents')).toBe(true);
     expect(gates.provinceApiEnabled('/v1/suppliers')).toBe(suppliers);
+    expect(gates.provinceApiEnabled(supplierDetail[0])).toBe(suppliers);
   });
 }
 
-it('checks the credential picker against both routes in proposed and retained plans', async () => {
+it('checks all three credential picker routes in proposed and retained plans', async () => {
   const modules: ProvinceModule[] = ['insurance', 'parts', 'procurement'];
   boot(modules);
   const running = provinceProfile();
@@ -1046,7 +1049,7 @@ it('checks the credential picker against both routes in proposed and retained pl
   });
 });
 
-it.each(['/v1/documents', '/v1/suppliers'])(
+it.each(['/v1/documents', '/v1/suppliers', supplierDetail[0]])(
   'blocks the credential picker when only %s closes despite an available qualification route',
   async (closedPath) => {
     const gate = jest.mocked(provinceApiAvailable);
@@ -1064,6 +1067,12 @@ it.each(['/v1/documents', '/v1/suppliers'])(
         const retained = screen.getByText('عملیاتی که فعال می‌مانند').nextElementSibling;
         expect(retained).toHaveTextContent('ثبت یا اصلاح درخواست صلاحیت تأمین‌کننده');
         expect(retained).not.toHaveTextContent(credentialPicker);
+        if (closedPath === supplierDetail[0]) {
+          expect(retained).toHaveTextContent('مشاهدهٔ فهرست تأمین‌کنندگان');
+          expect(screen.getByText('عملیاتی که مسدود می‌شوند').nextElementSibling).toHaveTextContent(
+            supplierDetail[1],
+          );
+        }
         expect(screen.getByRole('alert')).toHaveTextContent(credentialPicker);
         expect(getPlan()).toBeNull();
       });
@@ -1074,6 +1083,7 @@ it.each(['/v1/documents', '/v1/suppliers'])(
 );
 
 it.each([
+  supplierDetail,
   supplierPerformance,
   ...supplierQualificationRequests,
   ...supplierOversight,
@@ -1095,6 +1105,8 @@ it.each([
       expect(retainedModules).toEqual(['insurance', 'procurement']);
       withDeploymentGates(JSON.stringify({ provinceId, modules: retainedModules }), (gates) => {
         expect(gates.provinceApiEnabled(path)).toBe(true);
+        expect(gates.provinceApiEnabled('/v1/orders')).toBe(false);
+        expect(gates.provinceApiEnabled('/v1/rfqs')).toBe(false);
       });
 
       toggle(procurement);
@@ -1115,6 +1127,7 @@ it.each([
       expect(restored).toEqual(['insurance', 'parts']);
       withDeploymentGates(JSON.stringify({ provinceId, modules: restored }), (gates) => {
         expect(gates.provinceApiEnabled(path)).toBe(true);
+        expect(gates.provinceApiEnabled('/v1/aggregations')).toBe(false);
         expect(gates.provinceApiEnabled('/v1/rfqs')).toBe(false);
       });
       expect(provinceProfile()).toBe(running);
@@ -1168,12 +1181,30 @@ it('revalidates required supplier routes when either provider is retained', asyn
     toggle('حفظ تجمیع تقاضاها');
     expect(fileReview().queryByText(fileConflict)).toBeNull();
     confirmReplacement();
-    expect(JSON.parse(download())).toEqual({
+    const restored = download();
+    expect(JSON.parse(restored)).toEqual({
       format: 'province-change-v1',
       source: createHash('sha256')
         .update(JSON.stringify([provinceId, modules]))
         .digest('hex'),
       modules: ['insurance', 'procurement'],
+    });
+    const result = JSON.parse(
+      runPlannerCli([changePlan], Buffer.from(restored), {
+        RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId, modules }),
+      }),
+    );
+    expect(result).toMatchObject({
+      kind: 'change-preview',
+      target: {
+        modules: ['insurance', 'procurement'],
+        services: expect.arrayContaining(['supplier']),
+      },
+    });
+    withDeploymentGates(JSON.stringify({ provinceId, modules: result.target.modules }), (gates) => {
+      for (const [path] of supplierOperations) expect(gates.provinceApiEnabled(path)).toBe(true);
+      expect(gates.provinceApiEnabled('/v1/orders')).toBe(false);
+      expect(gates.provinceApiEnabled('/v1/rfqs')).toBe(false);
     });
     for (const [, label] of supplierOperations) {
       expect(requiredOperations().getByRole('checkbox', { name: label })).toBeChecked();
@@ -1190,7 +1221,12 @@ it.each([
   'rejects stale or foreign supplier selections after switching to $provinceId with $modules',
   async ({ provinceId: nextId, modules, provider }) => {
     const { rerender } = boot(['insurance', 'parts']);
-    const required = [supplierPerformance, ...supplierQualificationRequests, ...supplierReceipts];
+    const required = [
+      supplierDetail,
+      supplierPerformance,
+      ...supplierQualificationRequests,
+      ...supplierReceipts,
+    ];
     await expectLocalOnly(async () => {
       for (const [, label] of required) toggle(label);
       toggle('تجمیع تقاضاها');
@@ -1233,6 +1269,7 @@ it('previews supplier access through RFQ prerequisites without granting it', asy
     const added = within(review).getByText('عملیاتی که فعال می‌شوند').nextElementSibling;
     expect(added).toHaveTextContent(credentialPicker);
     expect(requiredOperations().queryByRole('checkbox', { name: credentialPicker })).toBeNull();
+    expect(review).toHaveTextContent('فهرست تأمین‌کنندگان، جزئیات تأمین‌کننده و فهرست اسناد');
     expect(review).toHaveTextContent('مجوز دسترسی متقاضی به اسناد جداگانه بررسی می‌شود.');
     expect(review).toHaveTextContent('مجوز هر کاربر همچنان به نقش و سازمان او بستگی دارد.');
     expect(within(review).queryByRole('link')).toBeNull();
