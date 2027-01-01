@@ -81,16 +81,62 @@ export interface SuspensionRow {
   reinstatementNote: string | null;
 }
 
-export interface SupplierRow {
+type ApprovalDates = Pick<QualificationRow, 'submittedAt' | 'decidedAt'>;
+type EpisodeDates = Pick<SuspensionRow, 'suspendedAt' | 'reinstatedAt'>;
+
+/** Only the fields needed for the catalogue and its standing check. */
+export interface DirectoryRow {
   id: string;
   organizationId: string;
   displayName: string;
   status: SupplierStatusName;
-  registeredBy: string;
   registeredAt: Date;
+  asOf: Date;
   capabilities: { capability: SupplierCapability }[];
+  qualifications: (ApprovalDates & Pick<QualificationRow, 'capability' | 'state'>)[];
+  suspensions: EpisodeDates[];
+}
+
+export interface SupplierRow extends DirectoryRow {
+  registeredBy: string;
   qualifications: QualificationRow[];
   suspensions: SuspensionRow[];
+}
+
+/** Active seller, approved goods decisions only, episodes in chronological order. */
+export function hasValidOrderStanding(
+  row: {
+    registeredAt: Date;
+    qualifications: readonly ApprovalDates[];
+    suspensions: readonly EpisodeDates[];
+  },
+  asOf: Date,
+): boolean {
+  const [approval] = row.qualifications;
+  if (
+    row.qualifications.length !== 1 ||
+    !approval?.decidedAt ||
+    !(
+      row.registeredAt <= approval.submittedAt &&
+      approval.submittedAt <= approval.decidedAt &&
+      approval.decidedAt <= asOf
+    )
+  ) {
+    return false;
+  }
+
+  // An episode may start at the previous reinstatement, never before it.
+  let previousEnd = row.registeredAt;
+  for (const { suspendedAt, reinstatedAt } of row.suspensions) {
+    if (
+      !reinstatedAt ||
+      !(previousEnd <= suspendedAt && suspendedAt <= reinstatedAt && reinstatedAt <= asOf)
+    ) {
+      return false;
+    }
+    previousEnd = reinstatedAt;
+  }
+  return true;
 }
 
 /** Sorted, so two equal sets never render as two different payloads. */
@@ -101,18 +147,28 @@ function sortedCapabilities(values: readonly SupplierCapability[]): SupplierCapa
 /**
  * The capabilities this supplier is qualified for **right now**.
  *
- * The single expression behind `qualifiedFor` in both views, the
- * `ListQualifiedFor` result and the `current` flag on a qualification. One
- * definition, because three copies of "approved and not suspended" is three
- * chances for one of them to forget the second half.
+ * The goods badge uses the same dated evidence as direct order eligibility.
+ * The private view presents newest episodes first, so sort a copy for the check.
  */
-export function currentlyQualifiedFor(supplier: SupplierRow): SupplierCapability[] {
-  const suspended = supplier.status === 'SUSPENDED';
+export function currentlyQualifiedFor(supplier: DirectoryRow): SupplierCapability[] {
+  if (supplier.status !== 'ACTIVE') return [];
+  const approved = supplier.qualifications.filter((row) =>
+    isCurrentlyQualified({ state: row.state, supplierSuspended: false }),
+  );
+  const goods = approved.filter((row) => row.capability === 'GOODS_SUPPLY');
+  const qualified = approved.map((row) => row.capability);
+  if (goods.length === 0) return sortedCapabilities(qualified);
 
+  const suspensions = [...supplier.suspensions].sort(
+    (a, b) =>
+      a.suspendedAt.getTime() - b.suspendedAt.getTime() ||
+      (a.reinstatedAt?.getTime() ?? Infinity) - (b.reinstatedAt?.getTime() ?? Infinity),
+  );
+  const standing = { registeredAt: supplier.registeredAt, qualifications: goods, suspensions };
   return sortedCapabilities(
-    supplier.qualifications
-      .filter((row) => isCurrentlyQualified({ state: row.state, supplierSuspended: suspended }))
-      .map((row) => row.capability),
+    hasValidOrderStanding(standing, supplier.asOf)
+      ? qualified
+      : qualified.filter((capability) => capability !== 'GOODS_SUPPLY'),
   );
 }
 
@@ -123,7 +179,7 @@ export function currentlyQualifiedFor(supplier: SupplierRow): SupplierCapability
  * a pick-list is a filter and a filter can be inverted by accident. This can
  * only ever emit what is written here.
  */
-export function toDirectoryView(supplier: SupplierRow): SupplierDirectoryView {
+export function toDirectoryView(supplier: DirectoryRow): SupplierDirectoryView {
   return {
     id: supplier.id,
     // The organization id is public: it is what a buyer uses to place an order
@@ -199,13 +255,13 @@ function toSuspensionView(row: SuspensionRow): SuspensionView {
  * reviewer (`audience`); this file only decides what it contains.
  */
 export function toDetailView(supplier: SupplierRow, audience: DetailAudience): SupplierDetailView {
-  const suspended = supplier.status === 'SUSPENDED';
+  const directory = toDirectoryView(supplier);
 
   return {
-    ...toDirectoryView(supplier),
+    ...directory,
     registeredBy: supplier.registeredBy,
     qualifications: supplier.qualifications.map((row) =>
-      toQualificationView(row, suspended, audience),
+      toQualificationView(row, !directory.qualifiedFor.includes(row.capability), audience),
     ),
     suspensions: supplier.suspensions.map(toSuspensionView),
   };
