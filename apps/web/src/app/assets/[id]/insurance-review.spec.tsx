@@ -2580,6 +2580,68 @@ describe('new-sale choices', () => {
       );
     });
 
+    it('retains the sale period with only a comparison-only survivor until a signed offer is chosen', async () => {
+      const saleCapabilities = { sampleA: 'COMPARISON_ONLY', sampleB: 'SIMULATION' } as const;
+      const quote = {
+        source: 'FIXTURE',
+        window: coverageWindow,
+        offers: { sampleA: offer, sampleB: offline.sampleB },
+        saleCapabilities,
+      } as const;
+      refreshOffers
+        .mockResolvedValueOnce({ kind: 'COMPARISON', quote, tokens: {} })
+        .mockResolvedValueOnce({
+          ...fresh,
+          quote: { ...fresh.quote, saleCapabilities },
+          tokens: { sampleB: fresh.tokens.sampleB },
+        });
+      action.mockResolvedValueOnce(reviewed);
+      const { container } = render(
+        <AssetRecords
+          now={new Date('2027-01-10T08:00:00Z')}
+          inspections={{ kind: 'OK', data: [] }}
+          policies={{ kind: 'OK', data: [] }}
+          quoteLinks={{ assetId: review.assetId, context: 'test-context', requireSelection: false }}
+          renewal={undefined}
+          quotes={{
+            kind: 'OK',
+            data: quote,
+            review: { ...review, recoveryKey: 'sale-scope', renewalPolicyId: null, tokens: {} },
+          }}
+        />,
+      );
+      expect(refreshOffers).not.toHaveBeenCalled();
+      expect(screen.queryByRole('radio')).toBeNull();
+      fireEvent.click(screen.getByRole('button', refreshComparison));
+      expect(await screen.findByText(/پیشنهاد تازهٔ .* فقط برای مقایسه است/)).toBeVisible();
+      expect(screen.queryByRole('radio')).toBeNull();
+      expect(container.querySelector(`input[name="${BASELINE_FIELD}"]`)).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      fireEvent.click(screen.getByRole('button', refreshComparison));
+      const choice = await screen.findByRole('radio', { name: samples.sampleB });
+      expect(refreshOffers).toHaveBeenCalledTimes(2);
+      for (const [asset, renewal, key, form] of refreshOffers.mock.calls) {
+        expect([asset, renewal, key]).toEqual([review.assetId, null, 'sale-scope']);
+        expect([...form]).toEqual([[CSRF_FIELD, review.csrfToken]]);
+      }
+      expect(screen.getByText(/تاریخ شروع و پایان پوشش تغییر کرده است/)).toBeVisible();
+      const period = screen.getByText(/پوشش تازهٔ پیشنهادی/);
+      expect(period).toHaveTextContent(formatJalaliDateTime(shiftedWindow.validFrom));
+      expect(period).toHaveTextContent(formatJalaliDateTime(shiftedWindow.validTo));
+      expect(screen.getAllByRole('radio')).toHaveLength(1);
+      expect(choice).not.toBeChecked();
+      expect(choice).toHaveAccessibleDescription('حق بیمه ۴۹۹٬۹۹۹ ریال فرانشیز ۳۴٬۹۹۹ ریال');
+      expect(screen.queryByRole('button', reviewB)).toBeNull();
+      fireEvent.click(choice);
+      expect(action).not.toHaveBeenCalled();
+      fireEvent.click(screen.getByRole('button', reviewB));
+      expect(await screen.findByRole('button', confirm)).toBeEnabled();
+      expect([...reviewCall(0)[3]]).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [BASELINE_FIELD, fresh.tokens.sampleB],
+      ]);
+    });
+
     it('discards a late recovery after policy history access is lost', async () => {
       let finish!: (value: InsuranceActions.ComparisonState) => void;
       refreshOffers.mockReturnValueOnce(

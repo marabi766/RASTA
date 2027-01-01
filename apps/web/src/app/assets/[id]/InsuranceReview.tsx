@@ -5868,13 +5868,18 @@ function OfferReview({
     (!refreshed || refreshed.origin === 'PARTIAL') &&
     canComparePair &&
     SAMPLES.every((id) => quote?.offers[id].status === 'AVAILABLE');
-  // An outage still has a validated period. Keep just the dates across reads,
-  // leaving signed offers as the only source for review and receipt comparisons.
+  // An outage can leave only comparison-only prices. Keep the validated dates
+  // for retry without promoting unsigned prices to review or receipt terms.
   const unavailableWindow =
     !refreshed &&
     !renewal &&
     newSale &&
-    SAMPLES.every((id) => newSale.offers[id].status === 'UNAVAILABLE')
+    SAMPLES.some((id) => newSale.offers[id].status === 'UNAVAILABLE') &&
+    SAMPLES.every(
+      (id) =>
+        newSale.offers[id].status === 'UNAVAILABLE' ||
+        newSale.saleCapabilities?.[id] === 'COMPARISON_ONLY',
+    )
       ? newSale.window
       : undefined;
   // A withdrawal during review keeps the previous terms and its own retry control.

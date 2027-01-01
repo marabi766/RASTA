@@ -5822,6 +5822,102 @@ describe('reading', () => {
           expect(methods).toEqual(['GET', 'GET', 'GET', 'GET']);
         });
 
+        it('hands off only freshly signed terms after a comparison-only sale outage', async () => {
+          const saleCapabilities = { sampleA: 'COMPARISON_ONLY', sampleB: 'SIMULATION' } as const;
+          const bindings = { ...saleBindings, sampleA: saleCapabilities.sampleA };
+          const outage = { ...comparison, saleCapabilities };
+          const page = await withFetch(answering({ ...outage, saleBindings: bindings }).impl, () =>
+            fetchInsuranceQuotes(manager, ASSET),
+          );
+          if (page?.kind !== 'OK' || !page.review?.recoveryKey)
+            throw new Error('Missing retry scope');
+          expect(page.data).toEqual(outage);
+          expect(page.review.tokens).toEqual({});
+          expect(page.review).not.toHaveProperty('selections');
+
+          const key = page.review.recoveryKey;
+          const form = new FormData();
+          form.set(CSRF_FIELD, manager.csrfToken);
+          const quote = { ...both, window: renewing.window, saleCapabilities };
+          const recovered = { ...quote, saleBindings: bindings };
+          const gateway = answering(recovered);
+          jest.setSystemTime(new Date('2027-01-11T00:00:01Z'));
+          const result = await withFetch(gateway.impl, () =>
+            refreshInsuranceComparison(ASSET, null, key, form),
+          );
+          expect(result).toEqual({
+            kind: 'COMPARISON',
+            quote,
+            tokens: { sampleB: expect.any(String) },
+            selections: { sampleB: opaqueSelection },
+          });
+          if (result.kind !== 'COMPARISON' || !result.tokens.sampleB)
+            throw new Error('Missing recovered signature');
+
+          form.set(BASELINE_FIELD, JSON.stringify(quote.offers.sampleA));
+          expect(await withFetch(gateway.impl, () => submit(form))).toEqual({
+            kind: 'UNAVAILABLE',
+          });
+          expect(gateway.urls).toEqual([endpoint + '/insurance-quotes?includeOverlap=true']);
+          form.set(BASELINE_FIELD, result.tokens.sampleB);
+          const reviewed = await withFetch(gateway.impl, () => submit(form));
+          if (reviewed.kind !== 'REVIEWED' || !reviewed.confirmation)
+            throw new Error('Missing confirmation');
+          expect(reviewed).toMatchObject({
+            sample: 'sampleB',
+            window: quote.window,
+            offer: selected,
+          });
+          form.delete(BASELINE_FIELD);
+          form.set(SUBMISSION_FIELD, reviewed.confirmation);
+          const changed = answering({ ...recovered, offers: repriced.offers });
+          expect(await withFetch(changed.impl, () => submit(form))).toMatchObject({
+            kind: 'CHANGED',
+            repricing: { sample: 'sampleB', original, fresh },
+          });
+          expect(changed.urls).toEqual([endpoint + '/insurance-quotes?includeOverlap=true']);
+
+          const posts: unknown[] = [];
+          const receipt = await withFetch(
+            async (url, init) => {
+              if (init?.method === 'GET') return gateway.impl(url, init);
+              const headers = new Headers(init?.headers);
+              posts.push({
+                url: String(url),
+                method: init?.method,
+                key: headers.get('Idempotency-Key'),
+                organization: headers.get('X-Organization-Id'),
+                body: JSON.parse(String(init?.body)),
+              });
+              const reply = boundReceipt(headers, 'sampleB', {
+                validFrom: quote.window.validFrom,
+                validTo: quote.window.validTo,
+                adapterBinding: bindings.sampleB,
+              });
+              return answering(reply).impl(url, init);
+            },
+            () => submit(form),
+          );
+          const terms = { sample: 'sampleB', window: quote.window, offer: selected };
+          expect(posts).toEqual([
+            {
+              url: endpoint + '/insurance-simulations',
+              method: 'POST',
+              key: expect.any(String),
+              organization: manager.organizationId,
+              body: {
+                selection: { kind: 'REVIEWED', ...terms, adapterBinding: bindings.sampleB },
+                receipt: 'BOUND_V1',
+              },
+            },
+          ]);
+          expect(receipt).toEqual({
+            kind: 'SIMULATED',
+            ...terms,
+            policyLookup: expect.any(String),
+          });
+        });
+
         it('submits once with only the matching selected adapter, ignoring other routing changes', async () => {
           const form = await confirmationForm();
           form.set('adapterBinding', saleBindings.sampleA);
