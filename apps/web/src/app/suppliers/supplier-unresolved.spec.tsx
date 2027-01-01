@@ -2,7 +2,11 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import type { SupplierFormState } from './supplier-form-state';
-import { reviewQualification, reviewRegistration } from './supplier-registration.fixture';
+import {
+  reviewDecision,
+  reviewQualification,
+  reviewRegistration,
+} from './supplier-registration.fixture';
 import { nonStandardSpelling } from '@/test/orthography';
 
 /**
@@ -55,10 +59,24 @@ const FORMS = {
     <forms.SubmitQualificationForm {...BOUND} held={held} capabilities={['GOODS_SUPPLY']} />
   ),
   approve: (held: boolean) => (
-    <forms.ApproveQualificationForm {...BOUND} held={held} capabilityLabel="تأمین کالا" />
+    <forms.QualificationDecisionGroup>
+      <forms.QualificationDecisionForm
+        {...BOUND}
+        command="APPROVE_QUALIFICATION"
+        held={held}
+        capabilityLabel="تأمین کالا"
+      />
+    </forms.QualificationDecisionGroup>
   ),
   reject: (held: boolean) => (
-    <forms.RejectQualificationForm {...BOUND} held={held} capabilityLabel="تأمین کالا" />
+    <forms.QualificationDecisionGroup>
+      <forms.QualificationDecisionForm
+        {...BOUND}
+        command="REJECT_QUALIFICATION"
+        held={held}
+        capabilityLabel="تأمین کالا"
+      />
+    </forms.QualificationDecisionGroup>
   ),
   suspend: (held: boolean) => <forms.SuspendSupplierForm {...BOUND} held={held} />,
   reinstate: (held: boolean) => <forms.ReinstateSupplierForm {...BOUND} held={held} />,
@@ -88,12 +106,13 @@ describe.each(Object.entries(FORMS))('the %s form', (name, draw) => {
     const { container } = render(draw(false));
     if (name === 'register') await reviewRegistration(container);
     if (name === 'submit') await reviewQualification(container);
+    if (name === 'approve' || name === 'reject') await reviewDecision(container);
     await act(async () => {
       fireEvent.submit(container.querySelector('form') as HTMLElement);
     });
     expect(screen.getByText(new RegExp(`corr-${name}`))).toBeInTheDocument();
     expect(container.querySelector('button[type="submit"]')).toBeDisabled();
-    if (name === 'register' || name === 'submit') {
+    if (name === 'register' || name === 'submit' || name === 'approve' || name === 'reject') {
       await act(async () => {
         fireEvent.submit(container.querySelector('form')!);
       });

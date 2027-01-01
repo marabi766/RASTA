@@ -15,16 +15,20 @@ import { openSupplierBaseline } from '@/server/supplier-commands';
 import { SupplierDetailScreen } from './[id]/SupplierDetailScreen';
 import { NO_COMMANDS, supplierCommandsFor } from './[id]/SupplierCommands';
 import {
-  ApproveQualificationForm,
+  QualificationDecisionForm,
+  QualificationDecisionGroup,
   RegisterSupplierForm,
   ReinstateSupplierForm,
-  RejectQualificationForm,
   SubmitQualificationForm,
   SuspendSupplierForm,
 } from './SupplierForms';
 import { SuppliersScreen } from './SuppliersScreen';
 import type { SupplierFormState } from './supplier-form-state';
-import { reviewQualification, reviewRegistration } from './supplier-registration.fixture';
+import {
+  reviewDecision,
+  reviewQualification,
+  reviewRegistration,
+} from './supplier-registration.fixture';
 import { pinnedOrganizationFor } from '@/server/session-organization';
 import { TEST_CONTEXT } from '@/test/page-context';
 
@@ -48,8 +52,10 @@ jest.mock('./supplier-actions', () => {
     submitRegisterSupplier: named('register'),
     submitQualificationRequest: (supplierId: string, _previous: unknown, sent: FormData) =>
       act_('submit', sent, supplierId),
-    submitApproveQualification: named('approve'),
-    submitRejectQualification: named('reject'),
+    submitApproveQualification: (supplierId: string, _previous: unknown, sent: FormData) =>
+      act_('approve', sent, supplierId),
+    submitRejectQualification: (supplierId: string, _previous: unknown, sent: FormData) =>
+      act_('reject', sent, supplierId),
     submitSuspendSupplier: named('suspend'),
     submitReinstateSupplier: named('reinstate'),
   };
@@ -92,6 +98,7 @@ async function press(name: string): Promise<void> {
 async function send(container: HTMLElement): Promise<void> {
   if (container.querySelector('[name="displayName"]')) await reviewRegistration(container);
   if (container.querySelector('[name="capability"]')) await reviewQualification(container);
+  if (container.querySelector('[name="note"]')) await reviewDecision(container);
   await act(async () => {
     fireEvent.submit(container.querySelector('form') as HTMLElement);
   });
@@ -118,13 +125,31 @@ const FORMS = [
   },
   {
     name: 'approve',
-    render: () => render(<ApproveQualificationForm {...BOUND} capabilityLabel="تأمین کالا" />),
+    render: () =>
+      render(
+        <QualificationDecisionGroup>
+          <QualificationDecisionForm
+            {...BOUND}
+            command="APPROVE_QUALIFICATION"
+            capabilityLabel="تأمین کالا"
+          />
+        </QualificationDecisionGroup>,
+      ),
     named: true,
     values: { note: '' },
   },
   {
     name: 'reject',
-    render: () => render(<RejectQualificationForm {...BOUND} capabilityLabel="تأمین کالا" />),
+    render: () =>
+      render(
+        <QualificationDecisionGroup>
+          <QualificationDecisionForm
+            {...BOUND}
+            command="REJECT_QUALIFICATION"
+            capabilityLabel="تأمین کالا"
+          />
+        </QualificationDecisionGroup>,
+      ),
     named: true,
     values: { reason: '', note: '' },
   },
@@ -806,6 +831,235 @@ function drawn(
 }
 
 const buttons = () => screen.queryAllByRole('button').map((b) => b.textContent);
+
+function decisionPanel(summary: string, index = 0): HTMLElement {
+  const toggle = screen.getAllByText(summary)[index]!;
+  fireEvent.click(toggle);
+  return toggle.closest('details')!;
+}
+
+const publicReason = 'تصویر پروانه کسب خوانا نیست';
+const privateNote = 'پیگیری داخلی با بازبین دوم';
+
+describe.each([390, 1280])('qualification decisions at %i px', (width) => {
+  beforeEach(() => {
+    jest.replaceProperty(window, 'innerWidth', width);
+  });
+  afterEach(() => jest.restoreAllMocks());
+
+  async function activate(panel: HTMLElement, name: string): Promise<void> {
+    const button = within(panel).getByRole('button', { name });
+    await act(async () => {
+      if (width === 390) {
+        fireEvent.touchStart(button);
+        fireEvent.touchEnd(button);
+      }
+      fireEvent.click(button);
+    });
+  }
+
+  it('only offers a new eligible capability to the applicant and no decisions to conflicted or unrelated users', () => {
+    const applicant = drawn(DETAIL, SUPPLIER_ORG, ['SUPPLIER']);
+    const select = screen.getByRole('combobox', { name: /دسته/ });
+    expect(within(select).getByRole('option', { name: 'پیمانکاری' })).toBeEnabled();
+    expect(within(select).queryByRole('option', { name: 'تأمین کالا' })).toBeNull();
+    expect(screen.queryAllByText(/^(رد|تأیید) صلاحیت…$/)).toHaveLength(0);
+    applicant.unmount();
+    const conflicted = drawn(DETAIL, 'ORG-UNION', ['UNION_ADMIN'], ['ORG-UNION', SUPPLIER_ORG]);
+    expect(screen.queryAllByText(/^(رد|تأیید) صلاحیت…$/)).toHaveLength(0);
+    conflicted.unmount();
+    drawn(DETAIL, 'ORG-OTHER', ['FLEET_MANAGER']);
+    expect(screen.queryByRole('combobox', { name: /دسته/ })).toBeNull();
+    expect(screen.queryAllByText(/^(رد|تأیید) صلاحیت…$/)).toHaveLength(0);
+    expect(act_).not.toHaveBeenCalled();
+  });
+
+  it('reviews the exact public and private text, supports edit and cancel, and sends only the reviewed rejection', async () => {
+    drawn(DETAIL, 'ORG-UNION', ['UNION_ADMIN']);
+    expect(screen.queryByRole('combobox', { name: /دسته/ })).toBeNull();
+    const approve = decisionPanel('تأیید صلاحیت…');
+    const reject = decisionPanel('رد صلاحیت…');
+    const baseline = field(reject, BASELINE_FIELD).value;
+    const submission = field(reject, SUBMISSION_FIELD).value;
+    fireEvent.change(field(approve, 'note'), { target: { value: privateNote } });
+    fireEvent.change(field(reject, 'reason'), { target: { value: 'کوتاه' } });
+    await act(async () => {
+      fireEvent.submit(reject.querySelector('form')!);
+    });
+    expect(field(reject, 'reason')).toHaveAttribute('aria-invalid', 'true');
+    fireEvent.change(field(reject, 'reason'), { target: { value: publicReason } });
+    fireEvent.change(field(reject, 'note'), { target: { value: privateNote } });
+    await activate(reject, 'بازبینی رد صلاحیت');
+    expect(within(reject).getByRole('heading', { name: 'بازبینی رد صلاحیت' })).toHaveFocus();
+    expect(within(reject).getByText('تأمین کالا')).toBeInTheDocument();
+    expect(within(reject).getByText(publicReason).closest('dd')).toHaveTextContent(publicReason);
+    expect(within(reject).getByText(privateNote).closest('dd')).toHaveTextContent(privateNote);
+    expect(await axe(reject)).toHaveNoViolations();
+    expect(field(approve, 'note')).toBeDisabled();
+    await activate(reject, 'ویرایش تصمیم');
+    expect(field(reject, 'reason')).toHaveValue(publicReason);
+    expect(field(reject, 'note')).toHaveValue(privateNote);
+    const correctedReason = 'تصویر پروانه کسب کامل نیست';
+    fireEvent.change(field(reject, 'reason'), { target: { value: correctedReason } });
+    await activate(reject, 'بازبینی رد صلاحیت');
+    expect(within(reject).getByText(correctedReason)).toBeInTheDocument();
+    expect(within(reject).queryByText(publicReason)).toBeNull();
+    await activate(reject, 'لغو تصمیم');
+    expect(field(reject, 'reason')).toHaveValue('');
+    expect(field(reject, 'note')).toHaveValue('');
+    expect(field(approve, 'note')).toBeEnabled();
+    fireEvent.change(field(reject, 'reason'), { target: { value: '  ' + publicReason + '  ' } });
+    await activate(reject, 'بازبینی رد صلاحیت');
+    expect(within(reject).getByText('بدون یادداشت')).toBeInTheDocument();
+    expect(act_).not.toHaveBeenCalled();
+    const confirmation = reject.querySelector('form')!;
+    for (const name of ['reason', 'note', 'qualificationId']) {
+      const injected = document.createElement('input');
+      injected.name = name;
+      injected.value = 'changed-after-review';
+      confirmation.append(injected);
+    }
+    act_.mockResolvedValueOnce({ kind: 'FORBIDDEN', correlationId: 'corr-denied' });
+    await activate(reject, 'رد صلاحیت تأمین کالا');
+    expect(act_).toHaveBeenCalledTimes(1);
+    expect(act_).toHaveBeenCalledWith('reject', expect.any(FormData), SUPPLIER_ID);
+    expect(Object.fromEntries(act_.mock.calls[0]![1])).toEqual({
+      [BASELINE_FIELD]: baseline,
+      [SUBMISSION_FIELD]: submission,
+      [CSRF_FIELD]: CSRF,
+      reason: publicReason,
+    });
+    expect(field(approve, 'note')).toBeDisabled();
+    expect(field(approve, 'note')).toHaveValue('');
+    expect(field(reject, 'reason')).toBeDisabled();
+    expect(screen.getByRole('alert')).toHaveTextContent('corr-denied');
+    expect(screen.getByRole('alert').closest('details')).toBeNull();
+  });
+
+  it('serializes competing reviews and confirmations, with no replay on failure or unknown outcome', async () => {
+    drawn(DETAIL, 'ORG-UNION', ['UNION_ADMIN']);
+    const approve = decisionPanel('تأیید صلاحیت…');
+    const reject = decisionPanel('رد صلاحیت…');
+    const submission = field(approve, SUBMISSION_FIELD).value;
+    fireEvent.change(field(approve, 'note'), { target: { value: privateNote } });
+    fireEvent.change(field(reject, 'reason'), { target: { value: publicReason } });
+    async function compete(): Promise<void> {
+      await act(async () => {
+        const form = approve.querySelector('form')!;
+        fireEvent.submit(form);
+        fireEvent.submit(form);
+        fireEvent.submit(reject.querySelector('form')!);
+      });
+    }
+    await compete();
+    expect(within(approve).getByText(privateNote)).toBeInTheDocument();
+    expect(within(approve).getByText('تأمین کالا')).toBeInTheDocument();
+    expect(field(reject, 'reason')).toBeDisabled();
+    await activate(approve, 'ویرایش تصمیم');
+    expect(field(approve, 'note')).toHaveValue(privateNote);
+    await activate(approve, 'بازبینی تأیید صلاحیت');
+    await activate(approve, 'لغو تصمیم');
+    expect(field(approve, 'note')).toHaveValue('');
+    expect(field(reject, 'reason')).toBeEnabled();
+    fireEvent.change(field(approve, 'note'), { target: { value: privateNote } });
+    await activate(approve, 'بازبینی تأیید صلاحیت');
+    expect(act_).not.toHaveBeenCalled();
+    let release!: (result: SupplierFormState<unknown, string>) => void;
+    act_.mockReturnValueOnce(
+      new Promise((resolve) => {
+        release = resolve;
+      }),
+    );
+    await compete();
+    expect(act_).toHaveBeenCalledTimes(1);
+    expect(within(approve).getByRole('button', { name: 'لغو تصمیم' })).toBeDisabled();
+    expect(field(reject, 'reason')).toBeDisabled();
+    await act(async () => release({ kind: 'FAILED', status: 429, correlationId: 'corr-429' }));
+    expect(within(approve).getByText(/چیزی تغییر نکرد/)).toBeInTheDocument();
+    expect(field(approve, 'note')).toHaveValue(privateNote);
+    expect(field(reject, 'reason')).toBeEnabled();
+    await activate(approve, 'بازبینی تأیید صلاحیت');
+    expect(act_).toHaveBeenCalledTimes(1);
+    act_.mockResolvedValueOnce({ kind: 'UNCONFIRMED', correlationId: 'corr-unknown' });
+    await activate(approve, 'تأیید صلاحیت تأمین کالا');
+    expect(field(approve, 'note')).toBeDisabled();
+    expect(field(approve, 'note')).toHaveValue('');
+    expect(field(reject, 'reason')).toBeDisabled();
+    expect(field(reject, 'reason')).toHaveValue('');
+    await compete();
+    expect(act_).toHaveBeenCalledTimes(2);
+    for (const [command, request, supplier] of act_.mock.calls) {
+      expect([command, supplier]).toEqual(['approve', SUPPLIER_ID]);
+      expect(request.get(SUBMISSION_FIELD)).toBe(submission);
+      expect(request.get('note')).toBe(privateNote);
+      expect(request.has('reason')).toBe(false);
+    }
+  });
+});
+
+describe.each(['تأیید صلاحیت', 'رد صلاحیت'])('%s confirmation', (decision) => {
+  it.each([CSRF_FIELD, BASELINE_FIELD, SUBMISSION_FIELD])(
+    'refuses changed %s and locks both decisions',
+    async (proof) => {
+      drawn(DETAIL, 'ORG-UNION', ['UNION_ADMIN']);
+      const approve = decisionPanel('تأیید صلاحیت…');
+      const reject = decisionPanel('رد صلاحیت…');
+      const target = decision === 'رد صلاحیت' ? reject : approve;
+      if (target === reject)
+        fireEvent.change(field(reject, 'reason'), { target: { value: publicReason } });
+      await press(`بازبینی ${decision}`);
+      field(target, proof).value += '-changed';
+      await press(`${decision} تأمین کالا`);
+      expect(field(approve, 'note')).toBeDisabled();
+      expect(field(reject, 'reason')).toBeDisabled();
+      expect(act_).not.toHaveBeenCalled();
+    },
+  );
+});
+
+it('keeps reviews independent across qualifications and drops them on a fresh evidence read', async () => {
+  const open = DETAIL.qualifications[1]!;
+  const detail: SupplierDetail = {
+    ...DETAIL,
+    qualifications: [open, { ...open, id: 'QUA_OTHER', capability: 'CONTRACTING' }],
+  };
+  const session = sessionFor(tokenFor('ORG-UNION', ['UNION_ADMIN']));
+  const screenFor = (data: SupplierDetail) => (
+    <SupplierDetailScreen
+      result={{ kind: 'OK', data }}
+      commands={supplierCommandsFor(session, data, false)}
+    />
+  );
+  const { rerender } = render(screenFor(detail));
+  const approve = decisionPanel('تأیید صلاحیت…');
+  const rejectOther = decisionPanel('رد صلاحیت…', 1);
+  fireEvent.change(field(approve, 'note'), { target: { value: privateNote } });
+  await act(async () => {
+    fireEvent.submit(approve.querySelector('form')!);
+  });
+  const stale = approve.querySelector('form')!;
+  fireEvent.change(field(rejectOther, 'reason'), { target: { value: publicReason } });
+  await act(async () => {
+    fireEvent.submit(rejectOther.querySelector('form')!);
+  });
+  expect(screen.getAllByRole('button', { name: 'لغو تصمیم' })).toHaveLength(2);
+  rerender(
+    screenFor({
+      ...detail,
+      qualifications: [
+        { ...open, evidence: [{ documentId: 'DOC_NEW', label: 'سند تازه' }], evidenceCount: 1 },
+      ],
+    }),
+  );
+  expect(screen.getByText('سند تازه')).toBeInTheDocument();
+  expect(screen.queryByText(privateNote)).toBeNull();
+  expect(screen.queryByText(publicReason)).toBeNull();
+  expect(stale).not.toBeInTheDocument();
+  await act(async () => {
+    fireEvent.submit(stale);
+  });
+  expect(act_).not.toHaveBeenCalled();
+});
 
 describe('who is drawn which form on a supplier', () => {
   it('a supplier-side person of the supplier’s own organization may send a request for what is still open — and decide nothing', () => {
