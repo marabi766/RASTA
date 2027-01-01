@@ -83,14 +83,16 @@ const { SubmitQualificationForm, RegisterSupplierForm } =
   require('./SupplierForms') as typeof import('./SupplierForms');
 const { SupplierPendingNotices } =
   require('./UnresolvedSupplierNotice') as typeof import('./UnresolvedSupplierNotice');
-const { reserveUnresolved, settleUnresolved, useUnresolvedStore } =
+const { requestDigest, reserveUnresolved, settleUnresolved, useUnresolvedStore } =
   require('@/server/unresolved-request') as typeof import('@/server/unresolved-request');
 const { memoryUnresolvedStore, UnresolvedStoreUnavailable } =
   require('@/server/unresolved-request-store') as typeof import('@/server/unresolved-request-store');
 const { releaseFeedback } =
   require('@/server/release-feedback') as typeof import('@/server/release-feedback');
 const { ReleaseFeedback } = require('../ReleaseFeedback') as typeof import('../ReleaseFeedback');
-const { supplierWriteScope } =
+const { submitQualification } =
+  require('@/server/supplier-commands') as typeof import('@/server/supplier-commands');
+const { SUPPLIER_WRITE_PURPOSE, supplierWriteScope } =
   require('@/server/supplier-unresolved') as typeof import('@/server/supplier-unresolved');
 /* eslint-enable @typescript-eslint/no-require-imports */
 
@@ -190,6 +192,46 @@ describe('owner requests for qualification documents', () => {
     mockOwner = undefined;
     mockDetail.status = 'ACTIVE';
     mockDetail.id = SUPPLIER_ID;
+  });
+
+  it('restores the indexed receipt control only for an active applicant on reload', async () => {
+    const owner = {
+      ...SESSION,
+      accessToken: actingAccessToken(SUPPLIER_ORG, ['SUPPLIER'], { sub: SESSION.subject }),
+    };
+    mockSession.current = owner;
+    const body = {
+      capability: 'WORKSHOP_SERVICE' as const,
+      evidence: [],
+      statement: 'توضیح خصوصی',
+    };
+    const digest = requestDigest(owner, SUPPLIER_WRITE_PURPOSE, {
+      command: 'SUBMIT_QUALIFICATION',
+      supplierId: SUPPLIER_ID,
+      qualificationId: null,
+      body,
+    });
+    const slot = await reserveUnresolved(owner, supplierWriteScope(SUPPLIER_ID), {
+      key: 'sub_held',
+      digest,
+      ref: null,
+      issuedAt: Date.now(),
+      deadline: null,
+      windowMs: null,
+    });
+    if (slot.kind !== 'RESERVED') throw new Error(slot.kind);
+    const reply = await submitQualification(owner, SUPPLIER_ID, body, async () => {
+      throw new Error('lost response');
+    });
+    const saved = async () => noticeProps(await detailTree())[0]?.submission;
+    expect(await saved()).toBeNull();
+    await settleUnresolved(slot.attempt, 'UNRESOLVED');
+    expect(await saved()).toEqual({
+      tag: expect.stringMatching(/^[\w-]{43}$/),
+      correlationId: reply.correlationId,
+    });
+    mockDetail.status = 'SUSPENDED';
+    expect(await saved()).toBeNull();
   });
 
   it('only arms a private record GET for an external reviewer without a hold', async () => {

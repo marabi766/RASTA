@@ -26,12 +26,13 @@ import {
   readSupplierSuspension,
 } from './supplier-actions';
 import type { DecisionRead } from './supplier-decision-recovery';
+import type { SubmissionReference } from './supplier-submission-notice';
 
 const RECEIPT_WARNINGS = {
   registration:
     'نتیجهٔ ثبت پروندهٔ تأمین‌کننده روشن نیست. پیش از تازه کردن صفحه، رسید را همین‌جا بررسی کنید.',
   qualification:
-    'هنگام ارسال، نتیجه درخواست صلاحیت روشن نبود. پیش از تازه کردن صفحه، رسید را همین‌جا بررسی کنید.',
+    'هنگام ارسال، نتیجهٔ درخواست صلاحیت روشن نبود. رسید همین درخواست را اینجا بررسی کنید.',
   suspension:
     'هنگام ارسال، نتیجهٔ درخواست روشن نبود. پیش از تازه کردن صفحه، رسید همین درخواست را بررسی کنید.',
 };
@@ -278,14 +279,14 @@ export function QualificationDecisionReceipt({
   );
 }
 
-/** No submission fields or release proof. The reference stays in this form's memory. */
+/** Send only the immediate signed reference or the reloaded notice's read-only tag. */
 export function QualificationReceiptLookup({
   supplierId,
   recoveryToken,
   csrfToken,
 }: {
   supplierId: string;
-  recoveryToken: string;
+  recoveryToken: SubmissionReference;
   csrfToken: string;
 }): ReactElement {
   const { result, pending, lookup } = useReceipt(csrfToken, (proof) =>
@@ -323,14 +324,25 @@ export function QualificationReceiptLookup({
             </p>
             <p>وضعیت تأمین‌کننده: {supplierStatusLabel(result.receipt.supplierStatus)}</p>
             <p>تاریخ ارسال: {formatJalaliDateLong(result.receipt.submittedAt)}</p>
+            {result.receipt.state === 'SUBMITTED' ? (
+              <p>درخواست در انتظار بررسی است. نیازی به ارسال دوباره نیست.</p>
+            ) : result.receipt.state === 'REJECTED' ? (
+              <p>دلیل رد درخواست را در پرونده بخوانید.</p>
+            ) : null}
           </div>
         ) : !pending && result?.kind === 'UNAVAILABLE' ? (
-          <p>نتوانستیم رسید این درخواست را تأیید کنیم. ممکن است درخواست ثبت شده باشد.</p>
+          <p>
+            نتوانستیم رسید این درخواست را تأیید کنیم. ممکن است درخواست ثبت شده باشد. تا روشن شدن
+            نتیجه، درخواست را دوباره نفرستید و بررسی را تأیید نکنید. صفحه را تازه کنید و دوباره رسید
+            را بررسی کنید.
+          </p>
         ) : null}
       </div>
       <p className="text-sm text-content-muted">
-        بررسی رسید، درخواست را دوباره نمی‌فرستد. برای رفع محدودیت ارسال، صفحه را تازه کنید، پرونده
-        را دوباره بخوانید و بررسی خود را جداگانه تأیید کنید.
+        بررسی رسید، درخواست را دوباره نمی‌فرستد و محدودیت ارسال را برنمی‌دارد.
+        {result?.kind === 'FOUND'
+          ? ' برای رفع محدودیت ارسال، صفحه را تازه کنید، پرونده را دوباره بخوانید و بررسی خود را جداگانه تأیید کنید.'
+          : null}
       </p>
     </div>
   );

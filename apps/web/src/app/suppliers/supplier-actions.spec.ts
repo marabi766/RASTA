@@ -10,6 +10,7 @@ import { readFlash } from '@/server/flash';
 import { SUBMISSION_FIELD, mintSubmissionId } from '@/server/submission';
 import type { WebSession } from '@/server/session';
 import { sealSupplierBaseline } from '@/server/supplier-commands';
+import type { SupplierDetail } from '@/server/suppliers';
 import {
   RECONCILED_FIELD,
   RECONCILED_VALUE,
@@ -70,6 +71,8 @@ Object.assign(process.env, {
 
 /* eslint-disable @typescript-eslint/no-require-imports */
 const actions = require('./supplier-actions') as typeof import('./supplier-actions');
+const { submissionNotice } =
+  require('./supplier-submission-notice') as typeof import('./supplier-submission-notice');
 const { readUnresolved, releaseToken, useUnresolvedStore } =
   require('@/server/unresolved-request') as typeof import('@/server/unresolved-request');
 const { memoryUnresolvedStore, UnresolvedStoreUnavailable } =
@@ -690,6 +693,30 @@ describe('applicant qualification receipt', () => {
     supplierStatus: 'ACTIVE',
     current: false,
   };
+  const record: SupplierDetail = {
+    id: SUPPLIER_ID,
+    organizationId: applicant.organizationId,
+    displayName: 'کارگاه',
+    status: 'ACTIVE',
+    capabilities: ['WORKSHOP_SERVICE'],
+    qualifiedFor: [],
+    registeredAt: '2026-08-01T08:00:00.000Z',
+    suspensions: [],
+    qualifications: [
+      {
+        id: receipt.id,
+        capability: 'WORKSHOP_SERVICE',
+        state: receipt.state,
+        current: receipt.current,
+        submittedAt: receipt.submittedAt,
+        decidedAt: null,
+        rejectionReason: null,
+        statement: 'متن خصوصی',
+        evidence: [],
+        evidenceCount: 0,
+      },
+    ],
+  };
   const unavailable = { kind: 'UNAVAILABLE' };
   const held = () => readUnresolved(applicant, supplierWriteScope(SUPPLIER_ID));
   const pendingRequest = async () => {
@@ -697,7 +724,16 @@ describe('applicant qualification receipt', () => {
     if (result.kind !== 'PENDING') throw new Error('missing hold');
     return result.request;
   };
-  const lookup = (token: string, supplierId = SUPPLIER_ID, csrf = applicant.csrfToken) => {
+  const notice = async () => {
+    const saved = await submissionNotice(applicant, record, await pendingRequest());
+    if (!saved) throw new Error('missing notice');
+    return saved;
+  };
+  const lookup = (
+    token: Parameters<typeof actions.readQualificationSubmission>[1],
+    supplierId = SUPPLIER_ID,
+    csrf = applicant.csrfToken,
+  ) => {
     const proof = new FormData();
     proof.set(CSRF_FIELD, csrf);
     return actions.readQualificationSubmission(supplierId, token, proof);
@@ -722,6 +758,127 @@ describe('applicant qualification receipt', () => {
 
   afterEach(() => {
     jest.restoreAllMocks();
+  });
+
+  it('recovers after losing the entire response, disclosing just the receipt and retaining the hold', async () => {
+    const { gateway, correlationId } = await lostResponse();
+    const before = await pendingRequest();
+    const saved = await notice();
+    expect(saved).toEqual({ tag: expect.stringMatching(/^[\w-]{43}$/), correlationId });
+    gateway
+      .mockResolvedValueOnce(Response.json(record))
+      .mockResolvedValueOnce(Response.json(receipt));
+    expect(await lookup({ pendingTag: saved.tag })).toEqual({ kind: 'FOUND', receipt });
+    expect(gateway).toHaveBeenCalledTimes(3);
+    expect(String(gateway.mock.calls[1]![0])).toBe(
+      `http://gateway.test:3000/v1/suppliers/${SUPPLIER_ID}`,
+    );
+    expect(String(gateway.mock.calls[2]![0])).toBe(
+      `http://gateway.test:3000/v1/suppliers/${SUPPLIER_ID}/qualifications/lookup`,
+    );
+    expect(gateway.mock.calls[2]![1]).toMatchObject({
+      method: 'POST',
+      cache: 'no-store',
+      body: JSON.stringify({ correlationId }),
+    });
+    await redirectedTo(actions.reconcileSupplierWrite(SUPPLIER_ID, reconcileForm(saved.tag)));
+    expect(await pendingRequest()).toEqual(before);
+    expect(submitQualification).toHaveBeenCalledTimes(1);
+  });
+
+  it('refuses forged, cross-login, changed actor, foreign membership and expired notice reads before the gateway', async () => {
+    const { gateway } = await lostResponse();
+    const before = await pendingRequest();
+    const { tag } = await notice();
+    const ref = { pendingTag: tag };
+    const injected = { ...ref, holdId: before.id };
+    expect(await lookup(injected)).toEqual(unavailable);
+    expect(await lookup({ pendingTag: (tag[0] === 'a' ? 'b' : 'a') + tag.slice(1) })).toEqual(
+      unavailable,
+    );
+    expect(await lookup({ pendingTag: await tokenFor(SUPPLIER_ID, applicant) })).toEqual(
+      unavailable,
+    );
+    expect(await lookup(ref, OTHER_SUPPLIER_ID)).toEqual(unavailable);
+    expect(await lookup(ref, SUPPLIER_ID, 'wrong')).toEqual(unavailable);
+    for (const caller of [
+      { ...applicant, csrfToken: 'another-login', issuedAt: applicant.issuedAt + 1 },
+      { ...applicant, accessTokenExpiresAt: 1 },
+      {
+        ...applicant,
+        accessToken: actingAccessToken(applicant.organizationId, ['SUPPLIER'], { sub: 'other' }),
+      },
+      {
+        ...applicant,
+        accessToken: actingAccessToken(applicant.organizationId, ['AUDITOR'], {
+          sub: applicant.subject,
+        }),
+      },
+      {
+        ...applicant,
+        accessToken: actingAccessToken('ORG-B', ['SUPPLIER'], { sub: applicant.subject }),
+      },
+    ]) {
+      currentSession.mockResolvedValueOnce(caller);
+      expect(await lookup(ref, SUPPLIER_ID, caller.csrfToken)).toEqual(unavailable);
+      expect(await submissionNotice(caller, record, before)).toBeNull();
+    }
+    expect(gateway).toHaveBeenCalledTimes(1);
+    expect(await pendingRequest()).toEqual(before);
+  });
+
+  it('never switches an old tab to a replacement submission by the same applicant', async () => {
+    const { gateway } = await lostResponse();
+    const old = { pendingTag: (await notice()).tag };
+    await redirectedTo(
+      actions.reconcileSupplierWrite(
+        SUPPLIER_ID,
+        reconcileForm(await tokenFor(SUPPLIER_ID, applicant)),
+      ),
+    );
+    expect(await lookup(old)).toEqual(unavailable);
+    await lostResponse();
+    const replacement = await pendingRequest();
+    expect((await notice()).tag).not.toBe(old.pendingTag);
+    expect(await lookup(old)).toEqual(unavailable);
+    expect(gateway).toHaveBeenCalledTimes(2);
+    expect(await pendingRequest()).toEqual(replacement);
+  });
+
+  it('keeps a suspended, foreign, stale, conflicting or unreadable record private and held', async () => {
+    const { gateway } = await lostResponse();
+    const before = await pendingRequest();
+    const ref = { pendingTag: (await notice()).tag };
+    for (const changed of [
+      { ...record, status: 'SUSPENDED' },
+      { ...record, organizationId: 'ORG-B' },
+      { ...record, id: OTHER_SUPPLIER_ID },
+    ]) {
+      gateway.mockResolvedValueOnce(Response.json(changed));
+      expect(await lookup(ref)).toEqual(unavailable);
+    }
+    expect(await lookup(ref)).toEqual(unavailable);
+    expect(gateway).toHaveBeenCalledTimes(5);
+    const row = record.qualifications[0]!;
+    for (const qualifications of [
+      [],
+      [row, row],
+      [{ ...row, state: 'REJECTED' }],
+      [{ ...row, submittedAt: record.registeredAt }],
+    ]) {
+      gateway
+        .mockResolvedValueOnce(Response.json({ ...record, qualifications }))
+        .mockResolvedValueOnce(Response.json(receipt));
+      expect(await lookup(ref)).toEqual(unavailable);
+    }
+    gateway
+      .mockResolvedValueOnce(Response.json(record))
+      .mockResolvedValueOnce(Response.json({ ...receipt, supplierStatus: 'SUSPENDED' }));
+    expect(await lookup(ref)).toEqual(unavailable);
+    gateway.mockResolvedValueOnce(Response.json(record));
+    expect(await lookup(ref)).toEqual(unavailable);
+    expect(await pendingRequest()).toEqual(before);
+    expect(submitQualification).toHaveBeenCalledTimes(1);
   });
 
   it('recovers only the receipt, never resends, and still requires separate manual release', async () => {
