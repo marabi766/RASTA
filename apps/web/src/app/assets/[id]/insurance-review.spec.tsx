@@ -3545,6 +3545,157 @@ function individualPage(requireSelection = false): React.ReactElement {
   );
 }
 
+describe('resuming a renewal before confirmation', () => {
+  const slot = 'rasta:insurance:renewal-scope';
+  const selection = `${slot}:selection`;
+  const radioB = { name: samples.sampleB };
+  const renewalSelections = { sampleA: 'a'.repeat(43), sampleB: 'b'.repeat(43) };
+  const renewal = {
+    ...review,
+    recoveryKey: 'renewal-scope',
+    renewalPolicyId: policyId,
+    preview,
+    renewalSelections,
+  };
+
+  function page(changes: Partial<AssetRecordsModule.InsuranceReviewForm> = {}): React.ReactElement {
+    return (
+      <InsuranceReview
+        samples={samples}
+        newSale={undefined}
+        requireSelection={false}
+        review={{ ...renewal, ...changes }}
+      />
+    );
+  }
+
+  it('restores only a choice on the same policy and requires fresh review and explicit confirmation after reload', async () => {
+    const first = render(page());
+    fireEvent.click(screen.getByRole('radio', radioB));
+    expect(sessionStorage.getItem(selection)).toBe(renewalSelections.sampleB);
+    first.unmount();
+    const other = render(page({ renewalPolicyId: 'INS-OTHER', recoveryKey: 'other-scope' }));
+    expect(screen.getByRole('radio', radioB)).not.toBeChecked();
+    other.unmount();
+
+    const before = render(page());
+    expect(screen.getByRole('radio', radioB)).toBeChecked();
+    expect(screen.getByText(/انتخاب قبلی این زبانه بازیابی شد/)).toBeVisible();
+    expect(action).not.toHaveBeenCalled();
+    action.mockResolvedValueOnce({ ...freshSecond, confirmation: 'old-confirmation' });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', reviewSecond));
+    });
+    expect(screen.getByRole('button', confirm)).toBeEnabled();
+    expect(sessionStorage).toHaveLength(1);
+    expect(sessionStorage.getItem(selection)).toBe(renewalSelections.sampleB);
+    before.unmount();
+
+    const tokens = { ...review.tokens, sampleB: 'new-baseline' };
+    render(page({ tokens }));
+    expect(screen.getByRole('radio', radioB)).toBeChecked();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(1);
+    action.mockResolvedValueOnce(freshSecond);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', reviewSecond));
+    });
+    expect(Array.from(reviewCall(1)[3].entries())).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [BASELINE_FIELD, tokens.sampleB],
+    ]);
+    expect(action).toHaveBeenCalledTimes(2);
+    action.mockRejectedValueOnce(new Error('interrupted'));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', confirm));
+    });
+    expect(reviewCall(2).slice(0, 2)).toEqual([review.assetId, policyId]);
+    expect(Array.from(reviewCall(2)[3].entries())).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [SUBMISSION_FIELD, freshSecond.confirmation],
+    ]);
+    expect(sessionStorage.getItem(selection)).toBeNull();
+    expect(sessionStorage.getItem(slot)).toBe(freshSecond.recoveryReference);
+  });
+
+  it.each([
+    ['repriced', 'c'.repeat(43)],
+    ['changed owner', 'd'.repeat(43)],
+    ['unbound', undefined],
+    ['sale suffix', renewalSelections.sampleB],
+  ] as const)(
+    'discards a stale renewal choice (%s) even if the original terms return',
+    (reason, hint) => {
+      sessionStorage.setItem(
+        selection,
+        renewalSelections.sampleB + (reason === 'sale suffix' ? ':header..iv.ciphertext.tag' : ''),
+      );
+      const current = render(
+        page({
+          renewalSelections: hint ? { ...renewalSelections, sampleB: hint } : {},
+          preview:
+            reason === 'repriced'
+              ? {
+                  ...preview,
+                  offers: {
+                    ...preview.offers,
+                    sampleB: { ...freshSecond.offer, premiumMinor: '510001' },
+                  },
+                }
+              : preview,
+        }),
+      );
+      expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+      expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(screen.getByText(/انتخاب قبلی این زبانه دیگر معتبر نیست/)).toBeVisible();
+      expect(sessionStorage.getItem(selection)).toBeNull();
+      current.unmount();
+      render(page());
+      expect(screen.getByRole('radio', radioB)).not.toBeChecked();
+      expect(action).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    { ...freshSecond, window: shiftedWindow },
+    { ...freshSecond, offer: { ...freshSecond.offer, premiumMinor: '510001' } },
+    { ...freshSecond, offer: { ...freshSecond.offer, deductibleMinor: '35001' } },
+    { kind: 'REFUSED' as const, reason: 'CSRF' as const },
+    { kind: 'UNAVAILABLE' as const },
+  ])('never confirms a restored choice when fresh evidence fails %#', async (result) => {
+    sessionStorage.setItem(selection, renewalSelections.sampleB);
+    action.mockResolvedValueOnce(result);
+    render(page());
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', reviewSecond));
+    });
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(1);
+    expect(Array.from(reviewCall(0)[3].entries())).toEqual([
+      [CSRF_FIELD, review.csrfToken],
+      [BASELINE_FIELD, review.tokens.sampleB],
+    ]);
+    expect(sessionStorage.getItem(selection)).toBe(
+      result.kind === 'UNAVAILABLE' ? renewalSelections.sampleB : null,
+    );
+    expect(sessionStorage.getItem(slot)).toBeNull();
+  });
+
+  it('prioritizes an interrupted confirmation and preserves the previous receipt', () => {
+    sessionStorage.setItem(slot, 'pending-reference');
+    sessionStorage.setItem(`${slot}:receipt`, 'prior-status');
+    sessionStorage.setItem(selection, renewalSelections.sampleB);
+    render(page());
+    expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+    expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(sessionStorage.getItem(slot)).toBe('pending-reference');
+    expect(sessionStorage.getItem(`${slot}:receipt`)).toBe('prior-status');
+    expect(action).not.toHaveBeenCalled();
+  });
+});
+
 describe('resuming a new sale before confirmation', () => {
   const slot = 'rasta:insurance:sale-scope';
   const draft = `${slot}:selection`;

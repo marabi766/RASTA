@@ -1461,6 +1461,7 @@ describe('reading', () => {
           kind: 'COMPARISON',
           quote: repricedRenewal,
           tokens: { sampleA: expect.any(String), sampleB: expect.any(String) },
+          renewalSelections: { sampleA: opaqueSelection, sampleB: opaqueSelection },
           current: {
             coverage: renewal.coverage,
             validFrom: renewal.validFrom,
@@ -1957,6 +1958,100 @@ describe('reading', () => {
         }
 
         const boundRenewal = { ...renewing, ownershipBinding: binding };
+
+        it('recognizes only the same scoped owner, source policy and exact renewal terms', async () => {
+          async function read(
+            quote: unknown = boundRenewal,
+            policy: InsurancePolicySummary = renewal,
+            actor = manager,
+            asset = ASSET,
+          ): Promise<string> {
+            const page = await withFetch(answering(quote).impl, () =>
+              fetchInsuranceQuotes(actor, asset, policy),
+            );
+            const hint = page?.review?.renewalSelections?.sampleB;
+            if (!hint) throw new Error('Missing bound renewal selection');
+            expect(hint).toEqual(opaqueSelection);
+            expect(hint).not.toBe(page?.review?.renewalSelections?.sampleA);
+            expect(hint).not.toBe(page?.review?.recoveryKey);
+            expect(hint).not.toBe(page?.review?.tokens.sampleB);
+            expect(page?.review?.saleDrafts).toBeUndefined();
+            expect(JSON.stringify(page)).not.toContain(binding);
+            expect(JSON.stringify(page)).not.toContain(policy.policyNumber);
+            return hint;
+          }
+          const saved = await read();
+          expect(await read()).toBe(saved);
+          for (const change of [
+            { id: otherPolicy },
+            { policyNumber: 'POL-OTHER' },
+            { insurerName: 'بیمه‌گر دیگر' },
+            { premiumMinor: '0' },
+            { insuredValueMinor: '9223372036854775807' },
+          ])
+            expect(await read(boundRenewal, { ...renewal, ...change })).not.toBe(saved);
+          for (const actor of [
+            { ...manager, subject: 'USR_2' },
+            { ...manager, csrfToken: 'rotated-csrf' },
+            {
+              ...manager,
+              organizationId: 'ORG_2',
+              accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+            },
+          ])
+            expect(await read(boundRenewal, renewal, actor)).not.toBe(saved);
+          expect(
+            await read(boundRenewal, renewal, manager, 'AST_01J00000000000000000000001'),
+          ).not.toBe(saved);
+          const shifted = {
+            ...boundRenewal,
+            window: {
+              ...renewing.window,
+              validFrom: '2027-01-13T00:00:00Z',
+              validTo: '2028-01-13T00:00:00Z',
+            },
+          };
+          const mismatch = await withFetch(answering(shifted).impl, () =>
+            fetchInsuranceQuotes(manager, ASSET, renewal),
+          );
+          expect(mismatch?.kind).toBe('MALFORMED');
+          expect(mismatch?.review?.renewalSelections).toBeUndefined();
+          expect(await read(shifted, { ...renewal, validTo: '2027-01-12T20:30:00Z' })).not.toBe(
+            saved,
+          );
+          for (const change of [
+            { ownershipBinding: 'C'.repeat(43) },
+            ...[
+              { premiumMinor: fresh.premiumMinor },
+              { deductibleMinor: fresh.deductibleMinor },
+            ].map((amount) => ({
+              offers: { ...renewing.offers, sampleB: { ...selected, ...amount } },
+            })),
+          ])
+            expect(await read({ ...boundRenewal, ...change })).not.toBe(saved);
+        });
+
+        it('requires ownership evidence and never accepts a renewal hint as a command or credential', async () => {
+          const unbound = await withFetch(answering(renewing).impl, () =>
+            fetchInsuranceQuotes(manager, ASSET, renewal),
+          );
+          expect(unbound?.review?.renewalSelections).toBeUndefined();
+          const page = await withFetch(answering(boundRenewal).impl, () =>
+            fetchInsuranceQuotes(manager, ASSET, renewal),
+          );
+          const hint = page?.review?.renewalSelections?.sampleB;
+          if (!hint) throw new Error('Missing bound renewal selection');
+          const gateway = answering(boundRenewal);
+          await withFetch(gateway.impl, async () => {
+            for (const field of [BASELINE_FIELD, SUBMISSION_FIELD, RENEWAL_STATUS_FIELD]) {
+              const form = new FormData();
+              form.set(CSRF_FIELD, manager.csrfToken);
+              form.set(field, hint);
+              expect(await submit(form, ASSET, renewal.id)).toEqual({ kind: 'UNAVAILABLE' });
+            }
+          });
+          expect(gateway.urls).toEqual([]);
+        });
 
         describe('read-only policy follow-up from a verified receipt', () => {
           const verification = { source: 'FIXTURE', result: 'UNAVAILABLE', live: 'UNCONFIRMED' };
@@ -6080,6 +6175,7 @@ describe('reading', () => {
           );
           expect(renewalPage?.review?.tokens).toEqual({ sampleB: expect.any(String) });
           expect(renewalPage?.review?.selections).toBeUndefined();
+          expect(renewalPage?.review?.renewalSelections).toEqual({ sampleB: opaqueSelection });
           expect(renewalPage?.review?.preview?.saleCapabilities).toEqual(saleCapabilities);
           await confirmationForm('sampleB', mixed);
           for (const form of [

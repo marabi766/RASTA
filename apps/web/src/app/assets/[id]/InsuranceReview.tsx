@@ -924,8 +924,8 @@ function OfferSession({
         ? request.saleDraft
         : undefined;
     if (retryDraft) {
-      if (readSaleSelection(slot) !== retryDraft) return;
-    } else rememberSaleSelection(slot, props.review, undefined);
+      if (readSelection(slot) !== retryDraft) return;
+    } else rememberSelection(slot, props.review, undefined);
     // The server already read the replacement under the active session.
     // Discard the whole previous form, even when just one offer remains.
     if (replacement && request.origin === 'REVIEW') {
@@ -961,7 +961,7 @@ function OfferSession({
       interrupted = true;
       result = { kind: 'UNAVAILABLE' };
     }
-    if (retryDraft && readSaleSelection(slot) !== retryDraft) result = { kind: 'UNAVAILABLE' };
+    if (retryDraft && readSelection(slot) !== retryDraft) result = { kind: 'UNAVAILABLE' };
     if (request.origin === 'SALE' && request.saleDraft && result.kind === 'COMPARISON') {
       const previous = result.previousSale;
       const updated = previous && comparableOffer(result.quote, previous);
@@ -993,9 +993,9 @@ function OfferSession({
       !interrupted &&
       retryDraft &&
       result.kind !== 'COMPARISON' &&
-      readSaleSelection(slot) === retryDraft
+      readSelection(slot) === retryDraft
     )
-      rememberSaleSelection(slot, props.review, undefined);
+      rememberSelection(slot, props.review, undefined);
     if (saved && !checkComparisonHistory(slot, saved.references)) result = { kind: 'UNAVAILABLE' };
     // Discard the whole response, including all tokens, when the policy or period changes.
     const receiptSample = saved?.renewal ? request.previous?.sample : undefined;
@@ -1063,6 +1063,7 @@ function OfferSession({
         ...(props.review.recoveryKey && { recoveryKey: props.review.recoveryKey }),
         tokens: fresh?.tokens ?? {},
         ...(fresh?.selections && { selections: fresh.selections }),
+        ...(fresh?.renewalSelections && { renewalSelections: fresh.renewalSelections }),
         ...(fresh?.saleDrafts && { saleDrafts: fresh.saleDrafts }),
         ...(fresh?.current && { preview: { ...fresh.quote, current: fresh.current } }),
       }
@@ -1101,9 +1102,9 @@ function receiptSlot(slot: string): string {
   return `${slot}:receipt`;
 }
 
-// A scoped equality hint may carry a sealed, read-only price reference.
+// Only a new sale may pair its hint with a sealed, read-only price reference.
 // A pending attempt always wins. Never persist a review or confirmation token here.
-const SALE_SELECTION = /^[\w-]{43}$/;
+const SELECTION_HINT = /^[\w-]{43}$/;
 const SALE_DRAFT = /^[\w-]+\.\.[\w-]+\.[\w-]+\.[\w-]+$/;
 // A read-only retry replaces the equality hint so a restored price cannot
 // silently reactivate the old choice, even on a subsequent page load.
@@ -1113,21 +1114,25 @@ function selectionSlot(slot: string): string {
   return `${slot}:selection`;
 }
 
-function rememberSaleSelection(
+function selectionHints(review: InsuranceReviewForm): InsuranceReviewForm['selections'] {
+  return review.renewalPolicyId === null ? review.selections : review.renewalSelections;
+}
+
+function rememberSelection(
   slot: string | undefined,
   review: InsuranceReviewForm,
   hint: string | undefined,
   draft?: string,
 ): void {
-  if (!slot || review.renewalPolicyId !== null) return;
+  if (!slot) return;
   const key = selectionSlot(slot);
   try {
-    const sealed = isReference(draft) && SALE_DRAFT.test(draft);
+    const sealed = review.renewalPolicyId === null && isReference(draft) && SALE_DRAFT.test(draft);
     if (hint === SALE_COMPARISON && sealed) {
       const value = `${hint}:${draft}`;
       if (value.length <= REFERENCE_LIMIT) sessionStorage.setItem(key, value);
       else sessionStorage.removeItem(key);
-    } else if (hint && SALE_SELECTION.test(hint)) {
+    } else if (hint && SELECTION_HINT.test(hint)) {
       const value = sealed ? `${hint}:${draft}` : hint;
       sessionStorage.setItem(key, value.length <= REFERENCE_LIMIT ? value : hint);
     } else sessionStorage.removeItem(key);
@@ -1136,7 +1141,7 @@ function rememberSaleSelection(
   }
 }
 
-function readSaleSelection(slot: string | undefined): string | undefined {
+function readSelection(slot: string | undefined): string | undefined {
   if (!slot) return;
   try {
     const raw = sessionStorage.getItem(selectionSlot(slot));
@@ -1144,8 +1149,8 @@ function readSaleSelection(slot: string | undefined): string | undefined {
     if (raw.length > REFERENCE_LIMIT) return '';
     const [hint, draft, ...extra] = raw.split(':');
     if (!hint || extra.length) return '';
-    if (draft === undefined) return SALE_SELECTION.test(hint) ? raw : '';
-    return (hint === SALE_COMPARISON || SALE_SELECTION.test(hint)) &&
+    if (draft === undefined) return SELECTION_HINT.test(hint) ? raw : '';
+    return (hint === SALE_COMPARISON || SELECTION_HINT.test(hint)) &&
       isReference(draft) &&
       SALE_DRAFT.test(draft)
       ? raw
@@ -5306,13 +5311,13 @@ async function submitWithRecovery(
       ? retry.saleReview.selection
       : restart
         ? previous.restartSelection
-        : review.selections?.[sample];
+        : selectionHints(review)?.[sample];
     const draft = retry
       ? retry.saleReview.draft
       : restart
         ? previous.restartDraft
         : review.saleDrafts?.[sample];
-    if (isActive()) rememberSaleSelection(slot, review, selection, draft);
+    if (isActive()) rememberSelection(slot, review, selection, draft);
     try {
       const result = retry
         ? await submitInsuranceReview(review.assetId, null, { kind: 'IDLE' }, form, 'REVIEW_SALE')
@@ -5328,7 +5333,7 @@ async function submitWithRecovery(
         ((result.kind === 'CHANGED' && !(draft && result.repricing?.sample === sample)) ||
           result.kind === 'REFUSED')
       )
-        rememberSaleSelection(slot, review, undefined);
+        rememberSelection(slot, review, undefined);
       if (result.kind === 'REVIEWED' && result.sample === sample) {
         // Check the period and amounts actually chosen, including an explicit
         // restart at the new price while the original comparison stays visible.
@@ -5342,7 +5347,7 @@ async function submitWithRecovery(
                 sameAmounts(repriced.fresh, result.offer)
               : matchesQuote(expectedQuote, result));
         if (!exact) {
-          if (isActive()) rememberSaleSelection(slot, review, undefined);
+          if (isActive()) rememberSelection(slot, review, undefined);
           return { kind: 'CHANGED', failedSample: sample };
         }
         const restarted = restart || !!retry?.saleReview.restarted;
@@ -5434,7 +5439,7 @@ async function submitWithRecovery(
       sessionStorage.setItem(slot, reference);
       written = true;
       if (sessionStorage.getItem(slot) !== reference) return storageFailure();
-      rememberSaleSelection(slot, review, undefined);
+      rememberSelection(slot, review, undefined);
       window.dispatchEvent(new Event(RECEIPT_CHANGE));
     } catch {
       return storageFailure();
@@ -5562,22 +5567,25 @@ function OfferReview({
   const saved = references ?? [];
   const [initial] = useState(() => restore(slot));
   const unavailableSibling = unavailableSaleSibling(review, newSale);
+  const { preview } = review;
+  const renewal = review.renewalPolicyId !== null;
+  const quote = renewal ? preview : newSale;
+  const hints = selectionHints(review);
   const [storedSelection] = useState(() => {
-    if (
-      review.renewalPolicyId !== null ||
-      (initial.kind !== 'IDLE' && initial.kind !== 'SAVED_RECEIPT')
-    )
-      return;
-    if (!revision && !refreshed) return readSaleSelection(slot);
+    if (initial.kind !== 'IDLE' && initial.kind !== 'SAVED_RECEIPT') return;
+    if (!revision && !refreshed) return readSelection(slot);
     if (
       !picked &&
       refreshed?.origin === 'SALE' &&
       refreshed.saleDraft?.startsWith(`${SALE_COMPARISON}:`) &&
-      readSaleSelection(slot) === refreshed.saleDraft
+      readSelection(slot) === refreshed.saleDraft
     )
       return refreshed.saleDraft;
   });
-  const [savedSelection, saleDraft] = storedSelection?.split(':') ?? [];
+  // A renewal must match the whole stored hint. Never accept a sale draft suffix.
+  const [savedSelection, saleDraft] = renewal
+    ? [storedSelection]
+    : (storedSelection?.split(':') ?? []);
   const retryDraft =
     saleDraft && (unavailableSibling || savedSelection === SALE_COMPARISON)
       ? `${SALE_COMPARISON}:${saleDraft}`
@@ -5588,13 +5596,14 @@ function OfferReview({
     if (
       savedSelection !== undefined &&
       savedSelection !== SALE_COMPARISON &&
-      newSale &&
-      (unavailableSibling || !SAMPLES.some((id) => review.selections?.[id] === savedSelection)) &&
-      readSaleSelection(slot) === storedSelection
+      quote &&
+      (unavailableSibling || !SAMPLES.some((id) => hints?.[id] === savedSelection)) &&
+      readSelection(slot) === storedSelection
     )
-      rememberSaleSelection(slot, review, retryDraft ? SALE_COMPARISON : undefined, saleDraft);
+      rememberSelection(slot, review, retryDraft ? SALE_COMPARISON : undefined, saleDraft);
   }, [
-    newSale,
+    hints,
+    quote,
     review,
     retryDraft,
     saleDraft,
@@ -5604,10 +5613,10 @@ function OfferReview({
     unavailableSibling,
   ]);
   function select(change: SelectionChange): void {
-    rememberSaleSelection(
+    rememberSelection(
       slot,
       review,
-      change === 'sampleA' || change === 'sampleB' ? review.selections?.[change] : undefined,
+      change === 'sampleA' || change === 'sampleB' ? hints?.[change] : undefined,
       change === 'sampleA' || change === 'sampleB' ? review.saleDrafts?.[change] : undefined,
     );
     changeSelection(change);
@@ -5626,7 +5635,8 @@ function OfferReview({
       slot,
       isActive,
       {
-        expectedQuote: refreshedQuote ?? (unavailableSibling ? newSale : undefined),
+        expectedQuote:
+          refreshedQuote ?? (unavailableSibling || (renewal && hints) ? quote : undefined),
         newSale,
         selectedSale: !!requireSelection || picked !== undefined || !!unavailableSibling,
       },
@@ -5662,7 +5672,6 @@ function OfferReview({
       saleReviewListeners.forEach((notify) => notify());
     };
   }, [assetId, csrfToken, recoveryKey, saleQuote, canStartComparison, refreshOffers]);
-  const { preview } = review;
   const chosen = state.renewalReceipt;
   const expectedReference = chosen?.reference ?? saved[0];
   if (
@@ -5692,8 +5701,6 @@ function OfferReview({
     );
   }
   const message = reviewMessage(state);
-  const renewal = review.renewalPolicyId !== null;
-  const quote = renewal ? preview : newSale;
   const receiptComparison =
     renewal &&
     refreshed?.origin === 'RECEIPT' &&
@@ -5739,7 +5746,7 @@ function OfferReview({
   const resuming = !unavailableSibling && savedSelection !== undefined && !limits && !refreshed;
   const resumed =
     resuming && !retryDraft
-      ? choices.find((id) => savedSelection && review.selections?.[id] === savedSelection)
+      ? choices.find((id) => savedSelection && hints?.[id] === savedSelection)
       : undefined;
   const explicit =
     !!unavailableSibling ||
