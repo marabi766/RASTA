@@ -33,6 +33,7 @@ import {
   signSelection,
 } from './shipments/[id]/shipment-holds';
 import {
+  readOrderHolds,
   readShipmentStock,
   reservationLines,
   reservationOrderTag,
@@ -62,7 +63,9 @@ const selection = origin.extend({
 const issue = selection.extend({ submission: z.string().min(1) });
 
 type Failure = Extract<ReservationResult, { kind: 'REFUSED' | 'UNCONFIRMED' }>;
-type ReceiptRow = Pick<StockReservation, 'id' | 'stockItemId' | 'quantity'> & { select?: string };
+export type ReceiptRow = Pick<StockReservation, 'id' | 'stockItemId' | 'quantity'> & {
+  select?: string;
+};
 export type ShipmentReservationResult = Failure | { kind: 'RECEIPT'; reservations: ReceiptRow[] };
 export type ShipmentIssueResult = Failure | { kind: 'READY'; replay: string } | { kind: 'ISSUED' };
 
@@ -131,6 +134,10 @@ export async function submitShipmentReservation(
     (snapshot.stockTag !== stamp.stockTag && snapshot.balanceTag !== pending?.heldTag)
   )
     return refused;
+
+  // Only the signed replay can recover an ambiguous write with its original key.
+  // Two fresh requests can still read an empty set concurrently. Exclusion belongs at write time.
+  if (!pending && (await readOrderHolds(session, order.id, snapshot))?.length !== 0) return refused;
 
   // A single atomic inventory command. Never reserve a subset or create a shipment here.
   const result = await reserveStock(

@@ -841,10 +841,15 @@ async function openInventory(link: HTMLAnchorElement) {
   return within(render(<>{children}</>).container);
 }
 
+function activePath(stockItemId: string): string {
+  return `/v1/stock/reservations?status=ACTIVE&stockItemId=${stockItemId}&limit=20&orderReference=${ORDER_ID}`;
+}
+
 async function startPreparation(
   stock: (productId: string) => object = () => page([]),
   current = supplier.current,
   outbound: (path: string) => object = () => page([]),
+  holds: (stockItemId: string) => object = () => page([]),
 ) {
   const session = await visit([page([])], { ...supplier, current });
   const link = screen.getByRole<HTMLAnchorElement>('link', { name: /انتخاب انبار/ });
@@ -860,6 +865,10 @@ async function startPreparation(
     if (path.startsWith('/v1/stock?')) {
       const product = new URL(path, 'http://portal.test').searchParams.get('productId');
       if (product) return { data: stock(product), correlationId };
+    }
+    if (path.startsWith('/v1/stock/reservations?')) {
+      const id = new URL(path, 'http://portal.test').searchParams.get('stockItemId');
+      if (id && path === activePath(id)) return { data: holds(id), correlationId };
     }
     throw new Error('Unexpected read');
   });
@@ -1004,6 +1013,7 @@ it('combines offers for one product and checks available stock once under the su
   const reads = gateway.mock.calls.map(([r]) => r).filter((r) => r.path.startsWith('/v1/stock'));
   expect(reads.map(({ path }) => path)).toEqual([
     `/v1/stock?limit=20&warehouseId=${origin.id}&productId=${productA}`,
+    activePath(balance(productA, 24).id),
   ]);
   for (const { method, credential } of reads) {
     expect(method ?? 'GET').toBe('GET');
@@ -1616,6 +1626,10 @@ describe('reserving confirmed order stock from the selected warehouse', () => {
   const formName = { name: 'رزرو همهٔ اقلام سفارش' };
   const retryName = { name: 'پیگیری همان درخواست رزرو' };
   const write = jest.mocked(callGatewayWrite);
+  beforeEach(() => {
+    write.mockReset();
+  });
+
   const otherWarehouse = 'WHS_01J0000000000000000000000B';
   const lines = [
     { stockItemId: 'SKI_01J0000000000000000000000A', quantity: 10 },
@@ -1679,10 +1693,6 @@ describe('reserving confirmed order stock from the selected warehouse', () => {
     const confirm = { name: 'تأیید خروج از انبار' };
     const retry = { name: 'پیگیری همان درخواست خروج' };
 
-    beforeEach(() => {
-      write.mockReset();
-    });
-
     function readHold(data: object): void {
       gateway.mockImplementation(async (request) => {
         const correlationId = 'test-hold';
@@ -1705,6 +1715,61 @@ describe('reserving confirmed order stock from the selected warehouse', () => {
       readHold(held);
       return { selected, session, row: within(row) };
     }
+
+    function stocked(id: string): object {
+      return page([{ ...available(id), reservedQuantity: 25, onHandQuantity: 55 }]);
+    }
+
+    it('keeps explicit split shipment creation and revalidates each resumed hold before issue', async () => {
+      const { link } = await startPreparation(
+        stocked,
+        supplier.current,
+        () => page([existing]),
+        (id) => page([id === first.stockItemId ? first : held]),
+      );
+      const warning = within(render(<>{await drawPreparation(link)}</>).container);
+      const selected = await openInventory(warning.getByRole<HTMLAnchorElement>('link', another));
+      expect(await selected.findByRole('form', { name: 'ایجاد محموله' })).toBeVisible();
+      expect(selected.queryByRole('form', formName)).toBeNull();
+      expect(selected.getByText('رزرو فعال اقلام سفارش')).toBeVisible();
+      expect(selected.getAllByRole('button', review)).toHaveLength(2);
+      const row = within(selected.getByRole('group', { name: `خروج رزرو ${held.id}` }));
+      readHold(held);
+      fireEvent.click(row.getByRole('button', review));
+      const issue = await row.findByRole('button', confirm);
+      readHold(consumed);
+      fireEvent.click(issue);
+      expect(await row.findByText(/امکان تأیید خروج این رزرو نیست/)).toBeVisible();
+    });
+
+    it.each([
+      ['missing line', page([])],
+      ['duplicate line', page([held, { ...held, id: 'SRV_01J00000000000000000000009' }])],
+      ['repeated id', page([{ ...held, id: first.id }])],
+      [
+        'other tenant',
+        page([{ ...held, organizationId: STRANGER, holderOrganizationId: STRANGER }]),
+      ],
+      ['other holder', page([{ ...held, holderOrganizationId: STRANGER }])],
+      ['other order', page([{ ...held, orderReference: 'ORD_01J0000000000000000000000B' }])],
+      ['other stock', page([{ ...held, stockItemId: first.stockItemId }])],
+      ['other warehouse', page([{ ...held, warehouseId: otherWarehouse }])],
+      ['partial quantity', page([{ ...held, quantity }])],
+      ['expired', page([{ ...held, expiresAt: held.createdAt }])],
+      ['expiring', page([{ ...held, expiresAt: '2099-01-01T00:00:00.000Z' }])],
+      ['released', page([{ ...consumed, status: 'RELEASED' }])],
+      ['consumed', page([consumed])],
+      ['incomplete read', page([held], 'next')],
+    ] as const)('stops without exposing any hold on %s', async (_, second) => {
+      const { selected } = await preview(stocked, supplier.current, undefined, (id) =>
+        id === first.stockItemId ? page([first]) : second,
+      );
+      expect(selected.getByText(/بررسی کامل رزروهای این سفارش ممکن نیست/)).toBeVisible();
+      expect(selected.queryByRole('form', formName)).toBeNull();
+      expect(selected.queryByRole('button', review)).toBeNull();
+      expect(selected.queryByText(first.id)).toBeNull();
+      expect(selected.queryByText(held.id)).toBeNull();
+    });
 
     it('confirms only the selected quantity once, without creating or advancing a shipment', async () => {
       const { selected, session, row } = await receipt();
@@ -2067,7 +2132,11 @@ describe('reserving confirmed order stock from the selected warehouse', () => {
         (id) => `/v1/stock?limit=20&warehouseId=${origin.id}&productId=${id}`,
       ),
     ];
-    expect(gateway.mock.calls.map(([r]) => r.path)).toEqual([...paths, ...paths]);
+    expect(gateway.mock.calls.map(([r]) => r.path)).toEqual([
+      ...paths,
+      ...lines.map(({ stockItemId }) => activePath(stockItemId)),
+      ...paths,
+    ]);
     const first = write.mock.calls[0]?.[0];
     expect(first?.idempotencyKey).toEqual(expect.any(String));
     expect(first?.replayDeadline).toEqual(expect.any(Number));
@@ -2097,6 +2166,86 @@ describe('reserving confirmed order stock from the selected warehouse', () => {
     });
     return (result.props as { children: ReactNode }).children;
   }
+
+  it('reopens the original five of ten across tabs and reloads while the receipt stays open', async () => {
+    const receipts = new Map<string, ReturnType<typeof accepted>>();
+    const requestLines = [{ stockItemId: balance(productA, 10).id, quantity }];
+    let reserved = 0;
+    const { link } = await startPreparation(
+      (id) => page([balance(id, 10 - reserved, reserved)]),
+      oneItem,
+      undefined,
+      () => page([...receipts.values()].flatMap(({ data }) => data.reservations)),
+    );
+    const tab = async () => within(render(<>{await drawPreparation(link)}</>).container);
+    const first = await tab();
+    const stale = await tab();
+    const fields = new FormData(await stale.findByRole<HTMLFormElement>('form', formName));
+    expectedWrites = 1;
+    write.mockImplementation(async ({ idempotencyKey }) => {
+      if (!idempotencyKey) throw new Error('Missing reservation key');
+      const cached = receipts.get(idempotencyKey);
+      if (cached) return cached;
+      const receipt = accepted(requestLines);
+      reserved += quantity;
+      receipts.set(idempotencyKey, receipt);
+      return receipt;
+    });
+    fireEvent.submit(await first.findByRole('form', formName));
+    expect(await first.findByText('رسید ثبت رزرو اقلام سفارش')).toBeVisible();
+    expect(await submitShipmentReservation(fields)).toMatchObject({ kind: 'REFUSED' });
+    for (const reload of [false, true]) {
+      if (reload) window.sessionStorage.clear();
+      const reopened = await tab();
+      expect(reopened.queryByRole('form', formName)).toBeNull();
+      expect(reopened.queryByText('رسید ثبت رزرو اقلام سفارش')).toBeNull();
+      expect(reopened.getByText(accepted(requestLines).data.reservations[0]!.id)).toBeVisible();
+      expect(reopened.getByRole('button', { name: 'بررسی رزرو برای خروج' })).toBeVisible();
+    }
+    expect(receipts.size).toBe(1);
+    expect(reserved).toBe(quantity);
+  });
+
+  it('can read a fully reserved order without browser storage or any free stock', async () => {
+    const held = accepted([{ stockItemId: balance(productA, 0).id, quantity }]);
+    const get = jest.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new Error('storage unavailable');
+    });
+    try {
+      const { selected } = await preview(
+        (id) => page([balance(id, 0, quantity)]),
+        oneItem,
+        undefined,
+        () => page(held.data.reservations),
+      );
+      expect(selected.getByText('رزرو فعال اقلام سفارش')).toBeVisible();
+      expect(selected.queryByRole('form', formName)).toBeNull();
+      expect(write).not.toHaveBeenCalled();
+    } finally {
+      get.mockRestore();
+    }
+  });
+
+  it.each(['active', 'inconsistent', 'unavailable'])(
+    'rechecks %s holds at confirmation despite unchanged stock',
+    async (status) => {
+      const held = accepted([{ stockItemId: balance(productA, 10).id, quantity }]);
+      let visible = false;
+      const { selected } = await preview(
+        (id) => page([balance(id, 10, status === 'inconsistent' ? 0 : quantity)]),
+        oneItem,
+        undefined,
+        () => {
+          if (visible && status === 'unavailable') throw new GatewayRequestError(503, 'outage');
+          return page(visible ? held.data.reservations : []);
+        },
+      );
+      const fields = new FormData(selected.getByRole<HTMLFormElement>('form', formName));
+      visible = true;
+      expect(await submitShipmentReservation(fields)).toMatchObject({ kind: 'REFUSED' });
+      expect(write).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     { units: 10, reload: false, loss: null },

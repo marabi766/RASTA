@@ -10,6 +10,7 @@ import {
   issueShipmentReservation,
   reviewShipmentReservation,
   submitShipmentReservation,
+  type ReceiptRow,
   type ShipmentIssueResult,
   type ShipmentReservationResult,
 } from './shipment-reservation-action';
@@ -190,18 +191,24 @@ export function ShipmentReservation({
   csrfToken,
   marker,
   replay,
+  existing,
   retryAfterSeconds,
   warehouseHref,
 }: {
   csrfToken: string;
   marker: string;
   replay: string | null;
+  existing?: ReceiptRow[] | null;
   retryAfterSeconds?: number;
   warehouseHref: string;
 }): ReactElement {
   // A reload may restore the original request, never dispatch it automatically.
   const [restored] = useState<State<ShipmentReservationResult>>(() => {
-    if (!replay || retryAfterSeconds === undefined) return tabGuard(marker, false);
+    if (!replay || retryAfterSeconds === undefined) {
+      const guard = tabGuard(marker, false);
+      // A read-only view needs no storage, but still honors an unresolved tab marker.
+      return !replay && guard?.result.kind === 'REFUSED' ? null : guard;
+    }
     const retry = new FormData();
     retry.set(CSRF_FIELD, csrfToken);
     retry.set(REPLAY_FIELD, replay);
@@ -216,14 +223,18 @@ export function ShipmentReservation({
     </ButtonLink>
   );
 
-  if (result?.kind === 'RECEIPT') {
+  const receipt = result?.kind === 'RECEIPT';
+  const rows = receipt ? result.reservations : !state && existing;
+  if (rows && rows.length > 0) {
     return (
       <div className="text-sm" dir="rtl">
         <div role="status">
-          <h3 className="font-medium">رسید ثبت رزرو اقلام سفارش</h3>
+          <h3 className="font-medium">
+            {receipt ? 'رسید ثبت رزرو اقلام سفارش' : 'رزرو فعال اقلام سفارش'}
+          </h3>
         </div>
         <ul className="my-2 divide-y divide-border">
-          {result.reservations.map(({ id, stockItemId, quantity, select }) => (
+          {rows.map(({ id, stockItemId, quantity, select }) => (
             <li key={id} className="wrap-anywhere py-2">
               شناسهٔ رزرو <Identifier>{id}</Identifier>، قلم انبار{' '}
               <Identifier>{stockItemId}</Identifier>، تعداد {formatQuantity(quantity)}
@@ -238,7 +249,12 @@ export function ShipmentReservation({
             </li>
           ))}
         </ul>
-        <p>این رسید مربوط به زمان ثبت رزروهاست. برای خروج هر قلم، ابتدا همان رزرو را بررسی کنید.</p>
+        <p>
+          {receipt
+            ? 'این رسید مربوط به زمان ثبت رزروهاست.'
+            : 'این اقلام قبلاً در همین انبار رزرو شده‌اند.'}{' '}
+          برای خروج هر قلم، ابتدا همان رزرو را بررسی کنید.
+        </p>
         {review}
       </div>
     );
@@ -261,6 +277,15 @@ export function ShipmentReservation({
             {pending || waiting ? 'در حال بررسی رزرو…' : 'پیگیری همان درخواست رزرو'}
           </Button>
         )}
+      </div>
+    );
+  if (existing === null)
+    return (
+      <div className="flex flex-col items-start gap-2">
+        <Alert tone="warning">
+          بررسی کامل رزروهای این سفارش ممکن نیست. پیش از رزرو دوباره، رزروهای انبار را بررسی کنید.
+        </Alert>
+        {review}
       </div>
     );
   if (!replay)
