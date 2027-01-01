@@ -575,6 +575,54 @@ describe('new sale after losing the tab receipt', () => {
     tokens: { sampleA: 'fresh-sale-a', sampleB: 'fresh-sale-b' },
   } as const;
 
+  it('scopes both lookups to a valid UTC quote day and discards earlier choices on edit', async () => {
+    recovery
+      .mockResolvedValueOnce({ kind: 'CHOICES', choices: saleList.choices })
+      .mockResolvedValueOnce(saleList)
+      .mockResolvedValueOnce(pendingReview);
+    render(<InsuranceReview {...saleProps} review={sale} />);
+    const day = screen.getByRole('textbox', { name: /روز دریافت پیشنهاد اولیه/ });
+    const setDay = (value: string): void => {
+      fireEvent.change(day, { target: { value } });
+    };
+    expect(day).toHaveAttribute('dir', 'ltr');
+    expect(day.closest('[dir="rtl"]')).toBeInTheDocument();
+    setDay('۲۰۲۷-۰۲-۲۹');
+    expect(day).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.getByRole('button', lookup)).toBeDisabled();
+    expect(screen.getByRole('button', savedSales)).toBeDisabled();
+    expect(recovery).not.toHaveBeenCalled();
+
+    const quoteDay = '2028-02-29';
+    const choices = { name: 'انتخاب رسید خرید بیمه' };
+    setDay('۲۰۲۸-۰۲-۲۹');
+    fireEvent.click(screen.getByRole('button', lookup));
+    expect(await screen.findByRole('group', choices)).toBeVisible();
+    setDay('2028-03-01');
+    setDay(quoteDay);
+    expect(screen.queryByRole('group', choices)).toBeNull();
+    fireEvent.click(screen.getByRole('button', savedSales));
+    fireEvent.click(await screen.findByRole('button', inspectPending));
+    expect(await screen.findByRole('button', reconcilePending)).toBeVisible();
+    setDay('');
+    expect(screen.queryByRole('button', reconcilePending)).toBeNull();
+    expect(screen.queryByRole('group', choices)).toBeNull();
+    expect(recovery.mock.calls.map((call) => call.slice(3))).toEqual([
+      ['PRICE_CHOICES', quoteDay],
+      ['SAVED_CHOICES', quoteDay],
+      [{ inspectPending: saleList.choices[0] }],
+    ]);
+    for (const [asset, slot, form] of recovery.mock.calls) {
+      expect([asset, slot, ...form.entries()]).toEqual([
+        sale.assetId,
+        sale.recoveryKey,
+        [CSRF_FIELD, review.csrfToken],
+      ]);
+    }
+    expect(submitNewSaleChoice).not.toHaveBeenCalled();
+    expect(action).not.toHaveBeenCalled();
+  });
+
   it('asks the owner to pick one saved purchase and keeps both choices out of markup and storage', async () => {
     const choices = ['sealed-older-choice', 'sealed-newer-choice'];
     const selected = { ...receipt, offer: { ...receipt.offer, deductibleMinor: '35001' } };

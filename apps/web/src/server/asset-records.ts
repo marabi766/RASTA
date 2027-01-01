@@ -2452,6 +2452,7 @@ async function openInsuranceReference(
 }
 
 const receiptChoiceMode = z.strictObject({ choice: z.string().min(1).max(RECOVERY_MAX_LENGTH) });
+const saleQuoteDay = z.iso.date();
 const saleReceiptMode = z.union([
   z.enum(['PRICE_CHOICES', 'SAVED_CHOICES']),
   z.strictObject({ inspectPending: receiptChoiceMode.shape.choice }),
@@ -2528,12 +2529,16 @@ export async function recoverInsuranceNewSale(
   assetId: string,
   recoveryKey: string,
   mode: SaleReceiptMode = 'PRICE_CHOICES',
+  quoteDay?: string,
 ): Promise<InsuranceRecoveryResult | undefined> {
   const parsed = saleReceiptMode.safeParse(mode);
-  if (!parsed.success) return { kind: 'UNVERIFIED' };
+  const day = saleQuoteDay.optional().safeParse(quoteDay);
+  if (!parsed.success || !day.success || (day.data && typeof parsed.data !== 'string'))
+    return { kind: 'UNVERIFIED' };
   return recoverInsuranceReceipt(session, assetId, {
     operation: 'NEW_SALE_RECOVERY',
     recoveryKey,
+    ...(day.data && { quoteDay: day.data }),
     ...receiptTarget(parsed.data),
   });
 }
@@ -2579,8 +2584,8 @@ const recoveryProofPurposes = {
   RENEWAL_REVIEW_RECOVERY: 'rasta:insurance-renewal-review-recovery:v1',
 } as const;
 
-// The session slot pins an open sale form to its original scope. Only authenticated
-// review terms may narrow a lookup. Only explicit status uses the original key.
+// The session slot pins an open sale form to its original scope. The optional
+// quote day narrows lost-reference searches only. Only status uses the original key.
 async function recoverInsuranceReceipt(
   session: WebSession,
   assetId: string,
@@ -2606,6 +2611,7 @@ async function recoverInsuranceReceipt(
     | {
         operation: 'NEW_SALE_RECOVERY';
         recoveryKey: string;
+        quoteDay?: string;
         choice?: unknown;
         savedOnly?: true;
         pendingAction?: 'INSPECT' | 'RECONCILE';
@@ -2674,6 +2680,7 @@ async function recoverInsuranceReceipt(
     | {
         choice: string;
         exp: number;
+        quoteDay?: string;
         source?: string;
         unresolved?: boolean;
         pending?: z.infer<typeof pendingSaleTerms>;
@@ -2699,6 +2706,10 @@ async function recoverInsuranceReceipt(
         .strictObject({
           choice: choiceSchema,
           exp: z.int().positive(),
+          quoteDay:
+            target.operation === 'NEW_SALE_RECOVERY'
+              ? saleQuoteDay.optional()
+              : z.never().optional(),
           source: priceChoices ? opaqueBinding : z.never().optional(),
           unresolved: pendingAction
             ? z.literal(true)
@@ -2718,6 +2729,14 @@ async function recoverInsuranceReceipt(
     }
   }
   if (pendingAction && !selected) return { kind: 'UNVERIFIED' };
+  // Follow-up reads inherit the day exclusively from the authenticated choice.
+  const quoteDay =
+    target.operation === 'NEW_SALE_RECOVERY'
+      ? selected
+        ? selected.quoteDay
+        : target.quoteDay
+      : undefined;
+  const dayScope = quoteDay ? [quoteDay] : [];
   // Only an authenticated choice may carry the saved-only scope into a selection.
   const savedOnly =
     !pendingAction &&
@@ -2730,6 +2749,11 @@ async function recoverInsuranceReceipt(
   if (expired()) return { kind: 'EXPIRED' };
   if ((review || priceChoices || savedOnly || pendingAction) && !fresh) return { kind: 'DENIED' };
   if (fresh?.kind !== 'OK' || (renewal && !fresh.renewal)) return { kind: 'UNAVAILABLE' };
+  const expectedStart = quoteDay
+    ? new Date(`${quoteDay}T00:00:00.000Z`).setUTCHours(24, 0, 0, 0)
+    : fresh.renewal
+      ? renewalStart(fresh.renewal.validTo)
+      : undefined;
   // Eligibility can roll over between listing and selection. Policy identity,
   // dates and monetary terms must still match the owner's original list.
   const source =
@@ -2794,6 +2818,7 @@ async function recoverInsuranceReceipt(
     path: `/v1/assets/${encodeURIComponent(assetId)}/insurance-simulations`,
     body: {
       operation: target.operation,
+      ...(quoteDay && { quoteDay }),
       ...(savedOnly && { savedOnly: true }),
       ...((target.operation === 'NEW_SALE_RECOVERY' || priceChoices) && {
         includePriceChoices: true,
@@ -2851,7 +2876,7 @@ async function recoverInsuranceReceipt(
       return { kind: 'UNAVAILABLE' };
     const { selection, ownershipBinding, reviewProof, renewalWindowClosed } = result.data;
     const { sample, window, offer } = selection;
-    if (fresh.renewal && Date.parse(window.validFrom) !== renewalStart(fresh.renewal.validTo))
+    if (expectedStart !== undefined && Date.parse(window.validFrom) !== expectedStart)
       return { kind: 'UNAVAILABLE' };
     const proof = createHmac('sha256', session.accessToken)
       .update(
@@ -2864,6 +2889,7 @@ async function recoverInsuranceReceipt(
           assetId,
           ...(renewal ? [renewalPolicyId] : []),
           submissionId,
+          ...dayScope,
           selected.choice,
           ownershipBinding,
           sample,
@@ -2890,6 +2916,7 @@ async function recoverInsuranceReceipt(
     // cannot authorize dispatch, open a saved receipt or extend the list's life.
     const reference = await new EncryptJWT({
       choice: selected.choice,
+      ...(quoteDay && { quoteDay }),
       ...(source && { source }),
       unresolved: true,
       pending: { selection, ownershipBinding },
@@ -2938,6 +2965,7 @@ async function recoverInsuranceReceipt(
           ...(renewal ? [renewalPolicyId] : []),
           ...(review?.renewalTerms ? [review.renewalTerms.ownershipBinding] : []),
           submissionId,
+          ...dayScope,
           ...(review && terms
             ? [
                 review.sample,
@@ -2969,6 +2997,7 @@ async function recoverInsuranceReceipt(
       choices.map((choice) =>
         new EncryptJWT({
           choice,
+          ...(quoteDay && { quoteDay }),
           ...(source && { source }),
           ...(unresolved !== undefined && { unresolved }),
         })
@@ -3017,7 +3046,7 @@ async function recoverInsuranceReceipt(
       ))
   )
     return { kind: 'UNVERIFIED' };
-  if (fresh.renewal && Date.parse(window.validFrom) !== renewalStart(fresh.renewal.validTo))
+  if (expectedStart !== undefined && Date.parse(window.validFrom) !== expectedStart)
     return { kind: 'UNAVAILABLE' };
   const expected = createHmac('sha256', session.accessToken)
     .update(
@@ -3028,6 +3057,7 @@ async function recoverInsuranceReceipt(
         assetId,
         ...(renewal ? [renewalPolicyId] : []),
         submissionId,
+        ...dayScope,
         result.data.reference,
         result.data.ownershipBinding,
         sample,

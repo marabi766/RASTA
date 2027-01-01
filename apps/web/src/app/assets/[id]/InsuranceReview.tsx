@@ -3831,6 +3831,8 @@ function unansweredChoice(result: LostReceiptState | null): string | undefined {
   return undefined;
 }
 
+const originalQuoteDay = z.iso.date();
+
 function LostReceiptLookup({
   review,
   reviewedOffer,
@@ -3850,6 +3852,10 @@ function LostReceiptLookup({
 }: LostReceiptProps): ReactElement {
   const renewal = review.renewalPolicyId !== null;
   const [open, setOpen] = useState(false);
+  const [dayInput, setDayInput] = useState('');
+  const [dayEdited, setDayEdited] = useState(false);
+  const quoteDay = toLatinDigits(dayInput);
+  const invalidDay = quoteDay !== '' && !originalQuoteDay.safeParse(quoteDay).success;
   const attemptInput = useRef<HTMLInputElement>(null);
   const [validAttempt, setValidAttempt] = useState(false);
   const [exact, setExact] = useState(false);
@@ -3857,7 +3863,7 @@ function LostReceiptLookup({
   const checkingUnanswered = checkedGroup === 'inspect' || checkedGroup === 'reconcile';
   const fromSavedList = checkedGroup === 'saved' || checkingUnanswered;
   const [chosenNumber, setChosenNumber] = useState<string>();
-  const [response, check, pending] = useActionState<
+  const [lastResponse, check, pending] = useActionState<
     LostReceiptState | null,
     | string
     | { choice: string }
@@ -3953,14 +3959,16 @@ function LostReceiptLookup({
           'ATTEMPT',
         );
       }
+      if (invalidDay) return { kind: 'UNVERIFIED' };
       const savedOnly = reference && 'savedOnly' in reference;
-      if (savedOnly && !reviewedOffer && review.renewalPolicyId === null) {
+      if ((savedOnly || (!reference && quoteDay)) && !reviewedOffer && !renewal) {
         if (!isReference(review.recoveryKey)) return { kind: 'UNVERIFIED' };
         return await submitNewSaleRecovery(
           review.assetId,
           review.recoveryKey,
           form,
-          'SAVED_CHOICES',
+          savedOnly ? 'SAVED_CHOICES' : 'PRICE_CHOICES',
+          quoteDay || undefined,
         );
       }
       if ((reference && 'listPrices' in reference) || (savedOnly && !reviewedOffer)) {
@@ -4008,6 +4016,8 @@ function LostReceiptLookup({
       return { kind: 'UNAVAILABLE' };
     }
   }, null);
+  // Restoring a previous day still requires a fresh list and ownership check.
+  const response = dayEdited ? null : lastResponse;
   const result = pending ? null : response;
   const canListSaved =
     (renewal
@@ -4091,14 +4101,51 @@ function LostReceiptLookup({
             : 'اگر به رسید دسترسی ندارید، می‌توانید وضعیت درخواست قبلی خرید بیمه برای همین دارایی را بررسی کنید.'}{' '}
         درخواست تازه‌ای برای شبیه‌سازی، صدور یا پرداخت ارسال نمی‌شود.
       </p>
+      {!renewal && !reviewedOffer && (
+        <Field
+          label="روز دریافت پیشنهاد اولیه (میلادی، UTC، اختیاری)"
+          hint={
+            <>
+              برای محدود کردن جست‌وجو، تاریخ دریافت قیمت را به وقت جهانی بنویسید، مثلاً{' '}
+              <bdi dir="ltr">2028-02-29</bdi>. دورهٔ پوشش پیشنهادی از روز بعد شروع می‌شود.
+            </>
+          }
+          error={
+            invalidDay ? 'تاریخ معتبر را به ترتیب سال، ماه و روز با خط تیره وارد کنید.' : undefined
+          }
+        >
+          {(control) => (
+            <input
+              {...control}
+              className={controlClassName}
+              type="text"
+              dir="ltr"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="YYYY-MM-DD"
+              value={dayInput}
+              disabled={pending}
+              onChange={(event) => {
+                setDayInput(event.currentTarget.value);
+                setDayEdited(true);
+                setExact(false);
+                setCheckedGroup(undefined);
+                setChosenNumber(undefined);
+                setValidAttempt(false);
+              }}
+            />
+          )}
+        </Field>
+      )}
       <Button
         type="button"
         tone="secondary"
-        disabled={pending}
+        disabled={pending || invalidDay}
         aria-label={label + policyLabel}
         aria-busy={pending && !checkedGroup}
         onClick={() => {
           onStart?.();
+          setDayEdited(false);
           setExact(false);
           setCheckedGroup(undefined);
           setChosenNumber(undefined);
@@ -4112,11 +4159,12 @@ function LostReceiptLookup({
         <Button
           type="button"
           tone="secondary"
-          disabled={pending}
+          disabled={pending || invalidDay}
           aria-busy={pending && checkedGroup === 'saved'}
           aria-label={savedLabel + policyLabel}
           onClick={() => {
             onStart?.();
+            setDayEdited(false);
             setExact(false);
             setCheckedGroup('saved');
             setChosenNumber(undefined);

@@ -2918,6 +2918,8 @@ describe('reading', () => {
         });
 
         describe('new-sale receipt without browser state', () => {
+          const originalQuoteDay = '2027-01-10';
+          const previousQuoteDay = '2027-01-09';
           const selection = {
             kind: 'REVIEWED',
             sample: 'sampleB',
@@ -2945,6 +2947,7 @@ describe('reading', () => {
             saleAdapterProof?: string,
             review?: { coverageOverlap: boolean; offer: typeof selected },
             choice?: string,
+            quoteDay?: string,
           ): string {
             const offer = review?.offer ?? selected;
             return createHmac('sha256', manager.accessToken)
@@ -2957,6 +2960,7 @@ describe('reading', () => {
                   actor,
                   ASSET,
                   headers.get('Idempotency-Key'),
+                  ...(quoteDay ? [quoteDay] : []),
                   receipt.reference,
                   binding,
                   'sampleB',
@@ -3210,19 +3214,49 @@ describe('reading', () => {
             );
           });
 
+          it('refuses malformed quote days or missing CSRF before any lookup', async () => {
+            const slot = await saleSlot();
+            const form = new FormData();
+            form.set(CSRF_FIELD, manager.csrfToken);
+            const blocked = answering([]);
+            await withFetch(blocked.impl, async () => {
+              for (const day of ['', '2027-02-29', '2027-1-10', '2027-01-10T00:00:00Z']) {
+                expect(
+                  await submitNewSaleRecovery(ASSET, slot, form, 'PRICE_CHOICES', day),
+                ).toEqual({
+                  kind: 'UNVERIFIED',
+                });
+              }
+              form.delete(CSRF_FIELD);
+              expect(
+                await submitNewSaleRecovery(ASSET, slot, form, 'SAVED_CHOICES', originalQuoteDay),
+              ).toEqual({
+                kind: 'REFUSED',
+                reason: 'CSRF',
+              });
+            });
+            expect(blocked.urls).toEqual([]);
+          });
+
           it.each([
-            { reviewed: false, unresolved: undefined },
-            { reviewed: true, unresolved: undefined },
-            { reviewed: false, unresolved: true },
-            { reviewed: false, unresolved: false },
+            { reviewed: false, unresolved: undefined, quoteDay: undefined },
+            { reviewed: true, unresolved: undefined, quoteDay: undefined },
+            { reviewed: false, unresolved: true, quoteDay: undefined },
+            { reviewed: false, unresolved: false, quoteDay: undefined },
+            { reviewed: false, unresolved: undefined, quoteDay: originalQuoteDay },
+            { reviewed: false, unresolved: true, quoteDay: originalQuoteDay },
+            { reviewed: false, unresolved: false, quoteDay: previousQuoteDay },
           ])(
-            'binds choices and selected receipt to the owner, challenge and review ($reviewed, unresolved $unresolved)',
-            async ({ reviewed, unresolved }) => {
+            'binds choices and selected receipt to owner, challenge, review $reviewed, unresolved $unresolved and day $quoteDay',
+            async ({ reviewed, unresolved, quoteDay }) => {
               const savedOnly = unresolved !== undefined;
               const slot = await saleSlot();
               const reference = reviewed ? (await confirmationForm()).recoveryReference : null;
+              const otherReview = (await confirmationForm()).recoveryReference;
               const form = new FormData();
               form.set(CSRF_FIELD, manager.csrfToken);
+              // A fresh recovery can show the recorded terms after the quote expired.
+              if (quoteDay) jest.setSystemTime(new Date(both.window.validTo));
               const list = () =>
                 reference
                   ? submitReviewedNewSaleRecovery(ASSET, slot, reference, form)
@@ -3231,6 +3265,7 @@ describe('reading', () => {
                       slot,
                       form,
                       savedOnly ? 'SAVED_CHOICES' : 'PRICE_CHOICES',
+                      quoteDay,
                     );
               const operation = reviewed ? 'NEW_SALE_REVIEW_RECOVERY' : 'NEW_SALE_RECOVERY';
               const choices = ['sc1_' + '1'.repeat(64), 'sc1_' + '2'.repeat(64)];
@@ -3238,6 +3273,7 @@ describe('reading', () => {
               const request = {
                 operation,
                 receipt: 'BOUND_V1',
+                ...(quoteDay && { quoteDay }),
                 ...(!reviewed && { includePriceChoices: true }),
                 ...(savedOnly && { savedOnly: true }),
                 ...(reviewed && {
@@ -3252,6 +3288,7 @@ describe('reading', () => {
                 'extra',
                 'swapped status',
                 'wrong scope',
+                ...(quoteDay ? ['missing day', 'wrong day'] : []),
                 'valid',
               ];
               for (const variant of variants) {
@@ -3271,6 +3308,9 @@ describe('reading', () => {
                         variant === 'replayed'
                           ? 'stale'
                           : new Headers(init?.headers).get('Idempotency-Key'),
+                        ...(quoteDay && variant !== 'missing day'
+                          ? [variant === 'wrong day' ? '2027-01-08' : quoteDay]
+                          : []),
                         ...(reviewed
                           ? [
                               'sampleB',
@@ -3318,7 +3358,6 @@ describe('reading', () => {
                 const choose = (token = choice) =>
                   submitNewSaleChoice(ASSET, slot, token, reference, form);
                 const denied = answering([]);
-                const otherReview = (await confirmationForm()).recoveryReference;
                 await withFetch(denied.impl, async () => {
                   form.delete(CSRF_FIELD);
                   expect(await choose()).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
@@ -3329,7 +3368,7 @@ describe('reading', () => {
                   expect(await choose(choices[1])).toEqual({ kind: 'UNVERIFIED' });
                   expect(await choose('x' + choice)).toEqual({ kind: 'UNVERIFIED' });
                   expect(await submitNewSaleChoice(ASSET, slot, choice, otherReview, form)).toEqual(
-                    { kind: 'UNVERIFIED' },
+                    { kind: quoteDay ? 'EXPIRED' : 'UNVERIFIED' },
                   );
                   for (const actor of [
                     SESSION,
@@ -3368,11 +3407,12 @@ describe('reading', () => {
                         saleAdapterProof,
                         reviewed ? { coverageOverlap: false, offer: selected } : undefined,
                         signed,
+                        quoteDay,
                       ),
                     }).impl(url, init);
                   }, choose);
                   expect(read).toEqual(
-                    signed === choices[1]
+                    signed === choices[1] && quoteDay !== previousQuoteDay
                       ? {
                           kind: 'SIMULATED',
                           policyLookup: expect.any(String),
@@ -3396,7 +3436,8 @@ describe('reading', () => {
             },
           );
 
-          it('inspects only an unresolved saved sale and binds the status read to its original terms', async () => {
+          it.each([undefined, originalQuoteDay])('pending sale for %s', async (quoteDay) => {
+            const dayScope = quoteDay ? [quoteDay] : [];
             const slot = await saleSlot();
             const form = new FormData();
             form.set(CSRF_FIELD, manager.csrfToken);
@@ -3428,6 +3469,7 @@ describe('reading', () => {
                 operation: 'NEW_SALE_RECOVERY',
                 receipt: 'BOUND_V1',
                 includePriceChoices: true,
+                ...(quoteDay && { quoteDay }),
                 ...fields,
               },
             ];
@@ -3442,11 +3484,12 @@ describe('reading', () => {
                     'NEW_SALE_RECOVERY',
                     ...scope,
                     key,
+                    ...dayScope,
                     unresolved,
                     [choice],
                   ),
                 })),
-                () => submitNewSaleRecovery(ASSET, slot, form, 'SAVED_CHOICES'),
+                () => submitNewSaleRecovery(ASSET, slot, form, 'SAVED_CHOICES', quoteDay),
               );
               if (result.kind !== 'CHOICES') throw new Error('Missing saved sale choice');
               return result.choices[0]!;
@@ -3464,6 +3507,15 @@ describe('reading', () => {
             const blocked = answering([]);
             await withFetch(blocked.impl, async () => {
               expect(await inspect(settled)).toEqual({ kind: 'UNVERIFIED' });
+              expect(
+                await submitNewSaleRecovery(
+                  ASSET,
+                  slot,
+                  form,
+                  { inspectPending: token },
+                  previousQuoteDay,
+                ),
+              ).toEqual({ kind: 'UNVERIFIED' });
               expect(await inspect(choice)).toEqual({ kind: 'UNVERIFIED' });
               expect(await reconcile(token)).toEqual({ kind: 'UNVERIFIED' });
               expect(
@@ -3502,6 +3554,7 @@ describe('reading', () => {
                     'rasta:insurance-new-sale-pending-review:v1',
                     ...scope,
                     key,
+                    ...dayScope,
                     signedChoice,
                     binding,
                     ...terms(offer),
@@ -3531,7 +3584,9 @@ describe('reading', () => {
             });
             if (reviewed.kind !== 'PENDING_REVIEW' || reviewed.renewalWindowClosed)
               throw new Error('Missing sealed sale terms');
-            expect(await inspection(choice, true, selected, true)).toEqual({ kind: 'UNAVAILABLE' });
+            expect(await inspection(choice, true, selected, true)).toEqual({
+              kind: 'UNAVAILABLE',
+            });
             expect(calls.splice(0)).toEqual([
               request({ pendingReview: { action: 'INSPECT', choice } }),
             ]);
@@ -3574,6 +3629,7 @@ describe('reading', () => {
                       'rasta:insurance-new-sale-recovery:v1',
                       ...scope,
                       key,
+                      ...dayScope,
                       receipt.reference,
                       binding,
                       ...terms(offer),
