@@ -636,6 +636,94 @@ const supplierOperations = [
   ...supplierReceipts,
 ] as const;
 
+const credentialPicker = 'مسیر انتخاب سند برای درخواست صلاحیت تأمین‌کننده';
+
+function expectCredentialRoutes(modules: ProvinceModule[], suppliers: boolean): void {
+  withDeploymentGates(JSON.stringify({ provinceId, modules }), (gates) => {
+    expect(gates.provinceApiEnabled('/v1/documents')).toBe(true);
+    expect(gates.provinceApiEnabled('/v1/suppliers')).toBe(suppliers);
+  });
+}
+
+it('checks the credential picker against both routes in proposed and retained plans', async () => {
+  const modules: ProvinceModule[] = ['insurance', 'parts', 'procurement'];
+  boot(modules);
+  const running = provinceProfile();
+  await expectLocalOnly(async () => {
+    toggle('سفارش مستقیم قطعات');
+    toggle('تجمیع تقاضاها');
+    const exported = download();
+    const removed = JSON.parse(exported).modules;
+    expect(removed).toEqual(['insurance']);
+    expectCredentialRoutes(removed, false);
+    expect(screen.getByText('عملیاتی که مسدود می‌شوند').nextElementSibling).toHaveTextContent(
+      credentialPicker,
+    );
+    toggle(credentialPicker);
+    expect(getPlan()).toBeNull();
+    const missing = within(screen.getByRole('alert')).getByRole('listitem');
+    expect(missing).toHaveTextContent(credentialPicker);
+    expect(
+      within(missing)
+        .getAllByRole('link')
+        .map((link) => link.textContent),
+    ).toEqual(['سفارش مستقیم قطعات', 'تجمیع تقاضاها']);
+
+    toggle('سفارش مستقیم قطعات');
+    const proposed = JSON.parse(download()).modules;
+    expect(proposed).toEqual(['insurance', 'parts']);
+    expectCredentialRoutes(proposed, true);
+    expect(screen.getByText('عملیاتی که فعال می‌مانند').nextElementSibling).toHaveTextContent(
+      credentialPicker,
+    );
+
+    reset();
+    pick(file(exported));
+    await fileReview().findByText(fileConflict);
+    expect(fileReview().getByRole('alert')).toHaveTextContent(credentialPicker);
+    fireEvent.click(fileReview().getByRole('button', { name: keepCurrentName }));
+    toggle('حفظ تجمیع تقاضاها');
+    expect(fileReview().queryByText(fileConflict)).toBeNull();
+    confirmReplacement();
+    const retained = JSON.parse(download()).modules;
+    expect(retained).toEqual(['insurance', 'procurement']);
+    expectCredentialRoutes(retained, true);
+    expect(screen.getByText('عملیاتی که فعال می‌مانند').nextElementSibling).toHaveTextContent(
+      credentialPicker,
+    );
+    expect(requiredOperations().getByRole('checkbox', { name: credentialPicker })).toBeChecked();
+    expect(provinceProfile()).toBe(running);
+    expect(running.modules).toEqual(modules);
+  });
+});
+
+it.each(['/v1/documents', '/v1/suppliers'])(
+  'blocks the credential picker when only %s closes despite an available qualification route',
+  async (closedPath) => {
+    const gate = jest.mocked(provinceApiAvailable);
+    const { provinceApiAvailable: available } =
+      jest.requireActual<typeof import('@/lib/province-api')>('@/lib/province-api');
+    gate.mockImplementation(
+      (path, hasModule, hasService) =>
+        available(path, hasModule, hasService) && (path !== closedPath || hasModule('parts')),
+    );
+    try {
+      boot(['parts', 'procurement']);
+      await expectLocalOnly(async () => {
+        toggle(credentialPicker);
+        toggle('سفارش مستقیم قطعات');
+        const retained = screen.getByText('عملیاتی که فعال می‌مانند').nextElementSibling;
+        expect(retained).toHaveTextContent('ثبت یا اصلاح درخواست صلاحیت تأمین‌کننده');
+        expect(retained).not.toHaveTextContent(credentialPicker);
+        expect(screen.getByRole('alert')).toHaveTextContent(credentialPicker);
+        expect(getPlan()).toBeNull();
+      });
+    } finally {
+      gate.mockImplementation(available);
+    }
+  },
+);
+
 it.each([...supplierQualificationRequests, ...supplierOversight, ...supplierReceipts])(
   'requires explicit restoration of %s only after the last supplier provider is removed',
   async (path, label) => {
@@ -789,6 +877,9 @@ it('previews supplier access through RFQ prerequisites without granting it', asy
     fireEvent.click(within(preview).getByRole('button', { name: confirmAddition }));
     const review = screen.getByRole('group', { name: 'اثر طرح بر عملیات استان' });
     const added = within(review).getByText('عملیاتی که فعال می‌شوند').nextElementSibling;
+    expect(added).toHaveTextContent(credentialPicker);
+    expect(requiredOperations().queryByRole('checkbox', { name: credentialPicker })).toBeNull();
+    expect(review).toHaveTextContent('مجوز دسترسی متقاضی به اسناد جداگانه بررسی می‌شود.');
     expect(review).toHaveTextContent('مجوز هر کاربر همچنان به نقش و سازمان او بستگی دارد.');
     expect(within(review).queryByRole('link')).toBeNull();
     withDeploymentGates(JSON.stringify({ provinceId, modules }), (gates) => {
