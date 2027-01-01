@@ -12,7 +12,7 @@ import {
 } from '../access/access';
 import { isUniqueViolation } from '../shared/prisma-errors';
 import { transactionNow } from '../shared/clock';
-import { SupplierRepository } from './supplier.repository';
+import { SupplierRepository, type ReviewQueueFilter } from './supplier.repository';
 import { page, requireActor } from './supplier.service';
 import {
   assertNoBlockingQualification,
@@ -422,8 +422,23 @@ export class QualificationService {
     assertCanReviewQualifications();
     assertSuppliersEnabled(this.env.RASTA_PROVINCE_PROFILE);
 
+    let exclude: ReviewQueueFilter['exclude'];
+    if (query.actionable === 'true') {
+      const { userId, subject } = currentActor({ requirePlatformUserId: true });
+      // Mirror isMemberOfOrganization even when the selected tenant is absent
+      // from the memberships, and decide() even after a submitter has left.
+      const { organizationId, organizationIds } = getContext();
+      const memberships = new Set(organizationIds);
+      if (organizationId) memberships.add(organizationId);
+      exclude = {
+        organizationIds: [...memberships],
+        submitters: subject ? [userId, subject] : [userId],
+      };
+    }
+
     const rows = await this.repository.listForReview({
       state: query.state,
+      ...(exclude ? { exclude } : {}),
       ...(query.capability ? { capability: query.capability } : {}),
       ...(query.cursor ? { cursor: query.cursor } : {}),
       limit: query.limit,

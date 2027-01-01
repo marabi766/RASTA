@@ -84,6 +84,62 @@ afterEach(() => {
 });
 
 describe('supplier qualification review queue', () => {
+  describe('reviewers with a platform identity', () => {
+    const actorId = 'USR-DECIDER';
+    beforeEach(() => {
+      const accessToken = actingAccessToken(REVIEWER, ['UNION_ADMIN'], {
+        sub: SESSION.subject,
+        rasta_uid: actorId,
+        org_ids: [REVIEWER, OTHER],
+      });
+      jest.mocked(currentSession).mockResolvedValue({ ...SESSION, accessToken });
+    });
+
+    it('requests actionable submissions on every page without exposing the reviewer in the URL', async () => {
+      const query = { capability: 'GOODS_SUPPLY', limit: 1 } as const;
+      const url = `${QUEUE}?state=SUBMITTED&limit=1&actionable=true&capability=GOODS_SUPPLY`;
+      answer({ items: [SUBMISSION], nextCursor: FIRST, hasMore: true });
+      expect(await fetchSupplierReviewQueue(query)).toStrictEqual({
+        kind: 'OK',
+        data: { items: [SUMMARY], nextCursor: FIRST, hasMore: true },
+      });
+      answer(page({ ...SUBMISSION, id: SECOND }));
+      expect(await fetchSupplierReviewQueue({ ...query, cursor: FIRST })).toStrictEqual({
+        kind: 'OK',
+        data: page({ ...SUMMARY, id: SECOND }),
+      });
+      expect(fetch).toHaveBeenNthCalledWith(1, url, expect.objectContaining({ method: 'GET' }));
+      expect(fetch).toHaveBeenNthCalledWith(2, `${url}&cursor=${FIRST}`, expect.anything());
+    });
+
+    it.each([
+      { supplierOrganizationId: REVIEWER, decisionNote: undefined },
+      { supplierOrganizationId: OTHER, decisionNote: undefined },
+      { submittedBy: actorId },
+      { submittedBy: SESSION.subject },
+    ])('rejects a conflicting actionable response without a broader retry %j', async (conflict) => {
+      answer(page({ ...SUBMISSION, ...conflict }));
+      expect(await fetchSupplierReviewQueue()).toStrictEqual({ kind: 'UNAVAILABLE' });
+      expect(fetch).toHaveBeenCalledTimes(1);
+    });
+
+    it('preserves decided history with the private note omitted for a member', async () => {
+      answer(
+        page({
+          ...APPROVAL,
+          supplierOrganizationId: OTHER,
+          submittedBy: SESSION.subject,
+          decisionNote: undefined,
+        }),
+      );
+      expect(await fetchSupplierReviewQueue({ state: 'APPROVED' })).toStrictEqual({
+        kind: 'OK',
+        data: page({ ...SUMMARY, state: 'APPROVED', current: true }),
+      });
+      expect(fetch).toHaveBeenCalledWith(`${QUEUE}?state=APPROVED&limit=20`, expect.anything());
+    });
+  });
+
   it('uses the pinned union role, GET and the submitted default, returning only navigation fields', async () => {
     const accessToken = actingAccessToken(OTHER, ['OPERATOR'], {
       org_ids: [OTHER, REVIEWER],

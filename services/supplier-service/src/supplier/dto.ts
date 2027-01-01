@@ -343,8 +343,18 @@ export const reviewQueueQuerySchema = cursorPaginationSchema
   .extend({
     state: z.enum(QUALIFICATION_STATES).prefault('SUBMITTED'),
     capability: capability.optional(),
+    actionable: z
+      .literal('true')
+      .optional()
+      .describe(
+        'SUBMITTED only. Exclude the signed-in platform reviewer’s organizations and own submissions before pagination.',
+      ),
   })
-  .strict();
+  .strict()
+  .refine((query) => !query.actionable || query.state === 'SUBMITTED', {
+    path: ['actionable'],
+    message: 'Only submitted qualifications can be actionable',
+  });
 
 export type ReviewQueueQuery = z.infer<typeof reviewQueueQuerySchema>;
 

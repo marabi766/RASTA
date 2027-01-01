@@ -1,5 +1,7 @@
 import { isRastaError, runWithContext, type RequestContext } from '@rasta/nest-common';
+import type { PrismaService } from '../prisma/prisma.service';
 import { QualificationService } from './qualification.service';
+import { SupplierRepository } from './supplier.repository';
 import {
   aQualification,
   aSupplier,
@@ -530,6 +532,111 @@ describe('rejecting', () => {
 });
 
 describe('the review queue', () => {
+  const reviewer: RequestContext = {
+    requestId: 'req-review',
+    correlationId: 'corr-review',
+    authType: 'USER',
+    userId: 'USR_OPERATOR',
+    platformUserId: true,
+    subject: 'sub-operator',
+    roles: ['UNION_ADMIN'],
+    organizationId: 'ORG_SELECTED',
+    organizationIds: ['ORG_SECONDARY'],
+    startedAt: 0,
+  };
+
+  it('skips a full page of conflicts before the lookahead and continues from the last eligible row', async () => {
+    const row = (id: string, organizationId: string, submittedBy = 'USR_OTHER') => {
+      const supplier = aSupplier({ id: `SUP_${id}`, organizationId });
+      return {
+        ...aQualification({ id, supplierId: supplier.id, organizationId, submittedBy }),
+        supplier,
+      };
+    };
+    const rows = [
+      row('QLF_1', 'ORG_SELECTED'),
+      row('QLF_2', 'ORG_SECONDARY'),
+      row('QLF_3', 'ORG_3', 'USR_OPERATOR'),
+      row('QLF_4', 'ORG_4', 'sub-operator'),
+      row('QLF_5', 'ORG_5'),
+      row('QLF_6', 'ORG_6'),
+      row('QLF_7', 'ORG_7', 'USR_OPERATOR'),
+      row('QLF_8', 'ORG_8'),
+      row('QLF_9', 'ORG_9', 'sub-operator'),
+    ];
+    // Exercise the service and repository together. Only the driver is in memory.
+    type Exclusion = { notIn: string[] };
+    type Where = {
+      id?: { gt: string };
+      organizationId?: Exclusion;
+      supplier?: { organizationId: Exclusion };
+      submittedBy?: Exclusion;
+    };
+    const findMany = jest.fn(({ where, take }: { where: Where; take: number }) =>
+      rows
+        .filter(
+          (item) =>
+            (!where.id || item.id > where.id.gt) &&
+            !where.organizationId?.notIn.includes(item.organizationId) &&
+            !where.supplier?.organizationId.notIn.includes(item.supplier.organizationId) &&
+            !where.submittedBy?.notIn.includes(item.submittedBy),
+        )
+        .slice(0, take),
+    );
+    const prisma = new FakePrisma();
+    const repository = new SupplierRepository({
+      client: { qualification: { findMany } },
+    } as unknown as PrismaService);
+    const service = new QualificationService(
+      prisma.asPrismaService(),
+      repository,
+      new FakeEvents(prisma).asEventPublisher(),
+      PARTS_ENV,
+    );
+    const query = {
+      state: 'SUBMITTED',
+      actionable: 'true',
+      capability: 'WORKSHOP_SERVICE',
+      limit: 2,
+    } as const;
+    const first = await runWithContext(reviewer, () => service.reviewQueue(query));
+    expect(first).toMatchObject({
+      items: [{ id: 'QLF_5' }, { id: 'QLF_6' }],
+      hasMore: true,
+      nextCursor: 'QLF_6',
+    });
+    const excluded = { notIn: ['ORG_SECONDARY', 'ORG_SELECTED'] };
+    expect(findMany).toHaveBeenCalledWith(
+      expect.objectContaining({
+        where: {
+          state: query.state,
+          capability: query.capability,
+          organizationId: excluded,
+          supplier: { organizationId: excluded },
+          submittedBy: { notIn: ['USR_OPERATOR', 'sub-operator'] },
+        },
+        take: 3,
+        orderBy: { id: 'asc' },
+      }),
+    );
+    const last = await runWithContext(reviewer, () =>
+      service.reviewQueue({ ...query, cursor: 'QLF_6' }),
+    );
+    expect(last).toMatchObject({ items: [{ id: 'QLF_8' }], hasMore: false, nextCursor: null });
+    expect(findMany).toHaveBeenCalledTimes(2);
+  });
+
+  it('requires a platform identity for actionable work', async () => {
+    const h = harness();
+    expect(
+      await codeOf(() =>
+        runWithContext({ ...reviewer, platformUserId: false }, () =>
+          h.service.reviewQueue({ state: 'SUBMITTED', actionable: 'true', limit: 2 }),
+        ),
+      ),
+    ).toBe('FORBIDDEN');
+  });
+
   it('is refused to a supplier-side caller', async () => {
     const h = harness();
 

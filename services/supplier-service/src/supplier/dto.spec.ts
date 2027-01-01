@@ -400,6 +400,25 @@ describe('the review queue query', () => {
     expect(reviewQueueQuerySchema.parse({ state: 'REJECTED' }).state).toBe('REJECTED');
   });
 
+  it('accepts the actionable flag for pending submissions', () => {
+    expect(reviewQueueQuerySchema.parse({ actionable: 'true' })).toMatchObject({
+      state: 'SUBMITTED',
+      actionable: 'true',
+    });
+  });
+
+  it.each([
+    { actionable: 'false' },
+    { actionable: ['true', 'true'] },
+    { actionable: 'true', state: 'APPROVED' },
+    { actionable: 'true', state: 'REJECTED' },
+    { actionable: 'true', organizationId: 'ORG_1' },
+    { actionable: 'true', submittedBy: 'USR_1' },
+    { actionable: 'true', exclude: {} },
+  ])('refuses ambiguous flags, history and caller-supplied exclusions %j', (query) => {
+    expect(reviewQueueQuerySchema.safeParse(query).success).toBe(false);
+  });
+
   it('refuses a state outside the machine', () => {
     expect(reviewQueueQuerySchema.safeParse({ state: 'EXPIRED' }).success).toBe(false);
   });

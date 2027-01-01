@@ -28,6 +28,7 @@ import { webServerEnv } from './env';
 import { callGateway, GatewayRequestError } from './gateway';
 import { utcInstant } from './instant';
 import { currentReviewProfile, provinceApiEnabled } from './province';
+import { tokenPerson } from './realm-roles';
 import { tenantCredential } from './session-organization';
 import {
   canDecideAbout,
@@ -104,9 +105,21 @@ export type SupplierReviewQueueResult =
   | { kind: 'INVALID_QUERY' }
   | { kind: 'UNAVAILABLE' };
 
-function consistentDecision(row: ReviewRow, actor: SupplierActor): boolean {
+interface QueueReviewer extends SupplierActor {
+  readonly excludedSubmitters: readonly string[] | null;
+}
+
+function consistentDecision(row: ReviewRow, actor: QueueReviewer): boolean {
+  const independent = canDecideAbout(actor, row.supplierOrganizationId);
+  // An unfiltered response cannot supply a reliable cursor for actionable work.
+  if (
+    actor.excludedSubmitters &&
+    (!independent || actor.excludedSubmitters.includes(row.submittedBy))
+  ) {
+    return false;
+  }
   // The service omits even a null note for a member of the supplier's organization.
-  if (canDecideAbout(actor, row.supplierOrganizationId) !== Object.hasOwn(row, 'decisionNote')) {
+  if (independent !== Object.hasOwn(row, 'decisionNote')) {
     return false;
   }
   if (row.state !== 'APPROVED' && row.current) return false;
@@ -125,7 +138,7 @@ function consistentDecision(row: ReviewRow, actor: SupplierActor): boolean {
 function reviewPage(
   payload: unknown,
   query: z.output<typeof querySchema>,
-  actor: SupplierActor,
+  actor: QueueReviewer,
 ): SupplierReviewQueueResult {
   const parsed = pageSchema.safeParse(payload);
   if (!parsed.success) return { kind: 'UNAVAILABLE' };
@@ -220,6 +233,12 @@ export async function fetchSupplierReviewQueue(
     if (!parsed.success) return { kind: 'INVALID_QUERY' };
     const { state, capability, cursor, limit } = parsed.data;
     const search = new URLSearchParams({ state, limit: String(limit) });
+    // Only a platform user can decide. Keep the existing read-only queue and
+    // decided history available without sending identity filters in the URL.
+    const person = state === 'SUBMITTED' ? tokenPerson(session.accessToken) : null;
+    const excludedSubmitters =
+      person?.platformUser && person.actorId ? [person.actorId, session.subject] : null;
+    if (excludedSubmitters) search.set('actionable', 'true');
     if (capability) search.set('capability', capability);
     if (cursor) search.set('cursor', cursor);
     const response = await callGateway<unknown>({
@@ -227,7 +246,7 @@ export async function fetchSupplierReviewQueue(
       path: `${QUEUE_PATH}?${search.toString()}`,
       credential: tenantCredential(session),
     });
-    return reviewPage(response.data, parsed.data, actor);
+    return reviewPage(response.data, parsed.data, { ...actor, excludedSubmitters });
   } catch (error) {
     if (error instanceof GatewayRequestError && [401, 403, 404].includes(error.status)) {
       return { kind: 'FORBIDDEN' };
