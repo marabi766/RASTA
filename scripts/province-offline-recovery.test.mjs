@@ -30,7 +30,7 @@ const previous = { provinceId: 'private-province', modules: ['inventory', 'parts
 const active = { ...previous, modules: ['parts', 'procurement', 'rfq'] };
 const privateFile = { mode: 0o600 };
 
-test('offline recheck binds both tenants’ private attachments without replaying or repairing them', async (t) => {
+test('offline recheck binds both tenants’ declarations and private attachments without replay or repair', async (t) => {
   const root = mkdtempSync(join(process.cwd(), '.synthetic-private-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const profile = JSON.stringify(active);
@@ -57,7 +57,15 @@ test('offline recheck binds both tenants’ private attachments without replayin
     records: [a, b],
   } = JSON.parse(original);
   assert.deepEqual([a[1].state, b[1].state], ['APPROVED', 'REJECTED']);
-  for (const [, submission] of [a, b]) {
+  for (const [supplier, submission] of [a, b]) {
+    assert.equal(supplier.capabilities.length, 2);
+    for (const row of supplier.capabilities) {
+      assert.ok(row.organizationId === supplier.organizationId);
+      assert.ok(row.supplierId === supplier.id);
+      assert.ok(row.declaredBy === supplier.registeredBy);
+      assert.ok(row.declaredAt === supplier.registeredAt);
+    }
+    assert.notEqual(supplier.capabilities[1].capability, submission.capability);
     assert.equal(submission.evidence.length, 2);
     const [labelled, unlabelled] = submission.evidence;
     assert.ok(labelled.label);
@@ -71,13 +79,40 @@ test('offline recheck binds both tenants’ private attachments without replayin
     }
   }
   const privateDetails =
-    /attachment-[01]|private-document-|برچسب خصوصی|documentId|qualificationId|attachedBy|attachedAt/;
+    /declaration-[01]|registrar-[01]|declaredBy|declaredAt|WORKSHOP_SERVICE|CONTRACTING|GOODS_SUPPLY|attachment-[01]|private-document-|برچسب خصوصی|documentId|qualificationId|attachedBy|attachedAt/;
   assert.doesNotMatch(JSON.stringify(restored), privateDetails);
+  const [goods, extra] = a[0].capabilities;
+  const [foreignGoods, foreignExtra] = b[0].capabilities;
+  const reordered = JSON.stringify({
+    rows,
+    records: [a.with(0, { ...a[0], capabilities: [extra, goods] }), b],
+  });
+  writeFileSync(file, reordered);
+  await restored.recheck();
+  assert.ok(readFileSync(file, 'utf8') === reordered);
+
+  // Leave both qualification decisions untouched, even when the removed
+  // declaration has no corresponding submission.
+  const changedDeclarations = [
+    [undefined, b[0].capabilities],
+    [[], b[0].capabilities],
+    [[goods], b[0].capabilities],
+    [a[0].capabilities, [foreignGoods]],
+    [[goods, { ...extra, capability: foreignExtra.capability }], b[0].capabilities],
+    [b[0].capabilities, a[0].capabilities],
+    [
+      [goods, { ...extra, id: foreignExtra.id }],
+      [foreignGoods, { ...foreignExtra, id: extra.id }],
+    ],
+  ].map(([first, second]) => [
+    a.with(0, { ...a[0], capabilities: first }),
+    b.with(0, { ...b[0], capabilities: second }),
+  ]);
   const [left, right] = a[1].evidence;
   const [foreign, other] = b[1].evidence;
   // Keep all other rows and the pinned source intact. Swap just the opaque
   // references as well as entire attachment sets across tenant boundaries.
-  for (const [first, second] of [
+  const changedAttachments = [
     [undefined, b[1].evidence],
     [[], b[1].evidence],
     [[left], b[1].evidence],
@@ -90,11 +125,12 @@ test('offline recheck binds both tenants’ private attachments without replayin
       [{ ...left, documentId: foreign.documentId }, right],
       [{ ...foreign, documentId: left.documentId }, other],
     ],
-  ]) {
-    const damaged = JSON.stringify({
-      rows,
-      records: [a.with(1, { ...a[1], evidence: first }), b.with(1, { ...b[1], evidence: second })],
-    });
+  ].map(([first, second]) => [
+    a.with(1, { ...a[1], evidence: first }),
+    b.with(1, { ...b[1], evidence: second }),
+  ]);
+  for (const records of [...changedDeclarations, ...changedAttachments]) {
+    const damaged = JSON.stringify({ rows, records });
     writeFileSync(file, damaged);
     await assert.rejects(restored.recheck(), (error) => {
       assert.ok(error instanceof Error && 'provinceFailure' in error);

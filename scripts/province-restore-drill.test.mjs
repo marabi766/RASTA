@@ -288,9 +288,11 @@ function fingerprints(rows) {
         qualification.decisionNote,
         qualification.rejectionReason,
       ];
+      const { capabilities, ...registration } = order;
       const supplierPin = createHash('sha256')
-        .update(JSON.stringify([order]))
+        .update(JSON.stringify([registration]))
         .update(JSON.stringify(tables.slice(2)))
+        .update(JSON.stringify(capabilities))
         .digest('hex');
       const { evidence: attachments, ...submission } = qualification;
       const submissionPin = createHash('sha256')
@@ -749,11 +751,13 @@ test('supplier evidence follows direct orders, grouped demands and confidential 
     );
     if (plan.services.includes('supplier')) {
       const targets = requiredRestores.filter(({ service }) => plan.services.includes(service));
-      const { supplierFile } = await offlineRestore(t, source, targets);
-      assert.deepEqual(
-        JSON.parse(readFileSync(supplierFile, 'utf8')).records,
-        records.rasta_supplier,
-      );
+      const { restored, supplierFile } = await offlineRestore(t, source, targets);
+      const snapshot = JSON.parse(readFileSync(supplierFile, 'utf8'));
+      assert.deepEqual(snapshot.records, records.rasta_supplier);
+      // Removing only the unreviewed claim must invalidate every supplier profile.
+      snapshot.records[1][0].capabilities.pop();
+      writeFileSync(supplierFile, JSON.stringify(snapshot));
+      await assert.rejects(restored.recheck(), supplierFailure);
     }
   }
 });
@@ -813,6 +817,7 @@ function supplierReadback(sql, rows, additionalSubmissions = []) {
       .replaceAll("::text, 'UTF8')), 'hex')", ')')
       .replaceAll("to_jsonb(e) - 'next_start'", 'json(e.original)')
       .replaceAll('to_jsonb(e)', 'json(e.original)')
+      .replaceAll('to_jsonb(c)', 'json(c.original)')
       .replaceAll('jsonb_agg(', 'json_group_array(')
       .replaceAll('jsonb_build_array(', 'json_array(')
       .replaceAll('to_jsonb(t)', 'json(t.original)')
@@ -826,9 +831,16 @@ function supplierReadback(sql, rows, additionalSubmissions = []) {
     const query = db.prepare(`
       WITH tenants(tenant) AS (VALUES ($a), ($b)),
            supplier AS (
-             SELECT value AS original, value ->> 'id' AS id, value ->> 'organizationId' AS organization_id,
+             SELECT json_remove(value, '$.capabilities') AS original, value ->> 'id' AS id,
+                    value ->> 'organizationId' AS organization_id, value ->> 'registeredBy' AS registered_by,
                     value ->> 'registeredAt' AS registered_at, value ->> 'status' AS status
              FROM json_each($suppliers)
+           ),
+           supplier_capability AS (
+             SELECT c.value AS original, c.value ->> 'id' AS id, c.value ->> 'organizationId' AS organization_id,
+                    c.value ->> 'supplierId' AS supplier_id, c.value ->> 'capability' AS capability,
+                    c.value ->> 'declaredBy' AS declared_by, c.value ->> 'declaredAt' AS declared_at
+             FROM json_each($suppliers) s, json_each(s.value, '$.capabilities') c
            ),
            suspension AS (
              SELECT value AS original, value ->> 'id' AS id, value ->> 'organizationId' AS organization_id,
@@ -874,6 +886,98 @@ function supplierReadback(sql, rows, additionalSubmissions = []) {
     db.close();
   }
 }
+
+test('supplier SQL pins all declarations in stable order independently of qualification decisions', () => {
+  const check = TRANSACTION_CHECKS.get('rasta_supplier');
+  assert.ok(check);
+  const [a, b] = records.rasta_supplier;
+  const [first, second] = transactions.rasta_supplier;
+  const [goods, extra] = /** @type {TestRow[]} */ (a[0].capabilities);
+  const [, foreign] = /** @type {TestRow[]} */ (b[0].capabilities);
+  /** @param {TestRow[]} capabilities */
+  const read = (capabilities) =>
+    supplierReadback(check.sql, [a.with(0, { ...a[0], capabilities }), b]);
+  assert.deepEqual(read([goods, extra]), [first, second]);
+  assert.deepEqual(read([extra, goods]), [first, second]);
+  for (const capabilities of [
+    [],
+    [goods, { ...extra, id: ' ' }],
+    [goods, { ...extra, id: undefined }],
+    [goods, { ...extra, id: goods.id }],
+    [goods, { ...extra, capability: goods.capability }],
+    [goods, { ...extra, capability: null }],
+    [goods, { ...extra, capability: 'UNKNOWN' }],
+    [goods, { ...extra, supplierId: null }],
+    [goods, { ...extra, supplierId: b[0].id }],
+    [goods, { ...extra, declaredBy: null }],
+    [goods, { ...extra, declaredBy: foreign.declaredBy }],
+    [goods, { ...extra, declaredAt: null }],
+    [goods, { ...extra, declaredAt: a[1].submittedAt }],
+  ]) {
+    assert.deepEqual(read(capabilities), [[first[0], null, ...first.slice(2)], second]);
+  }
+  const [lost, orphan] = read([goods, { ...extra, organizationId: tenants[1] }]);
+  assert.notEqual(lost[1], first[1]);
+  assert.deepEqual(orphan, [second[0], null, ...second.slice(2)]);
+
+  // These sets still satisfy the registration constraints. Only the source
+  // digest can distinguish a lost or substituted claim from the original.
+  for (const capabilities of [
+    [goods],
+    [extra],
+    [goods, { ...extra, capability: foreign.capability }],
+    [goods, { ...extra, id: 'replacement' }],
+    [goods, extra, { ...extra, id: 'additional', capability: foreign.capability }],
+  ]) {
+    const [changed, intact] = read(capabilities);
+    assert.match(changed[1] ?? '', /^[0-9a-f]{64}$/);
+    assert.notEqual(changed[1], first[1]);
+    assert.deepEqual(changed.with(1, first[1]), first);
+    assert.deepEqual(intact, second);
+  }
+});
+
+test('supplier recovery rejects deleted or substituted claims with intact decisions at restore and recheck', async (t) => {
+  /** @param {unknown} error @returns {boolean} */
+  function privateFailure(error) {
+    assert.ok(error instanceof Error && 'provinceFailure' in error);
+    assert.ok(!privateSupplierEvidence.test(String(error.stack) + JSON.stringify(error)));
+    assert.equal(error.message, supplierFailure.message);
+    assert.deepEqual(error.provinceFailure, supplierFailure.provinceFailure);
+    return true;
+  }
+  const source = fixture(t, 'clean', profile, true);
+  const restored = await disposable(source).restore(recoveryPlan(profile));
+  await restored.recheck();
+  assert.ok(!privateSupplierEvidence.test(JSON.stringify(restored)));
+  const file = join(source.root, 'rasta_supplier');
+  const original = JSON.parse(readFileSync(file, 'utf8'));
+  const [a, b] = records.rasta_supplier;
+  const [goods, extra] = /** @type {TestRow[]} */ (a[0].capabilities);
+  const reordered = JSON.stringify({
+    ...original,
+    records: [a.with(0, { ...a[0], capabilities: [extra, goods] }), b],
+  });
+  writeFileSync(file, reordered);
+  await restored.recheck();
+  assert.ok(readFileSync(file, 'utf8') === reordered);
+  for (const capabilities of [[goods], [goods, { ...extra, capability: 'CONTRACTING' }]]) {
+    const rows = [a.with(0, { ...a[0], capabilities }), b];
+    const changed = fixture(t, 'clean', profile, true, { ...records, rasta_supplier: rows });
+    const manifest = JSON.parse(changed.bundle.restoreManifest);
+    assert.deepEqual(
+      manifest.transactions.rasta_supplier[0].slice(2),
+      transactions.rasta_supplier[0].slice(2),
+    );
+    manifest.transactions.rasta_supplier = transactions.rasta_supplier;
+    changed.bundle.restoreManifest = JSON.stringify(manifest);
+    await assert.rejects(disposable(changed).restore(recoveryPlan(profile)), privateFailure);
+    const damaged = JSON.stringify({ ...original, records: rows });
+    writeFileSync(file, damaged);
+    await assert.rejects(restored.recheck(), privateFailure);
+    assert.ok(readFileSync(file, 'utf8') === damaged);
+  }
+});
 
 test('supplier SQL pins all submissions and only complete decisions linked to the same tenant', () => {
   const check = TRANSACTION_CHECKS.get('rasta_supplier');
@@ -2948,11 +3052,35 @@ async function offlineRestore(t, source, targets = requiredRestores) {
 }
 
 const privateSupplierEvidence =
-  /reviewer-[01]|applicant-[01]|qualification-[01]|یادداشت خصوصی|نقص مدرک|decisionNote|decidedBy|attachment-[01]|private-document-|برچسب خصوصی|documentId|attachedBy|attachedAt|suspension-[01]|suspender-[01]|reinstater-[01]|دلیل خصوصی|توضیح خصوصی|suspendedBy|reinstatedBy|reinstatementNote/;
+  /declaration-[01]|registrar-[01]|declaredBy|declaredAt|WORKSHOP_SERVICE|CONTRACTING|GOODS_SUPPLY|reviewer-[01]|applicant-[01]|qualification-[01]|یادداشت خصوصی|نقص مدرک|decisionNote|decidedBy|attachment-[01]|private-document-|برچسب خصوصی|documentId|attachedBy|attachedAt|suspension-[01]|suspender-[01]|reinstater-[01]|دلیل خصوصی|توضیح خصوصی|suspendedBy|reinstatedBy|reinstatementNote/;
 
 // Corrupt the source before any trusted digest exists. A checksum mismatch
 // during readback alone would not prove that the relationship checks ran.
 for (const [fault, change] of [
+  ['missing declarations', 'records[0][0].capabilities = []'],
+  ['a blank declaration ID', "records[0][0].capabilities[1].id = ' '"],
+  [
+    'a foreign declaration tenant',
+    'records[0][0].capabilities[1].organizationId = records[1][0].organizationId',
+  ],
+  [
+    'an unrelated declaration supplier',
+    'records[0][0].capabilities[1].supplierId = records[1][0].id',
+  ],
+  [
+    'a repeated declaration ID',
+    'records[0][0].capabilities[1].id = records[1][0].capabilities[1].id',
+  ],
+  ['a repeated declared capability', "records[0][0].capabilities[1].capability = 'GOODS_SUPPLY'"],
+  ['an unknown declared capability', "records[0][0].capabilities[1].capability = 'UNKNOWN'"],
+  [
+    'an unrelated declarer',
+    'records[0][0].capabilities[1].declaredBy = records[1][0].registeredBy',
+  ],
+  [
+    'an unrelated declaration time',
+    'records[0][0].capabilities[1].declaredAt = records[0][1].submittedAt',
+  ],
   ['missing attachments', 'records[0][1].evidence = []'],
   [
     'swapped attachments',
@@ -2990,6 +3118,7 @@ for (const [fault, change] of [
     );
     await assert.rejects(createRecovery(root, profile, revision), (error) => {
       assert.ok(error instanceof Error);
+      assert.ok(!privateSupplierEvidence.test(String(error.stack)));
       assert.equal(error.message, '');
       assert.doesNotMatch(JSON.stringify(error), privateSupplierEvidence);
       return true;
@@ -5880,7 +6009,7 @@ for (const fault of ['missing dump', 'different profile', 'wrong-owner']) {
 for (const { evidence, column } of [
   { evidence: 'decision', column: 3 },
   { evidence: 'submission and attachments', column: 2 },
-  { evidence: 'suspension history', column: 1 },
+  { evidence: 'declarations and suspension history', column: 1 },
 ]) {
   test(`guarded snapshot CLI rejects another tenant’s supplier ${evidence} before selection`, (t) => {
     const { execute, trusted, bundle, root } = guardedFixture(t, 'clean', true);
@@ -5892,6 +6021,7 @@ for (const { evidence, column } of [
     const result = execute();
     const steps = verifySnapshotFailure(result, 'transaction check', 'rasta_supplier');
     assert.match(steps, /supplier and qualification against the pinned submission and decision/);
+    assert.match(steps, /capability declarations with the pinned registration/);
     assert.match(steps, /Never replay registration, submission or review/);
     assert.match(steps, /Keep document identifiers and labels private/);
     assert.match(steps, /supplier status with the pinned suspension and reinstatement history/);

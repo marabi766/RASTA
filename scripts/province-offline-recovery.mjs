@@ -40,6 +40,7 @@ const INVENTORY = 'rasta_inventory';
 const PROCUREMENT = 'rasta_procurement';
 const ASSET = 'rasta_asset';
 const SUPPLIER = 'rasta_supplier';
+const SUPPLIER_CAPABILITIES = new Set(['GOODS_SUPPLY', 'WORKSHOP_SERVICE', 'CONTRACTING']);
 const ECONOMIC = 'rasta_economic';
 const LEDGER_INDEX = 3;
 const PURCHASE_TRIGGER = 'ORDER_COMPLETED';
@@ -278,6 +279,10 @@ export function returnJourney(organizationId, i, amountMinor, purchaseFulfilment
 /** @param {string} organizationId @param {number} i @returns {(FixtureRow & Record<string, unknown>)[]} */
 export function supplierJourney(organizationId, i) {
   const supplierId = 'supplier-' + i;
+  const registeredBy = 'registrar-' + i;
+  const registeredAt = '2026-11-01T00:00:00.000Z';
+  // Each registration includes a claim with no qualification decision.
+  const capabilities = ['GOODS_SUPPLY', i === 0 ? 'WORKSHOP_SERVICE' : 'CONTRACTING'];
   const qualificationId = 'qualification-' + i;
   const submittedBy = 'applicant-' + i;
   const submittedAt = '2026-11-02T00:00:00.000Z';
@@ -309,10 +314,18 @@ export function supplierJourney(organizationId, i) {
       id: supplierId,
       displayName: 'تأمین‌کننده آزمایشی ' + i,
       status: suspended ? 'SUSPENDED' : 'ACTIVE',
-      registeredBy: 'registrar-' + i,
-      registeredAt: '2026-11-01T00:00:00.000Z',
+      registeredBy,
+      registeredAt,
       registeredCorrelationId: 'registration-' + i,
       updatedAt: suspended ? suspendedAgainAt : reinstatedAt,
+      capabilities: capabilities.map((capability, index) => ({
+        id: 'declaration-' + i + '-' + index,
+        organizationId,
+        supplierId,
+        capability,
+        declaredBy: registeredBy,
+        declaredAt: registeredAt,
+      })),
     },
     {
       organizationId,
@@ -696,6 +709,40 @@ function checkSuspensions(supplier, episodes) {
   if (!closed || supplier.status !== (open ? 'SUSPENDED' : 'ACTIVE')) throw new Error();
 }
 
+// A declaration belongs to the registration, whether or not anyone has
+// reviewed that capability. Preserve every row without relying on read order.
+/**
+ * @param {FixtureRow & Record<string, unknown>} supplier
+ * @param {FixtureTable[]} episodes
+ * @param {Set<string>} declarationIds
+ * @returns {string}
+ */
+function supplierDigest(supplier, episodes, declarationIds) {
+  const { capabilities, ...registration } = supplier;
+  if (!nonempty(supplier.registeredBy) || !Array.isArray(capabilities) || !capabilities.length)
+    throw new Error();
+  const kinds = new Set();
+  const declarations = [];
+  for (const row of capabilities) {
+    if (
+      !tenantRow(row, supplier.organizationId) ||
+      row.supplierId !== supplier.id ||
+      declarationIds.has(row.id) ||
+      !nonempty(row.capability) ||
+      !SUPPLIER_CAPABILITIES.has(row.capability) ||
+      kinds.has(row.capability) ||
+      row.declaredBy !== supplier.registeredBy ||
+      row.declaredAt !== supplier.registeredAt
+    )
+      throw new Error();
+    declarationIds.add(row.id);
+    kinds.add(row.capability);
+    declarations.push(row);
+  }
+  declarations.sort((left, right) => (left.id < right.id ? -1 : left.id > right.id ? 1 : 0));
+  return rowDigest([registration, episodes, declarations]);
+}
+
 // The supplier service writes references in the submission transaction.
 // Pin those local rows only. Never resolve a document or expose its label.
 /** @param {FixtureRow & Record<string, unknown>} submission @param {Set<string>} evidenceIds @returns {void} */
@@ -722,8 +769,14 @@ function checkQualificationEvidence(submission, evidenceIds) {
 
 // Exactly one submission per synthetic tenant. It must carry a complete
 // decision, even if its supplier still has an active registration.
-/** @param {string} organizationId @param {FixtureTable[]} tables @param {Set<string>} evidenceIds @returns {string[]} */
-function supplierEvidence(organizationId, tables, evidenceIds) {
+/**
+ * @param {string} organizationId
+ * @param {FixtureTable[]} tables
+ * @param {Set<string>} evidenceIds
+ * @param {Set<string>} declarationIds
+ * @returns {string[]}
+ */
+function supplierEvidence(organizationId, tables, evidenceIds, declarationIds) {
   const [supplier, qualification, ...episodes] = tables;
   if (
     !tenantRow(supplier, organizationId) ||
@@ -756,7 +809,7 @@ function supplierEvidence(organizationId, tables, evidenceIds) {
   ];
   return [
     organizationId,
-    rowDigest([supplier, episodes]),
+    supplierDigest(supplier, episodes, declarationIds),
     rowDigest(qualification),
     rowDigest(decision),
   ];
@@ -1252,7 +1305,10 @@ function fingerprints(
   if (database === ASSET) return insuranceFingerprints(records);
   if (database === SUPPLIER) {
     const evidenceIds = new Set();
-    return records.map((tables, index) => supplierEvidence(TENANTS[index], tables, evidenceIds));
+    const declarationIds = new Set();
+    return records.map((tables, index) =>
+      supplierEvidence(TENANTS[index], tables, evidenceIds, declarationIds),
+    );
   }
   const ledger =
     database === ECONOMIC
