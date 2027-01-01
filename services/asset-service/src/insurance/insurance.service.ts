@@ -298,15 +298,14 @@ function saleBindings(
   };
 }
 
-function currentSaleOffers(
+function currentOffers(
   offers: InsuranceQuoteResponse['offers'],
-  pinned: SaleAdapters | undefined,
-  current: SaleAdapters | undefined,
+  isCurrent: (sample: keyof SaleAdapters) => boolean,
 ): InsuranceQuoteResponse['offers'] {
   // IDs survive restarts. An in-flight price is valid only for the instance that can dispatch it.
   return {
-    sampleA: pinned?.sampleA === current?.sampleA ? offers.sampleA : { status: 'UNAVAILABLE' },
-    sampleB: pinned?.sampleB === current?.sampleB ? offers.sampleB : { status: 'UNAVAILABLE' },
+    sampleA: isCurrent('sampleA') ? offers.sampleA : { status: 'UNAVAILABLE' },
+    sampleB: isCurrent('sampleB') ? offers.sampleB : { status: 'UNAVAILABLE' },
   };
 }
 
@@ -314,7 +313,7 @@ function currentSaleOffers(
 export class InsuranceService {
   private readonly logger = new Logger(InsuranceService.name);
   private readonly newSales: NewSaleIssuanceAdapter;
-  private readonly newSaleAdapters?: SaleAdapters;
+  private readonly pinnedQuoteAdapters?: SaleAdapters;
   readonly renewalAdapters?: SaleAdapters;
 
   constructor(
@@ -337,14 +336,14 @@ export class InsuranceService {
   ) {
     const adapters = quotes?.newSaleAdapters;
     this.renewalAdapters = adapters;
-    this.newSaleAdapters = adapters && Object.freeze({ ...adapters });
+    this.pinnedQuoteAdapters = adapters && Object.freeze({ ...adapters });
     // Keep overlapping requests on one adapter. Each caller still checks access.
     this.newSales = new NewSaleIssuanceAdapter(
       this,
       newSaleProvider,
       IN_FLIGHT_WAIT_MS,
       new NewSaleAttemptStore(repository),
-      this.newSaleAdapters,
+      this.pinnedQuoteAdapters,
     );
   }
 
@@ -591,6 +590,19 @@ export class InsuranceService {
     return { ownershipBinding: current.ownershipBinding, receiptBinding: current.receiptBinding };
   }
 
+  isCurrentRenewalAdapter(
+    sample: keyof SaleAdapters,
+    pinned: SaleAdapters[keyof SaleAdapters] | undefined,
+  ): boolean {
+    // Pricing methods are bound at construction. Recheck both registries even
+    // when a replacement has the same stable ID and identical terms.
+    return (
+      this.pinnedQuoteAdapters?.[sample] === pinned &&
+      this.quotes?.newSaleAdapters?.[sample] === pinned &&
+      this.renewalAdapters?.[sample] === pinned
+    );
+  }
+
   async compareQuotes(
     assetId: string,
     renewalPolicyId?: string,
@@ -600,7 +612,7 @@ export class InsuranceService {
   ): Promise<InsuranceQuoteResponse> {
     this.assertInsuranceEnabled();
     const { organizationId, quotes } = this.comparisonAccess();
-    const adapters = renewalPolicyId === undefined ? this.newSaleAdapters : undefined;
+    const adapters = this.pinnedQuoteAdapters;
     const capabilities = saleCapabilities(
       renewalPolicyId === undefined ? adapters : this.renewalAdapters,
     );
@@ -636,10 +648,11 @@ export class InsuranceService {
     }
     return {
       ...comparison,
-      offers:
+      offers: currentOffers(comparison.offers, (sample) =>
         renewalPolicyId === undefined
-          ? currentSaleOffers(comparison.offers, adapters, this.quotes?.newSaleAdapters)
-          : comparison.offers,
+          ? adapters?.[sample] === this.quotes?.newSaleAdapters?.[sample]
+          : this.isCurrentRenewalAdapter(sample, adapters?.[sample]),
+      ),
       ...(current.coverageOverlap && { coverageOverlap: true }),
       ...(bindOwnership && { ownershipBinding: current.ownershipBinding }),
       ...(bindings && { saleBindings: bindings }),
