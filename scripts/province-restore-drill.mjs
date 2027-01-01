@@ -99,7 +99,7 @@ const DATABASE_CHECKS = new Map([
   ],
   [
     INSURANCE_CHECK,
-    'Check both tenants for missing or swapped insurance policy and claim fingerprints against the pinned snapshot. Check sale and renewal idempotency records and recovery bindings included in each policy fingerprint. Check the claim submission receipts retained at snapshot time in each claim fingerprint. Never resubmit a request, even after a timeout. Check claim document fingerprints, including removal timestamps. Check referenced asset fingerprints, owners and ownership generations. Verify each claim links to a policy and each document to a claim for the same tenant and asset. Never rebuild evidence from the restored database.',
+    'Check both tenants for missing or swapped insurance policy and claim fingerprints against the pinned snapshot. Check sale and renewal idempotency records and recovery bindings included in each policy fingerprint. Keep unfinished sales unresolved. They do not prove issuance. Check the claim submission receipts retained at snapshot time in each claim fingerprint. Never resubmit a request, even after a timeout. Check claim document fingerprints, including removal timestamps. Check referenced asset fingerprints, owners and ownership generations. Verify each claim links to a policy and each document to a claim for the same tenant and asset. Never rebuild evidence from the restored database.',
   ],
 ]);
 const RECOVERY_CHECKS = new Map([
@@ -558,15 +558,20 @@ FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant)${returnRefunds
 
 export const CLAIM_SUBMISSION_ENDPOINT = 'POST /v1/assets/{id}/insurance-claims';
 
+// The 44-byte protected offer has two zero padding bits in its last base64url
+// character. An open v3 claim ends in a UUIDv4 nonce until the outcome is sealed.
+const UNFINISHED_SALE_CLAIM =
+  '^v3[.][0-9a-f]{64}[.][A-Za-z0-9_-]{58}[AEIMQUYcgkosw048][.]' +
+  '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$';
+
 // Ownership never transfers in this fixture. Check every policy against its
 // asset, then hash each referenced asset once even if multiple policies use it.
 // A broken link invalidates the entire child digest. Include document_removed_at
 // on retained references to deleted files.
-// Bind both fixture endpoints to the tenant's policy digest. A missing endpoint
-// or unbound attempt makes the scalar subquery NULL and invalidates the pin.
-// Only reviewed-price sales carry a v3 claim with an opaque 44-byte offer.
+// Both fixture endpoints need completed evidence per tenant. An unfinished
+// reviewed sale keeps its v3 protected offer and UUIDv4 nonce in the digest.
 // Hash whole rows in primary-key order so swapping a well-formed recovery tag,
-// offer, seal or outcome changes the pin without disclosing any of them.
+// offer, nonce, seal or outcome changes the pin without disclosing any of them.
 // Claims outlive their submission receipts. Bind exactly the completed rows
 // retained in the snapshot, including an explicit empty set after pruning.
 // Never filter by the rehearsal clock. Later reviews can change updated_at.
@@ -584,16 +589,22 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
        FROM public.idempotency_key i
        WHERE i.organization_id = tenant
          AND i.endpoint IN ('insurance:new-sale:fixture:v1', 'insurance:renewal:fixture:v1')
-       HAVING count(DISTINCT i.endpoint) = 2 AND bool_and((
-         i.key ~ '^[0-9a-f]{64}$' AND i.request_hash ~ '^[0-9a-f]{64}$'
-         AND (
-           i.claim_token COLLATE "C" ~ '^v2[.][0-9a-f]{64}[.][0-9a-f]{64}$'
-           OR (i.endpoint = 'insurance:new-sale:fixture:v1'
-               AND i.claim_token COLLATE "C" ~ '^v3[.][0-9a-f]{64}[.][A-Za-z0-9_-]{59}[.][0-9a-f]{64}$')
-         )
-         AND i.state = 'COMPLETED' AND i.response_status = 200
-         AND i.response_body->>'status' IN ('SIMULATED', 'TIMED_OUT', 'UNVERIFIED')
-       ) IS TRUE)
+       HAVING count(DISTINCT i.endpoint) FILTER (WHERE i.state = 'COMPLETED') = 2
+         AND bool_and((
+           i.key COLLATE "C" ~ '^[0-9a-f]{64}$' AND i.request_hash COLLATE "C" ~ '^[0-9a-f]{64}$'
+           AND (
+             (i.state = 'COMPLETED' AND i.response_status = 200
+              AND i.response_body->>'status' IN ('SIMULATED', 'TIMED_OUT', 'UNVERIFIED')
+              AND (
+                i.claim_token COLLATE "C" ~ '^v2[.][0-9a-f]{64}[.][0-9a-f]{64}$'
+                OR (i.endpoint = 'insurance:new-sale:fixture:v1'
+                    AND i.claim_token COLLATE "C" ~ '^v3[.][0-9a-f]{64}[.][A-Za-z0-9_-]{59}[.][0-9a-f]{64}$')
+              ))
+             OR (i.state = 'IN_PROGRESS' AND i.endpoint = 'insurance:new-sale:fixture:v1'
+                 AND i.response_status IS NULL AND i.response_body IS NULL
+                 AND i.claim_token COLLATE "C" ~ '${UNFINISHED_SALE_CLAIM}')
+           )
+         ) IS TRUE)
      ), 'UTF8')), 'hex') END
      FROM public.insurance_policy t WHERE t.organization_id = tenant),
   (SELECT CASE WHEN bool_and(EXISTS (
