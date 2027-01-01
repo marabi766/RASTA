@@ -524,6 +524,7 @@ function insuranceDigest(
   purpose:
     | 'slot'
     | 'status'
+    | 'sale-draft'
     | 'sale-selection'
     | 'individual-sale-selection'
     | 'sale-choice'
@@ -1534,6 +1535,12 @@ const reviewSelection = z.object({
   original: sampleAmounts.optional(),
 });
 type Sample = z.infer<typeof reviewSelection>['sample'];
+const saleDraft = z.strictObject({
+  sample: reviewSelection.shape.sample,
+  selection: opaqueBinding,
+  original: sampleAmounts,
+  exp: z.int().positive(),
+});
 const simulationSelection = reviewSelection.extend({
   submissionId: z.uuidv4(),
   renewalPolicyId: policyId.nullable().prefault(null),
@@ -1652,6 +1659,7 @@ export interface InsuranceReviewForm {
   readonly csrfToken: string;
   readonly tokens: Partial<Record<Sample, string>>;
   readonly selections?: Partial<Record<Sample, string>>;
+  readonly saleDrafts?: Partial<Record<Sample, string>>;
   readonly preview?: Pick<InsuranceQuoteView, 'window' | 'offers' | 'saleCapabilities'> & {
     current: ReturnType<typeof currentTerms>;
   };
@@ -1819,6 +1827,7 @@ function saleSelectionHint(
   assetId: string,
   data: InsuranceQuoteResponse,
   sample: Sample,
+  original?: SampleAmounts,
 ): string | undefined {
   if (!selectedAdapter(data, sample)) return undefined;
   // A tab choice made with both offers visible cannot stand in for an
@@ -1828,8 +1837,54 @@ function saleSelectionHint(
     individual ? 'individual-sale-selection' : 'sale-selection',
     session,
     assetId,
-    JSON.stringify([sample, termsDigest(data, sample)]),
+    JSON.stringify([sample, termsDigest(data, sample, undefined, original)]),
   ).toString('base64url');
+}
+
+// A tab can remember a price for comparison, never a readable review token,
+// submission ID or status credential. Individual offers have no pair to resume.
+async function sealSaleDraft(
+  session: WebSession,
+  assetId: string,
+  data: InsuranceQuoteResponse,
+  sample: Sample,
+  selection: string,
+): Promise<string | undefined> {
+  const offer = data.offers[sample];
+  if (
+    offer.status !== 'AVAILABLE' ||
+    Object.values(data.offers).some((o) => o.status !== 'AVAILABLE')
+  )
+    return undefined;
+  return new EncryptJWT({ sample, selection, original: amountsOf(offer) })
+    .setProtectedHeader(RECOVERY_HEADER)
+    .setExpirationTime(
+      Math.floor(Date.now() / MILLISECONDS_PER_SECOND) + webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
+    )
+    .encrypt(insuranceDigest('sale-draft', session, assetId, null));
+}
+
+async function openSaleDraft(
+  session: WebSession,
+  assetId: string,
+  reference: unknown,
+): Promise<z.infer<typeof saleDraft> | undefined> {
+  if (typeof reference !== 'string' || !reference || reference.length > RECOVERY_MAX_LENGTH)
+    return undefined;
+  try {
+    const { payload } = await jwtDecrypt(
+      reference,
+      insuranceDigest('sale-draft', session, assetId, null),
+      {
+        keyManagementAlgorithms: [RECOVERY_HEADER.alg],
+        contentEncryptionAlgorithms: [RECOVERY_HEADER.enc],
+        requiredClaims: ['exp'],
+      },
+    );
+    return saleDraft.parse(payload);
+  } catch {
+    return undefined;
+  }
 }
 
 function matchesReview(
@@ -1912,12 +1967,12 @@ export async function fetchInsuranceQuotes(
   );
 }
 
-function presentInsuranceQuotes(
+async function presentInsuranceQuotes(
   session: WebSession,
   assetId: string,
   result: ReadResult<InsuranceQuoteResponse> | undefined,
   renewal?: InsurancePolicySummary,
-): InsuranceQuoteRead | undefined {
+): Promise<InsuranceQuoteRead | undefined> {
   if (
     !result ||
     result.kind === 'FORBIDDEN' ||
@@ -1949,14 +2004,23 @@ function presentInsuranceQuotes(
   if (!review) return comparison;
 
   const selections: NonNullable<InsuranceReviewForm['selections']> = {};
+  const saleDrafts: NonNullable<InsuranceReviewForm['saleDrafts']> = {};
   for (const sample of reviewSelection.shape.sample.options) {
     const token = signReviewSelection(session, assetId, result.data, sample, renewal);
     if (!token) continue;
     review.tokens[sample] = token;
     const hint = !renewal && saleSelectionHint(session, assetId, result.data, sample);
-    if (hint) selections[sample] = hint;
+    if (hint) {
+      selections[sample] = hint;
+      const draft = await sealSaleDraft(session, assetId, result.data, sample, hint);
+      if (draft) saleDrafts[sample] = draft;
+    }
   }
-  if (Object.keys(selections).length) return { ...comparison, review: { ...review, selections } };
+  if (Object.keys(selections).length)
+    return {
+      ...comparison,
+      review: { ...review, selections, ...(Object.keys(saleDrafts).length && { saleDrafts }) },
+    };
   if (!renewal || !Object.keys(review.tokens).length) return { ...comparison, review };
   return {
     ...comparison,
@@ -1971,15 +2035,16 @@ type ReviewFailure =
       replacement?: FreshComparison;
       restartToken?: string;
       restartSelection?: string;
+      restartDraft?: string;
       repricing?: { sample: Sample; original: SampleAmounts; fresh: SampleAmounts };
     };
 
-function changedQuote(
+async function changedQuote(
   session: WebSession,
   data: InsuranceQuoteResponse,
   selection: z.infer<typeof reviewSelection>,
   renewal?: InsurancePolicySummary,
-): ReviewFailure {
+): Promise<ReviewFailure> {
   const { assetId, sample, original } = selection;
   const offer = data.offers[sample];
   // Restore only signed fixture amounts. Policy, ownership, dates and overlap must still match.
@@ -1990,10 +2055,13 @@ function changedQuote(
   ) {
     // A restart authorizes another scoped read only. Confirmation requires that read.
     const restartSelection = !renewal && saleSelectionHint(session, assetId, data, sample);
+    const restartDraft =
+      restartSelection && (await sealSaleDraft(session, assetId, data, sample, restartSelection));
     return {
       kind: 'CHANGED',
       repricing: { sample, original, fresh: amountsOf(offer) },
       ...(restartSelection && { restartSelection }),
+      ...(restartDraft && { restartDraft }),
       ...((!renewal || data.ownershipBinding) && {
         restartToken: signReviewSelection(session, assetId, data, sample, renewal),
       }),
@@ -2131,6 +2199,8 @@ type FreshComparison = {
   quote: InsuranceQuoteView;
   tokens: InsuranceReviewForm['tokens'];
   selections?: InsuranceReviewForm['selections'];
+  saleDrafts?: InsuranceReviewForm['saleDrafts'];
+  previousSale?: ReviewedTerms;
   current?: ReturnType<typeof currentTerms>;
 };
 
@@ -2144,6 +2214,7 @@ function comparisonForReview(
     quote: result.data,
     tokens: result.review.tokens,
     ...(result.review.selections && { selections: result.review.selections }),
+    ...(result.review.saleDrafts && { saleDrafts: result.review.saleDrafts }),
     ...(renewal && { current: currentTerms(renewal) }),
   };
 }
@@ -2153,6 +2224,7 @@ export async function freshInsuranceComparison(
   assetId: string,
   renewalPolicyId: string | null,
   recoveryKey: string,
+  draftReference?: unknown,
 ): Promise<FreshComparison | undefined> {
   // An expired selection cannot authorize a read. Bind the open form to its
   // original scope, then check current access and renewal eligibility again.
@@ -2164,6 +2236,30 @@ export async function freshInsuranceComparison(
     recoveryKey !== insuranceRecoveryKey(session, assetId, renewalPolicyId)
   )
     return undefined;
+  if (draftReference !== undefined) {
+    if (renewalPolicyId !== null) return undefined;
+    const draft = await openSaleDraft(session, assetId, draftReference);
+    if (!draft) return undefined;
+    const quotes = await readInsuranceQuotes(session, assetId);
+    if (quotes?.kind !== 'OK') return undefined;
+    const { sample, selection, original } = draft;
+    const { data } = quotes;
+    const offer = data.offers[sample];
+    // Reconstruct the bound choice by substituting only its authenticated
+    // amounts. A transfer, adapter change, outage or new UTC window invalidates it.
+    if (
+      offer.status !== 'AVAILABLE' ||
+      saleSelectionHint(session, assetId, data, sample, original) !== selection ||
+      saleSelectionHint(session, assetId, data, sample) === selection
+    )
+      return undefined;
+    const fresh = comparisonForReview(await presentInsuranceQuotes(session, assetId, quotes));
+    if (!fresh?.tokens[sample]) return undefined;
+    return {
+      ...fresh,
+      previousSale: { sample, window: data.window, offer: { ...offer, ...original } },
+    };
+  }
   const context = await freshReviewContext(session, assetId, renewalPolicyId);
   if (context?.kind !== 'OK') return undefined;
   const result = await fetchInsuranceQuotes(session, assetId, context.renewal);
@@ -2902,16 +2998,16 @@ async function recoverInsuranceReceipt(
   };
 }
 
-function changedSaleComparison(
+async function changedSaleComparison(
   session: WebSession,
   selection: z.infer<typeof reviewSelection>,
   quotes: ReadResult<InsuranceQuoteResponse> | undefined,
-): ReviewFailure {
+): Promise<ReviewFailure> {
   // A repeated snapshot or a failed read must not revive a refused selection.
   if (quotes?.kind !== 'OK' || matchesReview(session, selection, quotes.data))
     return { kind: 'UNAVAILABLE' };
   const replacement = comparisonForReview(
-    presentInsuranceQuotes(session, selection.assetId, quotes),
+    await presentInsuranceQuotes(session, selection.assetId, quotes),
   );
   return replacement ? { kind: 'CHANGED', replacement } : { kind: 'UNAVAILABLE' };
 }
@@ -2939,7 +3035,7 @@ async function comparisonAfterRenewalRepricing(
   )
     return { kind: 'UNAVAILABLE' };
   const replacement = comparisonForReview(
-    presentInsuranceQuotes(session, assetId, quotes, renewal),
+    await presentInsuranceQuotes(session, assetId, quotes, renewal),
     renewal,
   );
   return replacement?.tokens[sample] ? { kind: 'CHANGED', replacement } : { kind: 'UNAVAILABLE' };
@@ -3121,7 +3217,7 @@ export async function confirmInsuranceSimulation(
         const quotes = await readInsuranceQuotes(session, assetId);
         if (!quotes || quotes.kind === 'FORBIDDEN' || quotes.kind === 'NOT_FOUND') return undefined;
         if (quotes.kind !== 'OK' || !quotes.data.saleBindings) return retry;
-        const next = changedSaleComparison(session, selection, quotes);
+        const next = await changedSaleComparison(session, selection, quotes);
         return next.kind === 'CHANGED' && next.replacement
           ? { kind: 'PRE_DISPATCH_REFUSED', previousTerms: reviewed, replacement: next.replacement }
           : retry;

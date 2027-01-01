@@ -252,7 +252,7 @@ type AlternativeRequest = { sample: keyof Labels; current: Preview['current'] | 
 // Pre-review reads and a changed receipt both lack a reviewed selection,
 // but only the receipt needs its own recovery controls when the read fails.
 type RefreshRequest =
-  | { origin: 'SALE'; originalWindow: Quote['window']; previous?: never }
+  | { origin: 'SALE'; originalWindow: Quote['window']; saleDraft?: string; previous?: never }
   | { origin: 'RENEWAL' | 'PARTIAL' | 'RECEIPT'; previous?: never }
   | {
       origin: 'REVIEW';
@@ -324,7 +324,12 @@ function displayedTerms({ sample, window, offer }: PreviousTerms): PreviousTerms
 }
 
 // Re-read only the signed baseline. Never replay the previous confirmation.
-type SaleReview = { baseline: string; selection: string | undefined; restarted: boolean };
+type SaleReview = {
+  baseline: string;
+  selection: string | undefined;
+  draft: string | undefined;
+  restarted: boolean;
+};
 
 type LocalState =
   | (InsuranceReviewState & {
@@ -815,10 +820,13 @@ function ScopedReview(props: ReviewProps): ReactElement {
 function readFreshOffers(
   { assetId, renewalPolicyId, csrfToken }: ReceiptScope,
   recoveryKey: string,
+  saleDraft?: string,
 ): Promise<ComparisonState> {
   const form = new FormData();
   form.set(CSRF_FIELD, csrfToken);
-  return refreshInsuranceComparison(assetId, renewalPolicyId, recoveryKey, form);
+  return saleDraft
+    ? refreshInsuranceComparison(assetId, renewalPolicyId, recoveryKey, form, saleDraft)
+    : refreshInsuranceComparison(assetId, renewalPolicyId, recoveryKey, form);
 }
 
 function OfferSession({
@@ -936,8 +944,29 @@ function OfferSession({
     setRead(request);
     let result: ComparisonState;
     try {
-      result = await readFreshOffers(props.review, recoveryKey);
+      result = await readFreshOffers(
+        props.review,
+        recoveryKey,
+        request.origin === 'SALE' ? request.saleDraft : undefined,
+      );
     } catch {
+      result = { kind: 'UNAVAILABLE' };
+    }
+    if (request.origin === 'SALE' && request.saleDraft && result.kind === 'COMPARISON') {
+      const previous = result.previousSale;
+      const updated = previous && comparableOffer(result.quote, previous);
+      if (
+        renewalPolicyId === null &&
+        !result.current &&
+        previous &&
+        updated &&
+        result.tokens[previous.sample] &&
+        !sameAmounts(previous.offer, updated)
+      ) {
+        const next: RefreshedComparison = { origin: 'REVIEW', previous, result };
+        setRead((current) => (current === request ? next : current));
+        return;
+      }
       result = { kind: 'UNAVAILABLE' };
     }
     if (saved && !checkComparisonHistory(slot, saved.references)) result = { kind: 'UNAVAILABLE' };
@@ -1007,6 +1036,7 @@ function OfferSession({
         ...(props.review.recoveryKey && { recoveryKey: props.review.recoveryKey }),
         tokens: fresh?.tokens ?? {},
         ...(fresh?.selections && { selections: fresh.selections }),
+        ...(fresh?.saleDrafts && { saleDrafts: fresh.saleDrafts }),
         ...(fresh?.current && { preview: { ...fresh.quote, current: fresh.current } }),
       }
     : props.review;
@@ -1044,9 +1074,10 @@ function receiptSlot(slot: string): string {
   return `${slot}:receipt`;
 }
 
-// This slot holds only a scoped equality hint. A pending attempt always wins,
-// and the next review must use a token from the freshly loaded comparison.
+// A scoped equality hint may carry a sealed, read-only price reference.
+// A pending attempt always wins. Never persist a review or confirmation token here.
 const SALE_SELECTION = /^[\w-]{43}$/;
+const SALE_DRAFT = /^[\w-]+\.\.[\w-]+\.[\w-]+\.[\w-]+$/;
 
 function selectionSlot(slot: string): string {
   return `${slot}:selection`;
@@ -1056,12 +1087,15 @@ function rememberSaleSelection(
   slot: string | undefined,
   review: InsuranceReviewForm,
   hint: string | undefined,
+  draft?: string,
 ): void {
   if (!slot || review.renewalPolicyId !== null) return;
   const key = selectionSlot(slot);
   try {
-    if (hint && SALE_SELECTION.test(hint)) sessionStorage.setItem(key, hint);
-    else sessionStorage.removeItem(key);
+    if (hint && SALE_SELECTION.test(hint)) {
+      const value = isReference(draft) && SALE_DRAFT.test(draft) ? `${hint}:${draft}` : hint;
+      sessionStorage.setItem(key, value.length <= REFERENCE_LIMIT ? value : hint);
+    } else sessionStorage.removeItem(key);
   } catch {
     // Saving a choice is optional. Persisting a status reference before dispatch is mandatory.
   }
@@ -1070,8 +1104,16 @@ function rememberSaleSelection(
 function readSaleSelection(slot: string | undefined): string | undefined {
   if (!slot) return;
   try {
-    const hint = sessionStorage.getItem(selectionSlot(slot));
-    if (hint !== null) return SALE_SELECTION.test(hint) ? hint : '';
+    const raw = sessionStorage.getItem(selectionSlot(slot));
+    if (raw === null) return;
+    if (raw.length > REFERENCE_LIMIT) return '';
+    const [hint, draft, ...extra] = raw.split(':');
+    return hint &&
+      SALE_SELECTION.test(hint) &&
+      !extra.length &&
+      (draft === undefined || (isReference(draft) && SALE_DRAFT.test(draft)))
+      ? raw
+      : '';
   } catch {
     // Storage access for the pending request has its own fail-closed check.
   }
@@ -5211,7 +5253,12 @@ async function submitWithRecovery(
       : restart
         ? previous.restartSelection
         : review.selections?.[sample];
-    if (isActive()) rememberSaleSelection(slot, review, selection);
+    const draft = retry
+      ? retry.saleReview.draft
+      : restart
+        ? previous.restartDraft
+        : review.saleDrafts?.[sample];
+    if (isActive()) rememberSaleSelection(slot, review, selection, draft);
     try {
       const result = retry
         ? await submitInsuranceReview(review.assetId, null, { kind: 'IDLE' }, form, 'REVIEW_SALE')
@@ -5222,7 +5269,11 @@ async function submitWithRecovery(
         if (current.kind === 'RETRY') return current;
         if (current.kind === 'STORAGE_FAILED') return previous;
       }
-      if (isActive() && (result.kind === 'CHANGED' || result.kind === 'REFUSED'))
+      if (
+        isActive() &&
+        ((result.kind === 'CHANGED' && !(draft && result.repricing?.sample === sample)) ||
+          result.kind === 'REFUSED')
+      )
         rememberSaleSelection(slot, review, undefined);
       if (result.kind === 'REVIEWED' && result.sample === sample) {
         // Check the period and amounts actually chosen, including an explicit
@@ -5245,7 +5296,9 @@ async function submitWithRecovery(
           ...result,
           ...(restarted && { restarted: true }),
           ...(review.renewalPolicyId === null &&
-            (selectedSale || selection) && { saleReview: { baseline, selection, restarted } }),
+            (selectedSale || selection) && {
+              saleReview: { baseline, selection, draft, restarted },
+            }),
         };
       }
       if (result.kind === 'REFUSED') return result;
@@ -5455,7 +5508,7 @@ function OfferReview({
   const saved = references ?? [];
   const [initial] = useState(() => restore(slot));
   const unavailableSibling = unavailableSaleSibling(review, newSale);
-  const [savedSelection] = useState(() =>
+  const [storedSelection] = useState(() =>
     !revision &&
     !refreshed &&
     review.renewalPolicyId === null &&
@@ -5463,6 +5516,7 @@ function OfferReview({
       ? readSaleSelection(slot)
       : undefined,
   );
+  const [savedSelection, saleDraft] = storedSelection?.split(':') ?? [];
   useLayoutEffect(() => {
     // A changed comparison invalidates the old choice, even if a price later
     // reverts. Don't erase a newer choice written by another mounted view.
@@ -5470,15 +5524,16 @@ function OfferReview({
       savedSelection !== undefined &&
       newSale &&
       (unavailableSibling || !SAMPLES.some((id) => review.selections?.[id] === savedSelection)) &&
-      readSaleSelection(slot) === savedSelection
+      readSaleSelection(slot) === storedSelection
     )
       rememberSaleSelection(slot, review, undefined);
-  }, [newSale, review, savedSelection, slot, unavailableSibling]);
+  }, [newSale, review, savedSelection, slot, storedSelection, unavailableSibling]);
   function select(change: SelectionChange): void {
     rememberSaleSelection(
       slot,
       review,
       change === 'sampleA' || change === 'sampleB' ? review.selections?.[change] : undefined,
+      change === 'sampleA' || change === 'sampleB' ? review.saleDrafts?.[change] : undefined,
     );
     changeSelection(change);
   }
@@ -5824,6 +5879,12 @@ function OfferReview({
     !recovering &&
     (choosing || reviewed || expired) ? (
       <div dir="rtl" className="flex flex-col gap-2">
+        {choosing && refreshed?.result.kind === 'COMPARISON' && refreshed.result.previousSale && (
+          <Alert tone="info">
+            مبالغ انتخاب قبلی تغییر کرده‌اند. برای شبیه‌سازی، پیشنهاد تازه‌ای انتخاب کنید و پس از
+            بررسی دوباره آن را تأیید کنید.
+          </Alert>
+        )}
         {choosing && refreshed?.afterRefusal && (
           <Alert tone="info">
             {review.renewalPolicyId
@@ -6100,9 +6161,25 @@ function OfferReview({
         <>
           {resuming && choosing && !pending && (
             <Alert tone="info">
-              {resumed
-                ? 'انتخاب قبلی این زبانه بازیابی شد. برای شبیه‌سازی، شرایط را دوباره بررسی و تأیید کنید.'
-                : 'انتخاب قبلی این زبانه دیگر معتبر نیست. یکی از پیشنهادهای فعلی را انتخاب کنید.'}
+              {resumed ? (
+                'انتخاب قبلی این زبانه بازیابی شد. برای شبیه‌سازی، شرایط را دوباره بررسی و تأیید کنید.'
+              ) : saleDraft && canRefreshSale && newSale && slot ? (
+                <>
+                  انتخاب قبلی این زبانه دیگر معتبر نیست. پیش از انتخاب دوباره می‌توانید تغییر مبالغ
+                  را بررسی کنید.
+                  <Button
+                    type="button"
+                    tone="secondary"
+                    onClick={() =>
+                      refreshOffers({ origin: 'SALE', originalWindow: newSale.window, saleDraft })
+                    }
+                  >
+                    مقایسهٔ انتخاب قبلی با پیشنهادهای تازه
+                  </Button>
+                </>
+              ) : (
+                'انتخاب قبلی این زبانه دیگر معتبر نیست. یکی از پیشنهادهای فعلی را انتخاب کنید.'
+              )}
             </Alert>
           )}
           {showRadios && (

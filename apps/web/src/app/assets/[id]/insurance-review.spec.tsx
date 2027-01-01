@@ -3491,6 +3491,114 @@ describe('resuming a new sale before confirmation', () => {
   const selections = { sampleA: 'a'.repeat(43), sampleB: 'b'.repeat(43) };
   const sale = { ...review, recoveryKey: 'sale-scope', renewalPolicyId: null, selections };
   const radioB = { name: samples.sampleB };
+  const reference = 'header..iv.ciphertext.tag';
+  const compareDraft = { name: 'مقایسهٔ انتخاب قبلی با پیشنهادهای تازه' };
+
+  it('reopens a repriced draft on demand and requires a fresh selection, review and confirmation', async () => {
+    const first = render(
+      <InsuranceReview
+        {...choiceProps}
+        canRefreshSale
+        requireSelection
+        review={{ ...sale, saleDrafts: { sampleB: reference } }}
+      />,
+    );
+    fireEvent.click(screen.getByRole('radio', radioB));
+    expect(sessionStorage.getItem(draft)).toBe(`${selections.sampleB}:${reference}`);
+    first.unmount();
+    const updated = { ...freshSecond.offer, premiumMinor: '510001', deductibleMinor: '35001' };
+    const quote = {
+      source: 'FIXTURE',
+      window: coverageWindow,
+      offers: { sampleA: offer, sampleB: updated },
+    } as const;
+    const newSelections = { ...selections, sampleB: 'c'.repeat(43) };
+    const { container } = render(
+      <InsuranceReview
+        samples={samples}
+        newSale={quote}
+        canRefreshSale
+        requireSelection={false}
+        review={{ ...sale, selections: newSelections }}
+      />,
+    );
+    expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(refreshOffers).not.toHaveBeenCalled();
+    expect(action).not.toHaveBeenCalled();
+    refreshOffers.mockResolvedValueOnce({
+      kind: 'COMPARISON',
+      quote,
+      selections: newSelections,
+      previousSale: { sample: 'sampleB', window: coverageWindow, offer: freshSecond.offer },
+      tokens: { ...sale.tokens, sampleB: 'reopened-b' },
+    });
+    fireEvent.click(screen.getByRole('button', compareDraft));
+    const previous = await screen.findByRole('region', previousComparison);
+    expect(screen.getByRole('radio', { name: samples.sampleA })).toHaveFocus();
+    for (const terms of [freshSecond.offer, updated]) {
+      expect(previous).toHaveTextContent(formatMoney(terms.premiumMinor));
+      expect(previous).toHaveTextContent(formatMoney(terms.deductibleMinor));
+    }
+    expect(
+      refreshOffers.mock.calls.map(([asset, policy, key, form, ref]) => [
+        asset,
+        policy,
+        key,
+        ...form,
+        ref,
+      ]),
+    ).toEqual([[sale.assetId, null, sale.recoveryKey, [CSRF_FIELD, sale.csrfToken], reference]]);
+    expect(container.innerHTML).not.toContain(reference);
+    expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+    expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole('button', selectFreshSecond));
+    action.mockResolvedValueOnce({ ...freshSecond, offer: updated });
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    const confirmation = await screen.findByRole('button', confirm);
+    expect(action).toHaveBeenCalledTimes(1);
+    expect([...reviewCall(0)[3]]).toEqual([
+      [CSRF_FIELD, sale.csrfToken],
+      [BASELINE_FIELD, 'reopened-b'],
+    ]);
+    action.mockRejectedValueOnce(new Error('interrupted'));
+    await act(async () => {
+      fireEvent.click(confirmation);
+    });
+    expect([...reviewCall(1)[3]]).toEqual([
+      [CSRF_FIELD, sale.csrfToken],
+      [SUBMISSION_FIELD, freshSecond.confirmation],
+    ]);
+    expect(sessionStorage.getItem(draft)).toBeNull();
+    expect(sessionStorage.getItem(slot)).toBe(freshSecond.recoveryReference);
+  });
+
+  it('drops an expired draft and retries without it or a selected offer', async () => {
+    sessionStorage.setItem(draft, `${'c'.repeat(43)}:${reference}`);
+    render(<InsuranceReview {...choiceProps} canRefreshSale requireSelection review={sale} />);
+    refreshOffers.mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+    fireEvent.click(screen.getByRole('button', compareDraft));
+    await screen.findByText(/دریافت پیشنهادهای تازه ممکن نشد/);
+    expect(sessionStorage.getItem(draft)).toBeNull();
+    expect(screen.queryByRole('region', previousComparison)).toBeNull();
+    expect(screen.queryByRole('radio')).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    refreshOffers.mockResolvedValueOnce({
+      kind: 'COMPARISON',
+      quote: { ...choiceProps.newSale, source: 'FIXTURE' },
+      selections,
+      tokens: sale.tokens,
+    });
+    fireEvent.click(screen.getByRole('button', refreshComparison));
+    expect(await screen.findByRole('radio', radioB)).not.toBeChecked();
+    expect(screen.queryByRole('radio', { checked: true })).toBeNull();
+    expect(refreshOffers.mock.calls.map((call) => call[4])).toEqual([reference, undefined]);
+    expect(screen.queryByRole('button', compareDraft)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(action).not.toHaveBeenCalled();
+  });
 
   it.each([false, true])(
     'requires an explicit individual choice even with a matching draft (%s)',
@@ -3678,16 +3786,21 @@ describe('resuming a new sale before confirmation', () => {
     },
   );
 
-  it('keeps a pending attempt ahead of a remembered choice', () => {
-    sessionStorage.setItem(draft, selections.sampleB);
-    sessionStorage.setItem(slot, freshSecond.recoveryReference);
-    render(<InsuranceReview {...choiceProps} requireSelection review={sale} />);
-    expect(screen.queryByRole('radio', radioB)).toBeNull();
-    expect(screen.queryByRole('button', reviewSecond)).toBeNull();
-    expect(screen.queryByRole('button', confirm)).toBeNull();
-    expect(sessionStorage.getItem(slot)).toBe(freshSecond.recoveryReference);
-    expect(action).not.toHaveBeenCalled();
-  });
+  it.each([selections.sampleB, `${'c'.repeat(43)}:${reference}`])(
+    'keeps a pending attempt ahead of a remembered choice %#',
+    (remembered) => {
+      sessionStorage.setItem(draft, remembered);
+      sessionStorage.setItem(slot, freshSecond.recoveryReference);
+      render(<InsuranceReview {...choiceProps} canRefreshSale requireSelection review={sale} />);
+      expect(screen.queryByRole('radio', radioB)).toBeNull();
+      expect(screen.queryByRole('button', reviewSecond)).toBeNull();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(screen.queryByRole('button', compareDraft)).toBeNull();
+      expect(refreshOffers).not.toHaveBeenCalled();
+      expect(sessionStorage.getItem(slot)).toBe(freshSecond.recoveryReference);
+      expect(action).not.toHaveBeenCalled();
+    },
+  );
 });
 
 describe('coverage before confirmation', () => {

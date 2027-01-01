@@ -222,6 +222,7 @@ export async function refreshInsuranceComparison(
   renewalPolicyId: string | null,
   recoveryKey: string,
   form: FormData,
+  saleDraft?: string,
 ): Promise<ComparisonState> {
   const session = await currentSession();
   if (!session) return { kind: 'REFUSED', reason: await missingSessionReason() };
@@ -233,7 +234,7 @@ export async function refreshInsuranceComparison(
     return { kind: 'REFUSED', reason: 'CSRF' };
   if (Array.from(form.keys()).some((key) => key !== CSRF_FIELD)) return { kind: 'UNAVAILABLE' };
   return (
-    (await freshInsuranceComparison(session, assetId, renewalPolicyId, recoveryKey)) ?? {
+    (await freshInsuranceComparison(session, assetId, renewalPolicyId, recoveryKey, saleDraft)) ?? {
       kind: 'UNAVAILABLE',
     }
   );
