@@ -258,7 +258,7 @@ export async function fetchQualificationCorrectionReason(
 
   const actor = supplierActor(session);
   const applicant = tokenPerson(session.accessToken)?.actorId;
-  const organizationId = session.organizationId;
+  const organizationId = actor?.organizationId;
   const expiresAt = session.accessTokenExpiresAt * MILLISECONDS_PER_SECOND;
   if (
     !actor ||
