@@ -53,9 +53,12 @@ import {
   qualificationLookupFields,
   readDecisionLookup,
   readQualificationLookup,
+  readSuspensionLookup,
   rememberDecisionLookup,
   rememberQualificationLookup,
+  rememberSuspensionLookup,
   supplierLookupId as lookupId,
+  suspensionLookupFields,
 } from './supplier-submission-recovery';
 import {
   SUPPLIER_WRITE_PURPOSE,
@@ -607,12 +610,13 @@ const decisionPath = (
 
 const decisionReference = lookupTarget.extend(decisionLookupFields.shape);
 type PendingDecision = z.infer<typeof decisionLookupFields> & { path: string };
+type ReviewerDecision = 'qualification-decision' | 'suspension';
 
 // The service records rasta_uid. Bind it even if the login subject stays the
 // same on refresh, without putting the reviewer in the readable payload.
 function reviewerBinding(
   session: WebSession,
-  decision: 'qualification-decision' | 'suspension' = 'qualification-decision',
+  decision: ReviewerDecision = 'qualification-decision',
 ): { actorId: string; purpose: string } | null {
   const person = tokenPerson(session.accessToken);
   if (!person?.platformUser || !person.actorId) return null;
@@ -622,8 +626,12 @@ function reviewerBinding(
   };
 }
 
-function activeReviewer(session: WebSession, at: number): ReturnType<typeof reviewerBinding> {
-  const reviewer = reviewerBinding(session);
+function activeReviewer(
+  session: WebSession,
+  at: number,
+  decision?: ReviewerDecision,
+): ReturnType<typeof reviewerBinding> {
+  const reviewer = reviewerBinding(session, decision);
   const actor = supplierActor(session);
   if (
     !reviewer ||
@@ -638,8 +646,12 @@ function activeReviewer(session: WebSession, at: number): ReturnType<typeof revi
 }
 
 // Scope the supplier's private index to the reviewer, login and pinned tenant.
-function decisionBinding(session: WebSession, at = Date.now()): string | null {
-  const reviewer = activeReviewer(session, at);
+function decisionBinding(
+  session: WebSession,
+  at = Date.now(),
+  decision?: ReviewerDecision,
+): string | null {
+  const reviewer = activeReviewer(session, at, decision);
   return reviewer
     ? requestDigest(session, reviewer.purpose, { login: submissionBinding(session).session })
     : null;
@@ -914,12 +926,10 @@ function suspensionAnswer(
     .transform(({ id }) => ({ id }));
 }
 
-const suspensionCommand = z.enum(['SUSPEND', 'REINSTATE']);
-const suspensionReference = supplierReference.extend({
-  command: suspensionCommand,
-  // The episode the original form was drawn on (SupplierBaseline).
-  suspensionId: lookupId.nullable(),
-});
+const suspensionCommand = suspensionLookupFields.shape.command;
+const suspensionReference = lookupTarget.extend(suspensionLookupFields.shape);
+const suspensionBinding = (session: WebSession, at = Date.now()): string | null =>
+  decisionBinding(session, at, 'suspension');
 type SuspensionBody = { readonly reason: string; readonly latestSuspensionId: string | null };
 type ReinstatementBody = { readonly reason: string; readonly suspensionId: string };
 
@@ -933,12 +943,14 @@ async function changeSuspension(
 ): Promise<DecisionResult<ReasonField>> {
   const { command, body } = change;
   const reviewer = reviewerBinding(session, 'suspension');
-  const held = reviewer ? await supplierHold(session, supplierId, PLATFORM_ROLES) : null;
+  const binding = suspensionBinding(session);
+  const held = binding ? await supplierHold(session, supplierId, PLATFORM_ROLES) : null;
   const suspending = command === 'SUSPEND';
   const suspensionId = suspending ? body.latestSuspensionId : body.suspensionId;
   const reserved =
     held?.inFlight &&
     held.digest === suspensionWriteDigest(session, supplierId, command, body.reason);
+  const dispatchedAt = Math.floor(Date.now() / 1000) * 1000;
   const result = await writeThroughGateway(session, {
     path: `${supplierPath(supplierId)}/${suspending ? 'suspend' : 'reinstate'}`,
     body,
@@ -957,6 +969,8 @@ async function changeSuspension(
   if (
     !reviewer ||
     !reserved ||
+    !binding ||
+    suspensionBinding(session, dispatchedAt) !== binding ||
     (result.kind !== 'UNKNOWN_OUTCOME' && result.kind !== 'IN_PROGRESS')
   ) {
     return result;
@@ -969,9 +983,19 @@ async function changeSuspension(
     correlationId: result.correlationId,
   });
   if (!reference.success) return result;
+  const expiresAt = dispatchedAt + LOOKUP_TTL_SECONDS * 1000;
+  await rememberSuspensionLookup(session, binding, reference.data, expiresAt);
+  if (suspensionBinding(session, dispatchedAt) !== binding || Date.now() >= expiresAt)
+    return result;
   return {
     ...result,
-    recoveryToken: signPayload(session, reviewer.purpose, reference.data, BASELINE_TTL_SECONDS),
+    recoveryToken: signPayload(
+      session,
+      reviewer.purpose,
+      reference.data,
+      LOOKUP_TTL_SECONDS,
+      dispatchedAt,
+    ),
   };
 }
 
@@ -996,6 +1020,7 @@ const suspensionTarget = z.strictObject({
   supplierOrganizationId: organizationIdSchema,
   command: suspensionCommand,
 });
+const suspensionRecoveryTarget = suspensionTarget.partial({ command: true });
 const suspensionReceipt = z.strictObject({
   supplierId: lookupId,
   suspensionId: lookupId,
@@ -1007,6 +1032,49 @@ const suspensionReceipt = z.strictObject({
 export type SuspensionLookup =
   | { readonly kind: 'FOUND'; readonly receipt: z.infer<typeof suspensionReceipt> }
   | { readonly kind: 'UNAVAILABLE' };
+
+/** After a lost response the hold alone cannot tell the reviewer which command ran.
+ * Restore the original proof, including its episode and expiry, then use the same
+ * authorized receipt read as a browser that still has its token. */
+export async function recoverSupplierSuspension(
+  session: WebSession,
+  target: z.input<typeof suspensionRecoveryTarget>,
+  holdId: unknown,
+  fetchImpl?: typeof fetch,
+): Promise<SuspensionLookup> {
+  const parsed = suspensionRecoveryTarget.safeParse(target);
+  const actor = supplierActor(session);
+  if (!parsed.success || !actor || !canDecideAbout(actor, parsed.data.supplierOrganizationId)) {
+    return { kind: 'UNAVAILABLE' };
+  }
+  const slot = lookupTarget.safeParse({ supplierId: parsed.data.supplierId, holdId });
+  const binding = suspensionBinding(session);
+  if (!slot.success || !binding) return { kind: 'UNAVAILABLE' };
+  const fields = await readSuspensionLookup(session, binding, slot.data);
+  const reviewer = reviewerBinding(session, 'suspension');
+  if (
+    !fields ||
+    !reviewer ||
+    suspensionBinding(session) !== binding ||
+    (parsed.data.command !== undefined && parsed.data.command !== fields.command)
+  ) {
+    return { kind: 'UNAVAILABLE' };
+  }
+  const { expiresAt, ...reference } = fields;
+  const token = signPayload(
+    session,
+    reviewer.purpose,
+    { ...slot.data, ...reference },
+    LOOKUP_TTL_SECONDS,
+    expiresAt - LOOKUP_TTL_SECONDS * 1000,
+  );
+  return lookupSupplierSuspension(
+    session,
+    { ...parsed.data, command: fields.command },
+    token,
+    fetchImpl,
+  );
+}
 
 /**
  * Use the authorized supplier's organization only as a filter. The service
@@ -1021,22 +1089,27 @@ export async function lookupSupplierSuspension(
   fetchImpl?: typeof fetch,
 ): Promise<SuspensionLookup> {
   const parsed = suspensionTarget.safeParse(target);
-  const actor = supplierActor(session);
-  const purpose = reviewerBinding(session, 'suspension')?.purpose;
-  if (
-    !parsed.success ||
-    !purpose ||
-    !actor ||
-    !canDecideAbout(actor, parsed.data.supplierOrganizationId)
-  ) {
-    return { kind: 'UNAVAILABLE' };
-  }
+  if (!parsed.success) return { kind: 'UNAVAILABLE' };
   const { supplierId, supplierOrganizationId, command } = parsed.data;
-  const pending = async () => {
-    const ref = verifyPayload(session, purpose, recoveryToken, suspensionReference);
+  const authorize = (): z.infer<typeof suspensionReference> | null => {
+    const now = Date.now();
+    const actor = supplierActor(session);
+    const purpose = activeReviewer(session, now, 'suspension')?.purpose;
+    return purpose && actor && canDecideAbout(actor, supplierOrganizationId)
+      ? verifyPayload(session, purpose, recoveryToken, suspensionReference, now + 1)
+      : null;
+  };
+  const pending = async (): Promise<z.infer<typeof suspensionReference> | null> => {
+    const ref = authorize();
     if (!ref || ref.supplierId !== supplierId || ref.command !== command) return null;
     const held = await supplierHold(session, supplierId, PLATFORM_ROLES);
-    return held?.id === ref.holdId && !held.inFlight ? ref : null;
+    if (
+      held?.id !== ref.holdId ||
+      held.inFlight ||
+      (held.deadline !== null && held.deadline <= Date.now())
+    )
+      return null;
+    return authorize();
   };
   const reference = await pending();
   if (!reference) return { kind: 'UNAVAILABLE' };
