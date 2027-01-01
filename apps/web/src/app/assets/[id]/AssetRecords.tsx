@@ -1276,7 +1276,10 @@ function ClaimEvidence({ claim }: { claim: ClaimFollowUp }): ReactNode {
       )}
       {removed > 0 && (
         <Alert tone="warning">
-          {fa(removed)} مدرک حذف شده است. امکان ارائهٔ جایگزین را با مسئول پرونده بررسی کنید.
+          {fa(removed)} مدرک حذف شده است.{' '}
+          {claim.reviewForm
+            ? 'حتی با افزودن مدرک جایگزین، تأیید این پرونده ممکن نیست.'
+            : 'امکان ارائهٔ جایگزین را با مسئول پرونده بررسی کنید.'}
         </Alert>
       )}
       {reviewUnavailable && (
@@ -1315,8 +1318,8 @@ function ClaimEvidence({ claim }: { claim: ClaimFollowUp }): ReactNode {
       {removed > 0 && claim.reviewForm && (
         <p>
           {claim.reviewForm.status === 'UNDER_REVIEW'
-            ? 'به‌دلیل حذف مدرک، تأیید خسارت ممکن نیست. برای رد خسارت، دلیل را بنویسید.'
-            : 'با وجود مدرک حذف‌شده، آغاز بررسی غیرفعال است.'}
+            ? 'برای رد خسارت، دلیل را بنویسید.'
+            : 'برای رد خسارت، ابتدا بررسی را آغاز کنید. رد خسارت به مجوز تصمیم‌گیری و ذکر دلیل نیاز دارد.'}
         </p>
       )}
       {reviewUnavailable && evidenceHref && <ClaimEvidenceRetry href={evidenceHref} />}
@@ -1458,12 +1461,9 @@ function ClaimRows({
               <ClaimEvidence claim={claim} />
               {corrections.get(claim.anchor)?.link}
               {claim.evidence?.kind === 'OK' && claim.reviewForm?.status === claim.status && (
-                <fieldset
-                  disabled={claim.status === 'SUBMITTED' && claim.evidence.data.removed > 0}
-                  className="min-w-0"
-                >
+                <div className="min-w-0">
                   <ClaimReviewForm key={claim.reviewForm.version} form={claim.reviewForm} />
-                </fieldset>
+                </div>
               )}
               {claim.evidence?.kind === 'OK' &&
                 attachment?.anchor === claim.anchor &&
