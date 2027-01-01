@@ -19,6 +19,7 @@ import { nonStandardSpelling } from '@/test/orthography';
 const act_ = jest.fn<Promise<SupplierFormState<unknown, string>>, [string]>();
 const reconcile = jest.fn();
 const lookup = jest.fn();
+const registrationLookup = jest.fn();
 const readDecision = jest.fn();
 jest.mock('./supplier-actions', () => ({
   submitRegisterSupplier: (...args: unknown[]) => act_('register', ...(args as [])),
@@ -29,6 +30,7 @@ jest.mock('./supplier-actions', () => ({
   submitReinstateSupplier: (...args: unknown[]) => act_('reinstate', ...(args as [])),
   reconcileSupplierWrite: (...args: unknown[]) => reconcile(...args),
   readQualificationSubmission: (...args: unknown[]) => lookup(...args),
+  readSupplierRegistration: (...args: unknown[]) => registrationLookup(...args),
   readQualificationDecision: (...args: unknown[]) => readDecision(...args),
 }));
 
@@ -88,6 +90,7 @@ beforeEach(() => {
   act_.mockReset();
   reconcile.mockReset();
   lookup.mockReset();
+  registrationLookup.mockReset();
 });
 
 describe.each(Object.entries(FORMS))('the %s form', (name, draw) => {
@@ -154,6 +157,81 @@ describe.each([390, 1280])('applicant receipt at %ipx', (width) => {
       fireEvent.click(control);
     });
   }
+
+  it('recovers a registration privately without resubmission or releasing the hold', async () => {
+    const viewport = jest.replaceProperty(window, 'innerWidth', width);
+    try {
+      const check = 'بررسی رسید ثبت تأمین‌کننده';
+      const registration = {
+        kind: 'FOUND',
+        receipt: {
+          supplierId: 'SUP_' + 'A'.repeat(60),
+          supplierStatus: 'SUSPENDED',
+          registeredAt: '2026-09-18T21:30:00.000Z',
+        },
+      };
+      act_.mockResolvedValueOnce({
+        kind: 'UNCONFIRMED',
+        correlationId: 'corr-lost',
+        recoveryToken: token,
+      });
+      const { container, rerender } = render(FORMS.register(false));
+      await reviewRegistration(container);
+      await activate('ثبت پرونده تأمین‌کننده');
+      const heading = screen.getByText('پیگیری ثبت تأمین‌کننده');
+      expect(heading).toHaveFocus();
+      expect(heading.closest('[dir="rtl"]')).not.toBeNull();
+      expect(container.querySelector('form')).toBeNull();
+      expect(container.innerHTML).not.toContain(token);
+      expect(container.textContent).not.toContain('کارگاه نمونه');
+      expect(registrationLookup).not.toHaveBeenCalled();
+
+      registrationLookup.mockResolvedValueOnce(registration);
+      await activate(check);
+      const [reference, proof] = registrationLookup.mock.calls[0]!;
+      expect([reference, ...proof.entries()]).toEqual([token, [CSRF_FIELD, BOUND.csrfToken]]);
+      const status = screen.getByRole('status');
+      expect(status).toHaveTextContent('تاریخ ثبت: ۲۸ شهریور ۱۴۰۵');
+      expect(status).toHaveTextContent('وضعیت تأمین‌کننده: معلق');
+      expect(status).toHaveTextContent('این رسید به معنی تأیید صلاحیت نیست');
+      expect(screen.getByText(registration.receipt.supplierId)).toHaveClass('break-all');
+      expect(screen.getByText(registration.receipt.supplierId)).toHaveAttribute('dir', 'ltr');
+      expect(screen.getByText(/برای رفع محدودیت ارسال/)).toBeInTheDocument();
+      expect(nonStandardSpelling(container.textContent ?? '')).toBeNull();
+
+      registrationLookup
+        .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
+        .mockRejectedValueOnce(new Error(token));
+      await activate(check);
+      const warning = status.textContent;
+      expect(warning).toContain('نتوانستیم رسید ثبت را تأیید کنیم');
+      expect(warning).not.toContain(registration.receipt.supplierId);
+      await activate(check);
+      expect(status.textContent).toBe(warning);
+      expect(container.innerHTML).not.toContain(token);
+
+      let finish!: (value: typeof registration) => void;
+      registrationLookup.mockReturnValueOnce(
+        new Promise<typeof registration>((resolve) => {
+          finish = resolve;
+        }),
+      );
+      await activate(check);
+      expect(screen.getByRole('button')).toBeDisabled();
+      expect(status).toHaveAttribute('aria-busy', 'true');
+      fireEvent.click(screen.getByRole('button'));
+      expect(registrationLookup).toHaveBeenCalledTimes(4);
+      rerender(FORMS.register(true));
+      await act(async () => finish(registration));
+      expect(screen.queryByText(registration.receipt.supplierId)).toBeNull();
+      expect(screen.queryByText(check)).toBeNull();
+      expect(container.querySelector('button[type="submit"]')).toBeDisabled();
+      expect(act_).toHaveBeenCalledTimes(1);
+      expect(reconcile).not.toHaveBeenCalled();
+    } finally {
+      viewport.restore();
+    }
+  });
 
   it('checks a lost submission privately and keeps the hold across success, misses and a late read', async () => {
     const viewport = jest.replaceProperty(window, 'innerWidth', width);

@@ -45,12 +45,14 @@ import { settleRelease } from '@/server/release-feedback';
 import {
   approveQualification,
   lookupQualificationSubmission,
+  lookupSupplierRegistration,
   openSupplierBaseline,
   rejectQualification,
   reinstateSupplier,
   submitQualification,
   suspendSupplier,
   type QualificationLookup,
+  type RegistrationLookup,
 } from '@/server/supplier-commands';
 
 import {
@@ -76,6 +78,27 @@ import { runOnSupplier, runRegister } from './supplier-runner';
  */
 
 type State<V, F extends string> = SupplierFormState<V, F>;
+
+/** The signed reference identifies the original registration. No form data selects the record. */
+export async function readSupplierRegistration(
+  recoveryToken: string,
+  proof: FormData,
+): Promise<RegistrationLookup> {
+  try {
+    const session = await currentSession();
+    if (
+      !session ||
+      !(proof instanceof FormData) ||
+      !verifyCsrf(session, proof).ok ||
+      typeof recoveryToken !== 'string'
+    ) {
+      return { kind: 'UNAVAILABLE' };
+    }
+    return await lookupSupplierRegistration(session, recoveryToken);
+  } catch {
+    return { kind: 'UNAVAILABLE' };
+  }
+}
 
 /** Only the signed reference can identify the submission. A read never clears the hold. */
 export async function readQualificationSubmission(

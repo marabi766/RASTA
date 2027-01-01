@@ -11,30 +11,39 @@ import {
   supplierStatusLabel,
 } from '@/lib/supplier-fields';
 import { UNCONFIRMED_WRITE_MESSAGE } from '@/lib/unconfirmed-write';
-import type { QualificationLookup } from '@/server/supplier-commands';
+import type { QualificationLookup, RegistrationLookup } from '@/server/supplier-commands';
 import { Button, StatusBadge } from '@/ui';
 import { ReceiptIdentifier } from '@/ui/text/Identifier';
 
-import { readQualificationDecision, readQualificationSubmission } from './supplier-actions';
+import {
+  readQualificationDecision,
+  readQualificationSubmission,
+  readSupplierRegistration,
+} from './supplier-actions';
 import type { DecisionRead } from './supplier-decision-recovery';
+
+const RECEIPT_WARNINGS = {
+  registration:
+    'نتیجهٔ ثبت پروندهٔ تأمین‌کننده روشن نیست. پیش از تازه کردن صفحه، رسید را همین‌جا بررسی کنید.',
+  qualification:
+    'هنگام ارسال، نتیجه درخواست صلاحیت روشن نبود. پیش از تازه کردن صفحه، رسید را همین‌جا بررسی کنید.',
+};
 
 /** Both the immediate response and the reloaded page keep the write on hold. */
 export function SupplierWriteWarning({
   correlationId,
   inFlight = false,
-  lookupAvailable = false,
+  lookup,
 }: {
   correlationId: string;
   inFlight?: boolean;
-  lookupAvailable?: boolean;
+  lookup?: keyof typeof RECEIPT_WARNINGS;
 }): ReactElement {
   return (
     <>
       <p>
-        {lookupAvailable
-          ? 'هنگام ارسال، نتیجه درخواست صلاحیت روشن نبود. پیش از تازه کردن صفحه، رسید را همین‌جا بررسی کنید.'
-          : UNCONFIRMED_WRITE_MESSAGE}{' '}
-        کد پیگیری: <ReceiptIdentifier value={correlationId} />
+        {lookup ? RECEIPT_WARNINGS[lookup] : UNCONFIRMED_WRITE_MESSAGE} کد پیگیری:{' '}
+        <ReceiptIdentifier value={correlationId} />
       </p>
       {inFlight ? <p>{HELD_IN_PROGRESS_MESSAGE}</p> : null}
       <p>
@@ -46,7 +55,7 @@ export function SupplierWriteWarning({
 }
 
 /** A lookup never serializes the editor, a submission id or the reconciliation form. */
-function useReceipt<T extends QualificationLookup | DecisionRead>(
+function useReceipt<T extends RegistrationLookup | QualificationLookup | DecisionRead>(
   csrfToken: string,
   read: (proof: FormData) => Promise<T>,
 ): {
@@ -73,6 +82,51 @@ function useReceipt<T extends QualificationLookup | DecisionRead>(
     }
   }
   return { result: pending ? null : result, pending, lookup };
+}
+
+export function RegistrationReceiptLookup({
+  recoveryToken,
+  csrfToken,
+}: {
+  recoveryToken: string;
+  csrfToken: string;
+}): ReactElement {
+  const { result, pending, lookup } = useReceipt(csrfToken, (proof) =>
+    readSupplierRegistration(recoveryToken, proof),
+  );
+
+  return (
+    <div className="flex min-w-0 flex-col gap-3">
+      <Button
+        type="button"
+        className="sm:self-start"
+        disabled={pending}
+        onClick={() => void lookup()}
+      >
+        {pending ? 'در حال بررسی رسید…' : 'بررسی رسید ثبت تأمین‌کننده'}
+      </Button>
+      <div role="status" aria-busy={pending} className="min-w-0">
+        {result?.kind === 'FOUND' ? (
+          <div className="flex flex-col gap-2 rounded-md border border-border p-4">
+            <p className="font-bold">رسید ثبت پروندهٔ تأمین‌کننده</p>
+            <p>
+              شناسهٔ تأمین‌کننده: <ReceiptIdentifier value={result.receipt.supplierId} />
+            </p>
+            <p>تاریخ ثبت: {formatJalaliDateLong(result.receipt.registeredAt)}</p>
+            <p>وضعیت تأمین‌کننده: {supplierStatusLabel(result.receipt.supplierStatus)}</p>
+            <p>این رسید به معنی تأیید صلاحیت نیست.</p>
+          </div>
+        ) : result?.kind === 'UNAVAILABLE' ? (
+          <p>نتوانستیم رسید ثبت را تأیید کنیم. ممکن است پرونده ثبت شده باشد.</p>
+        ) : null}
+      </div>
+      <p className="text-sm text-content-muted">
+        با بررسی رسید، درخواست ثبت دوباره ارسال نمی‌شود. برای رفع محدودیت ارسال، صفحه را تازه کنید و
+        پروندهٔ سازمان خود را بررسی کنید. تنها پس از روشن شدن نتیجه، اجازهٔ ارسال تازه را تأیید
+        کنید.
+      </p>
+    </div>
+  );
 }
 
 export function QualificationDecisionReceipt({
