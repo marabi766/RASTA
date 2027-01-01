@@ -892,12 +892,17 @@ const profileFile = (value: unknown = candidateProfile): File =>
 const sourceLabel = 'انتخاب فایل نمایهٔ مبدأ';
 const sourceMatched = /نمایهٔ مبدأ با محدودهٔ مجاز و فهرست پشتیبان هم‌خوان است/;
 const sourceMismatch = /نمایهٔ مبدأ با محدودهٔ مجاز و فهرست پشتیبان هم‌خوان نیست/;
-const verifySource = async (): Promise<void> => {
-  select(
-    screen.getByLabelText(sourceLabel),
-    profileFile({ ...profile, modules: [...profile.modules].reverse() }),
-  );
+const sourceProfileText =
+  JSON.stringify({ ...profile, modules: [...profile.modules].reverse() }, null, 2) + '\n';
+const sourceReference = (backup: string, raw = sourceProfileText): string =>
+  hash(JSON.stringify(['rasta-backup-source-profile-v1', hash(backup), raw]));
+const sourceFile = (raw = sourceProfileText): File => new File([raw], 'private-source.json');
+const verifySource = async (raw = sourceProfileText): Promise<void> => {
+  const selected = sourceFile(raw);
+  const read = jest.spyOn(selected, 'slice');
+  select(screen.getByLabelText(sourceLabel), selected);
   expect(await screen.findByText(sourceMatched)).toBeVisible();
+  expect(read).toHaveBeenCalledTimes(1);
 };
 const matching = /ساخت پیشنهادی به‌دلیل خطای مسیر پاداش رد شد و ساخت قبلی بازگردانده شد/;
 const plannedRollback = /بازگشت برنامه‌ریزی‌شده/;
@@ -1003,6 +1008,7 @@ describe('standalone province-rollback-drill.mjs output', () => {
 
     async function loadReports(...inputs: Parameters<typeof chooseReports>): Promise<void> {
       await chooseReports(...inputs);
+      await verifySource();
       await verifyCandidate();
     }
 
@@ -1074,7 +1080,6 @@ describe('standalone province-rollback-drill.mjs output', () => {
           original,
           plannedText.replace(previous.dumpManifestSha256, hash('standalone')),
         );
-        await verifySource();
         checkSharedBuilds();
         await screen.findByRole('link', download);
         const group = screen.getByRole('group', { name: 'بررسی پشتیبان‌های لازم برای بازیابی' });
@@ -1189,6 +1194,7 @@ describe('standalone province-rollback-drill.mjs output', () => {
     it('requires the candidate file itself even after a matching digest or planner export', async () => {
       const { input } = open();
       await chooseReports(input);
+      await verifySource();
       checkSharedBuilds();
       await waitFor(() => expect(screen.getAllByText(replacedMatched)).toHaveLength(2));
       expect(screen.getByText(needsProfile)).toBeVisible();
@@ -1210,6 +1216,105 @@ describe('standalone province-rollback-drill.mjs output', () => {
       );
       await screen.findByText(profileMatched);
       expectUnavailable();
+    });
+
+    it('requires source evidence for both reviews and ignores a late source read after replacement', async () => {
+      const { input, container } = open();
+      await chooseReports(input);
+      await verifyCandidate();
+      checkSharedBuilds();
+      await waitFor(() => expect(screen.getAllByText(replacedMatched)).toHaveLength(2));
+      await verifySet();
+      const checklist = { name: 'دریافت چک‌لیست بازبینی بازیابی' };
+      const sourcePicker = screen.getByLabelText(sourceLabel);
+      const sourceChecked = /فایل نمایهٔ مبدأ با فهرست پشتیبان تمرین محلی تطبیق داده شد/;
+      const status = screen.getByRole('status', comparison);
+      expect(status).not.toHaveTextContent(sourceChecked);
+      expect(screen.getByText(/در بخش «بررسی پوشش پشتیبان»، فایل نمایهٔ مبدأ/)).toBeVisible();
+      expectUnavailable();
+      expect(screen.queryByRole('link', checklist)).toBeNull();
+
+      await verifySource();
+      expect(status).toHaveTextContent(sourceChecked);
+      const saved = new File([await save()], 'comparison.txt');
+      select(screen.getByLabelText(picker), saved);
+      await screen.findByText(confirmed);
+      expect(screen.getByRole('link', checklist)).toBeVisible();
+
+      const finish = selectPendingFile(sourcePicker, sourceFile());
+      expect(status).not.toHaveTextContent(sourceChecked);
+      expectUnavailable();
+      expect(screen.queryByRole('link', checklist)).toBeNull();
+      const other = 'private-other';
+      select(sourcePicker, sourceFile(JSON.stringify({ ...profile, provinceId: other })));
+      await screen.findByText(sourceMismatch);
+      await act(finish);
+      expect(screen.getByText(sourceMismatch)).toBeVisible();
+      expectUnavailable();
+      expect(screen.queryByRole('link', checklist)).toBeNull();
+
+      const reformatted = sourceProfileText.trimEnd();
+      await verifySource(reformatted);
+      const updated = await save();
+      expect(updated).toContain(sourceReference(manifest, reformatted));
+      expect(updated).not.toContain(sourceReference(manifest));
+      for (const secret of [other, 'private-source', source, hash(reformatted)]) {
+        expect(container.innerHTML + updated).not.toContain(secret);
+      }
+      select(screen.getByLabelText(picker), saved);
+      await screen.findByText(mismatch);
+      await verifySource();
+      expect(screen.queryByText(confirmed)).toBeNull();
+      select(screen.getByLabelText(picker), saved);
+      expect(await screen.findByText(confirmed)).toBeVisible();
+    });
+
+    it('withholds both reviews if the source matches but its bound reference cannot be computed', async () => {
+      const { input, container } = open();
+      await loadReports(input);
+      checkSharedBuilds();
+      await verifySet();
+      await save();
+      const checklist = { name: 'دریافت چک‌لیست بازبینی بازیابی' };
+      expect(screen.getByRole('link', checklist)).toBeVisible();
+      jest
+        .spyOn(crypto.subtle, 'digest')
+        .mockResolvedValueOnce(Uint8Array.from(Buffer.from(source, 'hex')).buffer)
+        .mockRejectedValueOnce(new Error('private-source-failure'));
+      select(screen.getByLabelText(sourceLabel), sourceFile());
+      await screen.findByText(/خواندن یا بررسی نمایهٔ مبدأ ممکن نشد/);
+      expect(screen.queryByText(sourceMatched)).toBeNull();
+      expect(container.innerHTML).not.toContain('private-source');
+      expectUnavailable();
+      expect(screen.queryByRole('link', checklist)).toBeNull();
+    });
+
+    it('requires a new source check when only the backup manifest bytes change', async () => {
+      const { input } = open();
+      await loadReports(input);
+      checkSharedBuilds();
+      const saved = new File([await save()], 'comparison.txt');
+      const finish = selectPendingFile(screen.getByLabelText(sourceLabel), sourceFile());
+      const changed = manifest.trimEnd();
+      select(input, file(changed), file(inventory));
+      const rebound = { ...planned.recovery, dumpManifestSha256: hash(changed) };
+      select(
+        await screen.findByLabelText(reportLabel),
+        file(writeReport({ ...planned, recovery: rebound })),
+      );
+      await screen.findByText(sameRequirements);
+      await verifyCandidate();
+      checkSharedBuilds();
+      await waitFor(() => expect(screen.getAllByText(replacedMatched)).toHaveLength(2));
+      await act(finish);
+      expect(screen.queryByText(sourceMatched)).toBeNull();
+      expectUnavailable();
+      await verifySource();
+      const updated = await save();
+      expect(updated).toContain(sourceReference(changed));
+      expect(updated).not.toContain(sourceReference(manifest));
+      select(screen.getByLabelText(picker), saved);
+      expect(await screen.findByText(mismatch)).toBeVisible();
     });
 
     it('rejects a substituted profile and binds a reopened comparison to the exact file', async () => {
@@ -1372,8 +1477,6 @@ describe('standalone province-rollback-drill.mjs output', () => {
       const link = (): HTMLElement | null => screen.queryByRole('link', checklist);
       expect(link()).toBeNull();
       await verifySet();
-      expect(link()).toBeNull();
-      await verifySource();
       const href = (await screen.findByRole('link', checklist)).getAttribute('href') ?? '';
       const text = decodeURIComponent(href.slice('data:text/plain;charset=utf-8,'.length));
       select(screen.getByLabelText('انتخاب چک‌لیست قبلی'), new File([text], 'checklist.txt'));
@@ -1548,10 +1651,13 @@ describe('standalone province-rollback-drill.mjs output', () => {
         const profileRef = hash(
           JSON.stringify(['rasta-rollback-profile-v1', drillRef, rollbackRef, profileText]),
         );
-        expect(saved).toMatch(/نسخهٔ ۲/);
-        expect(saved).toContain(drillRef);
-        expect(saved).toContain(rollbackRef);
-        expect(saved).toContain(profileRef);
+        expect(saved).toMatch(/نسخهٔ ۳/);
+        expect(saved.match(/[a-f0-9]{32,}/g)).toEqual([
+          drillRef,
+          rollbackRef,
+          sourceReference(manifest),
+          profileRef,
+        ]);
         for (const value of [
           report.temporary,
           report.recoveryId,
@@ -1559,6 +1665,9 @@ describe('standalone province-rollback-drill.mjs output', () => {
           previous.pin,
           candidate.pin,
           source,
+          hash(manifest),
+          hash(sourceProfileText),
+          'private-source',
           targetDigest,
           hash(profileText),
           candidateProfile.provinceId,
@@ -1690,6 +1799,7 @@ describe('standalone province-rollback-drill.mjs output', () => {
         if (reset === 'پاک کردن نتیجه') {
           select(input, file(manifest), file(inventory));
           select(await screen.findByLabelText(reportLabel), file(original));
+          await verifySource();
         } else {
           select(screen.getByLabelText(label), file(plannedText));
         }
@@ -3133,6 +3243,28 @@ describe('local recovery review checklist', () => {
     expect(link()).toBeNull();
   });
 
+  it('compares the exact verified source bytes and drops a pending checklist import on change', async () => {
+    const { input } = open();
+    await load(input);
+    await verifySet();
+    await verifyBuildsAndProfile();
+    const original = contents();
+    const saved = reviewFile(original);
+    const finish = selectPendingFile(screen.getByLabelText(reviewPicker), saved);
+    const reformatted = sourceProfileText.trimEnd();
+    await verifySource(reformatted);
+    await act(finish);
+    expect(screen.queryByText(reviewMatch)).toBeNull();
+    expect(contents()).toBe(
+      original.replace(sourceReference(backup), sourceReference(backup, reformatted)),
+    );
+    select(screen.getByLabelText(reviewPicker), saved);
+    await screen.findByText(reviewMismatch);
+    await verifySource();
+    select(screen.getByLabelText(reviewPicker), saved);
+    expect(await screen.findByText(reviewMatch)).toBeVisible();
+  });
+
   it('rejects malformed or substitute source profile files even with the right digest', async () => {
     const { input } = open();
     select(input, file(backup));
@@ -3886,10 +4018,13 @@ describe('local recovery review checklist', () => {
     expect(screen.getByText('یکپارچگی مجموعهٔ کامل فایل‌های پشتیبان را بررسی کنید.')).toBeVisible();
     await verifySet();
     const text = contents();
-    expect(text).toContain('چک‌لیست بازبینی بازیابی رستا — نسخهٔ ۲');
+    expect(text).toContain('چک‌لیست بازبینی بازیابی رستا — نسخهٔ ۳');
     expect(text).toContain('فایل‌های چکیدهٔ ساخت قبلی و ساخت ردشده');
     expect(text).toContain('هر دو فایل چکیدهٔ ساخت');
-    expect(text.match(/[a-f0-9]{32,}/g)).toEqual([reference(bound(province))]);
+    expect(text.match(/[a-f0-9]{32,}/g)).toEqual([
+      reference(bound(province)),
+      sourceReference(backup),
+    ]);
     expect(text).toContain(
       'هر ' + new Intl.NumberFormat('fa-IR').format(files.length) + ' پایگاه داده',
     );

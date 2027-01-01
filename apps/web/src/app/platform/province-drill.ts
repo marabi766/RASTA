@@ -36,13 +36,14 @@ type RollbackPair = {
   rollbackReference: string;
   compareRollbackProfileDigest: DigestCheck;
 };
+type ProfileBinding = { manifestHash: string } | RollbackPair;
 
 // Keep the two inputs distinct. A planner export cannot attest to the contents of a profile.
 export async function compareTargetFile(
   file: File,
   check: DigestCheck,
   kind: TargetFileKind,
-  pair?: RollbackPair,
+  binding?: ProfileBinding,
 ): Promise<{ status: PinComparison; profileReference?: string }> {
   const invalid = { status: 'invalid' } as const;
   try {
@@ -62,16 +63,18 @@ export async function compareTargetFile(
       const encoder = new TextEncoder();
       const digest = await hashBytes(encoder.encode(canonical));
       const status = check(digest);
-      if (status !== 'match' || !pair || pair.compareRollbackProfileDigest(digest) !== 'match')
-        return { status };
+      if (status !== 'match' || !binding) return { status };
+      let context: string[];
+      if ('manifestHash' in binding) {
+        if (!sha256.safeParse(binding.manifestHash).success) return invalid;
+        context = ['rasta-backup-source-profile-v1', binding.manifestHash];
+      } else {
+        if (binding.compareRollbackProfileDigest(digest) !== 'match') return { status };
+        context = ['rasta-rollback-profile-v1', binding.drillReference, binding.rollbackReference];
+      }
       // Bind the exact UTF-8 file from this same read, including its formatting.
       // Only the opaque reference leaves this function.
-      const bundle = JSON.stringify([
-        'rasta-rollback-profile-v1',
-        pair.drillReference,
-        pair.rollbackReference,
-        raw,
-      ]);
+      const bundle = JSON.stringify([...context, raw]);
       const profileReference = await hashBytes(encoder.encode(bundle));
       return sha256.safeParse(profileReference).success ? { status, profileReference } : invalid;
     }
