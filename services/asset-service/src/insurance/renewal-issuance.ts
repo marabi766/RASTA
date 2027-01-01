@@ -1,7 +1,7 @@
 import { createHmac } from 'node:crypto';
 import { Logger } from '@nestjs/common';
 import { z } from 'zod';
-import { ERROR_CODES, isoDateTime } from '@rasta/contracts';
+import { ERROR_CODES } from '@rasta/contracts';
 import { getContext, getOrganizationId, RastaError } from '@rasta/nest-common';
 import type { AssetRepository } from '../asset/asset.repository';
 import { hashRequest, requiredIdempotencyKey } from '../asset/idempotency';
@@ -23,6 +23,7 @@ import {
   fixtureOffers,
   insuranceQuoteQuerySchema,
   ownershipBindingSchema,
+  type NewSaleSelection,
 } from './insurance-quotes';
 import {
   FixtureIssuanceAdapter,
@@ -31,9 +32,12 @@ import {
   insuranceSimulationBodySchema,
   maxReceiptChoices,
   offerProtection,
+  pendingSaleReviewSchema,
+  pendingSaleSelection,
   restoreOffer,
   saleChoiceSchema,
   saleChoicesSchema,
+  simulationSelection as selection,
   type NewSaleProvider,
   type Operation,
   type PreparedSimulation,
@@ -69,19 +73,6 @@ const reviewedLookup = reviewedRenewal
       (!savedOnly || (!reconcileUnresolved && (includeChoices === true || choice !== undefined))) &&
       [attemptReference, includeChoices, choice].filter(Boolean).length <= 1,
   );
-// Publish the same UTC string constraints as the asset DTOs. Keep the full
-// comparison contract for exact midnight and coverage duration validation.
-const reviewed = insuranceSimulationBodySchema.shape.selection;
-const windowSchema = reviewed.shape.window;
-const selection = reviewed.extend({
-  window: z
-    .strictObject({
-      ...windowSchema.shape,
-      validFrom: z.string().check(isoDateTime()),
-      validTo: z.string().check(isoDateTime()),
-    })
-    .pipe(windowSchema),
-});
 const renewalBody = renewalSchema.omit({ assetId: true, idempotencyKey: true }).extend({
   selection: selection.omit({ adapterBinding: true, coverageOverlap: true }),
   operation: z.enum(['RENEWAL_SIMULATION', 'RENEWAL_STATUS']),
@@ -599,9 +590,14 @@ export const simulationRequestSchema = z.union([
       choice: saleChoiceSchema.optional(),
       includePriceChoices: z.literal(true).optional(),
       savedOnly: z.literal(true).optional(),
+      pendingReview: pendingSaleReviewSchema.optional(),
       receipt: z.literal('BOUND_V1'),
     })
-    .refine(({ savedOnly, includePriceChoices }) => !savedOnly || includePriceChoices === true),
+    .refine(
+      ({ savedOnly, includePriceChoices, pendingReview, choice }) =>
+        (!savedOnly || includePriceChoices === true) &&
+        (!pendingReview || (includePriceChoices === true && !savedOnly && !choice)),
+    ),
   renewalBody,
   renewalBody.omit({ ownershipGeneration: true }).extend({
     ownershipBinding: ownershipBindingSchema,
@@ -664,7 +660,7 @@ export const simulationResponseSchema = z.union([
   }),
   z.strictObject({
     status: z.literal('PENDING_REVIEW'),
-    selection: renewalBody.shape.selection,
+    selection: pendingSaleSelection,
     ownershipBinding: ownershipBindingSchema,
     reviewProof: receiptProofSchema,
   }),
@@ -749,6 +745,7 @@ export class InsuranceSimulations {
               body.choice,
               body.operation === 'NEW_SALE_RECOVERY' ? body.includePriceChoices : undefined,
               body.operation === 'NEW_SALE_RECOVERY' ? body.savedOnly : undefined,
+              body.operation === 'NEW_SALE_RECOVERY' ? body.pendingReview : undefined,
             )
           : await this.insurance.simulateNewSale(
               assetId,
@@ -758,17 +755,26 @@ export class InsuranceSimulations {
             );
     const pending = 'pendingReview' in body ? body.pendingReview : undefined;
     if (result.status === 'PENDING_REVIEW') {
-      if (!token || !('renewalPolicyId' in body) || pending?.action !== 'INSPECT')
+      if (!token || pending?.action !== 'INSPECT') throw RastaError.forbidden();
+      const renewal = 'renewalPolicyId' in body;
+      const { adapterBinding, ...terms }: NewSaleSelection = result.selection;
+      if (
+        renewal
+          ? adapterBinding !== undefined || terms.coverageOverlap !== undefined
+          : !adapterBinding
+      )
         throw RastaError.forbidden();
-      const { sample, window, offer } = result.selection;
+      const { sample, window, offer } = terms;
       const reviewProof = createHmac('sha256', token)
         .update(
           JSON.stringify([
-            'rasta:insurance-renewal-pending-review:v1',
+            renewal
+              ? 'rasta:insurance-renewal-pending-review:v1'
+              : 'rasta:insurance-new-sale-pending-review:v1',
             getOrganizationId(),
             getContext().userId,
             assetId,
-            body.renewalPolicyId,
+            ...(renewal ? [body.renewalPolicyId] : []),
             idempotencyKey,
             pending.choice,
             result.ownershipBinding,
@@ -779,10 +785,11 @@ export class InsuranceSimulations {
             offer.currency,
             offer.premiumMinor,
             offer.deductibleMinor,
+            ...(!renewal ? [terms.coverageOverlap === true] : []),
           ]),
         )
         .digest('base64url');
-      return { ...result, reviewProof };
+      return { ...result, selection: terms, reviewProof };
     }
     if (result.status === 'CHOICES') {
       if (
@@ -842,7 +849,8 @@ export class InsuranceSimulations {
       const { sample, window, offer } = reviewed;
       const renewal = 'renewalPolicyId' in body;
       const reviewedSale = body.operation === 'NEW_SALE_REVIEW_RECOVERY';
-      if (reviewedSale && !adapterBinding) throw RastaError.forbidden();
+      const boundSale = reviewedSale || (!renewal && pending !== undefined);
+      if (boundSale && !adapterBinding) throw RastaError.forbidden();
       if (renewal && (adapterBinding !== undefined || coverageOverlap !== undefined))
         throw RastaError.forbidden();
       // Only a request-specific proof of the matched sale adapter crosses HTTP.
@@ -879,7 +887,7 @@ export class InsuranceSimulations {
             offer.premiumMinor,
             offer.deductibleMinor,
             ...(saleAdapterProof ? [saleAdapterProof] : []),
-            ...(reviewedSale ? [coverageOverlap === true] : []),
+            ...(boundSale ? [coverageOverlap === true] : []),
             ...('review' in body && body.review.attemptReference
               ? [body.review.attemptReference]
               : []),

@@ -68,6 +68,7 @@ import {
   type NewSaleReview,
   type NewSaleRecovery,
   type NewSaleStatus,
+  type PendingSaleReview,
 } from './new-sale-issuance';
 import { STORED_AMOUNT_INVALID, negativeAmountRefusal } from './negative-amount';
 import {
@@ -436,15 +437,24 @@ export class InsuranceService {
     choice?: string,
     includePriceChoices?: true,
     savedOnly?: true,
+    pendingReview?: PendingSaleReview,
   ): Promise<NewSaleRecovery> {
     if (review === undefined)
       return this.auditNewSale(assetId, 'NEW_SALE_RECOVERY', () =>
-        this.newSales.recover(assetId, undefined, choice, includePriceChoices, savedOnly),
+        this.newSales.recover(
+          assetId,
+          undefined,
+          choice,
+          includePriceChoices,
+          savedOnly,
+          pendingReview,
+        ),
       );
 
     return this.auditNewSale<NewSaleRecovery>(assetId, 'NEW_SALE_REVIEW_RECOVERY', async () => {
       const target = newSaleReviewSchema.safeParse(review);
       if (
+        pendingReview ||
         savedOnly ||
         includePriceChoices ||
         !target.success ||

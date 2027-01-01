@@ -21,6 +21,7 @@ import {
   NewSaleIssuanceAdapter,
   type FixtureDispatchScenario,
   type FixtureReply,
+  type PendingSaleReview,
 } from './new-sale-issuance';
 import {
   InsuranceSimulations,
@@ -298,7 +299,10 @@ async function pairedSale(offer = offers.sampleA) {
   return { ...fixture, adapters, input, compare };
 }
 
-async function mixedSale(state: 'TIMED_OUT' | 'IN_PROGRESS' = 'TIMED_OUT') {
+async function mixedSale(
+  state: 'TIMED_OUT' | 'IN_PROGRESS' = 'TIMED_OUT',
+  pendingOffer?: NewSaleSelection['offer'],
+) {
   const { issue, input, adapters, idempotencyKey: attempts, insurance } = await pairedSale();
   const { ownershipBinding } = await runWithContext(actor, () =>
     insurance.newSaleStatusAccess(command.assetId),
@@ -307,12 +311,14 @@ async function mixedSale(state: 'TIMED_OUT' | 'IN_PROGRESS' = 'TIMED_OUT') {
   const sealed = await issue({ ...input, idempotencyKey: 'sealed-sale' });
   if (sealed.status !== 'SIMULATED') throw new Error('Missing sealed sibling');
   const { sampleA, sampleB } = adapters;
+  if (pendingOffer) sampleA.quote.mockResolvedValue({ window, offer: pendingOffer });
   const acknowledgements = new InMemoryFixtureAcknowledgements();
   const accepted = jest.spyOn(acknowledgements, 'recordIfAbsent');
   const dropped = new FixtureNewSaleProvider(acknowledgements, 'LOSE_REPLY_AFTER_ACCEPTANCE');
   const loseReply = (idempotencyKey: string) => {
     sampleA.simulate.mockImplementationOnce(dropped.simulate.bind(dropped));
-    return issue({ ...input, idempotencyKey });
+    const selection = pendingOffer ? { ...input.selection, offer: pendingOffer } : input.selection;
+    return issue({ ...input, idempotencyKey, selection });
   };
   sampleA.lookup.mockImplementation(dropped.lookup.bind(dropped));
   if (state === 'IN_PROGRESS') {
@@ -1529,6 +1535,166 @@ describe('isolated new-sale simulation', () => {
       expect(adapter.lookup).not.toHaveBeenCalled();
       expect(adapter.quote).not.toHaveBeenCalled();
     }
+  });
+
+  it('inspects a persisted repriced timeout after rollover and seals only its confirmed status', async () => {
+    const offer = { ...offers.sampleA, premiumMinor: '9007199254740993', deductibleMinor: '763' };
+    const {
+      input,
+      review,
+      sealed,
+      sampleA,
+      sampleB,
+      binding,
+      receipt,
+      restart,
+      history,
+      attempts,
+    } = await mixedSale('TIMED_OUT', offer);
+    const before = await history();
+    jest.setSystemTime(new Date(input.selection.window.validFrom));
+    const writes = jest.spyOn(attempts, 'updateMany');
+    const claims = jest.spyOn(attempts, 'createMany');
+    const saved = await restart().recover(undefined, {}, undefined, true, true);
+    if (saved.status !== 'CHOICES' || !saved.unresolved) throw new Error('Missing mixed choices');
+    const [choice] = saved.choices;
+    const request = {
+      operation: 'NEW_SALE_RECOVERY',
+      receipt: 'BOUND_V1',
+      includePriceChoices: true,
+    };
+    const run = async (pendingReview: unknown, context: Partial<RequestContext> = {}) => {
+      const { insurance } = restart();
+      const record = jest.spyOn(insurance, 'recordPolicy');
+      const body = simulationRequestSchema.parse({ ...request, pendingReview });
+      try {
+        const response = await runWithContext({ ...actor, ...context }, () =>
+          new InsuranceSimulations(insurance).run(
+            command.assetId,
+            randomUUID(),
+            body,
+            'test-token',
+          ),
+        );
+        return simulationResponseSchema.parse(response);
+      } finally {
+        expect(record).not.toHaveBeenCalled();
+      }
+    };
+    const inspect = { action: 'INSPECT', choice };
+    const { ownershipBinding } = review;
+    const original = { ...selection, offer };
+    const reconcile = { action: 'RECONCILE', choice, selection: original, ownershipBinding };
+    const refused = { status: 'UNVERIFIED' };
+    for (const pendingReview of [inspect, reconcile]) {
+      for (const extra of [{ savedOnly: true }, { choice }, { includePriceChoices: undefined }]) {
+        expect(
+          simulationRequestSchema.safeParse({ ...request, pendingReview, ...extra }).success,
+        ).toBe(false);
+      }
+      await expect(run(pendingReview, { roles: ['DRIVER'] })).rejects.toMatchObject({
+        status: 403,
+      });
+      await expect(run(pendingReview, { organizationId: 'ORG-B' })).rejects.toMatchObject({
+        status: 404,
+      });
+      await expect(run(pendingReview, { userId: 'USR-OTHER' })).resolves.toEqual(refused);
+      await expect(run({ ...pendingReview, choice: 'sc1_' + '0'.repeat(64) })).resolves.toEqual(
+        refused,
+      );
+    }
+    expect(
+      simulationRequestSchema.safeParse({
+        ...request,
+        pendingReview: {
+          ...reconcile,
+          selection: { ...original, adapterBinding: input.selection.adapterBinding },
+        },
+      }).success,
+    ).toBe(false);
+    await expect(run(inspect)).resolves.toEqual({
+      status: 'PENDING_REVIEW',
+      selection: original,
+      ownershipBinding,
+      reviewProof: expect.any(String),
+    });
+    for (const change of [
+      { ownershipBinding: 'x'.repeat(43) },
+      { selection },
+      { selection: { ...original, coverageOverlap: true } },
+      { selection: { ...original, offer: { ...offer, deductibleMinor: '764' } } },
+    ])
+      await expect(run({ ...reconcile, ...change })).resolves.toEqual(refused);
+    await expect(history()).resolves.toEqual(before);
+    expect(sampleA.lookup).not.toHaveBeenCalled();
+    expect(writes).not.toHaveBeenCalled();
+    sampleA.lookup.mockResolvedValueOnce(undefined);
+    await expect(run(reconcile)).resolves.toEqual(refused);
+    await expect(history()).resolves.toEqual(before);
+    await expect(run(reconcile)).resolves.toEqual({
+      status: 'RECOVERED',
+      selection: original,
+      ownershipBinding,
+      reference: receipt.reference,
+      saleAdapterProof: expect.any(String),
+      receiptProof: expect.any(String),
+    });
+    const after = await history();
+    expect(after).toHaveLength(2);
+    expect(after.find((row) => row.requestHash === binding)?.responseBody).toEqual(receipt);
+    const sibling = before.find((row) => row.requestHash !== binding);
+    expect(sibling?.responseBody).toEqual(sealed);
+    expect(after).toContainEqual(sibling);
+    await expect(run(inspect)).resolves.toEqual(refused);
+    await expect(run(reconcile)).resolves.toEqual(refused);
+    expect(writes).toHaveBeenCalledTimes(1);
+    expect(claims).not.toHaveBeenCalled();
+    expect(sampleA.lookup.mock.calls).toEqual([[binding], [binding]]);
+    expect(sampleA.simulate).toHaveBeenCalledTimes(2);
+    expect(sampleA.quote).not.toHaveBeenCalled();
+    expect(sampleB.quote).not.toHaveBeenCalled();
+    expect(sampleB.lookup).not.toHaveBeenCalled();
+    expect(sampleB.simulate).not.toHaveBeenCalled();
+  });
+
+  it('rejects a saved sale snapshot when another sealed sale appears after inspection', async () => {
+    const offer = { ...offers.sampleA, deductibleMinor: '324' };
+    const { input, review, restart, sampleA, history } = await mixedSale('TIMED_OUT', offer);
+    const saved = await restart().recover(undefined, {}, undefined, true, true);
+    if (saved.status !== 'CHOICES' || !saved.choices[0]) throw new Error('Missing choices');
+    const choice = saved.choices[0];
+    const read = (pending: PendingSaleReview) =>
+      runWithContext(actor, () =>
+        restart().insurance.recoverNewSale(
+          command.assetId,
+          undefined,
+          undefined,
+          true,
+          undefined,
+          pending,
+        ),
+      );
+    const inspect = { action: 'INSPECT', choice } as const;
+    await expect(read(inspect)).resolves.toMatchObject({ status: 'PENDING_REVIEW' });
+    sampleA.quote.mockResolvedValue({ window, offer: input.selection.offer });
+    await expect(
+      restart().issue({ ...input, idempotencyKey: 'extra-sale' }),
+    ).resolves.toMatchObject({
+      status: 'SIMULATED',
+    });
+    const changed = await history();
+    expect(changed).toHaveLength(3);
+    await expect(read(inspect)).resolves.toEqual({ status: 'UNVERIFIED' });
+    await expect(
+      read({
+        action: 'RECONCILE',
+        choice,
+        selection: { ...selection, offer },
+        ownershipBinding: review.ownershipBinding,
+      }),
+    ).resolves.toEqual({ status: 'UNVERIFIED' });
+    expect(sampleA.lookup).not.toHaveBeenCalled();
+    await expect(history()).resolves.toEqual(changed);
   });
 
   it('recovers a sealed sale despite a stale status read and a different pending price', async () => {
