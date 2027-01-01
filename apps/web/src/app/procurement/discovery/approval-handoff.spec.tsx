@@ -69,6 +69,8 @@ function link(html: string, field: string): Record<string, string> {
 
 function scenario() {
   const protocol = ProcurementHandoffs.evaluatedGroup();
+  // Vary only successful responses, after the fixture checks the actor, path and request.
+  const responses = new Map<string, unknown>();
   const calls: { channel: string; path: string; key: string | null }[] = [];
   function send(channel: Mode | 'READ'): typeof fetch {
     return async (target, init) => {
@@ -87,14 +89,14 @@ function scenario() {
         Buffer.from(typeof init.body === 'string' ? init.body : ''),
       );
       if (reply === 'disconnect') throw new TypeError('Connection lost');
-      return reply.status === 204
-        ? new Response(null, { status: 204 })
-        : Response.json(reply.data, { status: reply.status });
+      if (reply.status === 204) return new Response(null, { status: 204 });
+      const data = reply.status === 200 ? (responses.get(path) ?? reply.data) : reply.data;
+      return Response.json(data, { status: reply.status });
     };
   }
   gateway.mockImplementation(send('READ'));
   function member(
-    actor: 'requester' | 'approver' | 'foreignBuyer' | 'foreignApprover',
+    actor: 'requester' | 'approver' | 'foreignBuyer' | 'foreignApprover' | 'restrictedBuyer',
   ): WebSession {
     return {
       ...protocol.member(actor),
@@ -111,12 +113,12 @@ function scenario() {
     jest.mocked(currentSession).mockResolvedValue(session);
     return mode ? withIsolatedRfqTransport(session, { mode, fetchImpl: send(mode) }, task) : task();
   }
-  async function detail(query: Record<string, string>): Promise<string> {
-    return as(buyer, null, async () =>
+  async function detail(query: Record<string, string>, session = buyer): Promise<string> {
+    return as(session, null, async () =>
       renderToStaticMarkup(
         await RfqPage({
           params: Promise.resolve({ id: protocol.terms.rfqId }),
-          searchParams: Promise.resolve({ ctx: pageContext(buyer), side: 'BUYER', ...query }),
+          searchParams: Promise.resolve({ ctx: pageContext(session), side: 'BUYER', ...query }),
         }),
       ),
     );
@@ -192,6 +194,7 @@ function scenario() {
   }
   return {
     protocol,
+    responses,
     buyer,
     reviewer,
     member,
@@ -279,6 +282,219 @@ function revoke(session: WebSession): WebSession {
     }),
   };
 }
+
+function rejectedScenario() {
+  const context = scenario();
+  const { protocol, detail } = context;
+  protocol.snapshot.history = 'rejected';
+  const root = '/v1/rfqs/' + protocol.terms.rfqId;
+  const approvals = root + '/purchase-order-approvals';
+  const round = {
+    status: 'REJECTED',
+    currentStepOrder: null,
+    steps: protocol.steps,
+    terms: protocol.terms,
+  };
+  function expectNoSelection(html: string): void {
+    expect(html).not.toContain(protocol.answer);
+    expect(html).not.toContain(protocol.alternative.content.answers[0]!.answer);
+    expect(html).not.toContain('id="rfq-ranked-quotation"');
+    expect(html).not.toContain('<textarea');
+  }
+  async function historyLink(): Promise<Record<string, string>> {
+    const history = await detail({ approvals: '1' });
+    expectNoSelection(history);
+    return link(history, 'ranked');
+  }
+  return { ...context, root, approvals, round, historyLink, expectNoSelection };
+}
+
+it('reopens only the matching ranked quotation after a fresh, audited buyer review', async () => {
+  const { protocol, buyer, detail, root, approvals, historyLink, calls } = rejectedScenario();
+  const query = await historyLink();
+  expect(query).toEqual({
+    ctx: pageContext(buyer),
+    side: 'BUYER',
+    evaluation: '1',
+    ranked: expect.any(String),
+  });
+  for (const field of [
+    'quotationId',
+    'supplierOrganizationId',
+    'unitPriceMinor',
+    'amountMinor',
+  ] as const)
+    expect(query.ranked).not.toContain(protocol.terms[field]);
+  const reads = ['requester ' + root, 'requester ' + approvals];
+  expect(protocol.reads).toEqual(reads);
+  const review = await detail(query);
+  expect(protocol.reads).toEqual([
+    ...reads,
+    ...reads,
+    'requester ' + root + '/evaluation',
+    'requester ' + root + '/quotations',
+  ]);
+  expect(review).toContain('id="rfq-ranked-quotation"');
+  expect(review).toContain(protocol.answer);
+  expect(review).toContain(formatMoney(protocol.terms.amountMinor));
+  expect(review).not.toContain(protocol.alternative.content.answers[0]!.answer);
+  expect(review).toContain('<textarea');
+  expect(calls).toEqual([]);
+  expect(protocol.writes).toEqual([]);
+});
+
+it('keeps the rejected second-ranked quote scoped on the round trip through history', async () => {
+  const { protocol, approvals, round, responses, expectNoSelection, detail } = rejectedScenario();
+  const { quotationId, supplierOrganizationId, content } = protocol.alternative;
+  const terms = {
+    ...round.terms,
+    quotationId,
+    supplierOrganizationId,
+    unitPriceMinor: content.unitPriceMinor,
+    amountMinor: (BigInt(content.unitPriceMinor) * BigInt(round.terms.quantity)).toString(),
+  };
+  responses.set(approvals, { items: [{ ...round, terms }] });
+  const history = await detail({ approvals: '1', from: 'aggregations' });
+  expectNoSelection(history);
+  const query = link(history, 'ranked');
+  expect(query.from).toBe('aggregations');
+  const review = await detail(query);
+  expect(review).toContain(content.answers[0]!.answer);
+  expect(review).not.toContain(protocol.answer);
+  expect(review).toContain(formatMoney(terms.amountMinor));
+  expect(review).toContain('برای انتخاب پیشنهادی با رتبه پایین‌تر از اول، ثبت دلیل الزامی است.');
+  const back = await detail(link(review, 'resumeEvaluation'));
+  expectNoSelection(back);
+  const replay = link(back, 'ranked');
+  expect(replay).toEqual(query);
+  responses.set(approvals, { items: [{ ...round, terms: null }] });
+  expectNoSelection(await detail(replay));
+  expect(protocol.writes).toEqual([]);
+});
+
+it.each([
+  'revision',
+  'hidden',
+  'pending',
+  'superseded',
+  'version',
+  'group',
+  'redacted newer',
+  'unavailable',
+] as const)(
+  'invalidates the rejected link before any bid read when history changes (%s)',
+  async (change) => {
+    const {
+      protocol,
+      root,
+      approvals,
+      responses,
+      round,
+      detail,
+      historyLink,
+      expectNoSelection,
+      calls,
+    } = rejectedScenario();
+    const query = await historyLink();
+    const revised = { ...round, terms: { ...round.terms, revision: round.terms.revision + 1 } };
+    if (change === 'pending') protocol.snapshot.history = 'pending';
+    if (change === 'revision') responses.set(approvals, { items: [revised] });
+    if (change === 'hidden') responses.set(approvals, { items: [{ ...round, terms: null }] });
+    if (change === 'superseded') responses.set(approvals, { items: [revised, round] });
+    if (change === 'version')
+      responses.set(approvals, {
+        items: [{ ...round, terms: { ...round.terms, rfqVersion: round.terms.rfqVersion - 1 } }],
+      });
+    if (change === 'group') protocol.aggregationId = 'AGG-2';
+    if (change === 'redacted newer')
+      responses.set(approvals, { items: [{ ...round, terms: null }, round] });
+    if (change === 'unavailable') protocol.interruptNextHistory = true;
+    const review = await detail(query);
+    expectNoSelection(review);
+    expect(review).not.toContain(protocol.terms.quotationId);
+    expect(review).not.toContain(formatMoney(protocol.terms.amountMinor));
+    expect(protocol.reads.slice(2)).toEqual(['requester ' + root, 'requester ' + approvals]);
+    if (['hidden', 'pending', 'version', 'redacted newer'].includes(change))
+      expect(await detail({ approvals: '1' })).not.toContain('ranked=');
+    expect(calls).toEqual([]);
+    expect(protocol.writes).toEqual([]);
+  },
+);
+
+it('does not disclose a bid whose live price differs from the rejected snapshot', async () => {
+  const { protocol, approvals, responses, round, detail, historyLink, expectNoSelection } =
+    rejectedScenario();
+  responses.set(approvals, { items: [{ ...round, terms: protocol.repriced }] });
+  const review = await detail(await historyLink());
+  expect(protocol.reads.at(-1)).toMatch(/\/quotations$/);
+  expectNoSelection(review);
+  expect(review).not.toContain(formatMoney(protocol.terms.amountMinor));
+  expect(protocol.writes).toEqual([]);
+});
+
+it('rechecks buyer authority and tenant scope when following a rejected link', async () => {
+  const {
+    protocol,
+    root,
+    buyer,
+    member,
+    historyLink,
+    detail,
+    expectNoSelection,
+    request,
+    as,
+    calls,
+  } = rejectedScenario();
+  const query = await historyLink();
+  const form = await request();
+  const before = protocol.reads.length;
+  for (const session of [member('restrictedBuyer'), member('foreignBuyer')]) {
+    const review = await detail({ ...query, ctx: pageContext(session) }, session);
+    expectNoSelection(review);
+    expect(review).not.toContain(protocol.terms.quotationId);
+    expect(review).not.toContain(formatMoney(protocol.terms.amountMinor));
+  }
+  expect(await as(revoke(buyer), 'BUYER', () => submitRfqApprovalRequest(form))).toEqual({
+    kind: 'UNAVAILABLE',
+  });
+  expect(protocol.reads.slice(before).filter((path) => !path.endsWith(root))).toEqual([]);
+  const login = { ...buyer, csrfToken: 'test-second-login' };
+  expectNoSelection(await detail({ ...query, ctx: pageContext(login) }, login));
+  expect(protocol.reads.at(-1)).toBe('requester ' + root + '/purchase-order-approvals');
+  expect(calls).toEqual([]);
+  expect(protocol.writes).toEqual([]);
+});
+
+it('never accepts a rejected link as a selection or a changed revision as confirmed', async () => {
+  const { protocol, buyer, root, responses, historyLink, selection, request, as, calls } =
+    rejectedScenario();
+  const query = await historyLink();
+  const draft = await selection();
+  draft.set('quotationTag', query.ranked!);
+  const before = protocol.reads.length;
+  expect(await as(buyer, 'BUYER', () => submitRfqApprovalPreview(draft))).toEqual({
+    kind: 'UNAVAILABLE',
+  });
+  expect(protocol.reads).toHaveLength(before);
+  const form = await request();
+  const original = form.get('quotationTag')!;
+  form.set('quotationTag', query.ranked!);
+  expect(await as(buyer, 'BUYER', () => submitRfqApprovalRequest(form))).toEqual({
+    kind: 'UNAVAILABLE',
+  });
+  form.set('quotationTag', original);
+  responses.set(root + '/purchase-order/approval-preview', {
+    ...protocol.terms,
+    revision: protocol.terms.revision + 1,
+    steps: protocol.steps,
+  });
+  expect(await as(buyer, 'BUYER', () => submitRfqApprovalRequest(form))).toEqual({
+    kind: 'UNAVAILABLE',
+  });
+  expect(protocol.reads.at(-1)).toBe('requester ' + root + '/purchase-order/approval-preview');
+  expect(calls).toEqual([]);
+  expect(protocol.writes).toEqual([]);
+});
 
 it('rejects a selection moved to another demand group after confirmation', async () => {
   const { protocol, buyer, as, calls, request } = scenario();
