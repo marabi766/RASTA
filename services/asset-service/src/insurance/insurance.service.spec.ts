@@ -14,6 +14,7 @@ import {
   type RequestContext,
 } from '@rasta/nest-common';
 import { createInsuranceService, InsuranceService } from './insurance.service';
+import type { OfflinePolicyIssuanceSource } from './issuance-evidence';
 import type { NewSaleProvider } from './new-sale-issuance';
 import type { PolicyVerificationAdapter } from './policy-verification';
 import type { RenewalIssuanceProvider } from './renewal-issuance';
@@ -75,11 +76,13 @@ function harness(
   {
     profile,
     verification,
+    issuance,
     newSale,
     renewal,
   }: {
     profile: string | undefined;
     verification?: PolicyVerificationAdapter;
+    issuance?: OfflinePolicyIssuanceSource;
     newSale?: NewSaleProvider;
     renewal?: RenewalIssuanceProvider;
   } = { profile: enabled },
@@ -151,6 +154,7 @@ function harness(
     renewal,
     undefined,
     verification,
+    issuance,
   );
   return {
     service,
@@ -238,7 +242,7 @@ describe('InsuranceService', () => {
 
     // Record consecutive terms through the normal write path. Simulation receipts
     // do not create coverage and must never serve as verification evidence.
-    async function recordedHistory() {
+    async function recordedHistory(issuance?: OfflinePolicyIssuanceSource) {
       const findById = jest.fn().mockResolvedValue(owner);
       const findMany = jest.fn();
       const evidence = new Map<string, unknown>();
@@ -253,7 +257,7 @@ describe('InsuranceService', () => {
       const renewal = { simulate: jest.fn(), lookup: jest.fn() };
       const h = harness(
         { findById, client: { insurancePolicy: { findMany } } },
-        { profile: enabled, verification, newSale, renewal },
+        { profile: enabled, verification, issuance, newSale, renewal },
       );
       const initial = {
         ...terms,
@@ -433,6 +437,88 @@ describe('InsuranceService', () => {
     );
 
     it.each([
+      ['premiumMinor', 9007199254740995n],
+      ['insuredValueMinor', 0n],
+    ] as const)(
+      'withholds only the renewal repriced via %s during verification until a fresh owner read',
+      async (field, amount) => {
+        const issuance: jest.Mocked<OfflinePolicyIssuanceSource> = { lookupPolicy: jest.fn() };
+        const { h, issued, renewed, verification, lookup, findMany, read } =
+          await recordedHistory(issuance);
+        jest.setSystemTime(new Date('2029-02-27T12:00:00.000Z'));
+        issuance.lookupPolicy.mockImplementation(async ({ policyId }) => {
+          const policy = policyId === renewed.id ? renewed : issued;
+          const binding = {
+            organizationId: DEH1,
+            issuanceId: policy === renewed ? 'renewal-receipt' : 'sale-receipt',
+            beneficiaryUserId: 'USR-BUYER',
+            kind: policy === renewed ? 'RENEWAL' : 'NEW_SALE',
+            issuedAt: policy.validFrom,
+            revokedAt: null,
+          };
+          return {
+            owner: scope,
+            record: { ...scope, ...binding, policyId: policy.id },
+            response: { ...binding, verified: true, simulated: false, status: 'ISSUED' },
+          };
+        });
+        verification.evidence.set(
+          renewed.id,
+          new Promise((resolve) => setTimeout(() => resolve(renewed), timeoutMs - 1)),
+        );
+        const pending = read();
+        await jest.advanceTimersByTimeAsync(0);
+        expect(lookup).toHaveBeenCalledWith({ ...scope, id: renewed.id });
+        expect(issuance.lookupPolicy).toHaveBeenCalledWith({ ...scope, policyId: renewed.id });
+        expect(findMany).toHaveBeenCalledTimes(1);
+
+        const [original, renewal] = h.createPolicy.mock.calls.map(([{ data }]) => ({
+          ...data,
+          deletedAt: null,
+        }));
+        const repriced = { ...renewal, [field]: amount };
+        findMany
+          .mockResolvedValueOnce([original, repriced])
+          .mockResolvedValue([repriced, original]);
+        await jest.advanceTimersByTimeAsync(timeoutMs - 1);
+        const [stale, previous] = await pending;
+        expect(stale).toMatchObject({
+          id: renewed.id,
+          premiumMinor: '9007199254740994',
+          insuredValueMinor: null,
+          renewalEligible: false,
+        });
+        expect(stale).not.toHaveProperty('verification');
+        expect(stale).not.toHaveProperty('issuance');
+        expect(stale).not.toHaveProperty('renewalOpensAt');
+        expect(stale).not.toHaveProperty('renewalUnavailableReason');
+        expect(stale).not.toHaveProperty('renewalBlockingPolicyIds');
+        expect(previous).toMatchObject({
+          id: issued.id,
+          premiumMinor: '9007199254740993',
+          verification: match,
+          issuance: { policyId: issued.id, status: 'ISSUED' },
+          renewalEligible: false,
+          renewalUnavailableReason: 'EXPIRED',
+        });
+
+        verification.evidence.set(renewed.id, renewed);
+        const [fresh, unchanged] = await read();
+        expect(fresh).toMatchObject({
+          id: renewed.id,
+          [field]: amount.toString(),
+          verification: match,
+          issuance: { policyId: renewed.id, status: 'ISSUED' },
+          renewalEligible: true,
+        });
+        expect(unchanged).toStrictEqual(previous);
+        expect(lookup).toHaveBeenCalledTimes(4);
+        expect(issuance.lookupPolicy).toHaveBeenCalledTimes(4);
+        expect(jest.getTimerCount()).toBe(0);
+      },
+    );
+
+    it.each([
       ['overlapping', '2029-03-01T00:00:00.000Z', false],
       ['overlapping by one millisecond', '2030-02-28T23:59:59.999Z', false],
       ['adjacent', '2030-03-01T00:00:00.000Z', true],
@@ -480,6 +566,8 @@ describe('InsuranceService', () => {
             status: true,
             validFrom: true,
             validTo: true,
+            premiumMinor: true,
+            insuredValueMinor: true,
           },
         });
         expect(history).toMatchObject([
@@ -566,7 +654,8 @@ describe('InsuranceService', () => {
     });
 
     it('rejects the wrong active tenant before fetching recorded terms or evidence', async () => {
-      const { h, findMany, lookup } = await recordedHistory();
+      const lookupPolicy = jest.fn();
+      const { h, findMany, lookup } = await recordedHistory({ lookupPolicy });
       const foreign = context({ organizationId: 'ORG-B', organizationIds: [DEH1, 'ORG-B'] });
       await expect(
         runWithContext(foreign, () => h.service.listPolicies(ASSET_ID)),
@@ -575,6 +664,7 @@ describe('InsuranceService', () => {
       });
       expect(findMany).not.toHaveBeenCalled();
       expect(lookup).not.toHaveBeenCalled();
+      expect(lookupPolicy).not.toHaveBeenCalled();
     });
 
     it('rejects a misconfigured local verifier when insurance is enabled', () => {
@@ -1168,7 +1258,12 @@ describe('InsuranceService', () => {
           });
           expect(findMany).toHaveBeenLastCalledWith({
             where: { organizationId: DEH1, assetId: ASSET_ID, deletedAt: null },
-            select: expect.objectContaining({ id: true, documentId: true }),
+            select: expect.objectContaining({
+              id: true,
+              documentId: true,
+              premiumMinor: true,
+              insuredValueMinor: true,
+            }),
           });
 
           const fresh = await check().expect(200);

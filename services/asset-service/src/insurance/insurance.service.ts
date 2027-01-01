@@ -126,9 +126,9 @@ interface ComparisonPolicy {
   status: string;
   validFrom: Date;
   validTo: Date;
-  premiumMinor?: bigint | null;
-  insuredValueMinor?: bigint | null;
 }
+
+type CheckedPolicy = ComparisonPolicy & Pick<PolicyRow, 'premiumMinor' | 'insuredValueMinor'>;
 
 function hasRenewalIdentity(policy: ComparisonPolicy | undefined): boolean {
   return Boolean(policy?.insurerName?.trim() && policy.policyNumber?.trim());
@@ -148,11 +148,16 @@ const comparisonPolicySelect = {
   validTo: true,
 } as const;
 
+const checkedPolicySelect = {
+  ...comparisonPolicySelect,
+  premiumMinor: true,
+  insuredValueMinor: true,
+} as const;
+
 // Include both sides of an amendment. Either interval can affect a renewal.
 function coverageChanges(
-  before: readonly ComparisonPolicy[],
-  after: readonly ComparisonPolicy[],
-  compareAmounts: boolean,
+  before: readonly CheckedPolicy[],
+  after: readonly CheckedPolicy[],
 ): ComparisonPolicy[] {
   const previous = new Map(before.map((row) => [row.id, row]));
   const changes: ComparisonPolicy[] = [];
@@ -165,9 +170,8 @@ function coverageChanges(
       original.ownershipGeneration === row.ownershipGeneration &&
       original.coverage === row.coverage &&
       original.status === row.status &&
-      (!compareAmounts ||
-        (original.premiumMinor === row.premiumMinor &&
-          original.insuredValueMinor === row.insuredValueMinor)) &&
+      original.premiumMinor === row.premiumMinor &&
+      original.insuredValueMinor === row.insuredValueMinor &&
       original.validFrom.getTime() === row.validFrom.getTime() &&
       original.validTo.getTime() === row.validTo.getTime()
     ) {
@@ -1025,7 +1029,7 @@ export class InsuranceService {
     // Recheck the price as well as identity, coverage, period and ownership.
     const current = await this.repository.client.insurancePolicy.findMany({
       where: { ...dossier.where, id: policy.id },
-      select: { ...comparisonPolicySelect, premiumMinor: true, insuredValueMinor: true },
+      select: checkedPolicySelect,
     });
     dossier.assertDossier(current);
     if (
@@ -1033,7 +1037,7 @@ export class InsuranceService {
       !this.canCompare() ||
       issuanceBeneficiary(organizationId) !== userId ||
       current.length !== 1 ||
-      coverageChanges([policy], current, true).length
+      coverageChanges([policy], current).length
     )
       return unavailable;
     return evidence;
@@ -1090,13 +1094,12 @@ export class InsuranceService {
       const coverage = await this.repository.client.insurancePolicy.findMany({
         where,
         select: {
-          ...comparisonPolicySelect,
-          ...(matches && { premiumMinor: true, insuredValueMinor: true }),
+          ...checkedPolicySelect,
           ...(selected && { documentId: true }),
         },
       });
       assertDossier(coverage);
-      changes = coverageChanges(rows, coverage, !!matches);
+      changes = coverageChanges(rows, coverage);
       if (selected) {
         currentDocuments = new Map(coverage.map(({ id, documentId }) => [id, documentId]));
       }
