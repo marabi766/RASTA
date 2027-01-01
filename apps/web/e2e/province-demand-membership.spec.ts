@@ -267,7 +267,24 @@ function receiptTag(token: string, key: string, row: DemandRecord): string {
 }
 
 // Both grants remain in the token. Every read and command must use the active membership.
-function demandGateway() {
+// The buyer followed a specific product, not the first result with a matching SKU.
+const selectedGood = {
+  id: first.productId,
+  name: 'فیلتر روغن موتور',
+  kind: 'GOOD',
+  category: 'قطعات خودرو',
+  sku: 'FILTER-001',
+  unit: 'عدد',
+};
+const conflictingGood = {
+  ...selectedGood,
+  id: stale.productId,
+  name: 'فیلتر هوای خودرو',
+  sku: first.productId,
+  unit: 'بسته',
+};
+
+function demandGateway({ catalogue = false }: { catalogue?: boolean } = {}) {
   let active: Membership | undefined;
   let token: string | undefined;
   const reservations = demandReservations();
@@ -337,6 +354,26 @@ function demandGateway() {
           (path === '/v1/rfqs' && searchParams.get('side') === 'BUYER')
         )
           return list([]);
+        if (catalogue) {
+          if (path === '/v1/aggregation-settings' && !searchParams.size) {
+            return respond(res, 200, {
+              windowHours: 2,
+              minQuantity: 5,
+              shortfallPolicy: 'CLOSE',
+              settingVersion: 1,
+              recordedAt: timestamp,
+            });
+          }
+          if (path === '/v1/products') {
+            const q = searchParams.get('q');
+            return list(
+              q === null ? [selectedGood] : q === selectedGood.id ? [conflictingGood] : [],
+            );
+          }
+          if (path === '/v1/products/' + selectedGood.id) return respond(res, 200, selectedGood);
+          if (path === '/v1/orders' && searchParams.get('role') === 'BUYER') return list([]);
+          if (path === '/v1/suppliers') return list([]);
+        }
         const own = rows.filter((row) => row.organizationId === organizationId);
         if (path === '/v1/aggregations') return list(own.map(aggregation));
         if (path === demandApi) return list(own.reverse());
@@ -387,6 +424,7 @@ function demandGateway() {
   return {
     gateway,
     reservations,
+    catalogue,
     select,
     unexpected,
     commands,
@@ -419,7 +457,7 @@ async function launch(child: ChildProcess): Promise<string> {
 }
 
 async function withPortal(
-  { gateway, reservations }: ReturnType<typeof demandGateway>,
+  { gateway, reservations, catalogue }: ReturnType<typeof demandGateway>,
   run: (url: string, secret: string) => Promise<void>,
 ): Promise<void> {
   const secret = randomBytes(32).toString('hex');
@@ -443,6 +481,7 @@ async function withPortal(
         NODE_ENV: 'production',
         NEXT_TELEMETRY_DISABLED: '1',
         WEB_COOKIE_SECURE: 'false',
+        ...(catalogue ? { WEB_PAYMENT_DISCLOSURE_DISABLED: 'true' } : {}),
         WEB_REDIS_URL: 'redis://127.0.0.1:' + storeAddress.port,
         WEB_SESSION_SECRET: secret,
         OIDC_CLIENT_ID: 'rasta-web',
@@ -653,5 +692,68 @@ test('provincial demand submission follows the active membership across an open 
     await expect(list).toContainText(restored.productId);
     await expect(list).not.toContainText(stale.productId);
     checkWrites([first, restored]);
+  });
+});
+
+test('a buyer reviews the exact search result on a phone before submitting one non-binding demand', async ({
+  page,
+  context,
+}) => {
+  test.setTimeout(90_000);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const fixture = demandGateway({ catalogue: true });
+  await withPortal(fixture, async (origin, secret) => {
+    await signInMember(context, origin, secret, fixture.select(buyer));
+    await page.goto(origin + '/search');
+    const main = page.getByRole('main');
+    await main.getByRole('searchbox').fill(selectedGood.sku);
+    const request = main.getByRole('link', { name: /بررسی نیاز بدون تعهد خرید/ });
+    await expect(request).toBeVisible();
+    const target = new URL((await request.getAttribute('href')) ?? '', origin);
+    expect(target.pathname).toBe(demandPath);
+    expect(target.searchParams.get('q')).toBe(first.productId);
+    await request.click();
+    await expect(page).toHaveURL(target.href);
+
+    const section = form(page);
+    const exact = section.getByRole('radio', { name: new RegExp(selectedGood.name) });
+    const other = section.getByRole('radio', { name: new RegExp(conflictingGood.name) });
+    await expect(other).not.toBeChecked();
+    await exact.check();
+    await expect(exact).toBeChecked();
+    const amount = section.locator('input[name="quantity"]');
+    await amount.fill('۱');
+    await section.locator('[name="note"]').fill(first.note);
+    const preview = section.getByRole('button', { name: 'بازبینی نیاز', exact: true });
+    const confirm = section.getByRole('button', { name: 'تأیید و ثبت نیاز', exact: true });
+    await preview.click();
+    await expect(confirm).toBeVisible();
+    await amount.fill(toPersianDigits(String(first.quantity)));
+    await expect(confirm).toHaveCount(0);
+    await preview.click();
+    const review = section.getByRole('region', { name: 'بازبینی نیاز', exact: true });
+    await expect(review).toContainText(selectedGood.name);
+    await expect(review).not.toContainText(conflictingGood.name);
+    await expect(review).toContainText(
+      toPersianDigits(String(first.quantity)) + ' ' + selectedGood.unit,
+    );
+    expect(fixture.commands).toEqual([]);
+    expect(fixture.unexpected).toEqual([]);
+    await expect(confirm).toBeEnabled();
+    await confirm.scrollIntoViewIfNeeded();
+    await expect(confirm).toBeInViewport({ ratio: 0.95 });
+
+    const key = await submissionField(page).inputValue();
+    fixture.expectSubmission(key, first);
+    await confirm.click();
+    await expect(page).toHaveURL(/\/procurement\/demands\/DMD_[0-9A-Z]{26}/);
+    await expect(main).toContainText(success);
+    await expect(main).toContainText(first.productId);
+    await page.reload();
+    await expect(main).toContainText(first.productId);
+    expect(fixture.commands).toEqual(['POST ' + demandApi]);
+    expect(fixture.products(buyer.organizationId)).toEqual([first.productId]);
+    expect(fixture.products(restricted.organizationId)).toEqual([]);
+    expect(fixture.unexpected).toEqual([]);
   });
 });
