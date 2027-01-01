@@ -147,6 +147,225 @@ describe('fixture renewal issuance', () => {
     jest.restoreAllMocks();
   });
 
+  describe('same-ID renewal adapter replacement', () => {
+    function localAdapter(adapterId: string, offer: typeof offers.sampleA) {
+      const provider = new FixtureNewSaleProvider(new InMemoryFixtureAcknowledgements());
+      return {
+        adapterId,
+        quote: jest.fn(async () => ({ window, offer })),
+        simulate: jest.fn(provider.simulate.bind(provider)),
+        lookup: jest.fn(provider.lookup.bind(provider)),
+      };
+    }
+
+    function pairedRenewal() {
+      const sampleA = localAdapter('local-a', offers.sampleA);
+      const sampleB = localAdapter('local-b', offers.sampleB);
+      const replacement = localAdapter(sampleA.adapterId, offers.sampleA);
+      const current = setup({ sampleA, sampleB });
+      const { insurance } = current;
+      const quotes = insurance['quotes'];
+      if (!quotes?.newSaleAdapters) throw new Error('Missing paired quotes');
+      const original = quotes.newSaleAdapters;
+      const registry = jest.replaceProperty(quotes, 'newSaleAdapters', original);
+      const replace = () => registry.replaceValue({ ...original, sampleA: replacement });
+      const restore = () => registry.replaceValue(original);
+      const { assetId, renewalPolicyId } = command;
+      const compare = (service = insurance) =>
+        runWithContext(actor, () =>
+          service.compareQuotes(assetId, renewalPolicyId, undefined, false, true),
+        );
+      const reviewed = (
+        quote: Awaited<ReturnType<typeof compare>>,
+        sample: 'sampleA' | 'sampleB',
+      ) => {
+        const offer = quote.offers[sample];
+        if (!quote.ownershipBinding || offer.status !== 'AVAILABLE')
+          throw new Error('Missing renewal offer');
+        return {
+          assetId,
+          renewalPolicyId,
+          idempotencyKey: `renewal-${sample}`,
+          ownershipBinding: quote.ownershipBinding,
+          selection: { ...selection, sample, window: quote.window, offer },
+        };
+      };
+      return { ...current, sampleA, sampleB, replacement, restore, replace, compare, reviewed };
+    }
+
+    it('withholds only the replaced quote and recovers the freshly reviewed policy after rollover', async () => {
+      const {
+        sampleA,
+        sampleB,
+        replacement,
+        restore,
+        replace,
+        compare,
+        reviewed,
+        issue,
+        recover,
+        store,
+        simulate,
+        lookup,
+        record,
+        asset,
+      } = pairedRenewal();
+      const claim = jest.spyOn(store, 'claim');
+      const previous = reviewed(await compare(), 'sampleA');
+      sampleA.quote.mockImplementationOnce(async () => {
+        await Promise.resolve();
+        replace();
+        return { window, offer: offers.sampleA };
+      });
+      const partial = await compare();
+      expect(partial.offers).toEqual({
+        sampleA: { status: 'UNAVAILABLE' },
+        sampleB: offers.sampleB,
+      });
+      await expect(issue(previous)).rejects.toMatchObject({ status: 404 });
+      expect(claim).not.toHaveBeenCalled();
+      expect(sampleA.simulate).not.toHaveBeenCalled();
+      await expect(issue(reviewed(partial, 'sampleB'))).resolves.toMatchObject({
+        status: 'SIMULATED',
+      });
+      expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+
+      restore();
+      const fresh = reviewed(await compare(), 'sampleA');
+      const receipt = await issue(fresh);
+      if (receipt.status !== 'SIMULATED') throw new Error('Missing renewal receipt');
+      await expect(issue(fresh)).resolves.toEqual(receipt);
+      jest.setSystemTime(expiry);
+      const { ownershipBinding, selection: selected } = fresh;
+      const review = { ownershipBinding, selection: selected };
+      const recovered = {
+        status: 'RECOVERED',
+        reference: receipt.reference,
+        ...review,
+      };
+      await expect(recover(review)).resolves.toEqual(recovered);
+      replace();
+      const saved = await recover({ ...review, savedOnly: true, includeChoices: true });
+      if (saved.status !== 'CHOICES' || !saved.choices[0]) throw new Error('Missing saved receipt');
+      const selectedReceipt = { ...review, savedOnly: true as const, choice: saved.choices[0] };
+      await expect(recover(selectedReceipt)).resolves.toEqual(recovered);
+      asset.transfers[1] = { id: 'returned' };
+      await expect(recover(selectedReceipt)).resolves.toEqual({ status: 'UNVERIFIED' });
+      expect(claim).toHaveBeenCalledTimes(2);
+      expect(sampleA.simulate).toHaveBeenCalledTimes(1);
+      for (const action of [
+        replacement.quote,
+        replacement.simulate,
+        replacement.lookup,
+        sampleA.lookup,
+        sampleB.lookup,
+        simulate,
+        lookup,
+        record,
+      ])
+        expect(action).not.toHaveBeenCalled();
+    });
+
+    it('requires a fresh review of changed terms on a newly bound same-ID instance', async () => {
+      const { sampleA, sampleB, compare, reviewed } = pairedRenewal();
+      const previous = reviewed(await compare(), 'sampleB');
+      const repriced = {
+        ...offers.sampleB,
+        premiumMinor: (BigInt(offers.sampleB.premiumMinor) + 1n).toString(),
+      };
+      const replacement = localAdapter(sampleB.adapterId, repriced);
+      const current = setup({ sampleA, sampleB: replacement });
+      const claim = jest.spyOn(current.store, 'claim');
+      await expect(current.issue(previous)).rejects.toMatchObject({
+        status: 422,
+        code: 'BUSINESS_RULE_VIOLATION',
+        details: [{ path: 'selection.offer', code: 'RENEWAL_REPRICED_BEFORE_CLAIM' }],
+      });
+      expect(claim).not.toHaveBeenCalled();
+      expect(replacement.simulate).not.toHaveBeenCalled();
+      const fresh = reviewed(await compare(current.insurance), 'sampleB');
+      expect(fresh.selection.offer).toEqual(repriced);
+      await expect(current.issue(fresh)).resolves.toMatchObject({ status: 'SIMULATED' });
+      expect(claim).toHaveBeenCalledTimes(1);
+      expect(replacement.simulate).toHaveBeenCalledTimes(1);
+      expect(sampleB.simulate).not.toHaveBeenCalled();
+      expect(current.simulate).not.toHaveBeenCalled();
+    });
+
+    it('withholds a late lookup reply on quote replacement and recovers without redispatch', async () => {
+      const { sampleA, replacement, replace, restore, compare, reviewed, issue, status, store } =
+        pairedRenewal();
+      const input = reviewed(await compare(), 'sampleA');
+      const fixture = new FixtureNewSaleProvider(undefined, 'LOSE_REPLY_AFTER_ACCEPTANCE');
+      const claim = jest.spyOn(store, 'claim');
+      sampleA.simulate.mockImplementationOnce(fixture.simulate.bind(fixture));
+      sampleA.lookup.mockImplementation(fixture.lookup.bind(fixture));
+      await expect(issue(input)).resolves.toEqual({ status: 'UNVERIFIED' });
+      const [request] = claim.mock.calls[0]!;
+      const read = () => runWithContext(actor, () => store.read(request));
+      const pending = await read();
+      expect(pending).toMatchObject({ outcome: { status: 'TIMED_OUT' } });
+      sampleA.lookup.mockImplementationOnce(async (binding) => {
+        const reply = await fixture.lookup(binding);
+        replace();
+        return reply;
+      });
+      await expect(status(input)).rejects.toMatchObject({ status: 404 });
+      await expect(read()).resolves.toEqual(pending);
+      restore();
+      const receipt = await status(input);
+      expect(receipt).toMatchObject({ status: 'SIMULATED' });
+      await expect(status(input)).resolves.toEqual(receipt);
+      expect(claim).toHaveBeenCalledTimes(1);
+      expect(sampleA.simulate).toHaveBeenCalledTimes(1);
+      expect(sampleA.lookup.mock.calls).toEqual(Array(2).fill(sampleA.simulate.mock.calls[0]));
+      expect(replacement.simulate).not.toHaveBeenCalled();
+      expect(replacement.lookup).not.toHaveBeenCalled();
+    });
+
+    it.each(['dispatch only', 'both registries'])(
+      'withholds the price when the same-ID replacement takes over %s before confirmation',
+      async (target) => {
+        const { insurance, sampleA, replacement, replace, compare, reviewed, issue, store } =
+          pairedRenewal();
+        const input = reviewed(await compare(), 'sampleA');
+        const claim = jest.spyOn(store, 'claim');
+        const pair = insurance.renewalAdapters;
+        if (!pair) throw new Error('Missing renewal pair');
+        jest.replaceProperty(insurance, 'renewalAdapters', { ...pair, sampleA: replacement });
+        if (target === 'both registries') replace();
+        await expect(compare()).resolves.toMatchObject({
+          offers: { sampleA: { status: 'UNAVAILABLE' }, sampleB: offers.sampleB },
+        });
+        await expect(issue(input)).rejects.toMatchObject({ status: 404 });
+        expect(claim).not.toHaveBeenCalled();
+        expect(sampleA.simulate).not.toHaveBeenCalled();
+        expect(replacement.simulate).not.toHaveBeenCalled();
+      },
+    );
+
+    it.each(['before claim', 'before dispatch'] as const)(
+      'refuses a quote registry swap during confirmation %s',
+      async (stage) => {
+        const { sampleA, replacement, replace, compare, reviewed, issue, store, simulate } =
+          pairedRenewal();
+        const input = reviewed(await compare(), 'sampleA');
+        const claim = jest.spyOn(store, 'claim');
+        if (stage === 'before dispatch')
+          sampleA.quote.mockResolvedValueOnce({ window, offer: offers.sampleA });
+        sampleA.quote.mockImplementationOnce(async () => {
+          replace();
+          return { window, offer: offers.sampleA };
+        });
+        await expect(issue(input)).rejects.toMatchObject({ status: 404 });
+        expect(claim).toHaveBeenCalledTimes(stage === 'before claim' ? 0 : 1);
+        expect(sampleA.simulate).not.toHaveBeenCalled();
+        expect(replacement.simulate).not.toHaveBeenCalled();
+        expect(simulate).not.toHaveBeenCalled();
+      },
+    );
+  });
+
   describe('review recovery after removing the local adapter pair', () => {
     const priced = { ...offers.sampleA, premiumMinor: '9007199254740993' };
     const list = { includeChoices: true, savedOnly: true };

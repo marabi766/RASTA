@@ -157,7 +157,11 @@ function repricedBeforeClaim(): RastaError {
 export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
   Pick<
     InsuranceService,
-    'compareQuotes' | 'assertRenewalStatusAccess' | 'renewalReceiptContext' | 'renewalAdapters'
+    | 'compareQuotes'
+    | 'assertRenewalStatusAccess'
+    | 'renewalReceiptContext'
+    | 'renewalAdapters'
+    | 'isCurrentRenewalAdapter'
   >
 > {
   async recover(
@@ -507,7 +511,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     // The signed review binds adapter IDs across requests. Within this request,
     // a replacement using the same ID cannot authorize the old adapter's reply.
     const checkAdapter = (): void => {
-      if (this.insurance.renewalAdapters?.[selection.sample] !== pinned) {
+      if (!this.insurance.isCurrentRenewalAdapter(selection.sample, pinned)) {
         throw RastaError.notFound('Asset', assetId);
       }
     };
