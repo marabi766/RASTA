@@ -15,6 +15,7 @@ import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields'
 import { provinceApiAvailable } from '@/lib/province-api';
 import type { ClaimFollowUp } from '@/server/asset-records';
 import { currentSession } from '@/server/current-session';
+import { paymentRecheckForm, paymentTransactionLinks } from '@/server/payment-intents';
 import { moduleEnabled, provinceProfile } from '@/server/province';
 import { mayReadRefundQueue } from '@/server/refund-reconciliation';
 import {
@@ -1814,11 +1815,18 @@ it('previews supplier access through RFQ prerequisites without granting it', asy
   });
 });
 
+const paymentStatus = ['/v1/payment-intents/sample', 'مشاهدهٔ وضعیت درخواست پرداخت'] as const;
+const paymentRecheck = [
+  '/v1/payment-intents/sample/recheck',
+  'استعلام دوبارهٔ نتیجهٔ شارژ کیف پول',
+] as const;
 const requeueReceipt = [
   '/v1/payment-intents/sample/reconciliation/requeue/receipt',
   'پیگیری رسید بازگشت پروندهٔ پرداخت به صف',
 ] as const;
-const reconciliationOperations = [
+const paymentOperations = [
+  paymentStatus,
+  paymentRecheck,
   ['/v1/payment-intents/reconciliation/escalated', 'مشاهدهٔ صف رسیدگی به بازپرداخت‌ها'],
   ['/v1/payment-intents/sample/reconciliation', 'مشاهدهٔ پروندهٔ تطبیق پرداخت'],
   ['/v1/payment-intents/sample/reconciliation/requeue', 'بازگرداندن پروندهٔ پرداخت به صف بررسی'],
@@ -1846,7 +1854,7 @@ const reconciliationOperations = [
   ],
 ] as const;
 
-it('round-trips required payment reconciliation routes through a validated change of provider', async () => {
+it('round-trips payment status, recheck and reconciliation through a validated change of provider', async () => {
   const modules: ProvinceModule[] = ['parts', 'procurement', 'rewards', 'rfq'];
   boot(modules);
   const running = provinceProfile();
@@ -1855,7 +1863,7 @@ it('round-trips required payment reconciliation routes through a validated chang
     toggle('پاداش‌ها');
     const throughRfq = screen.getByText('عملیاتی که فعال می‌مانند').nextElementSibling;
     expect(throughRfq).toHaveTextContent(requiredRfq);
-    for (const [, label] of reconciliationOperations) expect(throughRfq).toHaveTextContent(label);
+    for (const [, label] of paymentOperations) expect(throughRfq).toHaveTextContent(label);
 
     jest.mocked(provinceApiAvailable).mockClear();
     toggle('استعلام محرمانهٔ قیمت');
@@ -1864,7 +1872,7 @@ it('round-trips required payment reconciliation routes through a validated chang
     expect(screen.getByText('عملیاتی که فعال می‌مانند').nextElementSibling).toHaveTextContent(
       requiredDemands,
     );
-    for (const [path, label] of reconciliationOperations) {
+    for (const [path, label] of paymentOperations) {
       expect(provinceApiAvailable).toHaveBeenCalledWith(
         path,
         expect.any(Function),
@@ -1876,12 +1884,11 @@ it('round-trips required payment reconciliation routes through a validated chang
     const removed = JSON.parse(stripped).modules;
     expect(removed).toEqual(['procurement']);
     withDeploymentGates(JSON.stringify({ provinceId, modules: removed }), (gates) => {
-      for (const [path] of reconciliationOperations)
-        expect(gates.provinceApiEnabled(path)).toBe(false);
+      for (const [path] of paymentOperations) expect(gates.provinceApiEnabled(path)).toBe(false);
     });
-    for (const [, label] of reconciliationOperations) toggle(label);
+    for (const [, label] of paymentOperations) toggle(label);
     expect(getPlan()).toBeNull();
-    for (const [, label] of reconciliationOperations)
+    for (const [, label] of paymentOperations)
       expect(screen.getByRole('alert')).toHaveTextContent(label);
 
     toggle('سفارش مستقیم قطعات');
@@ -1889,7 +1896,7 @@ it('round-trips required payment reconciliation routes through a validated chang
     reset();
     pick(file(stripped));
     await fileReview().findByText(fileConflict);
-    for (const [, label] of reconciliationOperations)
+    for (const [, label] of paymentOperations)
       expect(fileReview().getByRole('alert')).toHaveTextContent(label);
     fireEvent.click(fileReview().getByRole('button', { name: keepCurrentName }));
     toggle('حفظ پاداش‌ها');
@@ -1914,19 +1921,50 @@ it('round-trips required payment reconciliation routes through a validated chang
       target: { modules: retained, services: expect.arrayContaining(['economic']) },
     });
     withDeploymentGates(JSON.stringify({ provinceId, modules: result.target.modules }), (gates) => {
-      for (const [path] of reconciliationOperations)
-        expect(gates.provinceApiEnabled(path)).toBe(true);
+      for (const [path] of paymentOperations) expect(gates.provinceApiEnabled(path)).toBe(true);
     });
     reset();
     await applyFile(exported);
     expect(download()).toBe(exported);
     const required = requiredOperations();
-    for (const [, label] of reconciliationOperations)
+    for (const [, label] of paymentOperations)
       expect(required.getByRole('checkbox', { name: label })).toBeChecked();
     expect(provinceProfile()).toBe(running);
     expect(running.modules).toEqual(modules);
   });
 });
+
+it.each([
+  { required: paymentStatus[1], other: paymentRecheck[1] },
+  { required: paymentRecheck[1], other: paymentStatus[1] },
+])(
+  'can require $required independently when the last economic module is restored',
+  async ({ required, other }) => {
+    const modules: ProvinceModule[] = ['inventory', 'parts', 'procurement'];
+    boot(modules);
+    await expectLocalOnly(async () => {
+      toggle('مدیریت موجودی انبار');
+      toggle('سفارش مستقیم قطعات');
+      const blocked = operationsReview().getByText('عملیاتی که مسدود می‌شوند').nextElementSibling;
+      expect(blocked).toHaveTextContent(required);
+      expect(blocked).toHaveTextContent(other);
+      toggle(required);
+      const warning = screen.getByRole('alert');
+      expect(warning).toHaveTextContent(required);
+      expect(warning).not.toHaveTextContent(other);
+      expect(getPlan()).toBeNull();
+
+      toggle('سفارش مستقیم قطعات');
+      const retained = operationsReview().getByText('عملیاتی که فعال می‌مانند').nextElementSibling;
+      expect(retained).toHaveTextContent(required);
+      expect(retained).toHaveTextContent(other);
+      expect(requiredOperations().getByRole('checkbox', { name: required })).toBeChecked();
+      expect(requiredOperations().getByRole('checkbox', { name: other })).not.toBeChecked();
+      expect(JSON.parse(download()).modules).toEqual(['parts', 'procurement']);
+      expect(provinceProfile().modules).toEqual(modules);
+    });
+  },
+);
 
 it('blocks a lost payment reconciliation receipt even when the wallet and requeue remain available', async () => {
   // Today's economic gate is shared. Simulate a narrower gate for just this receipt.
@@ -1966,7 +2004,7 @@ it('blocks a lost payment reconciliation receipt even when the wallet and requeu
   }
 });
 
-it('previews payment reconciliation access without changing server role or organization checks', async () => {
+it('keeps payment route availability separate from roles, ownership and posted credit', async () => {
   const modules: ProvinceModule[] = ['procurement'];
   boot(modules);
   const running = provinceProfile();
@@ -1980,7 +2018,7 @@ it('previews payment reconciliation access without changing server role or organ
     csrfToken: 'csrf',
     issuedAt: 1_900_000_000,
   };
-  function checkRoles(): void {
+  function checkPaymentAuthority(): void {
     expect(mayReadRefundQueue(session)).toBe(true);
     const admin = actingAccessToken('ORG-A', ['OPERATOR'], {
       realm_access: { roles: ['SYSTEM_ADMIN'] },
@@ -1999,9 +2037,44 @@ it('previews payment reconciliation access without changing server role or organ
       }),
     ).toBe(false);
     expect(mayReadRefundQueue({ ...session, organizationId: 'ORG-B' })).toBe(false);
+
+    const wallet = {
+      id: 'WLT-A',
+      organizationId: session.organizationId,
+      currency: 'IRR',
+    } as const;
+    const payment = {
+      id: 'PAY-A',
+      createdAt: '2026-03-01T10:00:00Z',
+      amountMinor: '125000',
+      progress: 'AUTHORIZED',
+      capturedAt: null,
+      refundedAt: null,
+      originalCredit: null,
+      refundJournal: null,
+    } as const;
+    // A queue reader still needs the owner's permission for this specific payment.
+    expect(paymentRecheckForm(session, wallet, payment, {})).toBeUndefined();
+    const eligible = { ...payment, canRecheck: true } as const;
+    expect(
+      paymentRecheckForm(session, { ...wallet, organizationId: 'ORG-B' }, eligible, {}),
+    ).toBeUndefined();
+    const claim = {
+      paymentId: payment.id,
+      transactionId: 'TXN-A',
+      organizationId: wallet.organizationId,
+      amountMinor: payment.amountMinor,
+      capturedAt: '2026-03-01T10:01:00Z',
+    };
+    expect(
+      paymentTransactionLinks(new Map([[claim.transactionId, claim]]), {
+        id: payment.id,
+        result: { kind: 'OK', data: eligible },
+      }),
+    ).toEqual([]);
   }
   await expectLocalOnly(async () => {
-    checkRoles();
+    checkPaymentAuthority();
     toggle('استعلام محرمانهٔ قیمت');
     const review = screen.getByRole('group', { name: 'اثر طرح بر عملیات استان' });
     expect(review).toHaveTextContent('مجوز هر کاربر همچنان به نقش و سازمان او بستگی دارد.');
@@ -2009,13 +2082,19 @@ it('previews payment reconciliation access without changing server role or organ
       'این بررسی هیچ پرداخت یا بازپرداختی را اجرا یا تأیید نمی‌کند.',
     );
     const added = within(review).getByText('عملیاتی که فعال می‌شوند').nextElementSibling;
-    for (const [, label] of reconciliationOperations) {
+    expect(review).toHaveTextContent(
+      'فقط ایجادکنندهٔ مجاز درخواست در سازمان فعال می‌تواند نتیجهٔ شارژ شبیه‌سازی‌شده را دوباره استعلام کند.',
+    );
+    expect(review).toHaveTextContent(
+      'پاسخ استعلام به‌تنهایی ثبت اعتبار در دفتر کل را تأیید نمی‌کند.',
+    );
+    for (const [, label] of paymentOperations) {
       expect(added).toHaveTextContent(label);
       expect(requiredOperations().queryByRole('checkbox', { name: label })).toBeNull();
     }
     expect(JSON.parse(download()).modules).toEqual(['procurement', 'rfq']);
     expect(provinceProfile()).toBe(running);
-    checkRoles();
+    checkPaymentAuthority();
   });
 });
 
