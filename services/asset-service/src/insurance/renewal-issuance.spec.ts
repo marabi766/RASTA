@@ -4,8 +4,11 @@ import { attemptDelegate, attemptStore } from '../../test/insurance-attempt-stor
 import type { AssetRepository } from '../asset/asset.repository';
 import type { AssetService } from '../asset/asset.service';
 import { assetEnvSchema } from '../config/env';
+import { IN_FLIGHT_WAIT_MS } from '../config/operation-budgets';
+import type { LocalInsuranceQuoteAdapters } from './insurance-quote-comparison';
 import { fixtureOffers as offers, fixtureSaleWindow, fixtureWindow } from './insurance-quotes';
 import { createInsuranceService } from './insurance.service';
+import { type AttemptKey, NewSaleAttemptStore } from './new-sale-attempt-store';
 import {
   FixtureNewSaleProvider,
   InMemoryFixtureAcknowledgements,
@@ -47,7 +50,7 @@ const overlappingSale = {
   selection: { ...selection, window: fixtureSaleWindow(now), coverageOverlap: true },
 } as const;
 
-function setup() {
+function setup(localQuotes?: LocalInsuranceQuoteAdapters) {
   const policy = {
     id: command.renewalPolicyId,
     assetId: command.assetId,
@@ -81,6 +84,10 @@ function setup() {
         '{"provinceId":"sample","modules":["insurance"]}',
       ),
     },
+    undefined,
+    undefined,
+    undefined,
+    localQuotes,
   );
   const record = jest.spyOn(insurance, 'recordPolicy');
   const acknowledgements = new InMemoryFixtureAcknowledgements();
@@ -138,6 +145,241 @@ describe('fixture renewal issuance', () => {
   afterEach(() => {
     jest.useRealTimers();
     jest.restoreAllMocks();
+  });
+
+  describe('review recovery after removing the local adapter pair', () => {
+    const priced = { ...offers.sampleA, premiumMinor: '9007199254740993' };
+    const list = { includeChoices: true, savedOnly: true };
+    const unverified = { status: 'UNVERIFIED' };
+
+    function afterReceiptRead(change: (request: AttemptKey, token: string) => Promise<void>): void {
+      const read = NewSaleAttemptStore.prototype.readReceiptAttempt;
+      jest
+        .spyOn(NewSaleAttemptStore.prototype, 'readReceiptAttempt')
+        .mockImplementationOnce(async function (this: NewSaleAttemptStore, request) {
+          const saved = await read.call(this, request);
+          if (!saved) throw new Error('Missing saved attempt');
+          await change(request, saved.token);
+          return saved;
+        });
+    }
+
+    async function restart(offer = priced) {
+      jest.spyOn(Logger.prototype, 'log').mockImplementation(() => {});
+      const current = setup();
+      const quote = jest.fn((period: typeof window) => ({ window: period, offer }));
+      const original = setup({
+        sampleA: {
+          adapterId: 'original-a',
+          quote,
+          simulate: current.provider.simulate.bind(current.provider),
+          lookup: current.provider.lookup.bind(current.provider),
+        },
+        sampleB: {
+          adapterId: 'original-b',
+          capability: 'COMPARISON_ONLY',
+          quote: (period) => ({ window: period, offer: offers.sampleB }),
+        },
+      });
+      const attempts = attemptDelegate();
+      const repository = { client: { idempotencyKey: attempts } } as unknown as AssetRepository;
+      const fallbackDispatch = jest.spyOn(FixtureNewSaleProvider.prototype, 'simulate');
+      const fallbackLookup = jest.spyOn(FixtureNewSaleProvider.prototype, 'lookup');
+      const initial = new InsuranceSimulations(original.insurance, repository);
+      const restarted = new InsuranceSimulations(current.insurance, repository);
+      const { assetId, renewalPolicyId, idempotencyKey } = command;
+      const { ownershipBinding } = await runWithContext(actor, () =>
+        original.insurance.renewalReceiptContext(assetId, renewalPolicyId),
+      );
+      const review = { ownershipBinding, selection: { ...selection, offer } };
+      const run = (
+        simulations: InsuranceSimulations,
+        key: string,
+        body: object,
+        context: Partial<RequestContext> = {},
+      ) =>
+        runWithContext({ ...actor, ...context }, () =>
+          simulations.run(
+            assetId,
+            key,
+            simulationRequestSchema.parse({ receipt: 'BOUND_V1', renewalPolicyId, ...body }),
+            'test-token',
+          ),
+        );
+      const issue = (key = idempotencyKey) =>
+        run(initial, key, { operation: 'RENEWAL_SIMULATION', ...review });
+      const recover = (options: object = {}, context: Partial<RequestContext> = {}) =>
+        run(
+          restarted,
+          'recovery-key',
+          { operation: 'RENEWAL_REVIEW_RECOVERY', review, ...options },
+          context,
+        );
+      const withoutReview = () =>
+        run(restarted, 'recovery-key', {
+          operation: 'RENEWAL_RECOVERY',
+          includePriceChoices: true,
+          savedOnly: true,
+        });
+      const expectReadOnly = (issued = 1): void => {
+        expect(current.simulate).toHaveBeenCalledTimes(issued);
+        for (const action of [current.lookup, current.record, fallbackDispatch, fallbackLookup])
+          expect(action).not.toHaveBeenCalled();
+      };
+      return { ...current, attempts, issue, recover, review, quote, withoutReview, expectReadOnly };
+    }
+
+    it.each([
+      { terms: 'fixture', offer: offers.sampleA },
+      { terms: 'protected', offer: priced },
+    ])(
+      'recovers one sealed $terms review without the key or a provider after rollover',
+      async ({ offer }) => {
+        const { issue, recover, review, expectReadOnly, quote, insurance, attempts } =
+          await restart(offer);
+        const first = await issue();
+        if (first.status !== 'SIMULATED') throw new Error('Missing simulation receipt');
+        const compare = jest.spyOn(insurance, 'compareQuotes');
+        const claim = jest.spyOn(attempts, 'createMany');
+        const finish = jest.spyOn(attempts, 'updateMany');
+        quote.mockClear();
+        jest.setSystemTime(expiry);
+        const receipt = {
+          status: 'RECOVERED',
+          reference: first.reference,
+          receiptProof: expect.stringMatching(/^[\w-]{43}$/),
+          ...review,
+        };
+        await expect(recover()).resolves.toEqual(receipt);
+        await expect(recover({ includeChoices: true })).resolves.toEqual(receipt);
+        const saved = await recover(list);
+        expect(saved).toEqual({
+          status: 'CHOICES',
+          choices: [expect.stringMatching(/^rc1_[a-f0-9]{64}$/)],
+          unresolved: false,
+          choicesProof: expect.stringMatching(/^[\w-]{43}$/),
+        });
+        if (saved.status !== 'CHOICES') throw new Error('Missing saved choice');
+        await expect(recover({ savedOnly: true, choice: saved.choices[0] })).resolves.toEqual(
+          receipt,
+        );
+        expectReadOnly();
+        for (const action of [compare, quote, claim, finish]) expect(action).not.toHaveBeenCalled();
+      },
+    );
+
+    it('withholds ambiguous receipts even for saved choices and invalidates a prior choice', async () => {
+      const { issue, recover, expectReadOnly } = await restart();
+      await expect(issue()).resolves.toMatchObject({ status: 'SIMULATED' });
+      const saved = await recover(list);
+      if (saved.status !== 'CHOICES') throw new Error('Missing saved choice');
+      await expect(issue('another-key')).resolves.toMatchObject({ status: 'SIMULATED' });
+      for (const options of [
+        {},
+        { includeChoices: true },
+        list,
+        { savedOnly: true, choice: saved.choices[0] },
+      ])
+        await expect(recover(options)).resolves.toEqual(unverified);
+      expectReadOnly(2);
+    });
+
+    it('rechecks uniqueness when a second matching claim arrives during the read', async () => {
+      const { issue, recover, expectReadOnly } = await restart();
+      await expect(issue()).resolves.toMatchObject({ status: 'SIMULATED' });
+      afterReceiptRead(async () => {
+        await expect(issue('late-key')).resolves.toMatchObject({ status: 'SIMULATED' });
+      });
+      await expect(recover()).resolves.toEqual(unverified);
+      expectReadOnly(2);
+    });
+
+    it('withholds a changed seal and fails closed on the damaged record', async () => {
+      const { issue, recover, attempts, expectReadOnly } = await restart();
+      await expect(issue()).resolves.toMatchObject({ status: 'SIMULATED' });
+      afterReceiptRead(async ({ key, requestHash }, claimToken) => {
+        const where = {
+          organizationId: actor.organizationId!,
+          endpoint: 'insurance:renewal:fixture:v1',
+          key,
+          requestHash,
+          claimToken,
+          state: 'COMPLETED' as const,
+        };
+        const damaged = claimToken.slice(0, -1) + (claimToken.endsWith('0') ? '1' : '0');
+        await expect(
+          attempts.updateMany({ where, data: { claimToken: damaged } }),
+        ).resolves.toEqual({ count: 1 });
+      });
+      await expect(recover()).resolves.toEqual(unverified);
+      await expect(recover(list)).rejects.toMatchObject({ status: 500 });
+      expectReadOnly();
+    });
+
+    it('requires the original binding, policy, exact rial amounts and coverage window', async () => {
+      const { issue, recover, review, insurance, policy, asset, withoutReview, expectReadOnly } =
+        await restart();
+      await expect(issue()).resolves.toMatchObject({ status: 'SIMULATED' });
+      const { ownershipBinding } = await runWithContext(actor, () =>
+        insurance.renewalReceiptContext(command.assetId, command.renewalPolicyId),
+      );
+      expect(ownershipBinding).not.toEqual(review.ownershipBinding);
+      await expect(withoutReview()).resolves.toEqual(unverified);
+      await expect(recover({ review: { ...review, ownershipBinding } })).resolves.toEqual(
+        unverified,
+      );
+      const offer = { ...priced, premiumMinor: '9007199254740992' };
+      const repriced = { ...review, selection: { ...review.selection, offer } };
+      await expect(recover({ review: repriced, ...list })).resolves.toEqual(unverified);
+      asset.policies.push({ ...policy, id: 'INS-B' });
+      await expect(recover({ renewalPolicyId: 'INS-B' })).resolves.toEqual(unverified);
+      policy.validTo = new Date('2028-03-02T00:00:00Z');
+      await expect(recover()).resolves.toEqual(unverified);
+      policy.validTo = expiry;
+      policy.policyNumber = 'SEED-POL-CORRECTED';
+      await expect(recover(list)).resolves.toEqual(unverified);
+      expectReadOnly();
+    });
+
+    it('keeps actor, role and tenant checks on the saved review', async () => {
+      const { issue, recover, expectReadOnly } = await restart();
+      await expect(issue()).resolves.toMatchObject({ status: 'SIMULATED' });
+      await expect(recover(list, { userId: 'USR-B' })).resolves.toEqual(unverified);
+      await expect(recover(list, { organizationId: 'ORG-B' })).rejects.toMatchObject({
+        status: 404,
+      });
+      await expect(recover({}, { roles: ['DRIVER'] })).rejects.toMatchObject({ status: 403 });
+      await expect(recover({}, { authType: 'SERVICE' })).rejects.toMatchObject({ status: 403 });
+      expectReadOnly();
+    });
+
+    it('rechecks a transfer back during recovery and rejects the previous owner history', async () => {
+      const { issue, recover, asset, policy, insurance, expectReadOnly } = await restart();
+      await expect(issue()).resolves.toMatchObject({ status: 'SIMULATED' });
+      const read = insurance.renewalReceiptContext.bind(insurance);
+      jest.spyOn(insurance, 'renewalReceiptContext').mockImplementationOnce(async (...args) => {
+        const context = await read(...args);
+        asset.ownershipGeneration += 2;
+        policy.ownershipGeneration += 2;
+        asset.transfers.push({ id: 'third' }, { id: 'fourth' });
+        return context;
+      });
+      await expect(recover()).rejects.toMatchObject({ status: 404 });
+      await expect(recover()).resolves.toEqual(unverified);
+      await expect(recover(list)).resolves.toEqual(unverified);
+      expectReadOnly();
+    });
+
+    it('never looks up a lost reply through a replacement even on explicit reconciliation', async () => {
+      const { issue, recover, loseReply, expectReadOnly } = await restart();
+      loseReply();
+      const pending = issue();
+      await jest.advanceTimersByTimeAsync(IN_FLIGHT_WAIT_MS);
+      await expect(pending).resolves.toEqual(unverified);
+      for (const options of [{}, list, { includeChoices: true, reconcileUnresolved: true }])
+        await expect(recover(options)).resolves.toEqual(unverified);
+      expectReadOnly();
+    });
   });
 
   it('coalesces lost-receipt reads of the second offer and ignores unrelated attempts', async () => {

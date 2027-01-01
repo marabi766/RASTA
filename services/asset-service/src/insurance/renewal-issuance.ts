@@ -183,11 +183,16 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     const requested = priceChoices ? data.pendingReview : undefined;
     const choice = data?.choice;
     const allowChoices = priceChoices || reviewed?.includeChoices || choice !== undefined;
+    const ownershipBinding = reviewed?.ownershipBinding ?? context.ownershipBinding;
+    const adapters = this.insurance.renewalAdapters;
+    const retiredAdapter = ownershipBinding !== context.ownershipBinding;
+    const removedPair =
+      retiredAdapter && !adapters && context.ownershipBinding === context.receiptBinding;
     const recheckRenewal = async (): Promise<void> => {
       const current = await this.insurance.renewalReceiptContext(assetId, renewalPolicyId);
       if (
         current.receiptBinding !== context.receiptBinding ||
-        (allowChoices && current.ownershipBinding !== context.ownershipBinding) ||
+        ((allowChoices || removedPair) && current.ownershipBinding !== context.ownershipBinding) ||
         hashRequest(current.window) !== hashRequest(window)
       )
         throw RastaError.notFound('Asset', assetId);
@@ -195,15 +200,22 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     const recoverSaved = async (
       key: string,
       matched: BoundReview,
-      stillUnique?: () => Promise<boolean>,
+      stillUnique?: (token: string) => Promise<boolean>,
     ): Promise<Recovery> => {
-      const receipt = (await this.readReviewAttempt(key, userId, context, matched, recheckRenewal))
-        ?.outcome;
-      if (receipt?.status !== 'SIMULATED' || (stillUnique && !(await stillUnique())))
+      const attempt = await this.readReviewAttempt(key, userId, context, matched, recheckRenewal);
+      if (
+        attempt?.outcome?.status !== 'SIMULATED' ||
+        (stillUnique && !(await stillUnique(attempt.token)))
+      )
         return { status: 'UNVERIFIED' };
       await recheckRenewal();
       const { selection, ownershipBinding } = matched;
-      return { status: 'RECOVERED', reference: receipt.reference, selection, ownershipBinding };
+      return {
+        status: 'RECOVERED',
+        reference: attempt.outcome.reference,
+        selection,
+        ownershipBinding,
+      };
     };
     if (reviewed?.attemptReference) {
       return recoverSaved(reviewed.attemptReference, {
@@ -213,18 +225,16 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
         ownershipBinding: reviewed.ownershipBinding,
       });
     }
-    const ownershipBinding = reviewed?.ownershipBinding ?? context.ownershipBinding;
     // Without a signed review we need the original adapter pair as well as the owner.
     if (priceChoices && ownershipBinding === context.receiptBinding)
       return { status: 'UNVERIFIED' };
     // Retirement changes the adapter binding. Only a paired claim that also
     // proves today's ownership history can be read under the original review.
-    const retiredAdapter = ownershipBinding !== context.ownershipBinding;
     if (
       retiredAdapter &&
       (!reviewed ||
         ownershipBinding === context.receiptBinding ||
-        this.insurance.renewalAdapters?.[reviewed.selection.sample]?.capability !== COMPARISON_ONLY)
+        (!removedPair && adapters?.[reviewed.selection.sample]?.capability !== COMPARISON_ONLY))
     )
       return { status: 'UNVERIFIED' };
     const selected = reviewed && hashRequest(reviewed.selection);
@@ -239,16 +249,14 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
           matches: ({ key, requestHash }, protectedOffer) => {
             // Legacy claims can only be reconstructed from known fixture terms.
             // Never substitute a current quote for missing or damaged evidence.
-            if (protectedOffer && !this.insurance.renewalAdapters) return [];
+            if (protectedOffer && !adapters && !removedPair) return [];
             const offer = protectedOffer
               ? restoreOffer('renewal', protectedOffer, ownershipBinding, requestHash)
               : undefined;
             if (protectedOffer && !offer) return [];
             return (['sampleA', 'sampleB'] as const)
               .filter(
-                (sample) =>
-                  retiredAdapter ||
-                  this.insurance.renewalAdapters?.[sample]?.capability !== COMPARISON_ONLY,
+                (sample) => retiredAdapter || adapters?.[sample]?.capability !== COMPARISON_ONLY,
               )
               .map((sample): BoundReview => ({
                 assetId,
@@ -267,7 +275,10 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
         allowChoices ? maxReceiptChoices : 1,
       );
     const candidates = await match();
-    if (!candidates?.[0]) return { status: 'UNVERIFIED' };
+    // With neither the pair nor an attempt reference, a signed review may
+    // recover exactly one sealed claim, even when the caller requests choices.
+    if (!candidates?.[0] || (removedPair && candidates.length !== 1))
+      return { status: 'UNVERIFIED' };
     const candidate = candidates[0];
     const { key, review: matched } = candidate;
     if (candidates.length > 1 || data?.savedOnly) {
@@ -419,12 +430,14 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
     // A changed set must not silently select the last remaining receipt.
     if (priceChoices || choice !== undefined || reviewed?.reconcileUnresolved)
       return { status: 'UNVERIFIED' };
-    const stillUnique = async (): Promise<boolean> => {
+    const stillUnique = async (savedToken?: string): Promise<boolean> => {
       const current = await match();
       return (
         current?.length === 1 &&
         current[0]?.key === key &&
-        current[0].requestHash === candidate.requestHash
+        current[0].requestHash === candidate.requestHash &&
+        (savedToken === undefined ||
+          (candidate.claimToken === savedToken && current[0].claimToken === savedToken))
       );
     };
     if (retiredAdapter) return recoverSaved(key, matched, stillUnique);
