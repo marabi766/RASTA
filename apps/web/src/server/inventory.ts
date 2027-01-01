@@ -503,10 +503,12 @@ function readShipmentPage(
   side: ShipmentSide | undefined,
   cursor: string | undefined,
   schema: z.ZodType<ShipmentPage>,
+  orderReference?: string,
 ): Promise<ReadResult<ShipmentPage>> {
   const visibility = shipmentVisibility(sessionRoles(session), side);
   const search = new URLSearchParams({ limit: String(SHIPMENTS_PER_PAGE) });
   if (side) search.set('side', side);
+  if (orderReference !== undefined) search.set('orderReference', orderReference);
   if (cursor) search.set('cursor', cursor);
   const path = `/v1/shipments?${search.toString()}`;
   return read('shipment', session, path, schema, (body, tenant) => {
@@ -519,8 +521,8 @@ function readShipmentPage(
   });
 }
 
-// Inventory has no order filter. Bound the work on either party's order page and
-// require explicit pagination evidence before describing the list as complete.
+// Even one reference can span many shipments. Require explicit pagination
+// evidence before describing a bounded read as complete.
 const ORDER_SHIPMENT_PAGE_LIMIT = 5;
 const orderShipmentPage = shipmentPageSchema.extend({
   items: z.array(shipmentSchema).max(SHIPMENTS_PER_PAGE),
@@ -550,15 +552,25 @@ export async function readOrderShipments(
   if (!party) return null;
   const { id } = order;
   const side = party === 'BUYER' ? 'consignee' : 'origin';
-  const matches = await readOrderShipmentBatch(session, [order], side);
+  const matches = await readMatchingShipments(session, [order], side, id);
   return matches?.get(id) ?? null;
 }
 
-/** One bounded scan per page. Supplier references are hints only (ADR-056 §2). */
-export async function readOrderShipmentBatch(
+/** Share one bounded scan across the orders on a list page. */
+export function readOrderShipmentBatch(
   session: WebSession,
   orders: readonly ShipmentOrder[],
   side: ShipmentSide,
+): Promise<ReadonlyMap<string, OrderShipments> | null> {
+  return readMatchingShipments(session, orders, side);
+}
+
+/** A supplier's opaque reference narrows the read. Always match both parties too (ADR-056 §2). */
+async function readMatchingShipments(
+  session: WebSession,
+  orders: readonly ShipmentOrder[],
+  side: ShipmentSide,
+  orderReference?: string,
 ): Promise<ReadonlyMap<string, OrderShipments> | null> {
   if (!orders.length || orders.length > ORDERS_PER_PAGE) return null;
   const pinned = { ...session };
@@ -599,9 +611,13 @@ export async function readOrderShipmentBatch(
   const cursors = new Set<string>();
   let cursor: string | undefined;
   for (let page = 0; page < ORDER_SHIPMENT_PAGE_LIMIT; page++) {
-    const result = await readShipmentPage(pinned, side, cursor, orderShipmentPage).catch(
-      () => null,
-    );
+    const result = await readShipmentPage(
+      pinned,
+      side,
+      cursor,
+      orderShipmentPage,
+      orderReference,
+    ).catch(() => null);
     if (!result) return finish('invalid');
     if (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND') return null;
     if (result.kind !== 'OK') return finish('invalid');
