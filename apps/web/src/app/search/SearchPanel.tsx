@@ -21,8 +21,8 @@ import { useState } from 'react';
 import { toPersianDigits } from '@/lib/format';
 import { Alert, EmptyState, Identifier, Section } from '@/ui';
 
-import { isCommercialRecord, MAX_SEARCH_LENGTH, searchEntries, type SearchEntry } from './match';
-import type { SearchRecordCoverage } from './records';
+import { isCommercialRecord, MAX_SEARCH_LENGTH, searchEntries } from './match';
+import type { SearchRecordCoverage, SearchResultEntry } from './records';
 
 const GROUPS = [
   { id: 'module', title: 'بخش‌ها', Icon: LayoutGrid },
@@ -49,12 +49,29 @@ function searchPlaceholder(loaded: readonly SearchRecordCoverage[]): string {
   return 'مثلاً نام یک ماشین، پروژه یا سازمان';
 }
 
+function ProductDemandLink({ entry }: { entry: SearchResultEntry }): React.JSX.Element | null {
+  if (entry.group !== 'product' || !entry.demandHref) return null;
+  return (
+    <Link
+      href={entry.demandHref}
+      prefetch={false}
+      className="inline-flex min-h-11 items-center self-start px-4 text-sm font-medium text-accent-on-surface underline underline-offset-4"
+    >
+      بررسی نیاز بدون تعهد خرید
+      <span className="sr-only">
+        {' '}
+        برای <bdi>{entry.title}</bdi>
+      </span>
+    </Link>
+  );
+}
+
 export function SearchPanel({
   entries,
   organizationsAvailable,
   recordCoverage = [],
 }: {
-  entries: readonly SearchEntry[];
+  entries: readonly SearchResultEntry[];
   organizationsAvailable: boolean;
   recordCoverage?: readonly SearchRecordCoverage[];
 }): React.JSX.Element {
@@ -92,11 +109,14 @@ export function SearchPanel({
         </p>
       </div>
       {!organizationsAvailable ? (
-        <Alert tone="warning">فهرست سازمان‌ها بارگیری نشد. جست‌وجوی بخش‌ها همچنان در دسترس است.</Alert>
+        <Alert tone="warning">
+          فهرست سازمان‌ها بارگیری نشد. جست‌وجوی بخش‌ها همچنان در دسترس است.
+        </Alert>
       ) : null}
       {unavailable.length > 0 ? (
         <Alert tone="warning">
-          {unavailable.map(({ label }) => label).join('، ')} بارگیری نشد. جست‌وجو در منابع دیگر در دسترس است.
+          {unavailable.map(({ label }) => label).join('، ')} بارگیری نشد. جست‌وجو در منابع دیگر در
+          دسترس است.
         </Alert>
       ) : null}
       {loaded.length > 0 ? (
@@ -105,7 +125,9 @@ export function SearchPanel({
           <ul className="flex flex-wrap gap-x-4 gap-y-1">
             {loaded.map(({ group, label, href, count, limited }) => (
               <li key={group}>
-                {results.some((entry) => entry.group === 'module' && entry.href === href) ? label : (
+                {results.some((entry) => entry.group === 'module' && entry.href === href) ? (
+                  label
+                ) : (
                   <Link
                     href={href}
                     prefetch={isCommercialRecord(group) ? false : null}
@@ -114,7 +136,8 @@ export function SearchPanel({
                     {label}
                   </Link>
                 )}
-                {' · '}{toPersianDigits(String(count))} رکورد{limited ? ' از فهرست' : ''}
+                {' · '}
+                {toPersianDigits(String(count))} رکورد{limited ? ' از فهرست' : ''}
               </li>
             ))}
           </ul>
@@ -133,17 +156,21 @@ export function SearchPanel({
             <Section key={id} headingId={`search-group-${id}`} title={title}>
               <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
                 {entries.map((entry) => (
-                  <li key={entry.id} className="min-w-0">
+                  <li key={entry.id} className="flex min-w-0 flex-col gap-1">
                     <Link
                       href={entry.href}
                       prefetch={isCommercialRecord(entry.group) ? false : null}
-                      className="flex h-full min-h-16 items-center gap-3 rounded-xl border border-border px-4 py-3 hover:border-border-strong hover:bg-surface-sunken"
+                      className="flex min-h-16 flex-1 items-center gap-3 rounded-xl border border-border px-4 py-3 hover:border-border-strong hover:bg-surface-sunken"
                     >
                       <Icon className="size-5 shrink-0 text-accent-on-surface" aria-hidden="true" />
                       <span className="min-w-0 flex-1 break-words">
-                        <span className="block font-bold text-content" dir="auto">{entry.title}</span>
+                        <span className="block font-bold text-content" dir="auto">
+                          {entry.title}
+                        </span>
                         {entry.description ? (
-                          <span className="block text-sm text-content-muted">{entry.description}</span>
+                          <span className="block text-sm text-content-muted">
+                            {entry.description}
+                          </span>
                         ) : null}
                         {entry.identifier ? (
                           <span className="block break-all text-xs text-content-muted">
@@ -151,8 +178,12 @@ export function SearchPanel({
                           </span>
                         ) : null}
                       </span>
-                      <ArrowLeft className="size-4 shrink-0 text-content-muted" aria-hidden="true" />
+                      <ArrowLeft
+                        className="size-4 shrink-0 text-content-muted"
+                        aria-hidden="true"
+                      />
                     </Link>
+                    <ProductDemandLink entry={entry} />
                   </li>
                 ))}
               </ul>

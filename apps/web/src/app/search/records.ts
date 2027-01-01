@@ -1,16 +1,20 @@
-import { AGGREGATIONS, BUYER_RFQS, SELLER_OFFERS } from '@/app/nav';
+import { AGGREGATIONS, BUYER_RFQS, DEMANDS_NAV_ITEM, SELLER_OFFERS } from '@/app/nav';
 import { rfqHref } from '@/app/procurement/ProcurementLinks';
 import { supplierRecordHref, supplierRecordScope } from '@/app/suppliers/supplier-record-link';
+import { PRODUCT_ID_PATTERN } from '@/lib/demand-commands';
+import { MONEY_EFFECTS, mayOffer } from '@/lib/demo-mode';
 import { withoutBidiControls } from '@/lib/format';
 import { contextHref } from '@/lib/page-context';
 import { fetchAssets, type ReadResult } from '@/server/assets';
+import { fetchDemoMode } from '@/server/demo-mode';
 import { fetchWarehouses } from '@/server/inventory';
-import { searchProducts } from '@/server/marketplace';
+import { searchProducts, type Product } from '@/server/marketplace';
 import { fetchOrders } from '@/server/orders';
 import { pageContext, pageHref } from '@/server/page-context';
 import { canPlaceOrder } from '@/server/place-order';
 import { hasSellerRole } from '@/server/portal-nav';
 import { fetchProjects } from '@/server/projects';
+import { discoveryViews } from '@/server/rfq-capability';
 import { fetchRfqs } from '@/server/rfqs';
 import { OVERSIGHT_ROLE } from '@/server/roles-guard';
 import { listSellerOffers } from '@/server/seller-offers';
@@ -47,8 +51,19 @@ interface SourcePage<T> {
   readonly nextCursor?: string | null;
 }
 
+export interface SearchResultEntry extends SearchEntry {
+  readonly demandHref?: string;
+}
+
+type EntryProjection<T> = (item: T) => {
+  title: string;
+  identifier: string;
+  href: string;
+  demandHref?: string;
+} | null;
+
 interface SourceResult {
-  readonly entries: SearchEntry[];
+  readonly entries: SearchResultEntry[];
   readonly coverage: SearchRecordCoverage | null;
 }
 
@@ -75,17 +90,20 @@ async function readSource<T extends { readonly id: string }>(
   label: string,
   href: string,
   request: Promise<ReadResult<SourcePage<T>> | { readonly kind: `INVALID_${string}` }>,
-  toEntry: (item: T) => { title: string; identifier: string; href: string } | null,
+  projection: EntryProjection<T> | Promise<EntryProjection<T>>,
 ): Promise<SourceResult> {
-  const result = await readWithinSearchDeadline(request);
+  const [result, toEntry] = await Promise.all([readWithinSearchDeadline(request), projection]);
   if (result?.kind === 'FORBIDDEN') return { entries: [], coverage: null };
   if (result?.kind !== 'OK') {
-    return { entries: [], coverage: { group, label, href, state: 'UNAVAILABLE', count: 0, limited: false } };
+    return {
+      entries: [],
+      coverage: { group, label, href, state: 'UNAVAILABLE', count: 0, limited: false },
+    };
   }
 
   const entries = result.data.items
     .slice(0, SEARCH_RECORDS_PER_SOURCE)
-    .flatMap((item): SearchEntry[] => {
+    .flatMap((item): SearchResultEntry[] => {
       const entry = toEntry(item);
       return entry ? [{ ...entry, id: group + ':' + item.id, group }] : [];
     });
@@ -97,10 +115,38 @@ async function readSource<T extends { readonly id: string }>(
       href,
       state: 'READY',
       count: entries.length,
-      limited: result.data.hasMore === true || Boolean(result.data.nextCursor) ||
+      limited:
+        result.data.hasMore === true ||
+        Boolean(result.data.nextCursor) ||
         result.data.items.length > SEARCH_RECORDS_PER_SOURCE,
     },
   };
+}
+
+// Read disclosure once alongside the catalogue, within the same search budget.
+async function productProjection(
+  session: WebSession,
+  visibleLinks: ReadonlySet<string>,
+): Promise<EntryProjection<Product>> {
+  const canRequest =
+    visibleLinks.has(DEMANDS_NAV_ITEM.href) &&
+    canPlaceOrder(sessionRoles(session) ?? []) &&
+    discoveryViews(session).includes('aggregations');
+  const suggestDemand =
+    canRequest &&
+    !mayOffer(
+      (await readWithinSearchDeadline(fetchDemoMode(session))) ?? 'UNKNOWN',
+      MONEY_EFFECTS.placeOrder,
+    );
+
+  return ({ id, name, sku, kind }) => ({
+    title: name,
+    identifier: sku,
+    href: '/marketplace/' + encodeURIComponent(id),
+    ...(suggestDemand && kind === 'GOOD' && PRODUCT_ID_PATTERN.test(id)
+      ? { demandHref: pageHref(session, DEMANDS_NAV_ITEM.href, { q: id }) }
+      : {}),
+  });
 }
 
 /** Every operational reader keeps the credential pinned to the active tenant. */
@@ -111,61 +157,79 @@ export function readOperationalSearchSources(
   if (actingOrganizationId(session) === null) return [];
   const reads: Promise<SourceResult>[] = [];
   if (visibleLinks.has('/marketplace')) {
-    reads.push(readSource('product', 'کالاها و خدمات', '/marketplace', searchProducts(session), ({ id, name, sku }) => ({
-      title: name,
-      identifier: sku,
-      href: '/marketplace/' + encodeURIComponent(id),
-    })));
+    reads.push(
+      readSource(
+        'product',
+        'کالاها و خدمات',
+        '/marketplace',
+        searchProducts(session),
+        productProjection(session, visibleLinks),
+      ),
+    );
   }
   if (visibleLinks.has('/orders')) {
     const roles = sessionRoles(session) ?? [];
     if (canPlaceOrder(roles)) {
-      reads.push(readSource('order', 'سفارش‌های خرید', '/orders', fetchOrders(session, BUYER_QUERY), ({ id }) => ({
-        title: 'سفارش خرید',
-        identifier: id,
-        href: pageHref(session, '/orders/' + encodeURIComponent(id), BUYER_QUERY),
-      })));
+      reads.push(
+        readSource(
+          'order',
+          'سفارش‌های خرید',
+          '/orders',
+          fetchOrders(session, BUYER_QUERY),
+          ({ id }) => ({
+            title: 'سفارش خرید',
+            identifier: id,
+            href: pageHref(session, '/orders/' + encodeURIComponent(id), BUYER_QUERY),
+          }),
+        ),
+      );
     }
     if (!roles.includes(OVERSIGHT_ROLE) && hasSellerRole(roles)) {
-      reads.push(readSource(
-        'supplierOrder',
-        'سفارش‌های دریافتی',
-        pageHref(session, '/orders', SUPPLIER_QUERY),
-        fetchOrders(session, SUPPLIER_QUERY),
-        ({ id }) => ({
-          title: 'سفارش دریافتی',
-          identifier: id,
-          href: pageHref(session, '/orders/' + encodeURIComponent(id), SUPPLIER_QUERY),
-        }),
-      ));
+      reads.push(
+        readSource(
+          'supplierOrder',
+          'سفارش‌های دریافتی',
+          pageHref(session, '/orders', SUPPLIER_QUERY),
+          fetchOrders(session, SUPPLIER_QUERY),
+          ({ id }) => ({
+            title: 'سفارش دریافتی',
+            identifier: id,
+            href: pageHref(session, '/orders/' + encodeURIComponent(id), SUPPLIER_QUERY),
+          }),
+        ),
+      );
     }
   }
   if (visibleLinks.has(BUYER_RFQS)) {
     const context = pageContext(session);
-    reads.push(readSource(
-      'buyerRfq',
-      'استعلام‌های خرید',
-      contextHref(context, AGGREGATIONS, { view: 'buyer' }),
-      fetchRfqs(session, 'BUYER'),
-      ({ id }) => ({
-        title: 'استعلام خرید',
-        identifier: id,
-        href: rfqHref(context, id, 'BUYER'),
-      }),
-    ));
+    reads.push(
+      readSource(
+        'buyerRfq',
+        'استعلام‌های خرید',
+        contextHref(context, AGGREGATIONS, { view: 'buyer' }),
+        fetchRfqs(session, 'BUYER'),
+        ({ id }) => ({
+          title: 'استعلام خرید',
+          identifier: id,
+          href: rfqHref(context, id, 'BUYER'),
+        }),
+      ),
+    );
   }
   if (visibleLinks.has(SELLER_OFFERS)) {
-    reads.push(readSource(
-      'sellerOffer',
-      'پیشنهادهای فروش سازمان',
-      SELLER_OFFERS,
-      listSellerOffers(session),
-      ({ id }) => ({
-        title: 'پیشنهاد فروش',
-        identifier: id,
-        href: pageHref(session, SELLER_OFFERS, { offerQ: id }),
-      }),
-    ));
+    reads.push(
+      readSource(
+        'sellerOffer',
+        'پیشنهادهای فروش سازمان',
+        SELLER_OFFERS,
+        listSellerOffers(session),
+        ({ id }) => ({
+          title: 'پیشنهاد فروش',
+          identifier: id,
+          href: pageHref(session, SELLER_OFFERS, { offerQ: id }),
+        }),
+      ),
+    );
   }
   const scope = visibleLinks.has(SUPPLIER_DIRECTORY) && supplierRecordScope(session);
   if (scope) {
@@ -196,25 +260,37 @@ export function readOperationalSearchSources(
     );
   }
   if (visibleLinks.has('/assets')) {
-    reads.push(readSource('asset', 'ماشین‌آلات', '/assets', fetchAssets(session), ({ id, name }) => ({
-      title: name,
-      identifier: id,
-      href: '/assets/' + encodeURIComponent(id),
-    })));
+    reads.push(
+      readSource('asset', 'ماشین‌آلات', '/assets', fetchAssets(session), ({ id, name }) => ({
+        title: name,
+        identifier: id,
+        href: '/assets/' + encodeURIComponent(id),
+      })),
+    );
   }
   if (visibleLinks.has('/projects')) {
-    reads.push(readSource('project', 'پروژه‌ها', '/projects', fetchProjects(session), ({ id, title }) => ({
-      title,
-      identifier: id,
-      href: '/projects/' + encodeURIComponent(id),
-    })));
+    reads.push(
+      readSource('project', 'پروژه‌ها', '/projects', fetchProjects(session), ({ id, title }) => ({
+        title,
+        identifier: id,
+        href: '/projects/' + encodeURIComponent(id),
+      })),
+    );
   }
   if (visibleLinks.has('/inventory')) {
-    reads.push(readSource('warehouse', 'انبارها', '/inventory', fetchWarehouses(session), ({ id, name }) => ({
-      title: name,
-      identifier: id,
-      href: pageHref(session, '/inventory', { warehouse: id }),
-    })));
+    reads.push(
+      readSource(
+        'warehouse',
+        'انبارها',
+        '/inventory',
+        fetchWarehouses(session),
+        ({ id, name }) => ({
+          title: name,
+          identifier: id,
+          href: pageHref(session, '/inventory', { warehouse: id }),
+        }),
+      ),
+    );
   }
   return reads;
 }
