@@ -16,10 +16,10 @@ import {
  * platform, through a query that is otherwise entirely correct.
  */
 
-/** A platform operator outside the supplier's organization (`mayReadReviewerNote`). */
-const REVIEWER = { reviewer: true } as const;
+/** An independent platform reviewer. */
+const REVIEWER = { mayReadReviewerNote: (): boolean => true };
 /** The supplier's own organization, or a reviewer who belongs to it. */
-const NOT_A_REVIEWER = { reviewer: false } as const;
+const NOT_A_REVIEWER = { mayReadReviewerNote: (): boolean => false };
 
 const SUSPENDED_AT = new Date('2026-04-01T00:00:00.000Z');
 

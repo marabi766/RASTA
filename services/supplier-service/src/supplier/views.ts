@@ -1,3 +1,4 @@
+import type { DetailAudience } from '../access/access';
 import { isCurrentlyQualified, type QualificationStateName } from './qualification.state-machine';
 import { isOpenEpisode, type SupplierStatusName } from './suspension.state-machine';
 import type { SupplierCapability } from './capabilities';
@@ -34,8 +35,8 @@ import type {
  *                           licence, bypassing this service's authorization.
  *   decision notes          written by a reviewer for the platform's record.
  *                           Not even the private projection carries one to
- *                           the supplier's own organization: see
- *                           {@link DetailAudience}.
+ *                           the supplier's own organization or the person
+ *                           who filed the qualification.
  *   actor identifiers       who submitted, who decided, who suspended. A
  *                           directory that named the operator who suspended a
  *                           competitor would be a directory of platform staff.
@@ -194,22 +195,10 @@ export function toDirectoryView(supplier: DirectoryRow): SupplierDirectoryView {
 }
 
 /**
- * Who a private projection is for, beyond having been admitted to read it.
- *
- * `reviewer` is `mayReadReviewerNote` (`access.ts`) for the supplier projected,
- * decided by the caller of these functions — this file never reads the request
- * context, so the projection stays testable without one. A `false` here drops
- * the reviewer's decision note **from the payload**: the key is absent, not
- * null, so "no note was written" and "a note you may not read" are never the
- * same answer to the supplier (Codex review of PR 366, finding 1).
- */
-export interface DetailAudience {
-  readonly reviewer: boolean;
-}
-
-/**
  * One qualification, privately. The single projection of a qualification row —
  * the supplier's detail, a decision's answer and the review queue all use it.
+ * Omit the key for a restricted note. A null value tells an authorized
+ * reviewer that no note was written.
  */
 export function toQualificationView(
   row: QualificationRow,
@@ -225,7 +214,7 @@ export function toQualificationView(
     submittedAt: row.submittedAt.toISOString(),
     decidedBy: row.decidedBy,
     decidedAt: row.decidedAt?.toISOString() ?? null,
-    ...(audience.reviewer ? { decisionNote: row.decisionNote } : {}),
+    ...(audience.mayReadReviewerNote(row.submittedBy) ? { decisionNote: row.decisionNote } : {}),
     rejectionReason: row.rejectionReason,
     evidence: row.evidence.map((item) => ({ documentId: item.documentId, label: item.label })),
     current: isCurrentlyQualified({ state: row.state, supplierSuspended }),

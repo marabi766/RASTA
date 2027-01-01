@@ -7,7 +7,7 @@ import {
   assertActingAsSupplier,
   assertCanDecideAbout,
   assertCanReviewQualifications,
-  mayReadReviewerNote,
+  detailAudienceFor,
   type SupplierOwnership,
 } from '../access/access';
 import { isUniqueViolation } from '../shared/prisma-errors';
@@ -182,9 +182,11 @@ export class QualificationService {
           submittedCorrelationId: context.correlationId,
           evidence,
         });
-        return toQualificationView(row, supplier.status === 'SUSPENDED', {
-          reviewer: mayReadReviewerNote(supplier),
-        });
+        return toQualificationView(
+          row,
+          supplier.status === 'SUSPENDED',
+          detailAudienceFor(supplier),
+        );
       });
     } catch (error) {
       if (isUniqueViolation(error)) {
@@ -450,7 +452,7 @@ export class QualificationService {
       ...toQualificationView(
         row as unknown as QualificationRow,
         row.supplier.status === 'SUSPENDED',
-        { reviewer: mayReadReviewerNote(row.supplier) },
+        detailAudienceFor(row.supplier),
       ),
       supplierId: row.supplier.id,
       supplierOrganizationId: row.supplier.organizationId,
@@ -469,7 +471,7 @@ export class QualificationService {
     return toQualificationView(
       row as unknown as QualificationRow,
       supplier.status === 'SUSPENDED',
-      { reviewer: mayReadReviewerNote(supplier) },
+      detailAudienceFor(supplier),
     );
   }
 }

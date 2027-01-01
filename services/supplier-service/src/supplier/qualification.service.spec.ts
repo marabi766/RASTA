@@ -545,6 +545,83 @@ describe('the review queue', () => {
     startedAt: 0,
   };
 
+  function queueService(findMany: jest.Mock): QualificationService {
+    const prisma = new FakePrisma();
+    const repository = new SupplierRepository({
+      client: { qualification: { findMany } },
+    } as unknown as PrismaService);
+    return new QualificationService(
+      prisma.asPrismaService(),
+      repository,
+      new FakeEvents(prisma).asEventPublisher(),
+      PARTS_ENV,
+    );
+  }
+
+  it.each(['USR_OPERATOR', 'sub-operator'])(
+    'keeps the former member’s submission (%s) in the unfiltered queue without its note',
+    async (submittedBy) => {
+      const supplier = aSupplier();
+      const rejected = aQualification({
+        state: 'REJECTED',
+        submittedBy,
+        decisionNote: 'Private assessment',
+        rejectionReason: 'Replace the expired licence',
+      });
+      const other = aQualification({
+        id: 'QLF_2',
+        state: 'REJECTED',
+        decisionNote: 'Independent assessment',
+      });
+      const findMany = jest.fn().mockResolvedValue([
+        { ...rejected, supplier },
+        { ...other, supplier },
+      ]);
+      const service = queueService(findMany);
+      const query = { state: 'REJECTED', limit: 25 } as const;
+
+      const page = await runWithContext(reviewer, () => service.reviewQueue(query));
+
+      expect(findMany).toHaveBeenCalledWith(
+        expect.objectContaining({ where: { state: 'REJECTED' } }),
+      );
+      expect(page.items).toMatchObject([
+        { id: rejected.id, rejectionReason: rejected.rejectionReason },
+        { id: other.id, decisionNote: other.decisionNote },
+      ]);
+      expect(page.items[0]).not.toHaveProperty('decisionNote');
+      expect(JSON.stringify(page)).not.toContain(rejected.decisionNote);
+
+      const independent = await asRole(OTHER_ORG, ['SYSTEM_ADMIN'], () =>
+        service.reviewQueue(query),
+      );
+      expect(independent.items[0].decisionNote).toBe(rejected.decisionNote);
+    },
+  );
+
+  it('keeps the reason but withholds the note when a platform submitter returns with only a subject', async () => {
+    const rejected = aQualification({
+      state: 'REJECTED',
+      submittedBy: 'USR_OPERATOR',
+      decisionNote: 'Private assessment',
+      rejectionReason: 'Replace the expired licence',
+    });
+    const service = queueService(
+      jest.fn().mockResolvedValue([{ ...rejected, supplier: aSupplier() }]),
+    );
+
+    const page = await runWithContext(
+      { ...reviewer, userId: 'sub-operator', platformUserId: false },
+      () => service.reviewQueue({ state: 'REJECTED', limit: 25 }),
+    );
+
+    expect(page.items[0]).toMatchObject({
+      id: rejected.id,
+      rejectionReason: rejected.rejectionReason,
+    });
+    expect(page.items[0]).not.toHaveProperty('decisionNote');
+  });
+
   it('skips a full page of conflicts before the lookahead and continues from the last eligible row', async () => {
     const row = (id: string, organizationId: string, submittedBy = 'USR_OTHER') => {
       const supplier = aSupplier({ id: `SUP_${id}`, organizationId });
@@ -583,16 +660,7 @@ describe('the review queue', () => {
         )
         .slice(0, take),
     );
-    const prisma = new FakePrisma();
-    const repository = new SupplierRepository({
-      client: { qualification: { findMany } },
-    } as unknown as PrismaService);
-    const service = new QualificationService(
-      prisma.asPrismaService(),
-      repository,
-      new FakeEvents(prisma).asEventPublisher(),
-      PARTS_ENV,
-    );
+    const service = queueService(findMany);
     const query = {
       state: 'SUBMITTED',
       actionable: 'true',

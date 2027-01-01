@@ -401,11 +401,10 @@ export const qualificationViewSchema = z
     decidedBy: z.string().nullable(),
     decidedAt: z.string().nullable(),
     /**
-     * The reviewer's private note. **Present only for a reviewer**: a platform
-     * operator who is not a member of the supplier's organization
-     * (`mayReadReviewerNote`). The key is absent — not null — for the
-     * supplier's own organization, so "no note" and "not yours to read" are
-     * never the same answer. Never in the directory, never on an event.
+     * The reviewer's private note. Only an identified platform reviewer
+     * outside the supplier's organization may receive it. Omit the key for
+     * the qualification's submitter, even after membership ends. A reviewer
+     * sees null when no note was written. Never in the directory or an event.
      */
     decisionNote: z.string().nullable().optional(),
     /**
