@@ -613,6 +613,11 @@ const supplierReceipts = [
   ['/v1/suppliers/sample/suspensions/lookup', 'پیگیری رسید تعلیق یا رفع تعلیق تأمین‌کننده'],
 ] as const;
 
+const supplierQualificationRequests = [
+  ['/v1/suppliers/qualifications', 'مشاهدهٔ صف بررسی صلاحیت تأمین‌کنندگان'],
+  ['/v1/suppliers/sample/qualifications', 'ثبت یا اصلاح درخواست صلاحیت تأمین‌کننده'],
+] as const;
+
 const supplierOversight = [
   [
     '/v1/suppliers/sample/qualifications/sample/decision/lookup',
@@ -623,6 +628,7 @@ const supplierOversight = [
 ] as const;
 
 const supplierOperations = [
+  ...supplierQualificationRequests,
   ['/v1/suppliers/sample/qualifications/lookup', 'پیگیری درخواست صلاحیت تأمین‌کننده'],
   ['/v1/suppliers/sample/qualifications/sample/approve', 'تأیید صلاحیت تأمین‌کننده'],
   ['/v1/suppliers/sample/qualifications/sample/reject', 'رد صلاحیت تأمین‌کننده'],
@@ -630,7 +636,7 @@ const supplierOperations = [
   ...supplierReceipts,
 ] as const;
 
-it.each([...supplierOversight, ...supplierReceipts])(
+it.each([...supplierQualificationRequests, ...supplierOversight, ...supplierReceipts])(
   'requires explicit restoration of %s only after the last supplier provider is removed',
   async (path, label) => {
     const modules: ProvinceModule[] = ['insurance', 'parts', 'procurement'];
@@ -735,30 +741,44 @@ it('revalidates required supplier routes when either provider is retained', asyn
   });
 });
 
-it('clears required supplier receipts when switching provinces with identical modules', async () => {
-  const modules: ProvinceModule[] = ['insurance', 'parts'];
-  const { rerender } = boot(modules);
-  await expectLocalOnly(async () => {
-    for (const [, label] of supplierReceipts) toggle(label);
-    toggle('سفارش مستقیم قطعات');
-    expect(getPlan()).toBeNull();
-    for (const [, label] of supplierReceipts) {
-      expect(screen.getByRole('alert')).toHaveTextContent(label);
-    }
+it.each([
+  { provinceId, modules: ['insurance', 'procurement'], provider: 'تجمیع تقاضاها' },
+  { provinceId: 'other', modules: ['insurance', 'parts'], provider: 'سفارش مستقیم قطعات' },
+])(
+  'rejects stale or foreign supplier selections after switching to $provinceId with $modules',
+  async ({ provinceId: nextId, modules, provider }) => {
+    const { rerender } = boot(['insurance', 'parts']);
+    const required = [...supplierQualificationRequests, ...supplierReceipts];
+    await expectLocalOnly(async () => {
+      for (const [, label] of required) toggle(label);
+      toggle('تجمیع تقاضاها');
+      const previous = download();
+      toggle('تجمیع تقاضاها');
+      toggle('سفارش مستقیم قطعات');
+      expect(getPlan()).toBeNull();
+      for (const [, label] of required) expect(screen.getByRole('alert')).toHaveTextContent(label);
 
-    const other = parseProvinceProfile({ provinceId: 'other', modules });
-    jest.mocked(provinceProfile).mockReturnValue(other);
-    rerender(<ProvinceConfiguration />);
-    fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
-    for (const [, label] of supplierReceipts) {
-      expect(requiredOperations().getByRole('checkbox', { name: label })).not.toBeChecked();
-    }
-    toggle('سفارش مستقیم قطعات');
-    expect(JSON.parse(download()).modules).toEqual(['insurance']);
-    expect(provinceProfile()).toBe(other);
-    expect(other.modules).toEqual(modules);
-  });
-});
+      const next = parseProvinceProfile({ provinceId: nextId, modules });
+      jest.mocked(provinceProfile).mockReturnValue(next);
+      rerender(<ProvinceConfiguration />);
+      fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+      for (const [, label] of required) {
+        expect(requiredOperations().getByRole('checkbox', { name: label })).not.toBeChecked();
+      }
+      toggle(provider);
+      const draft = download();
+      expect(JSON.parse(draft).modules).toEqual(['insurance']);
+
+      pick(file(previous));
+      expect(await fileReview().findByRole('alert')).toHaveTextContent('نمایهٔ فعلی این استان');
+      expectReadOnlyFile();
+      expect(preview()).toBeNull();
+      expect(download()).toBe(draft);
+      expect(provinceProfile()).toBe(next);
+      expect(next.modules).toEqual(modules);
+    });
+  },
+);
 
 it('previews supplier access through RFQ prerequisites without granting it', async () => {
   const modules: ProvinceModule[] = ['insurance'];
@@ -770,6 +790,7 @@ it('previews supplier access through RFQ prerequisites without granting it', asy
     const review = screen.getByRole('group', { name: 'اثر طرح بر عملیات استان' });
     const added = within(review).getByText('عملیاتی که فعال می‌شوند').nextElementSibling;
     expect(review).toHaveTextContent('مجوز هر کاربر همچنان به نقش و سازمان او بستگی دارد.');
+    expect(within(review).queryByRole('link')).toBeNull();
     withDeploymentGates(JSON.stringify({ provinceId, modules }), (gates) => {
       for (const [path, label] of supplierOperations) {
         expect(added).toHaveTextContent(label);
