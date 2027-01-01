@@ -11,6 +11,7 @@ import {
   MAX_EVIDENCE_LABEL_LENGTH,
   type EvidenceRowValues,
 } from '@/lib/supplier-commands';
+import type { SupplierCapability } from '@/lib/supplier-fields';
 import type {
   SupplierCredentialOption,
   SupplierCredentialOptionsResult,
@@ -23,6 +24,14 @@ export interface CredentialPicker {
   readonly supplierId: string;
   readonly context: string;
   readonly href: string;
+  readonly links: readonly { readonly capability: SupplierCapability; readonly href: string }[];
+  readonly capability?: SupplierCapability;
+  readonly result: SupplierCredentialOptionsResult | null;
+}
+
+interface CredentialView {
+  /** A null target refreshes the URL that supplied this scope. */
+  readonly href: string | null;
   readonly result: SupplierCredentialOptionsResult | null;
 }
 
@@ -33,7 +42,7 @@ type Refusal = 'INVALID_QUERY' | 'FORBIDDEN' | 'SUSPENDED';
 type Resume = (showPage: (page: number) => void) => void;
 
 interface CredentialPages {
-  readonly picker?: CredentialPicker;
+  readonly picker?: CredentialView;
   readonly reading: boolean;
   readonly resume?: Resume;
   readonly refusal?: Refusal;
@@ -44,18 +53,38 @@ interface CredentialPages {
 export function useCredentialPages(
   picker: CredentialPicker | undefined,
   identity: { csrfToken: string; baseline: string },
+  capability: string,
 ): CredentialPages {
-  const [continued, setContinued] = useState<SupplierCredentialOptionsResult>();
+  const [chain, setChain] = useState<{
+    capability: string;
+    continued?: SupplierCredentialOptionsResult | null;
+  }>({ capability });
   const [reading, startRead] = useTransition();
+  // Even switching back to the original capability requires a new first window.
+  if (chain.capability !== capability) {
+    setChain({ capability, continued: null });
+    return { reading };
+  }
   if (!picker) return { reading };
+  const link = picker.links.find((item) => item.capability === capability);
+  if (capability && !link) return { reading };
+  const { continued } = chain;
   if (continued && continued.kind !== 'OK' && continued.kind !== 'UNAVAILABLE') {
     return { reading, refusal: continued.kind };
   }
-  const result = continued ?? picker.result;
-  const current = { reading, picker: { ...picker, result } };
+  const loaded = picker.result !== null && picker.capability === link?.capability;
+  const result = continued !== undefined ? continued : loaded ? picker.result : null;
+  const current = {
+    reading,
+    picker: { href: loaded ? null : (link?.href ?? picker.href), result },
+  };
   if (result?.kind !== 'OK' || !result.data.truncated || !result.data.nextCursor) return current;
   const { items, nextCursor } = result.data;
   const { supplierId } = picker;
+
+  function setContinued(next: SupplierCredentialOptionsResult): void {
+    setChain((active) => (active === chain ? { capability, continued: next } : active));
+  }
 
   function resume(showPage: (page: number) => void): void {
     if (reading) return;
@@ -65,7 +94,7 @@ export function useCredentialPages(
       proof.set(BASELINE_FIELD, identity.baseline);
       let next: SupplierCredentialOptionsResult;
       try {
-        next = await readMoreSupplierCredentials(supplierId, nextCursor, proof);
+        next = await readMoreSupplierCredentials(supplierId, nextCursor, proof, link?.capability);
       } catch {
         next = { kind: 'UNAVAILABLE' };
       }
@@ -140,7 +169,7 @@ function CredentialList({
   focusResult,
   request,
 }: ReadControls & {
-  picker: CredentialPicker;
+  picker: CredentialView;
   documents: readonly SupplierCredentialOption[];
   previous: readonly string[];
   selected: readonly string[];
@@ -155,7 +184,7 @@ function CredentialList({
 
   function read(): void {
     request(() => {
-      if (result === null) router.replace(picker.href, { scroll: false });
+      if (picker.href !== null) router.replace(picker.href, { scroll: false });
       else router.refresh();
     });
   }
@@ -286,7 +315,7 @@ export function EvidenceFields({
   error,
   ...controls
 }: ReadControls & {
-  picker?: CredentialPicker;
+  picker?: CredentialView;
   initial: readonly EvidenceRowValues[];
   rows: number;
   addRow: () => void;
@@ -333,6 +362,7 @@ export function EvidenceFields({
       </p>
       {picker ? (
         <CredentialList
+          key={picker.href}
           {...controls}
           picker={picker}
           documents={documents}

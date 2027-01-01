@@ -289,6 +289,28 @@ describe('credential continuation', () => {
     });
   });
 
+  it('resumes only with a valid capability and forwards the scope with the cursor', async () => {
+    const scoped = (capability: string, token = cursor) =>
+      actions.readMoreSupplierCredentials(
+        SUPPLIER_ID,
+        token,
+        proof(),
+        capability as 'GOODS_SUPPLY',
+      );
+    for (const value of ['', 'goods_supply', 'UNKNOWN']) {
+      expect(await scoped(value)).toEqual({ kind: 'INVALID_QUERY' });
+    }
+    expect(await scoped('GOODS_SUPPLY', '')).toEqual({ kind: 'INVALID_QUERY' });
+    expect(readOptions).not.toHaveBeenCalled();
+    const result = {
+      kind: 'OK',
+      data: { items: [], truncated: true, nextCursor: 'next' },
+    } as const;
+    readOptions.mockResolvedValueOnce(result);
+    expect(await scoped('GOODS_SUPPLY')).toEqual(result);
+    expect(readOptions.mock.calls).toEqual([[SUPPLIER_ID, { cursor, capability: 'GOODS_SUPPLY' }]]);
+  });
+
   it('requires the current login and CSRF proof before reading', async () => {
     currentSession.mockResolvedValueOnce(null);
     expect(await resume()).toEqual({ kind: 'FORBIDDEN' });

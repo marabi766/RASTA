@@ -14,6 +14,7 @@
 import { isValidElement, type ReactElement } from 'react';
 import { actingAccessToken } from '@/test/session-token';
 import { boundQuery } from '@/test/page-context';
+import type { CredentialPicker } from './CredentialPicker';
 
 Object.assign(process.env, {
   API_GATEWAY_URL: 'http://gateway.test:3000',
@@ -242,6 +243,43 @@ describe('owner requests for qualification documents', () => {
       [SUPPLIER_ID, {}],
       [SUPPLIER_ID, {}],
     ]);
+  });
+
+  it('binds a private list choice to its owner and supplier independently of the directory filter', async () => {
+    const filter = { capability: 'CONTRACTING' };
+    const [form] = props(await detailTree(filter), SubmitQualificationForm);
+    const picker = form?.picker as CredentialPicker;
+    const link = picker.links.find(({ capability }) => capability === 'GOODS_SUPPLY')!;
+    const url = new URL(link.href, 'http://localhost');
+    expect(url.pathname).toBe(`/suppliers/${SUPPLIER_ID}`);
+    expect(url.search).not.toMatch(/GOODS_SUPPLY|DOC_PRIVATE/);
+    const query = Object.fromEntries(url.searchParams);
+    const flag = query.pickEvidence!;
+    expect(flag).not.toBe(request.pickEvidence);
+    expect(query).toEqual(boundQuery(SESSION, { ...filter, pickEvidence: flag }));
+    await detailTree({ ...filter, pickEvidence: `${flag}x` });
+    await detailTree({ pickEvidence: 'GOODS_SUPPLY' });
+    mockSession.current = { ...SESSION, subject: 'other-owner' };
+    await detailTree({ pickEvidence: flag });
+    mockSession.current = SESSION;
+    mockDetail.id = 'SUP_OTHER';
+    await DetailPage({
+      params: Promise.resolve({ id: mockDetail.id }),
+      searchParams: Promise.resolve(query),
+    });
+    mockDetail.id = SUPPLIER_ID;
+    expect(mockCredentialRead).not.toHaveBeenCalled();
+    const result = { kind: 'OK', data: { items: [], truncated: true, nextCursor: 'next' } };
+    mockCredentialRead.mockResolvedValueOnce(result);
+    const tree = await DetailPage({
+      params: Promise.resolve({ id: SUPPLIER_ID }),
+      searchParams: Promise.resolve(query),
+    });
+    expect(mockCredentialRead.mock.calls).toEqual([[SUPPLIER_ID, { capability: 'GOODS_SUPPLY' }]]);
+    expect(props(tree, SubmitQualificationForm)[0]?.picker).toMatchObject({
+      capability: 'GOODS_SUPPLY',
+      result,
+    });
   });
 
   it('does not read for a reviewer or a stale organization, another supplier, or another owner', async () => {

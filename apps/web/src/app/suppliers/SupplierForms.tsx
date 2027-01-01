@@ -553,13 +553,18 @@ export function SubmitQualificationForm(props: QualificationProps): ReactNode {
     audience,
     props.baseline,
     props.submissionId,
+    picker?.capability,
     result?.kind,
     result?.kind === 'OK' ? result.data.nextCursor : undefined,
   ]);
   const initialDraft =
-    transfer?.audience === audience && (result?.kind === 'OK' || result?.kind === 'UNAVAILABLE')
+    transfer?.audience === audience &&
+    transfer.draft.capability === (picker?.capability ?? '') &&
+    (result?.kind === 'OK' || result?.kind === 'UNAVAILABLE')
       ? transfer.draft
-      : undefined;
+      : picker?.capability
+        ? { ...EMPTY_SUBMIT_FORM, capability: picker.capability }
+        : undefined;
   useEffect(() => {
     if (!reading && transfer) setTransfer(null);
   }, [reading, transfer]);
@@ -601,8 +606,6 @@ function QualificationSteps({
   );
   const [retired, setRetired] = useState(false);
   const editorRef = useRef<HTMLFormElement>(null);
-  const pages = useCredentialPages(retired ? undefined : picker, identity);
-  const reading = refreshing || pages.reading;
 
   function correctionFor(capability: string): QualificationCorrection | undefined {
     return corrections.find((item) => item.capability === capability);
@@ -727,6 +730,8 @@ function QualificationSteps({
     qualificationEditor(IDLE_SUPPLIER_FORM, identity.submissionId, initialDraft),
   );
   const { reply, values, errors, review, switchTo } = step;
+  const pages = useCredentialPages(retired ? undefined : picker, identity, values.capability);
+  const reading = refreshing || pages.reading;
   const disabled = reading || pending || blocked(identity, reply);
   const available = pages.picker;
   const documents = !reading && available?.result?.kind === 'OK' ? available.result.data.items : [];
@@ -745,7 +750,7 @@ function QualificationSteps({
   function request(navigate: () => void): void {
     if (disabled || review || switchTo !== null || !editorRef.current) return;
     const draft = qualificationDraft(new FormData(editorRef.current), rows);
-    if (correctionFor(draft.capability) !== correctionFor(values.capability)) return;
+    if (draft.capability !== values.capability) return;
     onRead(draft, navigate);
   }
 
@@ -919,7 +924,7 @@ function QualificationSteps({
             disabled={disabled}
             defaultValue={values.capability}
             onChange={(event) => {
-              if (corrections.length > 0) selectCategory(event.currentTarget.value);
+              if (picker || corrections.length > 0) selectCategory(event.currentTarget.value);
             }}
             className={controlClassName}
           >

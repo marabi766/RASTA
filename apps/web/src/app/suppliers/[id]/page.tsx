@@ -9,6 +9,7 @@ import { OFFER_SUPPLIER_CAPABILITY } from '@/lib/offer-supplier-standing';
 import { ownValue } from '@/lib/own-key';
 import { contextHref } from '@/lib/page-context';
 import { SUPPLIER_NOTICES } from '@/lib/supplier-commands';
+import { SUPPLIER_CAPABILITIES } from '@/lib/supplier-fields';
 import { readFlash } from '@/server/flash';
 import { provincePageEnabled } from '@/server/province';
 import { RETURN_ORDER_ID_PATTERN } from '@/server/returns';
@@ -16,7 +17,7 @@ import { fetchOwnPerformance, fetchSupplier } from '@/server/suppliers';
 import { canDecideAbout, isOwnCase, supplierActor } from '@/server/supplier-commands';
 import { fetchSupplierCredentialOptions } from '@/server/supplier-credential-options';
 import { supplierWriteScope } from '@/server/supplier-unresolved';
-import { readUnresolved } from '@/server/unresolved-request';
+import { readUnresolved, requestDigest } from '@/server/unresolved-request';
 import { PortalSidebar } from '@/app/PortalSidebar';
 import { PortalTenantName } from '@/app/PortalTenantName';
 import { supplierStockReturn } from '@/app/inventory/InventoryScreen';
@@ -59,6 +60,7 @@ import {
 export const dynamic = 'force-dynamic';
 const HTTP_UNAUTHORIZED = 401;
 const REQUEST_EVIDENCE = '1';
+const CREDENTIAL_SELECTION = 'supplier-credential-selection';
 const MS_PER_SECOND = 1000;
 const orderRetryQuery = z.strictObject({
   // Bounded base64url envelope and the 32-byte signature from signed-payload.
@@ -117,7 +119,15 @@ export default async function SupplierPage({
   if (!session) redirect(`/login?returnTo=${encodeURIComponent(`/suppliers/${id}`)}`);
   const { kind, params: pageQuery } = await pageParamsWithContext(session, searchParams);
   const { pickEvidence, ...origin } = pageQuery;
-  const requested = kind === 'valid' && pickEvidence === REQUEST_EVIDENCE;
+  const context = pageContext(session);
+  // The directory's capability filter is independent of the private application draft.
+  const choices = SUPPLIER_CAPABILITIES.map((capability) => ({
+    capability,
+    flag: requestDigest(session, CREDENTIAL_SELECTION, { context, supplierId: id, capability }),
+  }));
+  const selected = choices.find(({ flag }) => flag === pickEvidence)?.capability;
+  const requested =
+    kind === 'valid' && (pickEvidence === REQUEST_EVIDENCE || selected !== undefined);
   const query = requested ? origin : pageQuery;
   const scope = supplierRecordScope(session);
   // A queue link must still belong to a reviewer. It never grants access to
@@ -150,7 +160,6 @@ export default async function SupplierPage({
     result.kind !== 'FORBIDDEN' &&
     result.kind !== 'NOT_FOUND' &&
     !(result.kind === 'UNAVAILABLE' && result.status === HTTP_UNAUTHORIZED);
-  const context = pageContext(session);
   const canReturn = kind === 'valid' && result.kind === 'OK';
   const [performance, orderHref] = await Promise.all([
     fetchOwnPerformance(session, id, result),
@@ -237,20 +246,28 @@ export default async function SupplierPage({
   // Only the owner's open command can request a list. The flag carries no document
   // or form data. The reader resolves the session and checks this supplier again.
   if (submit && !held && !review && result.kind === 'OK') {
-    const href = contextHref(context, `/suppliers/${encodeURIComponent(id)}`, {
-      ...(stock?.origin ?? offers?.origin ?? comparison ?? supplierDirectoryParams(query)),
-      pickEvidence: REQUEST_EVIDENCE,
-    });
+    const hrefFor = (flag: string): string =>
+      contextHref(context, `/suppliers/${encodeURIComponent(id)}`, {
+        ...(stock?.origin ?? offers?.origin ?? comparison ?? supplierDirectoryParams(query)),
+        pickEvidence: flag,
+      });
+    const offered = submit.props.capabilities;
+    const links = choices
+      .filter(({ capability }) => offered.includes(capability))
+      .map(({ capability, flag }) => ({ capability, href: hrefFor(flag) }));
+    const capability = links.find((link) => link.capability === selected)?.capability;
     submit = cloneElement(submit, {
       picker: {
         supplierId: id,
         context,
-        href,
+        href: hrefFor(REQUEST_EVIDENCE),
+        links,
+        capability,
         result:
           result.data.status !== 'ACTIVE'
             ? { kind: 'SUSPENDED' }
-            : requested
-              ? await fetchSupplierCredentialOptions(id, {})
+            : requested && selected === capability
+              ? await fetchSupplierCredentialOptions(id, capability ? { capability } : {})
               : null,
       },
     });

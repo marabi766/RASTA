@@ -13,8 +13,8 @@ const mockWrite = jest.fn();
 const mockReadMore = jest.fn();
 jest.mock('next/navigation', () => ({ useRouter: () => mockRouter }));
 jest.mock('./supplier-actions', () => ({
-  readMoreSupplierCredentials: (id: string, cursor: string, proof: FormData) =>
-    mockReadMore(id, cursor, proof),
+  readMoreSupplierCredentials: (id: string, cursor: string, proof: FormData, capability?: string) =>
+    mockReadMore(id, cursor, proof, capability),
   submitQualificationRequest: (id: string, previous: unknown, sent: FormData) =>
     mockWrite(id, previous, sent),
 }));
@@ -30,6 +30,10 @@ const PICKER = {
   supplierId: BOUND.supplierId,
   context: 'test-org',
   href: `/suppliers/${BOUND.supplierId}?pickEvidence=1&ctx=test-org`,
+  links: BOUND.capabilities.map((capability, index) => ({
+    capability,
+    href: `/suppliers/${BOUND.supplierId}?pickEvidence=opaque-${index}&ctx=test-org`,
+  })),
   result: null,
 };
 const ITEMS = Array.from({ length: 6 }, (_, index) => ({
@@ -85,15 +89,22 @@ function ReadPage({
   result: SupplierCredentialOptionsResult;
   corrections?: typeof CORRECTIONS;
 }): ReactNode {
-  const [loaded, setLoaded] = useState(false);
-  mockRouter.replace.mockImplementation(() => setLoaded(true));
+  const [href, setHref] = useState<string>();
+  const [revision, setRevision] = useState(0);
+  mockRouter.replace.mockImplementation((url: string) => setHref(url));
+  mockRouter.refresh.mockImplementation(() => setRevision((previous) => previous + 1));
+  const stamp = revision ? `retry-${revision}` : 'fresh';
   return (
     <SubmitQualificationForm
       {...BOUND}
       corrections={corrections}
-      submissionId={loaded ? 'sub_fresh' : BOUND.submissionId}
-      baseline={loaded ? 'proof-fresh' : BOUND.baseline}
-      picker={{ ...PICKER, result: loaded ? result : null }}
+      submissionId={href ? `sub_${stamp}` : BOUND.submissionId}
+      baseline={href ? `proof-${stamp}` : BOUND.baseline}
+      picker={{
+        ...PICKER,
+        capability: PICKER.links.find((link) => link.href === href)?.capability,
+        result: href ? result : null,
+      }}
     />
   );
 }
@@ -146,7 +157,8 @@ describe('private supplier credentials', () => {
           [BASELINE_FIELD, 'proof-fresh'],
         ]);
         expect(mockRouter.replace).toHaveBeenCalledTimes(1);
-        expect(mockRouter.replace).toHaveBeenCalledWith(PICKER.href, { scroll: false });
+        expect(mockRouter.replace).toHaveBeenCalledWith(PICKER.links[0]!.href, { scroll: false });
+        expect(mockReadMore.mock.calls[0]?.[3]).toBe('GOODS_SUPPLY');
         expect(mockRouter.refresh).not.toHaveBeenCalled();
         expect(container.innerHTML).not.toContain(cursor);
         expect(screen.queryByRole('button', { name: MORE })).toBeNull();
@@ -188,25 +200,48 @@ describe('private supplier credentials', () => {
     },
   );
 
-  it('can continue across entirely filtered windows, always using the latest cursor', async () => {
+  it('resubmits once with fresh evidence after windows containing only rejected documents', async () => {
     const empty = { ...FIRST_WINDOW.data, items: [] };
     mockReadMore
       .mockResolvedValueOnce({ kind: 'OK', data: { ...empty, nextCursor: 'next-window' } })
       .mockResolvedValueOnce(FIFTH_PAGE);
     render(<ReadPage result={{ kind: 'OK', data: empty }} corrections={CORRECTIONS} />);
     await act(async () => change('capability', 'GOODS_SUPPLY'));
+    change('statement', 'اصلاح درخواست');
     await press(REQUEST);
+    expect(screen.queryByRole('list')).toBeNull();
     await press(MORE);
     expect(screen.queryByRole('list')).toBeNull();
     await press(MORE);
-    expect(mockReadMore.mock.calls.map(([, cursor]) => cursor)).toEqual([
-      FIRST_WINDOW.data.nextCursor,
-      'next-window',
-    ]);
+    expect(mockReadMore.mock.calls.map(([, cursor, , capability]) => [cursor, capability])).toEqual(
+      [
+        [FIRST_WINDOW.data.nextCursor, 'GOODS_SUPPLY'],
+        ['next-window', 'GOODS_SUPPLY'],
+      ],
+    );
     await press(choice(6));
     await press(REVIEW);
     expect(screen.getByText('گواهی 6.pdf')).toBeInTheDocument();
     expect(mockWrite).not.toHaveBeenCalled();
+    mockWrite.mockResolvedValueOnce({ kind: 'NOT_CHECKED' });
+    const confirm = screen.getByRole('button', { name: CONFIRM });
+    await act(async () => {
+      fireEvent.click(confirm);
+      fireEvent.click(confirm);
+    });
+    expect(mockWrite).toHaveBeenCalledTimes(1);
+    const sent = mockWrite.mock.calls[0]![2] as FormData;
+    expect([...sent.entries()]).toEqual([
+      [CSRF_FIELD, BOUND.csrfToken],
+      [SUBMISSION_FIELD, 'sub_fresh'],
+      [BASELINE_FIELD, 'proof-fresh'],
+      ['capability', 'GOODS_SUPPLY'],
+      ['statement', 'اصلاح درخواست'],
+      ['evidenceDocumentId_0', 'DOC_6'],
+    ]);
+    await press(EDIT);
+    expect(field('statement')).toHaveValue('اصلاح درخواست');
+    expect(field('evidenceDocumentId_0')).toHaveValue('DOC_6');
   });
 
   it('hides private names on a failed continuation but retains manual entries for a refresh', async () => {
@@ -228,6 +263,47 @@ describe('private supplier credentials', () => {
     expect(field('evidenceDocumentId_1')).toHaveValue('DOC_Manual');
     await press(REFRESH);
     expect(mockRouter.refresh).toHaveBeenCalledTimes(1);
+    expect(field('capability')).toHaveValue('GOODS_SUPPLY');
+    expect(field('evidenceDocumentId_0')).toHaveValue('DOC_2');
+    expect(field('evidenceLabel_0')).toHaveValue('گواهی تازه');
+    expect(field('evidenceDocumentId_1')).toHaveValue('DOC_Manual');
+    mockReadMore.mockResolvedValueOnce(FIFTH_PAGE);
+    await press(MORE);
+    expect((mockReadMore.mock.calls[1]?.[2] as FormData).get(BASELINE_FIELD)).toBe('proof-retry-1');
+    expect(mockReadMore.mock.calls[1]?.[3]).toBe('GOODS_SUPPLY');
+    await press(choice(6));
+    expect(field('evidenceDocumentId_2')).toHaveValue('DOC_6');
+    expect(mockWrite).not.toHaveBeenCalled();
+  });
+
+  it('drops names and cursors on every capability switch, including a return to the original one', async () => {
+    render(<ReadPage result={FIRST_WINDOW} />);
+    await act(async () => change('capability', 'GOODS_SUPPLY'));
+    await press(REQUEST);
+    change('statement', 'پیش‌نویس');
+    mockReadMore.mockResolvedValueOnce({
+      kind: 'OK',
+      data: { ...FIFTH_PAGE.data, truncated: true, nextCursor: 'later-window' },
+    });
+    await press(MORE);
+    expect(screen.getByRole('button', { name: choice(6) })).toBeEnabled();
+    for (const capability of ['CONTRACTING', 'GOODS_SUPPLY']) {
+      await act(async () => change('capability', capability));
+      expect(screen.queryByRole('button', { name: MORE })).toBeNull();
+      expect(screen.queryByRole('list')).toBeNull();
+      expect(field('statement')).toHaveValue('پیش‌نویس');
+    }
+    await press(REQUEST);
+    expect(mockRouter.refresh).toHaveBeenCalledTimes(1);
+    expect(screen.getByRole('button', { name: choice(1) })).toBeEnabled();
+    await act(async () => change('capability', 'CONTRACTING'));
+    await press(REQUEST);
+    expect(mockRouter.replace).toHaveBeenLastCalledWith(PICKER.links[1]!.href, { scroll: false });
+    mockReadMore.mockResolvedValueOnce(FIFTH_PAGE);
+    await press(MORE);
+    expect(mockReadMore.mock.calls[1]?.[1]).toBe(FIRST_WINDOW.data.nextCursor);
+    expect(mockReadMore.mock.calls[1]?.[3]).toBe('CONTRACTING');
+    expect(field('statement')).toHaveValue('پیش‌نویس');
     expect(mockWrite).not.toHaveBeenCalled();
   });
 
@@ -298,7 +374,7 @@ describe('private supplier credentials', () => {
 
   it('keeps sparse manual rows on read, pages by name and date, and sends only reviewed references after confirmation', async () => {
     const { container } = render(<ReadPage result={OPTIONS} />);
-    change('capability', 'GOODS_SUPPLY');
+    await act(async () => change('capability', 'GOODS_SUPPLY'));
     change('statement', '  توضیح  ');
     change('evidenceLabel_0', ' برچسب دستی ');
     await press('افزودن سند');
@@ -307,7 +383,7 @@ describe('private supplier credentials', () => {
     expect(screen.queryByText('گواهی 1.pdf')).toBeNull();
 
     await press(REQUEST);
-    expect(mockRouter.replace.mock.calls).toEqual([[PICKER.href, { scroll: false }]]);
+    expect(mockRouter.replace.mock.calls).toEqual([[PICKER.links[0]!.href, { scroll: false }]]);
     expect(screen.getByRole('status')).toHaveFocus();
     expect(field('statement')).toHaveValue('  توضیح  ');
     expect(field('capability')).toHaveValue('GOODS_SUPPLY');
@@ -429,10 +505,10 @@ describe('private supplier credentials', () => {
       expect(field('statement')).toHaveValue(
         result.kind === 'UNAVAILABLE' || result.kind === 'OK' ? 'پیش‌نویس' : '',
       );
-      change('capability', 'GOODS_SUPPLY');
-      change('evidenceDocumentId_0', 'DOC_Manual');
       await press(REFRESH);
       expect(mockRouter.refresh).toHaveBeenCalledTimes(1);
+      await act(async () => change('capability', 'GOODS_SUPPLY'));
+      change('evidenceDocumentId_0', 'DOC_Manual');
       await press(REVIEW);
       expect(screen.getByText('DOC_Manual')).toBeInTheDocument();
       expect(mockWrite).not.toHaveBeenCalled();
