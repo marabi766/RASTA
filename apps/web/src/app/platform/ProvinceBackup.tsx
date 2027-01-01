@@ -66,11 +66,15 @@ type Result = Awaited<ReturnType<typeof inspectFiles>>['result'] | { kind: 'read
 type InventoryRead = () => ReturnType<typeof inspectFiles>;
 type SourceProfileCheck =
   | { status: Exclude<PinComparison, 'match'> | 'reading' | 'choose-one' }
+  | { status: 'unreadable'; file: File }
   | { status: 'match'; reference: string };
 const sourceProfileMessages: Record<SourceProfileCheck['status'], string> = {
   reading: 'در حال بررسی نمایهٔ مبدأ…',
   'choose-one': 'فقط یک فایل نمایهٔ مبدأ انتخاب کنید.',
-  invalid: 'خواندن یا بررسی نمایهٔ مبدأ ممکن نشد. فایل اصلی JSON را دوباره انتخاب کنید.',
+  unreadable:
+    'خواندن فایل نمایهٔ مبدأ ممکن نشد. برای خواندن همین فایل دوباره تلاش کنید یا فایل دیگری انتخاب کنید.',
+  invalid:
+    'خواندن یا بررسی نمایهٔ مبدأ ممکن نشد. اندازه و ساختار فایل JSON را بررسی کنید و فایل اصلی را دوباره انتخاب کنید.',
   mismatch: 'نمایهٔ مبدأ با محدودهٔ مجاز و فهرست پشتیبان هم‌خوان نیست. فایل مبدأ را بررسی کنید.',
   match: 'نمایهٔ مبدأ با محدودهٔ مجاز و فهرست پشتیبان هم‌خوان است.',
 };
@@ -599,13 +603,15 @@ function takeFiles(input: HTMLInputElement, count: number): File[] {
 }
 
 function SourceProfilePicker({
-  status,
+  check,
   onSelect,
 }: {
-  status: SourceProfileCheck['status'] | undefined;
+  check: SourceProfileCheck | undefined;
   onSelect: (file: File | undefined) => Promise<void>;
 }): ReactElement {
   const picker = useId();
+  const control = useRef<HTMLInputElement>(null);
+  const status = check?.status;
   return (
     <div className="space-y-2">
       <p id={picker + '-hint'}>
@@ -618,12 +624,18 @@ function SourceProfilePicker({
         <Files size={17} aria-hidden />
         <span id={picker + '-label'}>انتخاب فایل نمایهٔ مبدأ</span>
         <input
+          ref={control}
           id={picker}
           type="file"
           accept=".json,application/json"
           aria-labelledby={picker + '-label'}
           aria-describedby={`${picker}-hint ${picker}-status`}
-          aria-invalid={status === 'invalid' || status === 'mismatch' || status === 'choose-one'}
+          aria-invalid={
+            status === 'invalid' ||
+            status === 'mismatch' ||
+            status === 'choose-one' ||
+            status === 'unreadable'
+          }
           className="sr-only"
           onChange={(event) => void onSelect(takeFiles(event.currentTarget, 1)[0])}
         />
@@ -631,6 +643,19 @@ function SourceProfilePicker({
       <p role="status" id={picker + '-status'} aria-atomic="true">
         {status && sourceProfileMessages[status]}
       </p>
+      {check?.status === 'unreadable' && (
+        <Button
+          type="button"
+          tone="secondary"
+          aria-describedby={picker + '-status'}
+          onClick={() => {
+            control.current?.focus();
+            void onSelect(check.file);
+          }}
+        >
+          <RotateCcw size={16} aria-hidden /> تلاش دوباره برای خواندن فایل نمایهٔ مبدأ
+        </Button>
+      )}
     </div>
   );
 }
@@ -1620,12 +1645,15 @@ function BackupView({ services, source }: Props): ReactElement {
       'profile',
       { manifestHash },
     );
-    const checked: SourceProfileCheck =
-      status === 'match' && profileReference
-        ? { status, reference: profileReference }
-        : { status: status === 'mismatch' ? 'mismatch' : 'invalid' };
+    let checked: SourceProfileCheck;
+    if (status === 'unreadable') checked = { status, file };
+    else if (status === 'match' && profileReference)
+      checked = { status, reference: profileReference };
+    else checked = { status: status === 'mismatch' ? 'mismatch' : 'invalid' };
     setSelection((current) =>
-      current.sourceProfile === request ? { ...current, sourceProfile: checked } : current,
+      current.entries === entries && current.sourceProfile === request
+        ? { ...current, sourceProfile: checked }
+        : current,
     );
   }
   function retryLists(): void {
@@ -1776,7 +1804,7 @@ function BackupView({ services, source }: Props): ReactElement {
           )}
         </div>
         {manifestSource?.manifestHash && entries && (
-          <SourceProfilePicker status={sourceProfile?.status} onSelect={checkSourceProfile} />
+          <SourceProfilePicker check={sourceProfile} onSelect={checkSourceProfile} />
         )}
         {manifestSource?.manifestHash && entries && (
           <DumpVerification
@@ -2032,7 +2060,7 @@ function useReport<T extends DrillInspection | StandaloneRollback>(
           : undefined,
       );
       return record(
-        status === 'invalid' ? invalid : status,
+        status === 'invalid' || status === 'unreadable' ? invalid : status,
         undefined,
         rollback && profileReference
           ? { rollbackSelection: rollback.selection, reference: profileReference }
