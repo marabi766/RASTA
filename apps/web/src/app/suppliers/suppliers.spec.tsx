@@ -1,10 +1,19 @@
 import { parse as parseQuery } from 'node:querystring';
 
-import { render, screen, within, type BoundFunctions, type queries } from '@testing-library/react';
+import {
+  act,
+  fireEvent,
+  render,
+  screen,
+  within,
+  type BoundFunctions,
+  type queries,
+} from '@testing-library/react';
 import { axe } from 'jest-axe';
 
 import { submitInventoryCommand } from '@/app/inventory/inventory-actions';
 import { supplierOfferOrigin } from '@/app/marketplace/offers/offer-navigation';
+import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { GatewayRequestError } from '@/server/gateway';
 import { pageContext } from '@/server/page-context';
 import { provincePageEnabled } from '@/server/province';
@@ -24,8 +33,10 @@ import {
 
 import { SuppliersScreen } from './SuppliersScreen';
 import SuppliersPage from './page';
+import { submitReinstateSupplier, submitSuspendSupplier } from './supplier-actions';
 import { supplierOrderOrigin } from './supplier-order-link';
 import { reviewedOfferTarget, supplierRecordScope } from './supplier-record-link';
+import { supplierCommandsFor } from './[id]/SupplierCommands';
 import { SupplierDetailScreen } from './[id]/SupplierDetailScreen';
 import SupplierDetailPage from './[id]/page';
 import { boundQuery, TEST_CONTEXT } from '@/test/page-context';
@@ -65,6 +76,11 @@ const mockCallGatewayWrite = jest.fn();
 const mockCurrentSession = jest.fn();
 const mockReadUnresolved = jest.fn();
 jest.mock('@/app/inventory/inventory-actions', () => ({ submitInventoryCommand: jest.fn() }));
+jest.mock('./supplier-actions', () => ({
+  ...jest.requireActual<typeof import('./supplier-actions')>('./supplier-actions'),
+  submitSuspendSupplier: jest.fn(),
+  submitReinstateSupplier: jest.fn(),
+}));
 jest.mock('@/server/current-session', () => ({ currentSession: () => mockCurrentSession() }));
 jest.mock('@/server/province', () => {
   const actual = jest.requireActual<typeof import('@/server/province')>('@/server/province');
@@ -608,6 +624,182 @@ describe('supplier reads from the response to the page', () => {
     qualifications: [QUALIFICATION_WIRE],
     suspensions: [SUSPENSION_WIRE],
   };
+
+  describe.each([
+    {
+      label: 'تعلیق تأمین‌کننده',
+      detail: { ...DETAIL, suspensions: [] },
+      action: jest.mocked(submitSuspendSupplier),
+      other: jest.mocked(submitReinstateSupplier),
+    },
+    {
+      label: 'رفع تعلیق',
+      detail: { ...DETAIL, ...SUSPENDED_SUPPLIER },
+      action: jest.mocked(submitReinstateSupplier),
+      other: jest.mocked(submitSuspendSupplier),
+    },
+  ])('$label review', ({ label, detail, action, other }) => {
+    const reviewer = {
+      ...session,
+      organizationId: 'ORG_REVIEW',
+      accessToken: actingAccessToken('ORG_REVIEW', ['UNION_ADMIN']),
+    };
+    const reason = 'بررسی دوباره مدارک کارگاه';
+    const review = `بازبینی ${label}`;
+    const command = (held = false) => supplierCommandsFor(reviewer, detail, held).suspension;
+
+    function draw() {
+      const view = render(<>{command()}</>);
+      if (detail.status === 'ACTIVE') fireEvent.click(screen.getByText('تعلیق این تأمین‌کننده…'));
+      return view;
+    }
+
+    async function press(name: string): Promise<void> {
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name }));
+      });
+    }
+
+    async function submitTwice(form: HTMLFormElement): Promise<void> {
+      await act(async () => {
+        fireEvent.submit(form);
+        fireEvent.submit(form);
+      });
+    }
+
+    afterEach(() => {
+      expect(other).not.toHaveBeenCalled();
+      action.mockReset();
+    });
+
+    it('keeps the reason local through review, edit and cancellation', async () => {
+      const { container } = draw();
+      expect(screen.queryByRole('button', { name: label })).toBeNull();
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: `  ${reason}  ` } });
+      await submitTwice(container.querySelector('form')!);
+      const heading = screen.getByRole('heading', { name: review });
+      expect(heading).toHaveFocus();
+      expect(heading.closest('[dir="rtl"]')).not.toBeNull();
+      for (const value of [detail.displayName, detail.id, reason]) {
+        expect(screen.getByText(value)).toHaveAttribute('dir', 'auto');
+      }
+      expect(container.querySelector('[name="reason"]')).toBeNull();
+      expect(await axe(container)).toHaveNoViolations();
+      await press('ویرایش دلیل');
+      expect(screen.getByRole('textbox')).toHaveFocus();
+      expect(screen.getByRole('textbox')).toHaveValue(reason);
+      await press(review);
+      await press('لغو');
+      expect(screen.getByRole('textbox')).toHaveValue('');
+      expect(container.innerHTML).not.toContain(reason);
+      expect(action).not.toHaveBeenCalled();
+    });
+
+    it('confirms the edited reason once with the original proofs and retires a stale command', async () => {
+      action.mockResolvedValue({ kind: 'REFUSED', reason: 'BASELINE' });
+      const { container } = draw();
+      const proofs = new FormData(container.querySelector('form')!);
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: reason } });
+      await press(review);
+      await press('ویرایش دلیل');
+      const edited = 'مدارک جدید بررسی شد';
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: edited } });
+      await press(review);
+      expect(screen.getByText(edited)).toBeVisible();
+      expect(screen.queryByText(reason)).toBeNull();
+      expect(action).not.toHaveBeenCalled();
+      const form = screen.getByRole('button', { name: label }).closest('form')!;
+      for (const name of ['reason', 'supplierId']) {
+        form.append(
+          Object.assign(document.createElement('input'), { type: 'hidden', name, value: 'other' }),
+        );
+      }
+      await submitTwice(form);
+      expect(action).toHaveBeenCalledTimes(1);
+      const [supplierId, , sent] = action.mock.calls[0]!;
+      expect(supplierId).toBe(detail.id);
+      expect([...sent.entries()]).toEqual([
+        [CSRF_FIELD, reviewer.csrfToken],
+        [SUBMISSION_FIELD, proofs.get(SUBMISSION_FIELD)],
+        [BASELINE_FIELD, proofs.get(BASELINE_FIELD)],
+        ['reason', edited],
+      ]);
+      expect(screen.getByRole('alert')).toHaveTextContent(/منقضی شده است/);
+      expect(screen.getByRole('button', { name: review })).toBeDisabled();
+      expect(container.innerHTML).not.toContain(edited);
+      await submitTwice(container.querySelector('form')!);
+      expect(action).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { kind: 'BUSY' },
+      { kind: 'NOT_CHECKED' },
+      { kind: 'CAPACITY' },
+      { kind: 'FORBIDDEN', correlationId: 'corr-denied' },
+    ] as const)('closes the command after $kind even on a forced resubmit', async (reply) => {
+      action.mockResolvedValue(reply);
+      const { container } = draw();
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: reason } });
+      await press(review);
+      await press(label);
+      expect(screen.getByRole('alert')).toBeVisible();
+      expect(screen.getByRole('textbox')).toBeDisabled();
+      expect(container.innerHTML).not.toContain(reason);
+      await submitTwice(container.querySelector('form')!);
+      expect(action).toHaveBeenCalledTimes(1);
+    });
+
+    it('requires a fresh review with the same proofs after a rate limit', async () => {
+      action.mockResolvedValue({ kind: 'FAILED', status: 429, correlationId: 'corr-limit' });
+      const { container } = draw();
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: reason } });
+      await press(review);
+      await submitTwice(container.querySelector('form')!);
+      expect(screen.getByRole('textbox')).toHaveValue(reason);
+      expect(screen.queryByRole('button', { name: label })).toBeNull();
+      await press(review);
+      expect(action).toHaveBeenCalledTimes(1);
+      await press(label);
+      expect(action).toHaveBeenCalledTimes(2);
+      const [first, retry] = action.mock.calls;
+      expect([...retry![2].entries()]).toEqual([...first![2].entries()]);
+    });
+
+    it.each([CSRF_FIELD, SUBMISSION_FIELD, BASELINE_FIELD])(
+      'refuses a changed %s before confirmation',
+      async (name) => {
+        const { container } = draw();
+        fireEvent.change(screen.getByRole('textbox'), { target: { value: reason } });
+        await press(review);
+        container.querySelector<HTMLInputElement>(`[name="${name}"]`)!.value = 'changed';
+        await press(label);
+        expect(screen.getByRole('alert')).toBeVisible();
+        expect(screen.getByRole('button', { name: review })).toBeDisabled();
+        expect(action).not.toHaveBeenCalled();
+      },
+    );
+
+    it('discards the review when the record is refreshed and blocks even a forced submit under a hold', async () => {
+      const { container, rerender } = draw();
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: reason } });
+      await press(review);
+      rerender(<>{command()}</>);
+      expect(screen.getByRole('textbox')).toHaveValue('');
+      fireEvent.change(screen.getByRole('textbox'), { target: { value: reason } });
+      await press(review);
+      rerender(<>{command(true)}</>);
+      expect(screen.getByRole('textbox')).toBeDisabled();
+      expect(container.innerHTML).not.toContain(reason);
+      await submitTwice(container.querySelector('form')!);
+      expect(action).not.toHaveBeenCalled();
+    });
+
+    it.each(['SUPPLIER', 'UNION_ADMIN'])('never offers the applicant a decision as %s', (role) => {
+      const own = { ...session, accessToken: actingAccessToken(detail.organizationId, [role]) };
+      expect(supplierCommandsFor(own, detail, false).suspension).toBeNull();
+      expect(action).not.toHaveBeenCalled();
+    });
+  });
 
   describe('private supplier navigation and retries', () => {
     const owner = {

@@ -4,6 +4,7 @@ import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import type { SupplierFormState } from './supplier-form-state';
 import {
   reviewDecision,
+  reviewSuspension,
   reviewQualification,
   reviewRegistration,
 } from './supplier-registration.fixture';
@@ -56,6 +57,7 @@ const BOUND = {
   submissionId: 'sub_AAAAAAAAAAAAAAAAAAAA',
   baseline: 'signed-baseline-token',
 };
+const SUSPENSION_BOUND = { ...BOUND, supplierName: 'کارگاه نمونه' };
 
 const FORMS = {
   register: (held: boolean) => (
@@ -84,8 +86,8 @@ const FORMS = {
       />
     </forms.QualificationDecisionGroup>
   ),
-  suspend: (held: boolean) => <forms.SuspendSupplierForm {...BOUND} held={held} />,
-  reinstate: (held: boolean) => <forms.ReinstateSupplierForm {...BOUND} held={held} />,
+  suspend: (held: boolean) => <forms.SuspendSupplierForm {...SUSPENSION_BOUND} held={held} />,
+  reinstate: (held: boolean) => <forms.ReinstateSupplierForm {...SUSPENSION_BOUND} held={held} />,
 };
 
 beforeEach(() => {
@@ -115,6 +117,7 @@ describe.each(Object.entries(FORMS))('the %s form', (name, draw) => {
     if (name === 'register') await reviewRegistration(container);
     if (name === 'submit') await reviewQualification(container);
     if (name === 'approve' || name === 'reject') await reviewDecision(container);
+    if (name === 'suspend' || name === 'reinstate') await reviewSuspension(container);
     await act(async () => {
       fireEvent.submit(container.querySelector('form') as HTMLElement);
     });
@@ -241,6 +244,7 @@ describe.each([390, 1280])('private receipt at %ipx', (width) => {
         });
         const { container, rerender } = render(FORMS[verb](false));
         fireEvent.change(screen.getByRole('textbox'), { target: { value: reason } });
+        await reviewSuspension(container);
         const form = container.querySelector('form')!;
         await act(async () => {
           fireEvent.submit(form);

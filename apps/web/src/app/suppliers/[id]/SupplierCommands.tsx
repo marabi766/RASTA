@@ -158,6 +158,7 @@ export function supplierCommandsFor(
         <Disclosure summary="تعلیق این تأمین‌کننده…">
           <SuspendSupplierForm
             key={formKey}
+            supplierName={supplier.displayName}
             {...identity('SUSPEND', { suspensionId: latestSuspensionIdOf(supplier.suspensions) })}
           />
         </Disclosure>
@@ -166,7 +167,11 @@ export function supplierCommandsFor(
       // A suspended record showing no open episode names nothing to lift, so
       // no form is drawn for it.
       suspension = (
-        <ReinstateSupplierForm key={formKey} {...identity('REINSTATE', { suspensionId: open })} />
+        <ReinstateSupplierForm
+          key={formKey}
+          supplierName={supplier.displayName}
+          {...identity('REINSTATE', { suspensionId: open })}
+        />
       );
     }
   }
