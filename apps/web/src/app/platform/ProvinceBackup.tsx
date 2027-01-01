@@ -1073,7 +1073,9 @@ type DestinationProps = {
 
 type DestinationBatch = DestinationCheck | { kind: 'reading'; current?: number };
 type DestinationReview =
-  { kind: 'unchecked' | 'reading' } | (DestinationInspection & { batch?: DestinationBatch });
+  | { kind: 'unchecked' | 'reading' }
+  | (DestinationInspection & { batch?: DestinationBatch })
+  | { kind: 'unreadable'; partner: DestinationPartner; retryFile: File; attempt: number };
 const destinationLimit =
   'این بررسی محلی موفقیت بازیابی، مجوز بازگشت یا فعال‌سازی ماژول‌ها را تأیید نمی‌کند.';
 const destinationMatch =
@@ -1323,6 +1325,8 @@ function DestinationReviewView({
   const [drillFile, setDrillFile] = useState<File | null>(null);
   const targets = services.map((service) => ({ service, label: 'پشتیبان مقصد' }));
   const partner = 'partner' in review ? review.partner : undefined;
+  const retry = 'retryFile' in review ? review : undefined;
+  const missingLabel = partner?.role === 'dumps' ? 'فهرست بازیابی مقصد' : 'فهرست پشتیبان مقصد';
   const retryPicker = picker + '-retry';
   const batch = review.kind === 'listed' ? review.batch : undefined;
   const verified = batch?.kind === 'match' || batch?.kind === 'linked';
@@ -1339,15 +1343,33 @@ function DestinationReviewView({
     [],
   );
 
-  async function select(
-    event: ChangeEvent<HTMLInputElement>,
-    retained?: DestinationPartner,
-  ): Promise<void> {
-    const attempt = ++ticket.current;
+  function select(event: ChangeEvent<HTMLInputElement>, retained?: DestinationPartner): void {
     const files = takeFiles(event.currentTarget, retained ? 1 : DESTINATION_LIST_COUNT);
+    void readLists(files, retained);
+  }
+
+  async function readLists(files: readonly File[], retained?: DestinationPartner): Promise<void> {
+    const attempt = ++ticket.current;
     setReview({ kind: 'reading' });
     const result = await inspectDestinationLists(files, source, targets, retained);
-    if (attempt === ticket.current) setReview(result);
+    if (attempt !== ticket.current) return;
+    if (result.kind === 'unreadable' && result.partner) {
+      // Either file can fail on reread, including the previously valid partner.
+      const { partner } = result;
+      const pair = retained ? [retained.file, ...files] : files;
+      const retryFile = pair.find((file) => file !== partner.file);
+      if (retryFile) {
+        setReview({ kind: result.kind, partner, retryFile, attempt });
+        return;
+      }
+    }
+    setReview(result);
+  }
+
+  function retryList(): void {
+    if (!retry || retry.attempt !== ticket.current) return;
+    control.current?.focus();
+    void readLists([retry.retryFile], retry.partner);
   }
 
   async function checkSet(files: readonly File[], repair?: DumpRepair): Promise<void> {
@@ -1403,11 +1425,7 @@ function DestinationReviewView({
         {partner && (
           <label htmlFor={retryPicker} className={pickerStyle}>
             <Files size={17} aria-hidden />
-            <span id={retryPicker + '-label'}>
-              {partner.role === 'dumps'
-                ? 'جایگزینی فهرست بازیابی مقصد'
-                : 'جایگزینی فهرست پشتیبان مقصد'}
-            </span>
+            <span id={retryPicker + '-label'}>جایگزینی {missingLabel}</span>
             <input
               id={retryPicker}
               type="file"
@@ -1418,6 +1436,16 @@ function DestinationReviewView({
               onChange={(event) => select(event, partner)}
             />
           </label>
+        )}
+        {retry && (
+          <Button
+            type="button"
+            tone="secondary"
+            onClick={retryList}
+            aria-describedby={retryPicker + '-hint'}
+          >
+            <RotateCcw size={16} aria-hidden /> تلاش دوباره برای خواندن {missingLabel}
+          </Button>
         )}
         {review.kind !== 'unchecked' && (
           <Button
@@ -1447,8 +1475,12 @@ function DestinationReviewView({
         {partner && (
           <p id={retryPicker + '-hint'}>
             {partner.role === 'dumps' ? 'فهرست پشتیبان مقصد' : 'فهرست بازیابی مقصد'} در این صفحه نگه
-            داشته شد. فقط فهرست دیگر را از همان بسته جایگزین کنید. هر دو فهرست دوباره بررسی می‌شوند.
-            سپس مجموعهٔ کامل فایل‌های پشتیبان را برای تطبیق دوباره انتخاب کنید.
+            داشته شد.{' '}
+            {retry
+              ? 'خواندن فهرست دیگر را دوباره امتحان کنید یا آن را با فایلی از همان بسته جایگزین کنید.'
+              : 'فقط فهرست دیگر را از همان بسته جایگزین کنید.'}{' '}
+            هر دو فهرست دوباره بررسی می‌شوند. سپس مجموعهٔ کامل فایل‌های پشتیبان را برای تطبیق دوباره
+            انتخاب کنید.
           </p>
         )}
         {review.kind === 'listed' && <p>{destinationDumpMessage(batch, review.entries.length)}</p>}
