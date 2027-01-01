@@ -26,7 +26,9 @@ import { AssetRecordsPolicyLookup } from './AssetRecordsPolicyLookup';
 import {
   submitPolicyVerification,
   submitPolicyVerifications,
+  submitReceiptPolicyRecovery,
   type ReceiptPolicyMatch,
+  type ReceiptVerificationState,
   type VerificationState,
 } from './insurance-actions';
 import { MAX_VERIFICATION_SELECTIONS } from './insurance-form-fields';
@@ -44,7 +46,14 @@ export type ReceiptScope = Pick<InsuranceReviewForm, 'assetId' | 'csrfToken' | '
 type State = VerificationState | { kind: 'PENDING'; previous: VerificationState | undefined };
 type CheckMode = 'full' | 'comparison';
 type CheckRequest = { scope: Refresh; mode: CheckMode };
-type PolicyState = { scope: Refresh; fixture: State; issuance: State | undefined };
+type PolicyState = {
+  scope: Refresh;
+  fixture: State;
+  issuance: State | undefined;
+  // Keep the original token as the mounted view's key, including for batch selection.
+  checkToken: string;
+  recovery?: 'PENDING' | 'READY' | 'FAILED';
+};
 type PolicyStates = ReadonlyMap<string, PolicyState>;
 type Lookup = ComponentProps<typeof AssetRecordsPolicyLookup>;
 type Row = Lookup['history'][number] & {
@@ -72,6 +81,16 @@ function policyState(states: PolicyStates | undefined, scope: Refresh): PolicySt
   return state && sameScope(state.scope, scope) ? state : undefined;
 }
 
+// A check would also update the matching row in the other receipt. Keep both
+// controls idle until the requesting view has its own replacement token.
+function recoveringMatch(states: PolicyStates | undefined, scope: Refresh): boolean {
+  if (!states || !scope.receiptSnapshot) return false;
+  for (const state of states.values()) {
+    if (state.recovery === 'PENDING' && samePolicy(state.scope, scope)) return true;
+  }
+  return false;
+}
+
 // Keep filters and selections stable during a read, without displaying the old verdicts.
 function lastCheck(state: State | undefined): VerificationState | undefined {
   return state?.kind === 'PENDING' ? state.previous : state;
@@ -91,6 +110,7 @@ function nextPolicyState(
     (result?.kind === 'CHECKED' && result.issuance === 'REVOKED');
   return {
     scope,
+    checkToken: previous?.checkToken ?? scope.token,
     fixture: result ?? { kind: 'PENDING', previous: lastCheck(previous?.fixture) },
     issuance: updatesIssuance
       ? (result ?? { kind: 'PENDING', previous: lastCheck(previous?.issuance) })
@@ -131,6 +151,7 @@ const Verification = createContext<{
   dossier: Dossier | undefined;
   states: PolicyStates;
   registerReceipt: (scope: Refresh) => () => void;
+  recover: (scope: Refresh, renewalPolicyId: string | null, receiptToken: string) => Promise<void>;
   check: (targets: readonly Refresh[], mode?: CheckMode) => Promise<void>;
 } | null>(null);
 
@@ -335,6 +356,57 @@ export function VerificationProvider({
     };
   }, []);
 
+  async function recover(
+    scope: Refresh,
+    renewalPolicyId: string | null,
+    receiptToken: string,
+  ): Promise<void> {
+    const current = policyState(states, scope);
+    if (
+      !scope.receiptSnapshot ||
+      !receiptViews.current.has(scope) ||
+      current?.issuance?.kind !== 'UNAVAILABLE' ||
+      current.recovery === 'READY' ||
+      Array.from(pending.current.values()).some((request) => samePolicy(request.scope, scope))
+    )
+      return;
+    const request: CheckRequest = { scope, mode: 'full' };
+    pending.current.set(scope.token, request);
+    const update = (state: PolicyState): void =>
+      setStates((previous) => new Map(previous).set(scope.token, state));
+    update({ ...nextPolicyState(scope, current, 'full', undefined), recovery: 'PENDING' });
+    const form = new FormData();
+    form.set(CSRF_FIELD, scope.csrfToken);
+    let result: ReceiptVerificationState;
+    try {
+      result = await submitReceiptPolicyRecovery(
+        scope.assetId,
+        renewalPolicyId,
+        receiptToken,
+        { policyId: scope.policyId, receiptSnapshot: scope.receiptSnapshot },
+        form,
+      );
+    } catch {
+      result = { kind: 'UNAVAILABLE' };
+    }
+    // A replacement lookup retires this request, even for the same policy.
+    if (pending.current.get(scope.token) !== request) return;
+    pending.current.delete(scope.token);
+    if (result.kind === 'REFUSED') {
+      update(nextPolicyState(scope, current, 'full', result));
+    } else if (
+      result.kind === 'READY' &&
+      samePolicy(scope, result.refresh) &&
+      result.refresh.token &&
+      result.refresh.token !== scope.token &&
+      result.refresh.token !== current.checkToken
+    ) {
+      update({ ...current, checkToken: result.refresh.token, recovery: 'READY' });
+    } else {
+      update({ ...current, recovery: 'FAILED' });
+    }
+  }
+
   async function check(targets: readonly Refresh[], mode: CheckMode = 'full'): Promise<void> {
     const first = targets[0];
     if (!first || targets.length > MAX_VERIFICATION_SELECTIONS) return;
@@ -373,6 +445,8 @@ export function VerificationProvider({
       });
     };
     update();
+    const checkToken = (scope: Refresh): string =>
+      policyState(states, scope)?.checkToken ?? scope.token;
     try {
       const form = new FormData();
       form.set(CSRF_FIELD, first.csrfToken);
@@ -380,7 +454,7 @@ export function VerificationProvider({
         const state = await submitPolicyVerification(
           first.assetId,
           first.policyId,
-          first.token,
+          checkToken(first),
           form,
         );
         update(() => state);
@@ -388,7 +462,7 @@ export function VerificationProvider({
       }
       const result = await submitPolicyVerifications(
         first.assetId,
-        targets.map(({ policyId, token }) => ({ policyId, token })),
+        targets.map((scope) => ({ policyId: scope.policyId, token: checkToken(scope) })),
         form,
       );
       if (result.kind !== 'RESULTS') {
@@ -406,7 +480,7 @@ export function VerificationProvider({
 
   return (
     <Verification.Provider
-      value={{ states, check, registerReceipt, dossier: dossier ?? inheritedDossier }}
+      value={{ states, check, recover, registerReceipt, dossier: dossier ?? inheritedDossier }}
     >
       {children}
     </Verification.Provider>
@@ -499,16 +573,21 @@ export const issuanceText: Record<PolicyIssuanceStatus, string> = {
 function IssuanceEvidence({
   initial,
   state,
+  recovery,
 }: {
   initial: PolicyIssuanceStatus;
   state: State | undefined;
+  recovery?: PolicyState['recovery'];
 }): ReactNode {
+  let status = issuanceText[issuanceResult(initial, state)];
+  if (recovery === 'PENDING') status = 'در حال بازیابی امکان بررسی از روی رسید…';
+  else if (recovery === 'READY')
+    status = 'امکان بررسی بازیابی شد. برای دیدن نتیجه، صدور را دوباره بررسی کنید.';
+  else if (state?.kind === 'PENDING') status = 'در حال بررسی مدرک صدور…';
   return (
     <>
       <span role="status" className="font-medium">
-        {state?.kind === 'PENDING'
-          ? 'در حال بررسی مدرک صدور…'
-          : issuanceText[issuanceResult(initial, state)]}
+        {status}
       </span>
       <span className="text-content-muted">
         رسید شبیه‌سازی، مدرک صدور نیست. این بررسی پرداخت یا اعتبار فعلی پوشش را تأیید نمی‌کند.
@@ -549,10 +628,12 @@ export function IssuanceStatus({
   children?: ReactNode;
 }): ReactNode {
   const context = useContext(Verification);
-  const state = policyState(context?.states, refresh)?.issuance;
+  const policy = policyState(context?.states, refresh);
+  const state = policy?.issuance;
+  const busy = state?.kind === 'PENDING' || recoveringMatch(context?.states, refresh);
   return (
     <div dir="rtl" className="flex flex-col items-start gap-2">
-      <IssuanceEvidence initial={initial} state={state} />
+      <IssuanceEvidence initial={initial} state={state} recovery={policy?.recovery} />
       {/* A public recheck cannot renew a private beneficiary confirmation. */}
       {beneficiaryHref &&
         state?.kind !== 'PENDING' &&
@@ -576,8 +657,8 @@ export function IssuanceStatus({
         <Button
           type="button"
           tone="secondary"
-          disabled={state?.kind === 'PENDING'}
-          aria-busy={state?.kind === 'PENDING'}
+          disabled={busy}
+          aria-busy={busy}
           onClick={() => void context.check([refresh])}
         >
           {label}
@@ -615,7 +696,11 @@ export function MatchedPolicyBatch({
     const state = policyState(context.states, refresh)?.issuance;
     if (state?.kind === 'REFUSED' || issuanceResult(row.issuance, state) !== 'UNAVAILABLE')
       continue;
-    choices.push({ row, refresh, pending: state?.kind === 'PENDING' });
+    choices.push({
+      row,
+      refresh,
+      pending: state?.kind === 'PENDING' || recoveringMatch(context.states, refresh),
+    });
   }
   return <VerificationBatch choices={choices} check={context.check} />;
 }
@@ -623,9 +708,11 @@ export function MatchedPolicyBatch({
 export function MatchedPolicyVerification({
   review,
   policy,
+  receiptToken,
 }: {
   review: ReceiptScope;
   policy: ReceiptPolicyMatch;
+  receiptToken: string;
 }): ReactNode {
   const context = useContext(Verification);
   const refresh = policy.verificationRefresh;
@@ -638,7 +725,8 @@ export function MatchedPolicyVerification({
   if (!eligible) return <p>{issuanceText.UNAVAILABLE}</p>;
   // Receipt date matching is independent of the fixture and of offline issuance.
   // Only an explicit comparison scope belongs here. Retire it on any new read.
-  const state = policyState(context?.states, refresh)?.fixture;
+  const current = policyState(context?.states, refresh);
+  const state = current?.fixture;
   const comparison = !state
     ? policy.comparison
     : state.kind === 'CHECKED' && state.scope
@@ -665,6 +753,29 @@ export function MatchedPolicyVerification({
           </>
         }
       />
+      {context &&
+        receiptToken &&
+        refresh.receiptSnapshot &&
+        policy.period.kind === 'EXACT' &&
+        current?.issuance?.kind === 'UNAVAILABLE' &&
+        current.recovery !== 'READY' && (
+          <div className="flex flex-col items-start gap-2">
+            {current.recovery === 'FAILED' && (
+              <span role="alert">
+                بازیابی ممکن نشد. دسترسی و سوابق بیمه‌نامه را دوباره بررسی کنید.
+              </span>
+            )}
+            <Button
+              type="button"
+              tone="secondary"
+              disabled={recoveringMatch(context.states, refresh)}
+              onClick={() => void context.recover(refresh, review.renewalPolicyId, receiptToken)}
+            >
+              بازیابی امکان بررسی از رسید برای بیمه‌نامهٔ{' '}
+              <Identifier>{policy.policyNumber}</Identifier>
+            </Button>
+          </div>
+        )}
     </>
   );
 }
