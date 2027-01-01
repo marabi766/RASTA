@@ -622,6 +622,7 @@ const apiRoutes = [
   ['/v1/insurance-policies', 'asset', 'فهرست بیمه‌نامه‌ها'],
   ['/v1/assets/sample/insurance-policies', 'asset', 'بیمه‌نامه‌های دارایی'],
   [claimsPath, 'asset', 'پیگیری خسارت بیمه', 'GET'],
+  [claimsPath, 'asset', 'ثبت درخواست خسارت بیمه', 'POST'],
   [claimDetailPath, 'asset', 'مشاهدهٔ جزئیات پروندهٔ خسارت بیمه', 'GET'],
   // Approval and rejection are two bodies on the same gateway operation.
   [claimDecisionPath, 'asset', 'تأیید یا رد خسارت بیمه', claimDecisionMethod],

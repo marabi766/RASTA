@@ -339,6 +339,8 @@ describe('planner scope within the same province and modules', () => {
     const added = within(review).getByText('عملیاتی که فعال می‌شوند').nextElementSibling;
     const required = within(screen.getByRole('group', { name: 'عملیات ضروری استان' }));
     for (const name of [
+      'پیگیری خسارت بیمه',
+      'ثبت درخواست خسارت بیمه',
       'مقایسهٔ پیشنهادهای بیمه',
       'شبیه‌سازی خرید و تمدید بیمه‌نامه',
       'بررسی وضعیت صدور بیمه‌نامه',

@@ -304,11 +304,21 @@ it('binds the unchanged planner download to its source before exporting a depend
   }
 });
 
-const claimOperations = [
+const claimReads = [
   ['/v1/assets/sample/insurance-claims', 'پیگیری خسارت بیمه', 'GET'],
   ['/v1/assets/sample/insurance-claims/sample', 'مشاهدهٔ جزئیات پروندهٔ خسارت بیمه', 'GET'],
-  ['/v1/assets/sample/insurance-claims/sample/decision', 'تأیید یا رد خسارت بیمه', 'POST'],
 ] as const;
+const claimFiling = [
+  '/v1/assets/sample/insurance-claims',
+  'ثبت درخواست خسارت بیمه',
+  'POST',
+] as const;
+const claimDecision = [
+  '/v1/assets/sample/insurance-claims/sample/decision',
+  'تأیید یا رد خسارت بیمه',
+  'POST',
+] as const;
+const claimOperations = [...claimReads, claimFiling, claimDecision] as const;
 
 const insuranceOperations = [
   ...claimOperations,
@@ -397,6 +407,41 @@ function withDeploymentGates(
   }
 }
 
+it('can require filing alone while insurance is removed and restored with assets retained', async () => {
+  const modules: ProvinceModule[] = ['insurance', 'inventory', ...targetModules];
+  boot(modules);
+  await expectLocalOnly(async () => {
+    // Keep the comparison visible after restoring insurance.
+    toggle('مدیریت موجودی انبار');
+    toggle('بیمه');
+    const review = operationsReview();
+    const blocked = review.getByText('عملیاتی که مسدود می‌شوند').nextElementSibling;
+    expect(blocked).toHaveTextContent(claimFiling[1]);
+    for (const [, label] of claimReads) expect(blocked).toHaveTextContent(label);
+    expect(review.getByText('عملیاتی که فعال می‌مانند').nextElementSibling).toHaveTextContent(
+      'مشاهدهٔ مشخصات دارایی',
+    );
+
+    toggle(claimFiling[1]);
+    const warning = screen.getByRole('alert');
+    expect(warning).toHaveTextContent(claimFiling[1]);
+    for (const [, label] of claimReads) expect(warning).not.toHaveTextContent(label);
+    expect(getPlan()).toBeNull();
+
+    toggle('بیمه');
+    const retained = operationsReview().getByText('عملیاتی که فعال می‌مانند').nextElementSibling;
+    expect(retained).toHaveTextContent('مشاهدهٔ مشخصات دارایی');
+    expect(retained).toHaveTextContent(claimFiling[1]);
+    expect(requiredOperations().getByRole('checkbox', { name: claimFiling[1] })).toBeChecked();
+    for (const [, label] of claimReads) {
+      expect(retained).toHaveTextContent(label);
+      expect(requiredOperations().getByRole('checkbox', { name: label })).not.toBeChecked();
+    }
+    expect(JSON.parse(download()).modules).toEqual(['insurance', ...targetModules]);
+    expect(provinceProfile().modules).toEqual(modules);
+  });
+});
+
 it('restores required insurance routes only when the plan retains insurance', async () => {
   const modules: ProvinceModule[] = ['insurance', 'inventory', ...targetModules];
   boot(modules);
@@ -447,7 +492,7 @@ it('restores required insurance routes only when the plan retains insurance', as
   });
 });
 
-it('adds claim routes only to the projection and preserves case-specific decision authority', async () => {
+it('previews claims without granting filing or case-specific decision authority', async () => {
   boot(targetModules);
   await expectLocalOnly(async () => {
     toggle('بیمه');
@@ -469,7 +514,7 @@ it('adds claim routes only to the projection and preserves case-specific decisio
 
 async function expectClaimAuthority(profile: string): Promise<void> {
   // Run the real web adapter against the projected gates. Only the transport and test
-  // session configuration are substituted. A decision never receives a success receipt.
+  // session configuration are substituted. No write receives a success receipt.
   withDeploymentGates(profile, (gates) => {
     // Initialize the cached deployment while the projected settings are still in scope.
     expect(gates.moduleEnabled('insurance')).toBe(true);
@@ -488,7 +533,7 @@ async function expectClaimAuthority(profile: string): Promise<void> {
     callGatewayWrite: jest.fn(),
   }));
   try {
-    await jest.isolateModulesAsync(checkClaimDecisions);
+    await jest.isolateModulesAsync(checkClaimAccess);
     expect(moduleEnabled).toHaveBeenCalledWith('insurance');
   } finally {
     jest.dontMock('@/server/gateway');
@@ -497,11 +542,18 @@ async function expectClaimAuthority(profile: string): Promise<void> {
   }
 }
 
-async function checkClaimDecisions(): Promise<void> {
+async function checkClaimAccess(): Promise<void> {
   const { callGateway, callGatewayWrite, GatewayRequestError } =
     jest.requireMock<typeof import('@/server/gateway')>('@/server/gateway');
-  const { fetchInsurancePolicies, fetchInsuranceClaims, claimHistoryAnchor, reviewInsuranceClaim } =
-    jest.requireActual<typeof import('@/server/asset-records')>('@/server/asset-records');
+  const {
+    fetchInsurancePolicies,
+    fetchInsuranceClaims,
+    claimHistoryAnchor,
+    policyHistoryAnchor,
+    sealClaimBaseline,
+    recordInsuranceClaim,
+    reviewInsuranceClaim,
+  } = jest.requireActual<typeof import('@/server/asset-records')>('@/server/asset-records');
   const { mintSubmissionId } =
     jest.requireActual<typeof import('@/server/submission')>('@/server/submission');
   const organizationId = 'ORG-A';
@@ -609,15 +661,44 @@ async function checkClaimDecisions(): Promise<void> {
   expect(visible.reviewForm).toBeUndefined();
   expect(JSON.stringify(visible)).not.toContain(detail.description);
   expect(JSON.stringify(visible)).not.toContain(detail.claimedAmountMinor);
-  const routes = claimOperations.map(([path, , method]) => ({
-    method,
-    path: path.replace('sample', assetId).replace('sample', claim.id),
-  }));
+  function claimRoute([path, , method]: (typeof claimOperations)[number]): {
+    method: 'GET' | 'POST';
+    path: string;
+  } {
+    return { method, path: path.replace('sample', assetId).replace('sample', claim.id) };
+  }
   expect(
     read.mock.calls
       .filter(([{ path }]) => path.startsWith(collection))
       .map(([{ method = 'GET', path }]) => ({ method, path })),
-  ).toEqual(routes.slice(0, 2));
+  ).toEqual(claimReads.map(claimRoute));
+
+  const submissionId = mintSubmissionId(manager);
+  const filing = {
+    claimAnchor: null,
+    baseline: sealClaimBaseline(manager, { assetId, claimAnchor: null, submissionId }),
+    selection: policyHistoryAnchor(manager, assetId, policy.id),
+    incidentAt: claim.incidentAt,
+    description: detail.description,
+    claimedAmountMinor: detail.claimedAmountMinor,
+  };
+  const fileClaim = (session: WebSession, key = submissionId) =>
+    recordInsuranceClaim(session, assetId, filing, key);
+  read.mockClear();
+  await expect(fileClaim(reader)).resolves.toMatchObject({ kind: 'FORBIDDEN' });
+  await expect(fileClaim(foreign)).resolves.toMatchObject({ kind: 'NOT_FOUND' });
+  await expect(fileClaim(manager, mintSubmissionId(manager))).resolves.toMatchObject({
+    kind: 'NOT_FOUND',
+  });
+  expect(read).not.toHaveBeenCalled();
+  expect(write).not.toHaveBeenCalled();
+  await expect(fileClaim(manager)).resolves.toMatchObject({ kind: 'FORBIDDEN' });
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(write.mock.calls[0]?.[0]).toMatchObject({
+    ...claimRoute(claimFiling),
+    idempotencyKey: submissionId,
+    body: { policyId: policy.id, claimedAmountMinor: detail.claimedAmountMinor },
+  });
 
   for (const decision of ['APPROVED', 'REJECTED']) {
     write.mockClear();
@@ -645,7 +726,7 @@ async function checkClaimDecisions(): Promise<void> {
     responses.set(resource, { ...detail, canDecide: true });
     await expect(reviewInsuranceClaim(manager, data)).resolves.toMatchObject({ kind: 'REFUSED' });
     expect(write).toHaveBeenCalledTimes(1);
-    expect(write.mock.calls[0]?.[0]).toMatchObject(routes[2]);
+    expect(write.mock.calls[0]?.[0]).toMatchObject(claimRoute(claimDecision));
     expect(write.mock.calls[0]?.[0].body).toStrictEqual({
       decision,
       documentSetVersion: detail.documentSetVersion,
