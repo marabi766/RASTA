@@ -274,7 +274,7 @@ function fingerprints(rows) {
           order.totalAmountMinor,
         ]),
       );
-    } else if (tables.length === 2 && qualification?.supplierId) {
+    } else if (order?.registeredAt && qualification?.supplierId) {
       const decision = [
         org,
         qualification.supplierId,
@@ -287,7 +287,11 @@ function fingerprints(rows) {
         qualification.decisionNote,
         qualification.rejectionReason,
       ];
-      return [org, hash([tables[0]]), hash([qualification]), hash([decision])];
+      const supplierPin = createHash('sha256')
+        .update(JSON.stringify([order]))
+        .update(JSON.stringify(tables.slice(2)))
+        .digest('hex');
+      return [org, supplierPin, hash([qualification]), hash([decision])];
     } else if (refund?.sourceType === 'RETURN_REQUEST') {
       const { transaction, settlement } = /** @type {typeof journeys[number]['refund']} */ (refund);
       evidence.push(
@@ -748,11 +752,14 @@ test('supplier profiles refuse marker-only or incomplete tenant decision pins be
     },
   };
   const pins = transactions.rasta_supplier;
+  assert.ok(pins.every((pin) => pin.length === 4));
   for (const evidence of [
     undefined,
     [pins[0]],
     pins.toReversed(),
     pins.map((row) => row.slice(0, 3)),
+    [pins[0].with(1, ''), pins[1]],
+    pins.map((row) => [...row, row[1]]),
     [pins[0], pins[1].with(3, '')],
   ]) {
     const restoreManifest = JSON.stringify({
@@ -774,8 +781,8 @@ test('supplier profiles refuse marker-only or incomplete tenant decision pins be
 
 // Run all three supplier aggregates over the restored fixture. Only SQL
 // dialect and JSON formatting differ from the read-only PostgreSQL query.
-/** @param {string} sql @param {TestRow[][]} rows @returns {(string | null)[][]} */
-function supplierReadback(sql, rows) {
+/** @param {string} sql @param {TestRow[][]} rows @param {TestRow[]} [additionalSubmissions] @returns {(string | null)[][]} */
+function supplierReadback(sql, rows, additionalSubmissions = []) {
   const db = new DatabaseSync(':memory:');
   try {
     const columns = sql
@@ -784,7 +791,9 @@ function supplierReadback(sql, rows) {
       .replaceAll('bool_and(', 'min(')
       .replaceAll('btrim(', 'trim(')
       .replaceAll('encode(sha256(convert_to(', 'sha256(')
+      .replaceAll('::text ||', ' ||')
       .replaceAll("::text, 'UTF8')), 'hex')", ')')
+      .replaceAll("to_jsonb(e) - 'next_start'", 'json(e.original)')
       .replaceAll('jsonb_agg(', 'json_group_array(')
       .replaceAll('jsonb_build_array(', 'json_array(')
       .replaceAll('to_jsonb(t)', 'json(t.original)')
@@ -798,8 +807,19 @@ function supplierReadback(sql, rows) {
     const query = db.prepare(`
       WITH tenants(tenant) AS (VALUES ($a), ($b)),
            supplier AS (
-             SELECT value AS original, value ->> 'id' AS id, value ->> 'organizationId' AS organization_id
+             SELECT value AS original, value ->> 'id' AS id, value ->> 'organizationId' AS organization_id,
+                    value ->> 'registeredAt' AS registered_at, value ->> 'status' AS status
              FROM json_each($suppliers)
+           ),
+           suspension AS (
+             SELECT value AS original, value ->> 'id' AS id, value ->> 'organizationId' AS organization_id,
+                    value ->> 'supplierId' AS supplier_id, value ->> 'reason' AS reason,
+                    value ->> 'suspendedBy' AS suspended_by, value ->> 'suspendedAt' AS suspended_at,
+                    value ->> 'suspendedCorrelationId' AS suspended_correlation_id,
+                    value ->> 'reinstatedBy' AS reinstated_by, value ->> 'reinstatedAt' AS reinstated_at,
+                    value ->> 'reinstatedCorrelationId' AS reinstated_correlation_id,
+                    value ->> 'reinstatementNote' AS reinstatement_note
+             FROM json_each($episodes)
            ),
            qualification AS (
              SELECT value AS original, value ->> 'id' AS id, value ->> 'organizationId' AS organization_id,
@@ -817,7 +837,11 @@ function supplierReadback(sql, rows) {
         a: tenants[0],
         b: tenants[1],
         suppliers: JSON.stringify(rows.map(([supplier]) => supplier)),
-        qualifications: JSON.stringify(rows.flatMap(([, ...submissions]) => submissions)),
+        qualifications: JSON.stringify([
+          ...rows.map(([, submission]) => submission),
+          ...additionalSubmissions,
+        ]),
+        episodes: JSON.stringify(rows.flatMap(([, , ...episodes]) => episodes)),
       })
       .map(({ evidence }) => JSON.parse(String(evidence)));
   } finally {
@@ -829,7 +853,7 @@ test('supplier SQL pins all submissions and only complete decisions linked to th
   const check = TRANSACTION_CHECKS.get('rasta_supplier');
   assert.ok(check);
   assert.doesNotMatch(check.sql, /\b(?:insert|update|delete|merge|truncate|alter|drop|call)\b/i);
-  const [[supplier, submission], other] = records.rasta_supplier;
+  const [[supplier, submission, ...episodes], other] = records.rasta_supplier;
   const [firstPin, otherPin] = transactions.rasta_supplier;
   assert.deepEqual(supplierReadback(check.sql, records.rasta_supplier), [firstPin, otherPin]);
   const pending = {
@@ -841,11 +865,12 @@ test('supplier SQL pins all submissions and only complete decisions linked to th
     decidedCorrelationId: null,
     decisionNote: null,
   };
-  const [mixed] = supplierReadback(check.sql, [[supplier, submission, pending], other]);
+  const [mixed] = supplierReadback(check.sql, records.rasta_supplier, [pending]);
+  assert.equal(mixed[1], firstPin[1]);
   assert.notEqual(mixed[2], null);
   assert.notEqual(mixed[2], firstPin[2]);
   assert.equal(mixed[3], firstPin[3]);
-  assert.equal(supplierReadback(check.sql, [[supplier, pending], other])[0][3], null);
+  assert.equal(supplierReadback(check.sql, [[supplier, pending, ...episodes], other])[0][3], null);
   for (const change of [
     { supplierId: other[0].id },
     { organizationId: tenants[1] },
@@ -857,10 +882,86 @@ test('supplier SQL pins all submissions and only complete decisions linked to th
     { state: 'SUBMITTED' },
   ]) {
     const [invalid] = supplierReadback(check.sql, [
-      [supplier, { ...submission, ...change }],
+      [supplier, { ...submission, ...change }, ...episodes],
       other,
     ]);
+    assert.equal(invalid[1], firstPin[1]);
     assert.equal(invalid[2], null);
+  }
+});
+
+// Corrupt the suspended supplier while keeping both qualification pins intact.
+/** @param {TestRow[]} a @param {TestRow[]} b @returns {TestRow[][]} */
+function brokenSuspensions(a, b) {
+  const [supplier, submission, closed, open] = a;
+  return [
+    [supplier, submission],
+    [supplier, submission, open],
+    [supplier, submission, closed],
+    [{ ...supplier, status: 'ACTIVE' }, submission, closed, open],
+    [supplier, submission, b[2], open],
+    [supplier, submission, closed, { ...open, supplierId: b[0].id }],
+    [supplier, submission, closed, { ...open, organizationId: b[0].organizationId }],
+    [supplier, submission, closed, { ...open, reinstatedBy: closed.reinstatedBy }],
+    [supplier, submission, closed, { ...open, reinstatementNote: closed.reinstatementNote }],
+    [
+      supplier,
+      submission,
+      closed,
+      { ...open, reinstatedCorrelationId: closed.reinstatedCorrelationId },
+    ],
+    [supplier, submission, closed, open, { ...open, id: 'second-open' }],
+    ...[
+      { id: '' },
+      { id: open.id },
+      { supplierId: b[0].id },
+      { reason: ' ' },
+      { suspendedBy: null },
+      { suspendedCorrelationId: '' },
+      { suspendedAt: null },
+      { suspendedAt: '2026-10-31T23:59:59.000Z' },
+      { reinstatedAt: null },
+      { reinstatedAt: submission.decidedAt },
+      { reinstatedAt: '2026-11-06T00:00:01.000Z' },
+      { reinstatedBy: '' },
+      { reinstatedCorrelationId: null },
+      { reinstatementNote: ' ' },
+    ].map((change) => [supplier, submission, { ...closed, ...change }, open]),
+  ];
+}
+
+test('supplier SQL requires tenant-bound, nonoverlapping episodes consistent with status', () => {
+  const check = TRANSACTION_CHECKS.get('rasta_supplier');
+  assert.ok(check);
+  assert.equal(check.columns, 3);
+  const [a, b] = records.rasta_supplier;
+  const [first, second] = transactions.rasta_supplier;
+  // Row arrival order is immaterial. Re-suspension at the previous end is valid.
+  assert.deepEqual(supplierReadback(check.sql, [[a[0], a[1], a[3], a[2]], b]), [first, second]);
+  const boundary = a.with(3, { ...a[3], suspendedAt: a[2].reinstatedAt });
+  assert.deepEqual(supplierReadback(check.sql, [boundary, b]), fingerprints([boundary, b]));
+  for (const changed of brokenSuspensions(a, b)) {
+    const [invalid] = supplierReadback(check.sql, [changed, b]);
+    assert.deepEqual(invalid, [first[0], null, ...first.slice(2)]);
+  }
+  for (const changed of [b.slice(0, 2), b.with(0, { ...b[0], status: 'SUSPENDED' })]) {
+    assert.deepEqual(supplierReadback(check.sql, [a, changed]), [
+      first,
+      [second[0], null, ...second.slice(2)],
+    ]);
+  }
+  for (const change of [
+    { reason: b[2].reason },
+    { reinstatementNote: b[2].reinstatementNote },
+    { suspendedBy: b[2].suspendedBy },
+    { reinstatedCorrelationId: b[2].reinstatedCorrelationId },
+  ]) {
+    const changed = a.with(2, { ...a[2], ...change });
+    const [pin, intact] = supplierReadback(check.sql, [changed, b]);
+    assert.match(pin[1] ?? '', /^[0-9a-f]{64}$/);
+    assert.notEqual(pin[1], first[1]);
+    assert.deepEqual(pin.slice(2), first.slice(2));
+    assert.deepEqual(intact, second);
   }
 });
 
@@ -2616,7 +2717,34 @@ async function offlineRestore(t, source, targets = requiredRestores) {
 }
 
 const privateSupplierEvidence =
-  /reviewer-[01]|applicant-[01]|qualification-[01]|یادداشت خصوصی|نقص مدرک|decisionNote|decidedBy/;
+  /reviewer-[01]|applicant-[01]|qualification-[01]|یادداشت خصوصی|نقص مدرک|decisionNote|decidedBy|suspension-[01]|suspender-[01]|reinstater-[01]|دلیل خصوصی|توضیح خصوصی|suspendedBy|reinstatedBy|reinstatementNote/;
+
+// Corrupt the source before any trusted digest exists. A checksum mismatch
+// during readback alone would not prove that the episode checks ran.
+for (const [fault, change] of [
+  ['a missing reinstatement cycle', 'records[0].splice(2, 1)'],
+  ['swapped episodes', '[records[0][2], records[1][2]] = [records[1][2], records[0][2]]'],
+  ['suspended status without an open episode', "records[1][0].status = 'SUSPENDED'"],
+]) {
+  test(`offline supplier evidence refuses to pin ${fault}`, async (t) => {
+    const root = mkdtempSync(join(process.cwd(), '.province-drill-'));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const createRecovery = await offlineFixture(fault, (source) =>
+      source.replace(
+        'const records = check && transactions(database, check);',
+        `$&\n    if (database === SUPPLIER) { ${change}; }`,
+      ),
+    );
+    await assert.rejects(createRecovery(root, profile, revision), (error) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, '');
+      assert.doesNotMatch(JSON.stringify(error), privateSupplierEvidence);
+      return true;
+    });
+    assert.equal(existsSync(join(root, 'archives', 'rasta_supplier.dump')), false);
+    assert.equal(existsSync(join(root, 'restored')), false);
+  });
+}
 
 test('offline supplier restore keeps approved and rejected submissions private and never replays decisions', async (t) => {
   const { restored, supplierFile } = await offlineRestore(t, profile);
@@ -2625,16 +2753,27 @@ test('offline supplier restore keeps approved and rejected submissions private a
     rows,
     records: [a, b],
   } = JSON.parse(original);
-  for (const [index, [supplier, submission]] of [a, b].entries()) {
+  for (const [index, [supplier, submission, ...episodes]] of [a, b].entries()) {
     assert.equal(supplier.organizationId, tenants[index]);
     assert.equal(submission.organizationId, tenants[index]);
     assert.equal(submission.supplierId, supplier.id);
     assert.equal(submission.state, index === 0 ? 'APPROVED' : 'REJECTED');
     assert.notEqual(submission.decidedBy, submission.submittedBy);
     assert.ok(submission.decidedAt >= submission.submittedAt && submission.decidedCorrelationId);
+    assert.equal(supplier.status, index === 0 ? 'SUSPENDED' : 'ACTIVE');
+    assert.equal(episodes.length, index === 0 ? 2 : 1);
+    for (const episode of episodes) {
+      assert.equal(episode.organizationId, tenants[index]);
+      assert.equal(episode.supplierId, supplier.id);
+      assert.ok(episode.suspendedAt && episode.suspendedBy && episode.reason);
+    }
+    assert.ok(
+      episodes[0].reinstatedAt && episodes[0].reinstatedBy && episodes[0].reinstatementNote,
+    );
+    if (index === 0) assert.equal(episodes[1].reinstatedAt, null);
   }
   assert.doesNotMatch(JSON.stringify(restored), privateSupplierEvidence);
-  const [supplier, submission] = a;
+  const [supplier, submission, closed, open] = a;
   const { state, decidedBy, decidedAt, decidedCorrelationId, decisionNote, rejectionReason } = b[1];
   const foreignDecision = {
     state,
@@ -2652,7 +2791,7 @@ test('offline supplier restore keeps approved and rejected submissions private a
     decisionNote: null,
     rejectionReason: null,
   };
-  for (const changed of [
+  const changedDecisions = [
     [supplier],
     [{ ...supplier, displayName: b[0].displayName }, submission],
     [supplier, b[1]],
@@ -2665,8 +2804,21 @@ test('offline supplier restore keeps approved and rejected submissions private a
     [supplier, { ...submission, decidedAt: null }],
     [supplier, { ...submission, decidedCorrelationId: null }],
     [supplier, { ...submission, decisionNote: null }],
+  ];
+  for (const records of [
+    ...changedDecisions.map((changed) => [[...changed, closed, open], b]),
+    ...brokenSuspensions(a, b).map((changed) => [changed, b]),
+    [a, b.slice(0, 2)],
+    [a, [{ ...b[0], status: 'SUSPENDED' }, b[1], b[2]]],
+    [
+      [supplier, submission, b[2], open],
+      [b[0], b[1], closed],
+    ],
+    [[supplier, submission, { ...closed, reason: b[2].reason }, open], b],
+    [[supplier, submission, { ...closed, reinstatementNote: b[2].reinstatementNote }, open], b],
+    [[supplier, submission, closed, { ...open, reason: b[2].reason }], b],
   ]) {
-    const damaged = JSON.stringify({ rows, records: [changed, b] });
+    const damaged = JSON.stringify({ rows, records });
     writeFileSync(supplierFile, damaged);
     await assert.rejects(restored.recheck(), (error) => {
       assert.doesNotMatch(JSON.stringify(error), privateSupplierEvidence);
@@ -5422,26 +5574,35 @@ for (const fault of ['missing dump', 'different profile', 'wrong-owner']) {
   });
 }
 
-test('guarded snapshot CLI rejects another tenant’s supplier decision before selection', (t) => {
-  const { execute, trusted, bundle, root } = guardedFixture(t, 'clean', true);
-  const [a, b] = transactions.rasta_supplier;
-  writeFileSync(join(trusted, 'restore-manifest.json'), bundle.restoreManifest.replace(a[3], b[3]));
-  const result = execute();
-  const steps = verifySnapshotFailure(result, 'transaction check', 'rasta_supplier');
-  assert.match(steps, /supplier and qualification against the pinned submission and decision/);
-  assert.match(steps, /Never replay registration, submission or review/);
-  assert.doesNotMatch(
-    JSON.stringify(result.report) + result.stdout + result.stderr,
-    privateSupplierEvidence,
-  );
-  assert.equal(result.report.cleanup.passed, true);
-  assert.equal(existsSync(join(root, 'boots')), false);
-  assert.deepEqual(
-    result.operations.filter((op) => op.startsWith('restore ')),
-    databases.map((db) => 'restore ' + db),
-  );
-  assert.equal(result.operations.at(-1), 'transactions rasta_supplier');
-});
+for (const { evidence, column } of [
+  { evidence: 'decision', column: 3 },
+  { evidence: 'suspension history', column: 1 },
+]) {
+  test(`guarded snapshot CLI rejects another tenant’s supplier ${evidence} before selection`, (t) => {
+    const { execute, trusted, bundle, root } = guardedFixture(t, 'clean', true);
+    const [a, b] = transactions.rasta_supplier;
+    writeFileSync(
+      join(trusted, 'restore-manifest.json'),
+      bundle.restoreManifest.replace(a[column], b[column]),
+    );
+    const result = execute();
+    const steps = verifySnapshotFailure(result, 'transaction check', 'rasta_supplier');
+    assert.match(steps, /supplier and qualification against the pinned submission and decision/);
+    assert.match(steps, /Never replay registration, submission or review/);
+    assert.match(steps, /supplier status with the pinned suspension and reinstatement history/);
+    assert.doesNotMatch(
+      JSON.stringify(result.report) + result.stdout + result.stderr,
+      privateSupplierEvidence,
+    );
+    assert.equal(result.report.cleanup.passed, true);
+    assert.equal(existsSync(join(root, 'boots')), false);
+    assert.deepEqual(
+      result.operations.filter((op) => op.startsWith('restore ')),
+      databases.map((db) => 'restore ' + db),
+    );
+    assert.equal(result.operations.at(-1), 'transactions rasta_supplier');
+  });
+}
 
 test('guarded snapshot CLI rejects payment evidence from the other tenant before selection', (t) => {
   const { execute, trusted, bundle } = guardedFixture(t, 'clean', true);

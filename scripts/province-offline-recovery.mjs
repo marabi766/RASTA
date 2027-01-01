@@ -278,16 +278,37 @@ export function returnJourney(organizationId, i, amountMinor, purchaseFulfilment
 export function supplierJourney(organizationId, i) {
   const supplierId = 'supplier-' + i;
   const rejected = i === 1;
+  // Supplier status is independent of the qualification decision.
+  const suspended = i === 0;
+  const reinstatedAt = '2026-11-05T00:00:00.000Z';
+  const suspendedAgainAt = '2026-11-06T00:00:00.000Z';
+  /** @param {boolean} open @returns {FixtureRow & Record<string, unknown>} */
+  function episode(open) {
+    const id = 'suspension-' + i + (open ? '-2' : '-1');
+    return {
+      organizationId,
+      supplierId,
+      id,
+      reason: 'دلیل خصوصی تعلیق آزمایشی ' + id,
+      suspendedBy: 'suspender-' + i,
+      suspendedAt: open ? suspendedAgainAt : '2026-11-04T00:00:00.000Z',
+      suspendedCorrelationId: 'suspend-' + id,
+      reinstatedBy: open ? null : 'reinstater-' + i,
+      reinstatedAt: open ? null : reinstatedAt,
+      reinstatedCorrelationId: open ? null : 'reinstate-' + id,
+      reinstatementNote: open ? null : 'توضیح خصوصی رفع تعلیق آزمایشی ' + i,
+    };
+  }
   return [
     {
       organizationId,
       id: supplierId,
       displayName: 'تأمین‌کننده آزمایشی ' + i,
-      status: 'ACTIVE',
+      status: suspended ? 'SUSPENDED' : 'ACTIVE',
       registeredBy: 'registrar-' + i,
       registeredAt: '2026-11-01T00:00:00.000Z',
       registeredCorrelationId: 'registration-' + i,
-      updatedAt: '2026-11-01T00:00:00.000Z',
+      updatedAt: suspended ? suspendedAgainAt : reinstatedAt,
     },
     {
       organizationId,
@@ -305,6 +326,8 @@ export function supplierJourney(organizationId, i) {
       decisionNote: 'یادداشت خصوصی آزمایشی ' + i,
       rejectionReason: rejected ? 'نقص مدرک آزمایشی' : null,
     },
+    episode(false),
+    ...(suspended ? [episode(true)] : []),
   ];
 }
 
@@ -581,13 +604,57 @@ function utcMillis(value) {
   return Number.isFinite(time) && new Date(time).toISOString() === value ? time : NaN;
 }
 
+// Validate archived episodes in order without repairing or replaying them.
+// Require a completed cycle per rehearsal tenant and at most one open tail.
+/** @param {FixtureRow & Record<string, unknown>} supplier @param {FixtureTable[]} episodes @returns {void} */
+function checkSuspensions(supplier, episodes) {
+  const seen = new Set();
+  let previousEnd = utcMillis(supplier.registeredAt);
+  let open = false;
+  let closed = 0;
+  for (const episode of episodes) {
+    if (
+      open ||
+      !tenantRow(episode, supplier.organizationId) ||
+      episode.supplierId !== supplier.id ||
+      seen.has(episode.id) ||
+      !nonempty(episode.reason) ||
+      !nonempty(episode.suspendedBy) ||
+      !nonempty(episode.suspendedCorrelationId)
+    )
+      throw new Error();
+    seen.add(episode.id);
+    const start = utcMillis(episode.suspendedAt);
+    if (!(start >= previousEnd)) throw new Error();
+    open = episode.reinstatedAt === null;
+    if (open) {
+      if (
+        episode.reinstatedBy !== null ||
+        episode.reinstatedCorrelationId !== null ||
+        episode.reinstatementNote !== null
+      )
+        throw new Error();
+    } else {
+      previousEnd = utcMillis(episode.reinstatedAt);
+      if (
+        !(previousEnd >= start) ||
+        !nonempty(episode.reinstatedBy) ||
+        !nonempty(episode.reinstatedCorrelationId) ||
+        !nonempty(episode.reinstatementNote)
+      )
+        throw new Error();
+      closed++;
+    }
+  }
+  if (!closed || supplier.status !== (open ? 'SUSPENDED' : 'ACTIVE')) throw new Error();
+}
+
 // Exactly one submission per synthetic tenant. It must carry a complete
 // decision, even if its supplier still has an active registration.
 /** @param {string} organizationId @param {FixtureTable[]} tables @returns {string[]} */
 function supplierEvidence(organizationId, tables) {
-  const [supplier, qualification] = tables;
+  const [supplier, qualification, ...episodes] = tables;
   if (
-    tables.length !== 2 ||
     !tenantRow(supplier, organizationId) ||
     !tenantRow(qualification, organizationId) ||
     qualification.supplierId !== supplier.id ||
@@ -602,6 +669,7 @@ function supplierEvidence(organizationId, tables) {
     (qualification.state !== 'REJECTED' && qualification.rejectionReason !== null)
   )
     throw new Error();
+  checkSuspensions(supplier, episodes);
   const decision = [
     organizationId,
     supplier.id,
@@ -614,7 +682,12 @@ function supplierEvidence(organizationId, tables) {
     qualification.decisionNote,
     qualification.rejectionReason,
   ];
-  return [organizationId, rowDigest(supplier), rowDigest(qualification), rowDigest(decision)];
+  return [
+    organizationId,
+    rowDigest([supplier, episodes]),
+    rowDigest(qualification),
+    rowDigest(decision),
+  ];
 }
 
 // Each synthetic tenant has one RFQ and one quotation. Preserve the archived
