@@ -523,11 +523,15 @@ const paymentReconciliation = '/v1/payment-intents/sample/reconciliation';
 const paymentResolution = `${paymentReconciliation}/resolutions/sample` as const;
 const supplierDirectoryPath = '/v1/suppliers';
 const ownerIssuancePath = '/v1/rewards/me/issuance';
+const ownerPurchasePath = '/v1/rewards/me/purchase';
+const purchaseReversalsPath = `${ownerPurchasePath}/reversals` as const;
 
-// The owner reads also require insurance (server/rewards.ts, issuanceOwner).
-// The rewards gateway alone cannot establish access to these records.
-function isOwnerIssuance(id: string): boolean {
-  return id === ownerIssuancePath || id.startsWith(`${ownerIssuancePath}/`);
+// These owner reads in server/rewards.ts require a second module beyond the rewards gateway.
+// The single purchase lookup here represents the shortcut from an order, not manual search.
+function ownerReadModule(id: string): 'insurance' | 'parts' | undefined {
+  if (id === ownerIssuancePath || id.startsWith(`${ownerIssuancePath}/`)) return 'insurance';
+  if (id.startsWith(`${ownerPurchasePath}/`)) return 'parts';
+  return undefined;
 }
 
 const apiOperations = [
@@ -537,6 +541,15 @@ const apiOperations = [
   ['/v1/warehouses', 'inventory', 'مشاهدهٔ انبارها'],
   ['/v1/return-shipments', 'inventory', 'پیگیری حمل مرجوعی قطعات'],
   ['/v1/rewards/me', 'economic', 'مشاهدهٔ پاداش‌ها'],
+  [`${ownerPurchasePath}/lookup`, 'economic', 'پیگیری امتیاز خرید من از صفحهٔ سفارش'],
+  [`${ownerPurchasePath}/lookups`, 'economic', 'بررسی گروهی ارزیابی‌های خرید من'],
+  [`${ownerPurchasePath}/details`, 'economic', 'جزئیات امتیاز خریدهای من'],
+  [`${purchaseReversalsPath}/lookup`, 'economic', 'پیگیری یک برگشت خرید من'],
+  [`${purchaseReversalsPath}/lookups`, 'economic', 'بررسی گروهی برگشت‌های خرید من'],
+  [`${purchaseReversalsPath}/details`, 'economic', 'جزئیات برگشت‌های خرید من'],
+  [`${purchaseReversalsPath}/pending`, 'economic', 'درخواست‌های برگشت خرید من در دست بررسی'],
+  [`${purchaseReversalsPath}/posted`, 'economic', 'برگشت‌های خرید من با امتیاز ثبت‌شده'],
+  [`${purchaseReversalsPath}/unposted`, 'economic', 'برگشت‌های خرید من پیش از ثبت امتیاز'],
   [ownerIssuancePath, 'economic', 'سوابق امتیازهای من از صدور بیمه‌نامه'],
   [`${ownerIssuancePath}/outcomes`, 'economic', 'فهرست نتایج صدور بیمه‌نامه‌های من'],
   [`${ownerIssuancePath}/outcome`, 'economic', 'پیگیری نتیجهٔ صدور یک بیمه‌نامه'],
@@ -674,7 +687,7 @@ function effectiveApiAccess(
   const enabled = new Set<OperationId>();
   for (const [path, owner] of apiOperations) {
     if (!provinceApiAvailable(path, hasModule, hasService)) continue;
-    if (isOwnerIssuance(path) && !hasModule('insurance')) continue;
+    if (!hasModule(ownerReadModule(path))) continue;
     if (!hasService(owner)) return null;
     enabled.add(path);
   }
@@ -2290,7 +2303,8 @@ function PlannerEditor({
   }
   const reviewAccess = plan.canReview && changed && (!pending || mixedSelection);
   const access = reviewAccess ? reviewTarget(proposed) : null;
-  const blockedIssuance = access?.operations.blocked.filter(({ id }) => isOwnerIssuance(id)) ?? [];
+  const blockedOwnerReads =
+    access?.operations.blocked.filter(({ id }) => ownerReadModule(id) !== undefined) ?? [];
   const canRestoreModule = validatedDraft && access && !confirmation && (!review || verified);
   // A selected mix must be valid as a whole, with a consistent gateway projection.
   const canConfirm = removal
@@ -2299,7 +2313,8 @@ function PlannerEditor({
   function restoresOperation(item: ModuleOption, { id, required, owner }: Operation): boolean {
     // Suggest inactive providers only for requirements lost from the refreshed source.
     if (proposed.has(item.id) || (!item.selected && activeAccess?.has(id))) return false;
-    if (isOwnerIssuance(id)) return item.id === required || item.id === 'insurance';
+    const companion = ownerReadModule(id);
+    if (companion) return item.id === required || item.id === companion;
     // A retained line (e.g. insurance) may still lose its last economic provider.
     return required && !proposed.has(required)
       ? item.id === required
@@ -2487,7 +2502,7 @@ function PlannerEditor({
 
   function renderDraftAddition(
     item: ModuleOption,
-    intent: 'retain' | 'add' | 'history' | 'issuance' | 'destination',
+    intent: 'retain' | 'add' | 'history' | 'issuance' | 'purchase' | 'owner' | 'destination',
   ): ReactElement | null {
     // Only the current row supplies prerequisites, even when comparing a file.
     const needed = rows.find((row) => row.item.id === item.id)?.missingForRow;
@@ -2497,6 +2512,8 @@ function PlannerEditor({
       add: 'افزودن «' + item.label + '» به پیش‌نویس',
       history: 'بازگرداندن «' + item.label + '» برای حفظ سوابق کیف پول',
       issuance: 'بازگرداندن «' + item.label + '» برای حفظ سوابق صدور بیمه‌نامه',
+      purchase: 'بازگرداندن «' + item.label + '» برای حفظ سوابق خرید و برگشت',
+      owner: 'بازگرداندن «' + item.label + '» برای حفظ سوابق خرید، برگشت و صدور بیمه‌نامه',
       destination: 'بازگرداندن «' + item.label + '» برای مقصد ضروری',
     };
     return (
@@ -2517,6 +2534,18 @@ function PlannerEditor({
         {(needed.length ? 'پیش‌نمایش ' : '') + actions[intent]}
       </Button>
     );
+  }
+
+  function renderOwnerRestoration(item: ModuleOption): ReactElement | null {
+    // A single rewards action can serve both groups. Name it for the selected requirements.
+    const matches = blockedOwnerReads.filter((op) => restoresOperation(item, op));
+    if (!matches.length) return null;
+    const required = matches.filter(({ id }) => requiredOperations.has(id));
+    const groups = new Set(
+      (required.length ? required : matches).map(({ id }) => ownerReadModule(id)),
+    );
+    if (groups.size > 1) return renderDraftAddition(item, 'owner');
+    return renderDraftAddition(item, groups.has('parts') ? 'purchase' : 'issuance');
   }
 
   function resetDraft(): void {
@@ -3544,19 +3573,25 @@ function PlannerEditor({
                       {changes('عملیاتی که فعال می‌مانند', access.operations.retained)}
                       {changes('عملیاتی که فعال می‌شوند', access.operations.added)}
                     </dl>
-                    {blockedIssuance.length > 0 && (
+                    {blockedOwnerReads.length > 0 && (
                       <div className="mt-3 space-y-2">
-                        <p>
-                          مشاهدهٔ سوابق امتیاز و ابطال صدور بیمه‌نامه به هر دو ماژول «بیمه» و
-                          «پاداش‌ها» نیاز دارد. فقط صاحب حساب با مجوز لازم در سازمان فعال می‌تواند
-                          سوابق شبیه‌سازی‌شدهٔ خود را ببیند.
-                        </p>
-                        {canRestoreModule &&
-                          options
-                            .filter((item) =>
-                              blockedIssuance.some((op) => restoresOperation(item, op)),
-                            )
-                            .map((item) => renderDraftAddition(item, 'issuance'))}
+                        {blockedOwnerReads.some(
+                          ({ id }) => ownerReadModule(id) === 'insurance',
+                        ) && (
+                          <p>
+                            مشاهدهٔ سوابق امتیاز و ابطال صدور بیمه‌نامه به هر دو ماژول «بیمه» و
+                            «پاداش‌ها» نیاز دارد. فقط صاحب حساب با مجوز لازم در سازمان فعال می‌تواند
+                            سوابق شبیه‌سازی‌شدهٔ خود را ببیند.
+                          </p>
+                        )}
+                        {blockedOwnerReads.some(({ id }) => ownerReadModule(id) === 'parts') && (
+                          <p>
+                            پیگیری امتیاز خرید از صفحهٔ سفارش و بررسی سوابق خرید و برگشت به هر دو
+                            ماژول «سفارش مستقیم قطعات» و «پاداش‌ها» نیاز دارد. این سوابق فقط برای
+                            صاحب حساب دارای مجوز در سازمان فعال در دسترس‌اند.
+                          </p>
+                        )}
+                        {canRestoreModule && options.map(renderOwnerRestoration)}
                       </div>
                     )}
                   </div>
@@ -3615,7 +3650,7 @@ function PlannerEditor({
                               {operation.label} —{' '}
                               {providers.map((item, index) => (
                                 <Fragment key={item.id}>
-                                  {index > 0 && (isOwnerIssuance(operation.id) ? ' و ' : ' یا ')}
+                                  {index > 0 && (ownerReadModule(operation.id) ? ' و ' : ' یا ')}
                                   <PlannerLink targetId={panelId + '-' + item.id}>
                                     {item.label}
                                   </PlannerLink>

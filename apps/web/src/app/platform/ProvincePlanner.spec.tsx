@@ -14,7 +14,20 @@ import { axe } from 'jest-axe';
 import { provinceApiAvailable } from '@/lib/province-api';
 import { moduleEnabled, provinceProfile } from '@/server/province';
 import { mayReadRefundQueue } from '@/server/refund-reconciliation';
-import { lookupIssuance } from '@/server/rewards';
+import {
+  lookupIssuance,
+  lookupPurchaseDetails,
+  lookupPurchaseEvaluations,
+  lookupPurchaseReversal,
+  lookupPurchaseReversalDetails,
+  lookupPurchaseReversals,
+  orderPurchaseLookupEnabled,
+  purchaseReversalLookupEnabled,
+  readPendingRefund,
+  readPostedRefund,
+  readUnpostedRefund,
+} from '@/server/rewards';
+import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
 import activation from '../../../../../packages/config/province-activation.fixture.json';
 import { MAX_LIST_BYTES } from './province-backup';
@@ -519,9 +532,40 @@ const ownerIssuanceOperations = [
   ['/v1/rewards/me/issuance/revocations', 'فهرست ابطال‌های پیش از ثبت امتیاز صدور'],
   ['/v1/rewards/me/issuance/revocation', 'پیگیری یک ابطال پیش از ثبت امتیاز صدور'],
 ] as const;
-const issuanceReview = () => within(screen.getByRole('group', { name: 'اثر طرح بر عملیات استان' }));
+const operationsReview = () =>
+  within(screen.getByRole('group', { name: 'اثر طرح بر عملیات استان' }));
 const restoreRewards = 'بازگرداندن «پاداش‌ها» برای حفظ سوابق صدور بیمه‌نامه';
 const restoreInsurance = 'بازگرداندن «بیمه» برای حفظ سوابق صدور بیمه‌نامه';
+
+function rewardOwnerSessions(): {
+  session: WebSession;
+  denied: WebSession[];
+  subjectOnly: WebSession;
+} {
+  const claims = { rasta_uid: 'USR-1' };
+  const session = {
+    subject: 'USR-1',
+    username: 'owner',
+    organizationId: 'ORG-A',
+    accessToken: actingAccessToken('ORG-A', ['OPERATOR'], claims),
+    accessTokenExpiresAt: 2_000_000_000,
+    refreshToken: 'fixture',
+    csrfToken: 'csrf',
+    issuedAt: 1_900_000_000,
+  };
+  return {
+    session,
+    denied: [
+      { ...session, organizationId: 'ORG-B' },
+      { ...session, accessToken: actingAccessToken('ORG-A', [], claims) },
+      { ...session, accessToken: actingAccessToken('ORG-A', ['OPERATOR', 'AUDITOR'], claims) },
+    ],
+    subjectOnly: {
+      ...session,
+      accessToken: actingAccessToken('ORG-A', ['OPERATOR'], { sub: session.subject }),
+    },
+  };
+}
 
 async function expectIssuanceGates(
   modules: ProvinceModule[],
@@ -536,28 +580,14 @@ async function expectIssuanceGates(
     jest.mocked(moduleEnabled).mockImplementation(gates.moduleEnabled);
   });
   // An invalid reference stops an eligible owner at validation, before any gateway request.
-  const claims = { rasta_uid: 'USR-1' };
-  const session = {
-    subject: 'USR-1',
-    username: 'owner',
-    organizationId: 'ORG-A',
-    accessToken: actingAccessToken('ORG-A', ['OPERATOR'], claims),
-    accessTokenExpiresAt: 2_000_000_000,
-    refreshToken: 'fixture',
-    csrfToken: 'csrf',
-    issuedAt: 1_900_000_000,
-  };
+  const { session, denied, subjectOnly } = rewardOwnerSessions();
   const request = { reference: '' };
   try {
     expect(await lookupIssuance(session, request)).toEqual({
       kind: rewards && insurance ? 'invalid' : 'forbidden',
     });
-    for (const denied of [
-      { organizationId: 'ORG-B' },
-      { accessToken: actingAccessToken('ORG-A', ['OPERATOR', 'AUDITOR'], claims) },
-      { accessToken: actingAccessToken('ORG-A', ['OPERATOR'], { sub: session.subject }) },
-    ]) {
-      expect(await lookupIssuance({ ...session, ...denied }, request)).toEqual({
+    for (const other of [...denied, subjectOnly]) {
+      expect(await lookupIssuance(other, request)).toEqual({
         kind: 'forbidden',
       });
     }
@@ -577,7 +607,7 @@ it('restores required owner issuance history and revocations while insurance and
     const removed = JSON.parse(download()).modules;
     expect(removed).toEqual(['insurance', ...targetModules]);
     expectProjectedVisibility(JSON.stringify({ provinceId, modules: removed }), true);
-    const review = issuanceReview();
+    const review = operationsReview();
     const blocked = review.getByText('عملیاتی که مسدود می‌شوند').nextElementSibling;
     expect(review.getByText(/فقط صاحب حساب/)).toHaveTextContent('در سازمان فعال');
     expect(review.getByText(/مجوز هر کاربر/)).toHaveTextContent('نقش و سازمان او');
@@ -633,7 +663,7 @@ it('keeps owner issuance blocked until both modules return even when generic rew
     toggle('مدیریت موجودی انبار');
     toggle('بیمه');
     await expectIssuanceGates(JSON.parse(download()).modules, true, false);
-    const review = issuanceReview();
+    const review = operationsReview();
     expect(review.getByText('عملیاتی که فعال می‌مانند').nextElementSibling).toHaveTextContent(
       'مشاهدهٔ پاداش‌ها',
     );
@@ -659,6 +689,167 @@ it('keeps owner issuance blocked until both modules return even when generic rew
       'rewards',
       'rfq',
     ]);
+  });
+});
+
+const ownerPurchaseOperations = [
+  ['/v1/rewards/me/purchase/lookup', 'پیگیری امتیاز خرید من از صفحهٔ سفارش'],
+  ['/v1/rewards/me/purchase/lookups', 'بررسی گروهی ارزیابی‌های خرید من'],
+  ['/v1/rewards/me/purchase/details', 'جزئیات امتیاز خریدهای من'],
+  ['/v1/rewards/me/purchase/reversals/lookup', 'پیگیری یک برگشت خرید من'],
+  ['/v1/rewards/me/purchase/reversals/lookups', 'بررسی گروهی برگشت‌های خرید من'],
+  ['/v1/rewards/me/purchase/reversals/details', 'جزئیات برگشت‌های خرید من'],
+  ['/v1/rewards/me/purchase/reversals/pending', 'درخواست‌های برگشت خرید من در دست بررسی'],
+  ['/v1/rewards/me/purchase/reversals/posted', 'برگشت‌های خرید من با امتیاز ثبت‌شده'],
+  ['/v1/rewards/me/purchase/reversals/unposted', 'برگشت‌های خرید من پیش از ثبت امتیاز'],
+] as const;
+const restorePurchaseParts = 'بازگرداندن «سفارش مستقیم قطعات» برای حفظ سوابق خرید و برگشت';
+const restorePurchaseRewards = 'بازگرداندن «پاداش‌ها» برای حفظ سوابق خرید و برگشت';
+
+async function expectPersonalReads(session: WebSession, enabled: boolean): Promise<void> {
+  // Empty references stop the real readers before any request or signed link is needed.
+  const lookup = { kind: enabled ? 'invalid' : 'forbidden' };
+  const page = { kind: enabled ? 'stale' : 'forbidden' };
+  expect(purchaseReversalLookupEnabled(session)).toBe(enabled);
+  expect(await lookupPurchaseEvaluations(session, [])).toEqual(lookup);
+  expect(await lookupPurchaseDetails(session, [])).toEqual(lookup);
+  expect(await lookupPurchaseReversal(session, '')).toEqual(lookup);
+  expect(await lookupPurchaseReversals(session, { references: [] })).toEqual(lookup);
+  expect(await lookupPurchaseReversalDetails(session, [])).toEqual(lookup);
+  expect(await readPendingRefund(session, '')).toEqual(page);
+  expect(await readPostedRefund(session, '')).toEqual(page);
+  expect(await readUnpostedRefund(session, '')).toEqual(page);
+}
+
+async function expectPurchaseGates(modules: ProvinceModule[]): Promise<void> {
+  const rewards = modules.includes('rewards');
+  const enabled = rewards && modules.includes('parts');
+  withDeploymentGates(JSON.stringify({ provinceId, modules }), (gates) => {
+    expect(gates.provinceApiEnabled('/v1/rewards/me')).toBe(rewards);
+    for (const [path] of ownerPurchaseOperations)
+      expect(gates.provinceApiEnabled(path)).toBe(rewards);
+    jest.mocked(moduleEnabled).mockImplementation(gates.moduleEnabled);
+  });
+  const { session, denied, subjectOnly } = rewardOwnerSessions();
+  const orderId = 'ORD_' + '1'.repeat(26);
+  try {
+    expect(orderPurchaseLookupEnabled(session, orderId)).toBe(enabled);
+    await expectPersonalReads(session, enabled);
+    await expectPersonalReads(subjectOnly, false);
+    for (const other of denied) {
+      expect(orderPurchaseLookupEnabled(other, orderId)).toBe(false);
+      await expectPersonalReads(other, false);
+    }
+  } finally {
+    jest.mocked(moduleEnabled).mockReset();
+  }
+}
+
+it('revalidates personal purchase lookups and reversals when parts returns to a rewards draft', async () => {
+  const modules: ProvinceModule[] = ['inventory', 'rewards', ...targetModules];
+  jest.mocked(provinceApiAvailable).mockClear();
+  const { container } = boot(modules);
+  const running = provinceProfile();
+  await expectLocalOnly(async () => {
+    toggle('مدیریت موجودی انبار');
+    toggle('سفارش مستقیم قطعات');
+    const removed = JSON.parse(download()).modules;
+    expect(removed).toEqual(['procurement', 'rewards', 'rfq']);
+    await expectPurchaseGates(removed);
+    const review = operationsReview();
+    const blocked = review.getByText('عملیاتی که مسدود می‌شوند').nextElementSibling;
+    const retained = review.getByText('عملیاتی که فعال می‌مانند').nextElementSibling;
+    expect(blocked).toHaveTextContent('ثبت سفارش مستقیم قطعات');
+    expect(retained).toHaveTextContent('مشاهدهٔ پاداش‌ها');
+    expect(retained).toHaveTextContent(requiredDemands);
+    expect(retained).toHaveTextContent(requiredRfq);
+    expect(review.getByText(/صاحب حساب/)).toHaveTextContent('در سازمان فعال');
+    expect(review.getByText(/مجوز هر کاربر/)).toHaveTextContent('هیچ پرداخت یا بازپرداختی');
+    for (const [path, label] of ownerPurchaseOperations) {
+      expect(provinceApiAvailable).toHaveBeenCalledWith(
+        path,
+        expect.any(Function),
+        expect.any(Function),
+      );
+      expect(blocked).toHaveTextContent(label);
+      expect(retained).not.toHaveTextContent(label);
+      toggle(label);
+    }
+    expect(getPlan()).toBeNull();
+    const links = within(screen.getByRole('alert')).getAllByRole('link');
+    expect(links).toHaveLength(ownerPurchaseOperations.length);
+    for (const link of links) expect(link).toHaveAccessibleName('سفارش مستقیم قطعات');
+    expect(review.getAllByRole('button')).toHaveLength(1);
+    fireEvent.click(review.getByRole('button', { name: restorePurchaseParts }));
+    expect(screen.queryByRole('alert')).toBeNull();
+    expect(review.queryByRole('button')).toBeNull();
+    const restored = review.getByText('عملیاتی که فعال می‌مانند').nextElementSibling;
+    for (const [, label] of ownerPurchaseOperations) {
+      expect(restored).toHaveTextContent(label);
+      expect(requiredOperations().getByRole('checkbox', { name: label })).toBeChecked();
+    }
+    const plan = JSON.parse(download());
+    expect(plan).toEqual({
+      format: 'province-change-v1',
+      source: createHash('sha256')
+        .update(JSON.stringify([provinceId, [...modules].sort()]))
+        .digest('hex'),
+      modules: ['parts', 'procurement', 'rewards', 'rfq'],
+    });
+    await expectPurchaseGates(plan.modules);
+    expect(provinceProfile()).toBe(running);
+    expect(running.modules).toEqual(modules);
+    fireEvent.click(screen.getByRole('button', { name: undoSingleAddition }));
+    expect(getPlan()).toBeNull();
+    expect(await axe(container)).toHaveNoViolations();
+  });
+});
+
+it('requires both parts and rewards for purchase reversals even with another economic provider', async () => {
+  boot(['insurance', 'rewards', ...targetModules]);
+  await expectLocalOnly(async () => {
+    toggle('مدیریت موجودی انبار');
+    toggle('پاداش‌ها');
+    const partsOnly = JSON.parse(download()).modules;
+    expect(partsOnly).toEqual(['insurance', 'inventory', ...targetModules]);
+    await expectPurchaseGates(partsOnly);
+    const review = operationsReview();
+    expect(review.getByRole('button')).toHaveAccessibleName(
+      'بازگرداندن «پاداش‌ها» برای حفظ سوابق خرید، برگشت و صدور بیمه‌نامه',
+    );
+    toggle('پیگیری یک برگشت خرید من');
+    expect(getPlan()).toBeNull();
+    expect(within(screen.getByRole('alert')).getByRole('link')).toHaveAccessibleName('پاداش‌ها');
+    toggle('سفارش مستقیم قطعات');
+    const warning = screen.getByRole('alert');
+    expect(within(warning).getAllByRole('link')).toHaveLength(2);
+    expect(warning).not.toHaveTextContent(' یا ');
+    expect(review.getAllByRole('button')).toHaveLength(2);
+    fireEvent.click(review.getByRole('button', { name: restorePurchaseRewards }));
+    expect(getPlan()).toBeNull();
+    expect(within(screen.getByRole('alert')).getByRole('link')).toHaveAccessibleName(
+      'سفارش مستقیم قطعات',
+    );
+    fireEvent.click(review.getByRole('button', { name: restorePurchaseParts }));
+    expect(screen.queryByRole('alert')).toBeNull();
+    const restored = JSON.parse(download()).modules;
+    expect(restored).toEqual(['insurance', 'inventory', 'parts', 'procurement', 'rewards', 'rfq']);
+    await expectPurchaseGates(restored);
+  });
+});
+
+it('shows newly available purchase reads only in the projection when parts is added to rewards', async () => {
+  boot(['procurement', 'rewards', 'rfq']);
+  await expectLocalOnly(async () => {
+    toggle('سفارش مستقیم قطعات');
+    const review = operationsReview();
+    const added = review.getByText('عملیاتی که فعال می‌شوند').nextElementSibling;
+    for (const [, label] of ownerPurchaseOperations) {
+      expect(added).toHaveTextContent(label);
+      expect(requiredOperations().queryByRole('checkbox', { name: label })).toBeNull();
+    }
+    expect(review.queryByRole('button')).toBeNull();
+    expect(provinceProfile().modules).toEqual(['procurement', 'rewards', 'rfq']);
   });
 });
 
