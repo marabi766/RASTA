@@ -38,6 +38,7 @@ const MARKETPLACE = 'rasta_marketplace';
 const INVENTORY = 'rasta_inventory';
 const PROCUREMENT = 'rasta_procurement';
 const ASSET = 'rasta_asset';
+const SUPPLIER = 'rasta_supplier';
 const ECONOMIC = 'rasta_economic';
 const LEDGER_INDEX = 3;
 const PURCHASE_TRIGGER = 'ORDER_COMPLETED';
@@ -271,6 +272,42 @@ export function returnJourney(organizationId, i, amountMinor, purchaseFulfilment
   };
 }
 
+// Synthetic historical records only. A restored decision is read back from
+// the qualification row, never submitted to the service for a second review.
+/** @param {string} organizationId @param {number} i @returns {(FixtureRow & Record<string, unknown>)[]} */
+export function supplierJourney(organizationId, i) {
+  const supplierId = 'supplier-' + i;
+  const rejected = i === 1;
+  return [
+    {
+      organizationId,
+      id: supplierId,
+      displayName: 'تأمین‌کننده آزمایشی ' + i,
+      status: 'ACTIVE',
+      registeredBy: 'registrar-' + i,
+      registeredAt: '2026-11-01T00:00:00.000Z',
+      registeredCorrelationId: 'registration-' + i,
+      updatedAt: '2026-11-01T00:00:00.000Z',
+    },
+    {
+      organizationId,
+      supplierId,
+      id: 'qualification-' + i,
+      capability: 'GOODS_SUPPLY',
+      state: rejected ? 'REJECTED' : 'APPROVED',
+      statement: 'درخواست آزمایشی ' + i,
+      submittedBy: 'applicant-' + i,
+      submittedAt: '2026-11-02T00:00:00.000Z',
+      submittedCorrelationId: 'submission-' + i,
+      decidedBy: 'reviewer-' + i,
+      decidedAt: '2026-11-03T00:00:00.000Z',
+      decidedCorrelationId: 'decision-' + i,
+      decisionNote: 'یادداشت خصوصی آزمایشی ' + i,
+      rejectionReason: rejected ? 'نقص مدرک آزمایشی' : null,
+    },
+  ];
+}
+
 // Each tenant has its own synthetic rows in the selected check's table order.
 // No payment processor or workflow participates in this byte-for-byte check.
 /** @typedef {{purchaseRewards?: boolean, returnRefunds?: boolean, purchaseFulfilment?: boolean}} EvidenceOptions */
@@ -279,6 +316,8 @@ function transactions(database, { purchaseRewards, returnRefunds, purchaseFulfil
   return TENANTS.map((organizationId, i) => {
     const amountMinor = (FIRST_RIAL + BigInt(i)).toString();
     switch (database) {
+      case SUPPLIER:
+        return supplierJourney(organizationId, i);
       case MARKETPLACE:
         return returnJourney(organizationId, i, amountMinor, purchaseFulfilment).marketplace;
       case INVENTORY: {
@@ -540,6 +579,42 @@ function nonempty(value) {
 function utcMillis(value) {
   const time = typeof value === 'string' ? Date.parse(value) : NaN;
   return Number.isFinite(time) && new Date(time).toISOString() === value ? time : NaN;
+}
+
+// Exactly one submission per synthetic tenant. It must carry a complete
+// decision, even if its supplier still has an active registration.
+/** @param {string} organizationId @param {FixtureTable[]} tables @returns {string[]} */
+function supplierEvidence(organizationId, tables) {
+  const [supplier, qualification] = tables;
+  if (
+    tables.length !== 2 ||
+    !tenantRow(supplier, organizationId) ||
+    !tenantRow(qualification, organizationId) ||
+    qualification.supplierId !== supplier.id ||
+    !nonempty(qualification.capability) ||
+    !nonempty(qualification.submittedBy) ||
+    !nonempty(qualification.submittedCorrelationId) ||
+    (qualification.state !== 'APPROVED' && qualification.state !== 'REJECTED') ||
+    !nonempty(qualification.decidedBy) ||
+    qualification.decidedBy === qualification.submittedBy ||
+    !nonempty(qualification.decidedCorrelationId) ||
+    !(utcMillis(qualification.decidedAt) >= utcMillis(qualification.submittedAt)) ||
+    (qualification.state !== 'REJECTED' && qualification.rejectionReason !== null)
+  )
+    throw new Error();
+  const decision = [
+    organizationId,
+    supplier.id,
+    qualification.id,
+    qualification.capability,
+    qualification.state,
+    qualification.decidedBy,
+    qualification.decidedAt,
+    qualification.decidedCorrelationId,
+    qualification.decisionNote,
+    qualification.rejectionReason,
+  ];
+  return [organizationId, rowDigest(supplier), rowDigest(qualification), rowDigest(decision)];
 }
 
 // Each synthetic tenant has one RFQ and one quotation. Preserve the archived
@@ -993,6 +1068,7 @@ function fingerprints(
       : [];
   return records.map((tables, index) => {
     const organizationId = TENANTS[index];
+    if (database === SUPPLIER) return supplierEvidence(organizationId, tables);
     if (database === INVENTORY)
       return [organizationId, ...inventoryEvidence(organizationId, tables, deliveries)];
     if (database === MARKETPLACE) {
@@ -1034,8 +1110,17 @@ function fingerprints(
 }
 
 /**
+ * The disposable adapter only needs the previous plan when exercised
+ * directly. The rollback runner supplies its candidate separately.
+ * @typedef {import('./province-rollback-drill.mjs').RecoveryAdapter & {
+ *   tenantCount: number,
+ *   restore: (plan: import('./province-restore-drill.mjs').RecoveryPlan) => ReturnType<typeof restoreProvinceFixtures>
+ * }} OfflineAdapter
+ */
+
+/**
  * @param {string} root @param {string} profile @param {string} revision
- * @returns {Promise<import('./province-rollback-drill.mjs').RecoveryAdapter & {tenantCount: number}>}
+ * @returns {Promise<OfflineAdapter>}
  */
 export async function offlineRecovery(root, profile, revision) {
   const selection = await prepareBundle({ RASTA_PROVINCE_PROFILE: profile });

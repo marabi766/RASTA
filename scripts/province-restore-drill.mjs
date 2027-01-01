@@ -127,6 +127,11 @@ export function provinceRestoreFailure({ phase, database }, cleaned = false) {
     steps: [
       'Keep the isolated target offline. Preserve the source archives and trusted manifests unchanged.',
       action ?? 'Inspect the original private report and confirm where verification stopped.',
+      ...(phase === TRANSACTION_CHECK && database === SUPPLIER
+        ? [
+            'Check each tenant’s supplier and qualification against the pinned submission and decision, including the reviewer and decision time. Never replay registration, submission or review.',
+          ]
+        : []),
       ...(!cleaned
         ? [
             'After the run stops, verify ownership and use --cleanup-from with its original private report for the isolated target only. Stop if ownership or cleanup is uncertain.',
@@ -166,6 +171,7 @@ const INVENTORY = 'rasta_inventory';
 const PROCUREMENT = 'rasta_procurement';
 const ECONOMIC = 'rasta_economic';
 const ASSET = 'rasta_asset';
+const SUPPLIER = 'rasta_supplier';
 // In the combined drill each tenant buys from the other. The shipment's
 // order reference is the link. Free-form tracking references are not IDs.
 const PURCHASE_RECEIPT_SQL = `
@@ -601,6 +607,40 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
 ) ORDER BY tenant COLLATE "C"))
 FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
 
+// A human decision lives on the qualification itself. Pin all submissions
+// (including pending ones) and require at least one decided record per tenant.
+// Keep private notes inside the digest, bound to the reviewed submission.
+const SUPPLIER_SQL = `
+SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
+  (SELECT CASE WHEN bool_and((btrim(t.id) <> '') IS TRUE)
+     THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
+     FROM public.supplier t WHERE t.organization_id = tenant),
+  (SELECT CASE WHEN bool_and((
+       btrim(t.id) <> '' AND t.capability IS NOT NULL AND btrim(t.submitted_by) <> ''
+       AND t.submitted_at IS NOT NULL AND btrim(t.submitted_correlation_id) <> ''
+       AND EXISTS (
+         SELECT 1 FROM public.supplier s
+         WHERE s.organization_id = t.organization_id AND s.id = t.supplier_id
+       )
+       AND (
+         (t.state = 'SUBMITTED' AND t.decided_by IS NULL AND t.decided_at IS NULL
+           AND t.decided_correlation_id IS NULL AND t.decision_note IS NULL AND t.rejection_reason IS NULL)
+         OR (t.state IN ('APPROVED', 'REJECTED') AND btrim(t.decided_by) <> ''
+           AND t.decided_by <> t.submitted_by AND t.decided_at >= t.submitted_at
+           AND btrim(t.decided_correlation_id) <> ''
+           AND (t.state = 'REJECTED' OR t.rejection_reason IS NULL))
+       )
+     ) IS TRUE)
+     THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
+     FROM public.qualification t WHERE t.organization_id = tenant),
+  (SELECT encode(sha256(convert_to(jsonb_agg(jsonb_build_array(
+       q.organization_id, q.supplier_id, q.id, q.capability, q.state, q.decided_by,
+       q.decided_at, q.decided_correlation_id, q.decision_note, q.rejection_reason
+     ) ORDER BY q.id COLLATE "C")::text, 'UTF8')), 'hex')
+     FROM public.qualification q WHERE q.organization_id = tenant AND q.state IN ('APPROVED', 'REJECTED'))
+) ORDER BY tenant COLLATE "C"))
+FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
+
 // The isolated source runner saves the second element of each result under
 // transactions[database] before export. Only digests leave PostgreSQL.
 // Require non-null digests for every selected check and both tenants.
@@ -610,6 +650,7 @@ export const TRANSACTION_CHECKS = new Map([
   [PROCUREMENT, { columns: 7, sql: PROCUREMENT_SQL }],
   [ECONOMIC, { columns: 4, sql: economicSql() }],
   [ASSET, { columns: 4, sql: INSURANCE_SQL }],
+  [SUPPLIER, { columns: 3, sql: SUPPLIER_SQL }],
 ]);
 
 // Derive the evidence required from shared services from the validated profile.
@@ -1351,7 +1392,7 @@ export async function restoreProvinceFixtures(
       throw new Error();
     }
     for (const [database, { columns, purchaseRewards, purchaseFulfilment }] of checks) {
-      if (!source && database !== ASSET && !purchaseRewards) continue;
+      if (!source && database !== ASSET && database !== SUPPLIER && !purchaseRewards) continue;
       const evidence = source?.transactions?.[database];
       if (!validFingerprints(evidence, columns)) {
         if (database === ASSET) checking(INSURANCE_CHECK, ASSET);
@@ -1366,7 +1407,7 @@ export async function restoreProvinceFixtures(
           );
         else if (source && database === ECONOMIC && !stageEvidence(evidence, PAYMENT_COLUMNS))
           checking(RECONCILIATION_CHECK, ECONOMIC);
-        else if (purchaseRewards) checking(TRANSACTION_CHECK, database);
+        else if (purchaseRewards || database === SUPPLIER) checking(TRANSACTION_CHECK, database);
         throw new Error();
       }
     }

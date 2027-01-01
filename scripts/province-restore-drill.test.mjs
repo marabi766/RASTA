@@ -29,6 +29,7 @@ import {
   paymentFingerprints,
   quotationReceiptDigest,
   returnJourney,
+  supplierJourney,
 } from './province-offline-recovery.mjs';
 import {
   provinceRestoreFailure,
@@ -68,6 +69,7 @@ test('snapshot queries fingerprint each transaction table separately for both fi
       ],
     ],
     ['rasta_asset', ['insurance_policy', 'insurance_claim', 'insurance_claim_document', 'asset']],
+    ['rasta_supplier', ['supplier', 'qualification']],
   ]);
   assert.deepEqual([...TRANSACTION_CHECKS.keys()], [...tables.keys()]);
   for (const [database, { sql, columns }] of TRANSACTION_CHECKS) {
@@ -77,7 +79,8 @@ test('snapshot queries fingerprint each transaction table separately for both fi
       scoped.map((match) => match[1]),
       tables.get(database),
     );
-    assert.equal(columns, scoped.length + Number(database === 'rasta_marketplace'));
+    const extraProjection = database === 'rasta_marketplace' || database === 'rasta_supplier';
+    assert.equal(columns, scoped.length + Number(extraProjection));
     assert.equal(sql.match(/encode\(sha256\(convert_to\(jsonb_agg/g)?.length, columns);
     assert.deepEqual(
       [...sql.matchAll(/jsonb_agg\(to_jsonb\(t\) ORDER BY t\.(\w+) COLLATE "C"\)/g)].map(
@@ -157,6 +160,9 @@ const planner = fileURLToPath(new URL('./province-bundle-plan.mjs', import.meta.
 const project = 'restore-drill-0123456789abcdef';
 const modules = ['parts', 'procurement', 'rfq'];
 const profile = JSON.stringify({ provinceId: 'آزمایش', modules });
+// Marker-only rehearsal is still supported for profiles without supplier,
+// fulfilment, purchase rewards or insurance transaction requirements.
+const markerProfile = JSON.stringify({ provinceId: 'آزمایش', modules: ['rewards'] });
 const stocked = JSON.stringify({ provinceId: 'آزمایش', modules: [...modules, 'inventory'] });
 const rewarded = JSON.stringify({ provinceId: 'آزمایش', modules: [...modules, 'rewards'] });
 const insured = JSON.stringify({ provinceId: 'آزمایش', modules: [...modules, 'insurance'] });
@@ -174,6 +180,7 @@ const journeys = tenants.map((org, i) => returnJourney(org, i, paymentMinor.toSt
 /** @typedef {{organizationId: string, id?: string, purchaseOrderId?: string} & Record<string, unknown>} TestRow */
 /** @type {Record<string, TestRow[][]>} */
 const records = {
+  rasta_supplier: tenants.map(supplierJourney),
   rasta_marketplace: journeys.map(({ marketplace }) => marketplace),
   rasta_procurement: tenants.map((organizationId, i) => [
     { organizationId, id: 'request-' + i, aggregationId: 'group-' + i, productId: 'product-' + i },
@@ -252,7 +259,7 @@ function fingerprints(rows) {
   return rows.map((tables) => {
     const org = tables.find((row) => row !== null)?.organizationId ?? null;
     const evidence = [org, ...tables.map(hash)];
-    const [order, , request] = tables;
+    const [order, qualification, request] = tables;
     const refund = tables.at(-1);
     if (order?.economicTransactionId && request) {
       evidence.push(
@@ -267,6 +274,20 @@ function fingerprints(rows) {
           order.totalAmountMinor,
         ]),
       );
+    } else if (tables.length === 2 && qualification?.supplierId) {
+      const decision = [
+        org,
+        qualification.supplierId,
+        qualification.id,
+        qualification.capability,
+        qualification.state,
+        qualification.decidedBy,
+        qualification.decidedAt,
+        qualification.decidedCorrelationId,
+        qualification.decisionNote,
+        qualification.rejectionReason,
+      ];
+      return [org, hash([tables[0]]), hash([qualification]), hash([decision])];
     } else if (refund?.sourceType === 'RETURN_REQUEST') {
       const { transaction, settlement } = /** @type {typeof journeys[number]['refund']} */ (refund);
       evidence.push(
@@ -327,6 +348,10 @@ const stockedTargets = [
 ].sort((a, b) => a.service.localeCompare(b.service));
 const [first, second] = databases;
 const last = databases[databases.length - 1];
+const markerDatabases = databases.filter(
+  (db) => !['rasta_marketplace', 'rasta_procurement', 'rasta_supplier'].includes(db),
+);
+const lastMarker = markerDatabases[markerDatabases.length - 1];
 // Both offline transports return all rows, so require the same unfiltered SQL.
 const markerReadback =
   /json_agg\(json_build_array\(organization_id, marker\) ORDER BY organization_id COLLATE "C"\)\)\s+FROM public\.province_restore_marker;$/;
@@ -335,21 +360,28 @@ const markerReadback =
 function manifest(source, ...args) {
   return execFileSync(process.execPath, [planner, ...args], {
     env: { RASTA_PROVINCE_PROFILE: source },
-    input: JSON.stringify([...databases].reverse()),
+    input: JSON.stringify([...(source === markerProfile ? markerDatabases : databases)].reverse()),
     encoding: 'utf8',
     timeout: 15_000,
   });
 }
 
 /** @param {import('node:test').TestContext} t @param {'clean' | 'swap' | 'extra' | 'missing'} [markers] */
-function fixture(t, markers = 'clean', source = profile, versioned = false, tables = records) {
+function fixture(
+  t,
+  markers = 'clean',
+  source = markerProfile,
+  versioned = false,
+  tables = records,
+) {
   const root = mkdtempSync(join(process.cwd(), '.province-drill-'));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const directory = join(root, 'archives');
   mkdirSync(directory);
   const attempts = tables.rasta_asset && insuranceAttempts();
   const trusted = versioned && transactionEvidence(tables, attempts);
-  for (const db of databases) {
+  const targets = source === markerProfile ? markerDatabases : databases;
+  for (const db of targets) {
     const rows = [
       ['ORG-DRILL-A', db + '/ORG-DRILL-A'],
       ['ORG-DRILL-B', db + '/ORG-DRILL-B'],
@@ -384,7 +416,7 @@ function fixture(t, markers = 'clean', source = profile, versioned = false, tabl
   // binary stdin to a local Node child, then readback inspects its output file.
   const runner = createProcessRunner({ report: {}, persist: () => {}, cwd: root, env: {} });
   const state = {
-    inventory: [...databases].reverse(),
+    inventory: [...targets].reverse(),
     calls: 0,
     /** @type {string[]} */
     restores: [],
@@ -401,14 +433,14 @@ function fixture(t, markers = 'clean', source = profile, versioned = false, tabl
     assert.equal(privateOutput, true);
     if (args[3] === 'createdb') {
       assert.deepEqual(args.slice(-3), ['--template=template0', '--', database]);
-      assert.ok(databases.includes(database) && !state.inventory.includes(database));
+      assert.ok(targets.includes(database) && !state.inventory.includes(database));
       state.inventory.push(database);
       return '';
     }
     assert.deepEqual(args.slice(-4), ['-U', 'rasta', '-d', database]);
     if (args[3] === 'pg_restore') {
       state.restores.push(database);
-      assert.ok(databases.includes(database));
+      assert.ok(targets.includes(database));
       assert.ok(Buffer.isBuffer(input));
       assert.ok(args.includes('--single-transaction') && args.includes('--exit-on-error'));
       assert.ok(!args.includes('--create') && !args.includes('--clean'));
@@ -431,10 +463,11 @@ function fixture(t, markers = 'clean', source = profile, versioned = false, tabl
     assert.ok(typeof input === 'string');
     if (input === DATABASES_SQL) {
       assert.equal(database, 'postgres');
-      if (state.replaceAfterCheck) writeFileSync(join(directory, last + '.dump'), 'changed');
+      if (state.replaceAfterCheck)
+        writeFileSync(join(directory, targets.at(-1) + '.dump'), 'changed');
       return JSON.stringify(state.inventory);
     }
-    assert.ok(databases.includes(database));
+    assert.ok(targets.includes(database));
     const file = join(root, database);
     if (input.includes('pg_catalog.pg_class')) return JSON.stringify([database, !existsSync(file)]);
     const data = JSON.parse(readFileSync(file, 'utf8'));
@@ -448,6 +481,8 @@ function fixture(t, markers = 'clean', source = profile, versioned = false, tabl
         return JSON.stringify([database, insuranceReadback(input, data.records, data.attempts)]);
       if (database === 'rasta_procurement')
         return JSON.stringify([database, procurementReadback(input, data.records)]);
+      if (database === 'rasta_supplier')
+        return JSON.stringify([database, supplierReadback(input, data.records)]);
       return JSON.stringify([database, fingerprints(data.records)]);
     }
     assert.match(input, markerReadback);
@@ -662,6 +697,182 @@ function recoveryPlan(source) {
     requiredRestores,
   };
 }
+
+const supplierFailure = {
+  message: 'Province restore drill failed during transaction check.',
+  provinceFailure: provinceRestoreFailure({
+    phase: 'transaction check',
+    database: 'rasta_supplier',
+  }),
+};
+
+test('supplier evidence follows direct orders, grouped demands and confidential RFQ profiles', async (t) => {
+  for (const enabled of [
+    ['parts'],
+    ['procurement'],
+    ['procurement', 'rfq'],
+    modules,
+    ['rewards'],
+    ['insurance'],
+  ]) {
+    const source = JSON.stringify({ provinceId: 'آزمایش', modules: enabled });
+    const plan = await provinceBundlePlan({ RASTA_PROVINCE_PROFILE: source });
+    assert.ok(!('error' in plan));
+    assert.equal(
+      plan.services.includes('supplier'),
+      enabled.includes('parts') || enabled.includes('procurement'),
+    );
+    assert.deepEqual(
+      transactionChecksFor(plan).get('rasta_supplier'),
+      plan.services.includes('supplier') ? TRANSACTION_CHECKS.get('rasta_supplier') : undefined,
+    );
+    if (plan.services.includes('supplier')) {
+      const targets = requiredRestores.filter(({ service }) => plan.services.includes(service));
+      const { supplierFile } = await offlineRestore(t, source, targets);
+      assert.deepEqual(
+        JSON.parse(readFileSync(supplierFile, 'utf8')).records,
+        records.rasta_supplier,
+      );
+    }
+  }
+});
+
+test('supplier profiles refuse marker-only or incomplete tenant decision pins before startup', async (t) => {
+  const { bundle, drill, state } = fixture(t, 'clean', profile, true);
+  const trusted = JSON.parse(bundle.restoreManifest);
+  let started = false;
+  const runner = {
+    ...drill,
+    async startFresh() {
+      started = true;
+    },
+  };
+  const pins = transactions.rasta_supplier;
+  for (const evidence of [
+    undefined,
+    [pins[0]],
+    pins.toReversed(),
+    pins.map((row) => row.slice(0, 3)),
+    [pins[0], pins[1].with(3, '')],
+  ]) {
+    const restoreManifest = JSON.stringify({
+      ...trusted,
+      transactions: { ...trusted.transactions, rasta_supplier: evidence },
+    });
+    await assert.rejects(
+      restoreProvinceFixtures({ ...bundle, restoreManifest }, runner, recoveryPlan(profile)),
+      supplierFailure,
+    );
+  }
+  await assert.rejects(
+    restoreProvinceDrill({ ...bundle, restoreManifest: trusted.restoreManifest }, runner),
+    supplierFailure,
+  );
+  assert.equal(started, false);
+  assert.equal(state.calls, 0);
+});
+
+// Run all three supplier aggregates over the restored fixture. Only SQL
+// dialect and JSON formatting differ from the read-only PostgreSQL query.
+/** @param {string} sql @param {TestRow[][]} rows @returns {(string | null)[][]} */
+function supplierReadback(sql, rows) {
+  const db = new DatabaseSync(':memory:');
+  try {
+    const columns = sql
+      .slice(sql.indexOf('(SELECT CASE'), sql.indexOf('\n) ORDER BY tenant'))
+      .replaceAll('public.', '')
+      .replaceAll('bool_and(', 'min(')
+      .replaceAll('btrim(', 'trim(')
+      .replaceAll('encode(sha256(convert_to(', 'sha256(')
+      .replaceAll("::text, 'UTF8')), 'hex')", ')')
+      .replaceAll('jsonb_agg(', 'json_group_array(')
+      .replaceAll('jsonb_build_array(', 'json_array(')
+      .replaceAll('to_jsonb(t)', 'json(t.original)')
+      .replaceAll('COLLATE "C"', 'COLLATE BINARY');
+    // PostgreSQL jsonb_agg returns NULL for an empty input.
+    db.function('sha256', (value) =>
+      typeof value === 'string' && value !== '[]'
+        ? createHash('sha256').update(value).digest('hex')
+        : null,
+    );
+    const query = db.prepare(`
+      WITH tenants(tenant) AS (VALUES ($a), ($b)),
+           supplier AS (
+             SELECT value AS original, value ->> 'id' AS id, value ->> 'organizationId' AS organization_id
+             FROM json_each($suppliers)
+           ),
+           qualification AS (
+             SELECT value AS original, value ->> 'id' AS id, value ->> 'organizationId' AS organization_id,
+                    value ->> 'supplierId' AS supplier_id, value ->> 'capability' AS capability,
+                    value ->> 'state' AS state, value ->> 'submittedBy' AS submitted_by,
+                    value ->> 'submittedAt' AS submitted_at, value ->> 'submittedCorrelationId' AS submitted_correlation_id,
+                    value ->> 'decidedBy' AS decided_by, value ->> 'decidedAt' AS decided_at,
+                    value ->> 'decidedCorrelationId' AS decided_correlation_id,
+                    value ->> 'decisionNote' AS decision_note, value ->> 'rejectionReason' AS rejection_reason
+             FROM json_each($qualifications)
+           )
+      SELECT json_array(tenant, ${columns}) AS evidence FROM tenants ORDER BY tenant`);
+    return query
+      .all({
+        a: tenants[0],
+        b: tenants[1],
+        suppliers: JSON.stringify(rows.map(([supplier]) => supplier)),
+        qualifications: JSON.stringify(rows.flatMap(([, ...submissions]) => submissions)),
+      })
+      .map(({ evidence }) => JSON.parse(String(evidence)));
+  } finally {
+    db.close();
+  }
+}
+
+test('supplier SQL pins all submissions and only complete decisions linked to the same tenant', () => {
+  const check = TRANSACTION_CHECKS.get('rasta_supplier');
+  assert.ok(check);
+  assert.doesNotMatch(check.sql, /\b(?:insert|update|delete|merge|truncate|alter|drop|call)\b/i);
+  const [[supplier, submission], other] = records.rasta_supplier;
+  const [firstPin, otherPin] = transactions.rasta_supplier;
+  assert.deepEqual(supplierReadback(check.sql, records.rasta_supplier), [firstPin, otherPin]);
+  const pending = {
+    ...submission,
+    id: 'pending',
+    state: 'SUBMITTED',
+    decidedBy: null,
+    decidedAt: null,
+    decidedCorrelationId: null,
+    decisionNote: null,
+  };
+  const [mixed] = supplierReadback(check.sql, [[supplier, submission, pending], other]);
+  assert.notEqual(mixed[2], null);
+  assert.notEqual(mixed[2], firstPin[2]);
+  assert.equal(mixed[3], firstPin[3]);
+  assert.equal(supplierReadback(check.sql, [[supplier, pending], other])[0][3], null);
+  for (const change of [
+    { supplierId: other[0].id },
+    { organizationId: tenants[1] },
+    { decidedBy: null },
+    { decidedBy: submission.submittedBy },
+    { decidedAt: supplier.registeredAt },
+    { decidedCorrelationId: '' },
+    { rejectionReason: 'private' },
+    { state: 'SUBMITTED' },
+  ]) {
+    const [invalid] = supplierReadback(check.sql, [
+      [supplier, { ...submission, ...change }],
+      other,
+    ]);
+    assert.equal(invalid[2], null);
+  }
+});
+
+test('another tenant’s decision pin fails even with intact supplier and submission pins, without replay', async (t) => {
+  const source = fixture(t, 'clean', profile, true);
+  const trusted = JSON.parse(source.bundle.restoreManifest);
+  const [a, b] = trusted.transactions.rasta_supplier;
+  a[3] = b[3];
+  source.bundle.restoreManifest = JSON.stringify(trusted);
+  await assert.rejects(disposable(source).restore(recoveryPlan(profile)), supplierFailure);
+  assert.deepEqual(source.state.restores, databases);
+});
 
 test('quotation evidence follows the procurement service selected by the profile', async () => {
   for (const enabled of [['parts'], ['parts', 'procurement'], modules]) {
@@ -2396,12 +2607,80 @@ async function offlineRestore(t, source, targets = requiredRestores) {
   return {
     restored,
     file: join(root, 'restored', 'rasta_asset', 'rows.json'),
+    supplierFile: join(root, 'restored', 'rasta_supplier', 'rows.json'),
     marketplaceFile: join(root, 'restored', 'rasta_marketplace', 'rows.json'),
     inventoryFile: join(root, 'restored', 'rasta_inventory', 'rows.json'),
     procurementFile: join(root, 'restored', 'rasta_procurement', 'rows.json'),
     economicFile: join(root, 'restored', 'rasta_economic', 'rows.json'),
   };
 }
+
+const privateSupplierEvidence =
+  /reviewer-[01]|applicant-[01]|qualification-[01]|یادداشت خصوصی|نقص مدرک|decisionNote|decidedBy/;
+
+test('offline supplier restore keeps approved and rejected submissions private and never replays decisions', async (t) => {
+  const { restored, supplierFile } = await offlineRestore(t, profile);
+  const original = readFileSync(supplierFile, 'utf8');
+  const {
+    rows,
+    records: [a, b],
+  } = JSON.parse(original);
+  for (const [index, [supplier, submission]] of [a, b].entries()) {
+    assert.equal(supplier.organizationId, tenants[index]);
+    assert.equal(submission.organizationId, tenants[index]);
+    assert.equal(submission.supplierId, supplier.id);
+    assert.equal(submission.state, index === 0 ? 'APPROVED' : 'REJECTED');
+    assert.notEqual(submission.decidedBy, submission.submittedBy);
+    assert.ok(submission.decidedAt >= submission.submittedAt && submission.decidedCorrelationId);
+  }
+  assert.doesNotMatch(JSON.stringify(restored), privateSupplierEvidence);
+  const [supplier, submission] = a;
+  const { state, decidedBy, decidedAt, decidedCorrelationId, decisionNote, rejectionReason } = b[1];
+  const foreignDecision = {
+    state,
+    decidedBy,
+    decidedAt,
+    decidedCorrelationId,
+    decisionNote,
+    rejectionReason,
+  };
+  const missingDecision = {
+    state: 'SUBMITTED',
+    decidedBy: null,
+    decidedAt: null,
+    decidedCorrelationId: null,
+    decisionNote: null,
+    rejectionReason: null,
+  };
+  for (const changed of [
+    [supplier],
+    [{ ...supplier, displayName: b[0].displayName }, submission],
+    [supplier, b[1]],
+    [supplier, { ...submission, supplierId: b[0].id }],
+    [supplier, { ...submission, statement: b[1].statement }],
+    [supplier, { ...submission, ...missingDecision }],
+    [supplier, { ...submission, ...foreignDecision }],
+    [supplier, { ...submission, decidedBy: null }],
+    [supplier, { ...submission, decidedBy: submission.submittedBy }],
+    [supplier, { ...submission, decidedAt: null }],
+    [supplier, { ...submission, decidedCorrelationId: null }],
+    [supplier, { ...submission, decisionNote: null }],
+  ]) {
+    const damaged = JSON.stringify({ rows, records: [changed, b] });
+    writeFileSync(supplierFile, damaged);
+    await assert.rejects(restored.recheck(), (error) => {
+      assert.doesNotMatch(JSON.stringify(error), privateSupplierEvidence);
+      assert.ok(error instanceof Error && 'provinceFailure' in error);
+      assert.equal(error.message, supplierFailure.message);
+      assert.deepEqual(error.provinceFailure, supplierFailure.provinceFailure);
+      return true;
+    });
+    assert.equal(readFileSync(supplierFile, 'utf8'), damaged);
+  }
+  writeFileSync(supplierFile, original);
+  await restored.recheck();
+  assert.equal(readFileSync(supplierFile, 'utf8'), original);
+});
 
 test('both restored purchases retain consumed stock, outbound delivery and buyer receipt without replay', async (t) => {
   const { restored, marketplaceFile, inventoryFile, economicFile } = await offlineRestore(
@@ -4147,13 +4426,13 @@ test('restored reward statements through the customer API', async (t) => {
 test('round-trips both tenants for the selected owners using pinned binary stdin', async (t) => {
   const { bundle, drill, state } = fixture(t);
   state.replaceAfterCheck = true;
-  assert.deepEqual(await restoreProvinceDrill(bundle, drill), { databases });
-  assert.deepEqual(state.restores, databases);
+  assert.deepEqual(await restoreProvinceDrill(bundle, drill), { databases: markerDatabases });
+  assert.deepEqual(state.restores, markerDatabases);
 });
 
 test('same-length corruption of the final archive prevents all destination commands', async (t) => {
   const { bundle, drill, state } = fixture(t);
-  const path = join(bundle.directory, last + '.dump');
+  const path = join(bundle.directory, lastMarker + '.dump');
   const bytes = readFileSync(path);
   bytes[bytes.length - 1] ^= 1;
   writeFileSync(path, bytes);
@@ -4163,7 +4442,7 @@ test('same-length corruption of the final archive prevents all destination comma
 
 test('both manifests must bind the destination profile even for identical services', async (t) => {
   const { bundle, drill, state } = fixture(t);
-  const other = JSON.stringify({ provinceId: 'نمونه', modules });
+  const other = JSON.stringify({ ...JSON.parse(markerProfile), provinceId: 'نمونه' });
   await assert.rejects(
     restoreProvinceDrill({ ...bundle, profile: other }, drill),
     /during preflight/,
@@ -4182,7 +4461,7 @@ test('both manifests must bind the destination profile even for identical servic
 test('unexpected source target, duplicate key or non-drill project never reaches runner', async (t) => {
   const { bundle, drill, state } = fixture(t);
   for (const restoreManifest of [
-    bundle.restoreManifest.replace(last, 'rasta_insurance'),
+    bundle.restoreManifest.replace(lastMarker, 'rasta_insurance'),
     bundle.restoreManifest.replace('{', '{"targets": [],'),
   ]) {
     await assert.rejects(
@@ -4202,7 +4481,7 @@ test('extra infrastructure database or occupied last target blocks every restore
   state.inventory.push('keycloak');
   await assert.rejects(restoreProvinceDrill(bundle, drill), /destination check/);
   state.inventory.pop();
-  writeFileSync(join(root, last), 'occupied');
+  writeFileSync(join(root, lastMarker), 'occupied');
   await assert.rejects(restoreProvinceDrill(bundle, drill), /destination check/);
   assert.deepEqual(state.restores, []);
 });
@@ -4442,7 +4721,12 @@ if (args[0] === 'compose') {
 `;
 
 /** @param {import('node:test').TestContext} t @param {'clean' | 'extra'} [markers] */
-function guardedFixture(t, markers = 'clean', versioned = false, source = profile) {
+function guardedFixture(
+  t,
+  markers = 'clean',
+  versioned = false,
+  source = versioned ? profile : markerProfile,
+) {
   const { root, bundle } = fixture(t, markers, source, versioned);
   const trusted = join(root, 'trusted');
   mkdirSync(trusted, { mode: 0o700 });
@@ -4547,6 +4831,8 @@ const restoredDatabase = (db) => [
   'marker ' + db + '/ORG-DRILL-A',
   'marker ' + db + '/ORG-DRILL-B',
 ];
+const markerCreated = markerDatabases.map((db) => 'create ' + db);
+const markerRestored = markerDatabases.flatMap(restoredDatabase);
 const restored = databases.flatMap(restoredDatabase);
 
 const EXPOSURE_DAMAGE = /** @type {const} */ ([
@@ -4667,6 +4953,7 @@ function verifyReadbacks(operations, passes) {
     'transactions rasta_economic',
     'transactions rasta_marketplace',
     'transactions rasta_procurement',
+    'transactions rasta_supplier',
   ];
   // Selection and the launcher check each pin economic evidence before startup.
   const withBootChecks = (/** @type {string[]} */ full) => {
@@ -5135,6 +5422,27 @@ for (const fault of ['missing dump', 'different profile', 'wrong-owner']) {
   });
 }
 
+test('guarded snapshot CLI rejects another tenant’s supplier decision before selection', (t) => {
+  const { execute, trusted, bundle, root } = guardedFixture(t, 'clean', true);
+  const [a, b] = transactions.rasta_supplier;
+  writeFileSync(join(trusted, 'restore-manifest.json'), bundle.restoreManifest.replace(a[3], b[3]));
+  const result = execute();
+  const steps = verifySnapshotFailure(result, 'transaction check', 'rasta_supplier');
+  assert.match(steps, /supplier and qualification against the pinned submission and decision/);
+  assert.match(steps, /Never replay registration, submission or review/);
+  assert.doesNotMatch(
+    JSON.stringify(result.report) + result.stdout + result.stderr,
+    privateSupplierEvidence,
+  );
+  assert.equal(result.report.cleanup.passed, true);
+  assert.equal(existsSync(join(root, 'boots')), false);
+  assert.deepEqual(
+    result.operations.filter((op) => op.startsWith('restore ')),
+    databases.map((db) => 'restore ' + db),
+  );
+  assert.equal(result.operations.at(-1), 'transactions rasta_supplier');
+});
+
 test('guarded snapshot CLI rejects payment evidence from the other tenant before selection', (t) => {
   const { execute, trusted, bundle } = guardedFixture(t, 'clean', true);
   const [a, b] = transactions.rasta_economic;
@@ -5205,9 +5513,9 @@ test('guarded provincial CLI journals only selected restores and verifies both t
   const { report, operations, status, stderr } = execute();
   assert.equal(status, 0, stderr);
   assert.equal(report.passed, true);
-  assert.deepEqual(report.province, { databases });
+  assert.deepEqual(report.province, { databases: markerDatabases });
   assert.deepEqual(report.databases, []);
-  assert.deepEqual(operations, ['up', ...created, ...restored]);
+  assert.deepEqual(operations, ['up', ...markerCreated, ...markerRestored]);
 });
 
 test('guarded provincial CLI rejects a third organization and cleans without recording recovery', (t) => {
@@ -5223,7 +5531,7 @@ test('guarded provincial CLI rejects a third organization and cleans without rec
   assert.equal(summary.databases, 0);
   assert.deepEqual(operations, [
     'up',
-    ...created,
+    ...markerCreated,
     ...restoredDatabase(first),
     'marker ' + first + '/ORG-DRILL-C',
   ]);
@@ -5236,7 +5544,7 @@ test('guarded provincial CLI stops on second restore and cleans without publishi
   assert.equal(status, 1);
   assert.equal(report.passed, false);
   assert.equal(report.province, undefined);
-  assert.deepEqual(operations, ['up', ...created, ...restored.slice(0, 4)]);
+  assert.deepEqual(operations, ['up', ...markerCreated, ...markerRestored.slice(0, 4)]);
 });
 
 test('guarded provincial CLI refuses an existing database before creating or restoring any', (t) => {
@@ -5260,7 +5568,7 @@ test('guarded provincial CLI rejects redirected trust before startup', (t) => {
 
 test('guarded provincial CLI never regenerates a trusted digest for changed archives', (t) => {
   const { bundle, execute } = guardedFixture(t);
-  writeFileSync(join(bundle.directory, last + '.dump'), gzipSync('[]'));
+  writeFileSync(join(bundle.directory, lastMarker + '.dump'), gzipSync('[]'));
   const { report, operations, status } = execute();
   assert.equal(status, 1);
   assert.equal(report.passed, false);
@@ -5299,6 +5607,10 @@ test('guarded provincial CLI rejects an unconfirmed cleanup even after all readb
   assert.deepEqual(report.cleanup.leftovers, ['volume']);
   assert.equal(report.provinceFailure.phase, 'cleanup');
   assert.match(report.provinceFailure.steps.join('\n'), /verify ownership and use --cleanup-from/);
-  assert.deepEqual(report.province, { databases }, 'restore must finish before cleanup fails');
-  assert.deepEqual(operations, ['up', ...created, ...restored]);
+  assert.deepEqual(
+    report.province,
+    { databases: markerDatabases },
+    'restore must finish before cleanup fails',
+  );
+  assert.deepEqual(operations, ['up', ...markerCreated, ...markerRestored]);
 });
