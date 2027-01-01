@@ -890,6 +890,7 @@ const candidateProfile = {
 const profileFile = (value: unknown = candidateProfile): File =>
   new File([JSON.stringify(value, null, 2) + '\n'], 'private-candidate.json');
 const sourceLabel = 'انتخاب فایل نمایهٔ مبدأ';
+const retrySource = { name: 'تلاش دوباره برای خواندن فایل نمایهٔ مبدأ' };
 const sourceMatched = /نمایهٔ مبدأ با محدودهٔ مجاز و فهرست پشتیبان هم‌خوان است/;
 const sourceMismatch = /نمایهٔ مبدأ با محدودهٔ مجاز و فهرست پشتیبان هم‌خوان نیست/;
 const sourceProfileText =
@@ -976,15 +977,6 @@ describe('standalone province-rollback-drill.mjs output', () => {
     const sharedCandidate = 'انتخاب فایل چکیدهٔ ساخت پیشنهادی برای هر دو گزارش';
     const retryPrevious = { name: 'تلاش دوباره برای خواندن فایل چکیدهٔ ساخت قبلی' + suffix };
     const retryReplaced = { name: 'تلاش دوباره برای خواندن فایل چکیدهٔ ساخت جایگزین‌شده' + suffix };
-
-    function interruptRead(): void {
-      jest.spyOn(FileReader.prototype, 'readAsArrayBuffer').mockImplementationOnce(function (
-        this: FileReader,
-      ) {
-        this.dispatchEvent(new ProgressEvent('abort'));
-        this.dispatchEvent(new ProgressEvent('loadend'));
-      });
-    }
 
     async function chooseReports(
       input: HTMLElement,
@@ -1403,6 +1395,7 @@ describe('standalone province-rollback-drill.mjs output', () => {
         .mockRejectedValueOnce(new Error('private-source-failure'));
       select(screen.getByLabelText(sourceLabel), sourceFile());
       await screen.findByText(/خواندن یا بررسی نمایهٔ مبدأ ممکن نشد/);
+      expect(screen.queryByRole('button', retrySource)).toBeNull();
       expect(screen.queryByText(sourceMatched)).toBeNull();
       expect(container.innerHTML).not.toContain('private-source');
       expectUnavailable();
@@ -3256,6 +3249,15 @@ function selectPendingFile(picker: HTMLElement, evidence: File): () => Promise<v
   return holdFileRead(() => select(picker, evidence));
 }
 
+function interruptRead(): void {
+  jest.spyOn(FileReader.prototype, 'readAsArrayBuffer').mockImplementationOnce(function (
+    this: FileReader,
+  ) {
+    this.dispatchEvent(new ProgressEvent('abort'));
+    this.dispatchEvent(new ProgressEvent('loadend'));
+  });
+}
+
 function holdFileRead(start: () => void): () => Promise<void> {
   let finish!: () => Promise<void>;
   jest.spyOn(FileReader.prototype, 'readAsArrayBuffer').mockImplementationOnce(function (
@@ -3316,6 +3318,104 @@ describe('local recovery review checklist', () => {
     await screen.findByLabelText(expectedPin);
     return picker;
   };
+
+  it('retries the same local source profile and binds its exact bytes to the current manifest', async () => {
+    const { input, container } = open();
+    await load(input);
+    await verifySet();
+    await verifyBuildsAndProfile();
+    const original = contents();
+    const picker = screen.getByLabelText(sourceLabel);
+    const reformatted = sourceProfileText.trimEnd();
+    const selected = sourceFile(reformatted);
+    const reads = jest.spyOn(selected, 'slice');
+    interruptRead();
+    select(picker, selected);
+    const retry = await screen.findByRole('button', retrySource);
+    expect(retry).toHaveAccessibleDescription(/خواندن همین فایل/);
+    expect(picker).toHaveAttribute('aria-invalid', 'true');
+    expect(screen.queryByText(sourceMatched)).toBeNull();
+    expect(link()).toBeNull();
+    expect(container.innerHTML).not.toContain(selected.name);
+
+    const finish = holdFileRead(() => fireEvent.click(retry));
+    expect(picker).toHaveFocus();
+    expect(screen.getByText(/در حال بررسی نمایهٔ مبدأ/)).toBeVisible();
+    expect(screen.queryByRole('button', retrySource)).toBeNull();
+    expect(link()).toBeNull();
+    await act(finish);
+    expect(await screen.findByText(sourceMatched)).toBeVisible();
+    expect(reads).toHaveBeenCalledTimes(2);
+    expect(picker).toHaveAttribute('aria-invalid', 'false');
+    expect(screen.queryByRole('button', retrySource)).toBeNull();
+    expect(contents()).toBe(
+      original.replace(sourceReference(backup), sourceReference(backup, reformatted)),
+    );
+  });
+
+  it('blocks malformed and mismatched source profiles after a failed read and retry', async () => {
+    const { input, container } = open();
+    await load(input);
+    await verifySet();
+    await verifyBuildsAndTarget();
+    const picker = screen.getByLabelText(sourceLabel);
+    for (const [selected, message] of [
+      [sourceFile('{"provinceId":"private-broken"'), /خواندن یا بررسی نمایهٔ مبدأ ممکن نشد/],
+      [profileFile(), sourceMismatch],
+    ] as const) {
+      jest.spyOn(selected, 'slice').mockImplementationOnce(() => {
+        throw new Error('private-read-error');
+      });
+      select(picker, selected);
+      const retry = await screen.findByRole('button', retrySource);
+      expect(container.innerHTML).not.toContain('private-read-error');
+      fireEvent.click(retry);
+      expect(await screen.findByText(message)).toBeVisible();
+      expect(picker).toHaveAttribute('aria-invalid', 'true');
+      expect(screen.queryByRole('button', retrySource)).toBeNull();
+      expect(screen.queryByText(sourceMatched)).toBeNull();
+      expect(link()).toBeNull();
+      expect(container.innerHTML).not.toContain('private-broken');
+      expect(container.innerHTML).not.toContain(selected.name);
+    }
+  });
+
+  it('discards a late source profile retry when the manifest changes within the same scope', async () => {
+    const { input } = open();
+    const first = backup + '\n';
+    select(input, file(first));
+    const picker = await screen.findByLabelText(sourceLabel);
+    interruptRead();
+    select(picker, sourceFile());
+    const retry = await screen.findByRole('button', retrySource);
+    const finish = holdFileRead(() => fireEvent.click(retry));
+
+    await load(input);
+    await verifySet();
+    await verifyBuildsAndTarget();
+    // Wait for the real bound digest before asserting that its stale result was discarded.
+    const digest = crypto.subtle.digest.bind(crypto.subtle);
+    const lateReference = new Promise<ArrayBuffer>((resolve) => {
+      jest
+        .spyOn(crypto.subtle, 'digest')
+        .mockImplementationOnce(digest)
+        .mockImplementationOnce((algorithm, data) => {
+          const result = digest(algorithm, data);
+          resolve(result);
+          return result;
+        });
+    });
+    await act(async () => {
+      await finish();
+      expect(Buffer.from(await lateReference).toString('hex')).toBe(sourceReference(first));
+    });
+    expect(screen.queryByText(sourceMatched)).toBeNull();
+    expect(screen.queryByRole('button', retrySource)).toBeNull();
+    expect(link()).toBeNull();
+    await verifySource();
+    expect(contents()).toContain(sourceReference(backup));
+    expect(contents()).not.toContain(sourceReference(first));
+  });
 
   it('requires a local source profile before review and withdraws the match on changed bytes', async () => {
     const { input, container } = open();
@@ -3402,6 +3502,7 @@ describe('local recovery review checklist', () => {
       select(picker, ...files);
       expect(screen.queryByText(sourceMatched)).toBeNull();
       await waitFor(() => expect(picker).toHaveAttribute('aria-invalid', 'true'));
+      expect(screen.queryByRole('button', retrySource)).toBeNull();
     }
   });
 

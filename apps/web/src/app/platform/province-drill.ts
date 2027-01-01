@@ -44,13 +44,19 @@ export async function compareTargetFile(
   check: DigestCheck,
   kind: TargetFileKind,
   binding?: ProfileBinding,
-): Promise<{ status: PinComparison; profileReference?: string }> {
+): Promise<{ status: PinComparison | 'unreadable'; profileReference?: string }> {
   const invalid = { status: 'invalid' } as const;
+  let bytes: ArrayBuffer | null;
   try {
     const { size } = file;
     if (!Number.isSafeInteger(size) || size < 1 || size > MAX_TARGET_BYTES) return invalid;
-    const bytes = await readExactBytes(file, size);
-    if (!bytes) return invalid;
+    bytes = await readExactBytes(file, size);
+  } catch {
+    return { status: 'unreadable' };
+  }
+  // A byte-count mismatch, invalid content or failed digest requires a new selection.
+  if (!bytes) return invalid;
+  try {
     const raw = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
     if (kind === 'profile') {
       const profile = candidateProfile.parse(JSON.parse(raw));
