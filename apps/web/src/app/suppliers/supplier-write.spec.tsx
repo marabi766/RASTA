@@ -28,6 +28,7 @@ import { SuppliersScreen } from './SuppliersScreen';
 import type { SupplierFormState } from './supplier-form-state';
 import {
   reviewDecision,
+  reviewSuspension,
   reviewQualification,
   reviewRegistration,
 } from './supplier-registration.fixture';
@@ -90,6 +91,7 @@ const BOUND = {
   submissionId: SUBMISSION,
   baseline: BASELINE,
 };
+const SUSPENSION_BOUND = { ...BOUND, supplierName: 'کارگاه نمونه' };
 const PHYSICAL_DIRECTION = /\b(?:m[lr]|p[lr]|left|right|text-left|text-right)-/;
 
 async function press(name: string): Promise<void> {
@@ -102,6 +104,7 @@ async function send(container: HTMLElement): Promise<void> {
   if (container.querySelector('[name="displayName"]')) await reviewRegistration(container);
   if (container.querySelector('[name="capability"]')) await reviewQualification(container);
   if (container.querySelector('[name="note"]')) await reviewDecision(container);
+  if (container.querySelector('[name="reason"]')) await reviewSuspension(container);
   await act(async () => {
     fireEvent.submit(container.querySelector('form') as HTMLElement);
   });
@@ -158,13 +161,13 @@ const FORMS = [
   },
   {
     name: 'suspend',
-    render: () => render(<SuspendSupplierForm {...BOUND} />),
+    render: () => render(<SuspendSupplierForm {...SUSPENSION_BOUND} />),
     named: true,
     values: { reason: '' },
   },
   {
     name: 'reinstate',
-    render: () => render(<ReinstateSupplierForm {...BOUND} />),
+    render: () => render(<ReinstateSupplierForm {...SUSPENSION_BOUND} />),
     named: true,
     values: { reason: '' },
   },
@@ -702,11 +705,16 @@ describe('a refused form is drawn again as it was typed', () => {
       fieldErrors: { reason: 'دلیل را کامل بنویسید' },
       message: null,
     }));
-    const { container } = render(<SuspendSupplierForm {...BOUND} />);
+    const { container } = render(<SuspendSupplierForm {...SUSPENSION_BOUND} />);
     fireEvent.change(field(container, 'reason'), { target: { value: 'کوتاه' } });
+    await press('بازبینی تعلیق تأمین‌کننده');
+    expect(field(container, 'reason').value).toBe('کوتاه');
+    expect(act_).not.toHaveBeenCalled();
+    const reason = 'درخواست بررسی دوباره';
+    fireEvent.change(field(container, 'reason'), { target: { value: reason } });
     await send(container);
     await screen.findByText('دلیل را کامل بنویسید');
-    expect(field(container, 'reason').value).toBe('کوتاه');
+    expect(field(container, 'reason').value).toBe(reason);
   });
 });
 
@@ -1254,8 +1262,10 @@ describe('who is drawn which form on a supplier', () => {
     expect(screen.getAllByText('تأیید صلاحیت…')).toHaveLength(1);
   });
 
-  it('draws a reinstatement, and no suspension, for a suspended supplier', () => {
-    drawn(SUSPENDED, 'ORG-UNION', ['UNION_ADMIN']);
+  it('draws a reinstatement, and no suspension, for a suspended supplier', async () => {
+    const { container } = drawn(SUSPENDED, 'ORG-UNION', ['UNION_ADMIN']);
+    expect(buttons()).toContain('بازبینی رفع تعلیق');
+    await reviewSuspension(container);
     expect(buttons()).toContain('رفع تعلیق');
     expect(screen.queryByText('تعلیق این تأمین‌کننده…')).toBeNull();
   });
@@ -1382,6 +1392,7 @@ describe('the suspension episode each form is signed with (Codex review of PR 36
       ['UNION_ADMIN'],
     );
     expect(buttons()).not.toContain('رفع تعلیق');
+    expect(buttons()).not.toContain('بازبینی رفع تعلیق');
   });
 });
 

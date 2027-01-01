@@ -38,9 +38,12 @@ import {
   SUPPLIER_NOT_FOUND_MESSAGE,
   approveFormValues,
   parseApproveForm,
+  parseReinstateForm,
   parseRegisterForm,
   parseRejectForm,
   parseSubmitForm,
+  parseSuspendForm,
+  reasonFormValues,
   registerFormValues,
   rejectFormValues,
   submitFormValues,
@@ -92,8 +95,8 @@ import {
 } from './SupplierWriteWarning';
 
 /**
- * The six supplier commands use server actions (docs/16 § ۱۶٫۲). Registration,
- * qualification requests and decisions first review a draft locally, without a write.
+ * The six supplier commands use server actions (docs/16 § ۱۶٫۲). Each first
+ * reviews a draft locally, without a write.
  *
  * None of them names its supplier or qualification in a field. A command on an
  * existing supplier carries `baseline`, a token the page signed for this
@@ -1283,9 +1286,26 @@ export function QualificationDecisionForm({
 // Suspend and reinstate
 // ---------------------------------------------------------------------------
 
-function reasonFormScope(identity: SupplierBoundIdentity): string {
+interface ReasonIdentity extends SupplierBoundIdentity {
+  /** Display only. The signed baseline binds the command to the supplier and episode. */
+  readonly supplierName: string;
+}
+
+type ReasonReply = SupplierFormState<ReasonFormValues, ReasonField>;
+
+interface ReasonStep {
+  readonly phase: 'INITIAL' | 'EDIT' | 'REVIEW';
+  readonly reply: ReasonReply;
+  readonly submissionId: string;
+  readonly values: ReasonFormValues;
+}
+
+type ReasonIntent = ReviewIntent<ReasonStep> | { from: ReasonStep; kind: 'CANCEL' };
+
+function reasonFormScope(identity: ReasonIdentity): string {
   return JSON.stringify([
     identity.supplierId,
+    identity.supplierName,
     identity.baseline,
     identity.submissionId,
     identity.csrfToken,
@@ -1294,6 +1314,7 @@ function reasonFormScope(identity: SupplierBoundIdentity): string {
 }
 
 function ReasonForm({
+  supplierName,
   command,
   label,
   hint,
@@ -1302,7 +1323,7 @@ function ReasonForm({
   tone,
   actionFor,
   ...identity
-}: SupplierBoundIdentity & {
+}: ReasonIdentity & {
   readonly command: 'SUSPEND' | 'REINSTATE';
   readonly label: string;
   readonly hint: string;
@@ -1311,14 +1332,89 @@ function ReasonForm({
   readonly tone: 'primary' | 'secondary';
   readonly actionFor: typeof submitSuspendSupplier;
 }): ReactNode {
-  const [state, action, pending] = useActionState<
-    SupplierFormState<ReasonFormValues, ReasonField>,
-    FormData
-  >(
-    async (previous, form) =>
-      blocked(identity, previous) ? previous : actionFor(identity.supplierId, previous, form),
-    IDLE_SUPPLIER_FORM,
-  );
+  function locked(reply: ReasonReply): boolean {
+    if (identity.held) return true;
+    // A hold, a stale proof or a lost reply requires reading the record again.
+    return !(
+      reply.kind === 'IDLE' ||
+      reply.kind === 'INVALID' ||
+      (reply.kind === 'FAILED' && reply.status !== UNAUTHORIZED_STATUS)
+    );
+  }
+
+  function advance(current: ReasonStep, intent: ReasonIntent): ReasonStep | Promise<ReasonStep> {
+    // A second press queued by the same render cannot confirm or retry a command.
+    if (intent.from !== current || locked(current.reply)) return current;
+    if (intent.kind === 'CANCEL') return { ...current, phase: 'EDIT', values: EMPTY_REASON_FORM };
+    if (intent.kind === 'EDIT') return { ...current, phase: 'EDIT' };
+
+    const { submissionId } = current;
+    const reason = proofRefusal(intent.form, identity, submissionId);
+    if (reason) {
+      return {
+        phase: 'EDIT',
+        submissionId,
+        reply: { kind: 'REFUSED', reason },
+        values: EMPTY_REASON_FORM,
+      };
+    }
+
+    if (current.phase !== 'REVIEW') {
+      const values = reasonFormValues(intent.form);
+      const parse = command === 'SUSPEND' ? parseSuspendForm : parseReinstateForm;
+      const parsed = parse(values);
+      if (!parsed.ok) {
+        return {
+          phase: 'EDIT',
+          submissionId,
+          values,
+          reply: {
+            kind: 'INVALID',
+            submissionId,
+            values,
+            fieldErrors: parsed.fieldErrors,
+            message: null,
+          },
+        };
+      }
+      return { phase: 'REVIEW', submissionId, values: parsed.body, reply: IDLE_SUPPLIER_FORM };
+    }
+
+    // Only the reviewed text and the original proofs cross the action boundary.
+    const request = new FormData();
+    request.set(CSRF_FIELD, identity.csrfToken);
+    request.set(SUBMISSION_FIELD, submissionId);
+    request.set(BASELINE_FIELD, identity.baseline);
+    request.set('reason', current.values.reason);
+    return actionFor(identity.supplierId, IDLE_SUPPLIER_FORM, request).then((reply) => ({
+      phase: 'EDIT' as const,
+      reply,
+      submissionId: submissionOf(reply, submissionId),
+      values:
+        reply.kind === 'INVALID'
+          ? reply.values
+          : locked(reply)
+            ? EMPTY_REASON_FORM
+            : current.values,
+    }));
+  }
+
+  const [step, dispatch, pending] = useActionState<ReasonStep, ReasonIntent>(advance, {
+    phase: 'INITIAL',
+    reply: IDLE_SUPPLIER_FORM,
+    submissionId: identity.submissionId,
+    values: EMPTY_REASON_FORM,
+  });
+  const { reply: state, submissionId, values } = step;
+  const disabled = pending || locked(state);
+
+  function submit(form: FormData): void {
+    if (!disabled) dispatch({ from: step, kind: 'SUBMIT', form });
+  }
+
+  function leaveReview(kind: 'EDIT' | 'CANCEL'): void {
+    startTransition(() => dispatch({ from: step, kind }));
+  }
 
   if (state.kind === 'UNCONFIRMED' && state.recoveryToken) {
     return (
@@ -1339,20 +1435,81 @@ function ReasonForm({
     );
   }
 
-  const values = state.kind === 'INVALID' ? state.values : EMPTY_REASON_FORM;
+  if (step.phase === 'REVIEW') {
+    return (
+      <form
+        key="review"
+        action={submit}
+        dir="rtl"
+        aria-busy={pending}
+        className="flex min-w-0 flex-col gap-4"
+      >
+        <Hidden {...identity} submissionId={submissionId} />
+        <h3 ref={focusStep} tabIndex={-1} className="font-bold">
+          بازبینی {submitLabel}
+        </h3>
+        <dl className="flex min-w-0 flex-col gap-3 rounded-md border border-border p-4">
+          <div>
+            <dt className="text-sm text-content-muted">تأمین‌کننده</dt>
+            <dd className="flex flex-col [overflow-wrap:anywhere]">
+              <IsolatedText>{supplierName}</IsolatedText>
+              <Identifier>{identity.supplierId}</Identifier>
+            </dd>
+          </div>
+          <div>
+            <dt className="text-sm text-content-muted">{label}</dt>
+            <dd className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+              <IsolatedText>{values.reason}</IsolatedText>
+            </dd>
+          </div>
+        </dl>
+        <Consequence command={command} />
+        <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+          <Button
+            type="button"
+            tone="secondary"
+            disabled={disabled}
+            onClick={() => leaveReview('EDIT')}
+          >
+            ویرایش دلیل
+          </Button>
+          <Button
+            type="button"
+            tone="secondary"
+            disabled={disabled}
+            onClick={() => leaveReview('CANCEL')}
+          >
+            لغو
+          </Button>
+          <Button type="submit" tone={tone} disabled={disabled}>
+            {pending ? pendingLabel : submitLabel}
+          </Button>
+        </div>
+      </form>
+    );
+  }
+
   const errors = state.kind === 'INVALID' ? state.fieldErrors : {};
 
   return (
-    <form action={action} className="flex flex-col gap-3">
-      <Hidden {...identity} submissionId={submissionOf(state, identity.submissionId)} />
+    <form
+      key={locked(state) ? 'closed' : 'editor'}
+      action={submit}
+      dir="rtl"
+      aria-busy={pending}
+      className="flex flex-col gap-3"
+    >
+      <Hidden {...identity} submissionId={submissionId} />
       <Banner state={state} />
       <Consequence command={command} />
       <Field label={label} required error={errors.reason} hint={hint}>
         {(control) => (
           <textarea
             {...control}
+            ref={step.phase === 'EDIT' ? focusStep : undefined}
             name="reason"
             rows={2}
+            disabled={disabled}
             defaultValue={values.reason}
             maxLength={MAX_REASON_LENGTH}
             className={controlClassName}
@@ -1360,15 +1517,15 @@ function ReasonForm({
         )}
       </Field>
       <div>
-        <Button type="submit" tone={tone} disabled={pending || blocked(identity, state)}>
-          {pending ? pendingLabel : submitLabel}
+        <Button type="submit" tone={tone} disabled={disabled}>
+          بازبینی {submitLabel}
         </Button>
       </div>
     </form>
   );
 }
 
-export function SuspendSupplierForm(identity: SupplierBoundIdentity): ReactNode {
+export function SuspendSupplierForm(identity: ReasonIdentity): ReactNode {
   return (
     <ReasonForm
       key={reasonFormScope(identity)}
@@ -1384,7 +1541,7 @@ export function SuspendSupplierForm(identity: SupplierBoundIdentity): ReactNode 
   );
 }
 
-export function ReinstateSupplierForm(identity: SupplierBoundIdentity): ReactNode {
+export function ReinstateSupplierForm(identity: ReasonIdentity): ReactNode {
   return (
     <ReasonForm
       key={reasonFormScope(identity)}

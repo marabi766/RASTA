@@ -37,3 +37,15 @@ export async function reviewDecision(container: HTMLElement): Promise<void> {
   });
   expect(ui.getByRole('button', { name: /^(رد|تأیید) صلاحیت / })).toBeEnabled();
 }
+
+export async function reviewSuspension(container: HTMLElement): Promise<void> {
+  const ui = within(container);
+  const reason = ui.getByRole<HTMLTextAreaElement>('textbox', { name: /دلیل (رفع )?تعلیق/ });
+  if (!reason.value) {
+    fireEvent.change(reason, { target: { value: 'نیاز به بررسی مدارک' } });
+  }
+  await act(async () => {
+    fireEvent.click(ui.getByRole('button', { name: /^بازبینی (رفع )?تعلیق/ }));
+  });
+  expect(ui.getByRole('button', { name: /^(رفع تعلیق|تعلیق تأمین‌کننده)$/ })).toBeEnabled();
+}

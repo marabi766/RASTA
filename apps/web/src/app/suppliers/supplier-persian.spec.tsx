@@ -11,6 +11,7 @@ import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { SupplierFormState } from './supplier-form-state';
 import {
   reviewDecision,
+  reviewSuspension,
   reviewQualification,
   reviewRegistration,
 } from './supplier-registration.fixture';
@@ -102,6 +103,7 @@ describe('the forms, in every state', () => {
     submissionId: 'sub_AAAAAAAAAAAAAAAAAAAA',
     baseline: 'signed',
   };
+  const SUSPENSION_BOUND = { ...BOUND, supplierName: 'کارگاه نمونه' };
   const draw = (held: boolean) => [
     <forms.RegisterSupplierForm
       key="r"
@@ -131,8 +133,8 @@ describe('the forms, in every state', () => {
         capabilityLabel={supplierFields.supplierCapabilityLabel('GOODS_SUPPLY')}
       />
     </forms.QualificationDecisionGroup>,
-    <forms.SuspendSupplierForm key="u" {...BOUND} held={held} />,
-    <forms.ReinstateSupplierForm key="i" {...BOUND} held={held} />,
+    <forms.SuspendSupplierForm key="u" {...SUSPENSION_BOUND} held={held} />,
+    <forms.ReinstateSupplierForm key="i" {...SUSPENSION_BOUND} held={held} />,
   ];
 
   it.each([false, true])('use the standard orthography (held: %s)', (held) => {
@@ -179,6 +181,14 @@ describe('the forms, in every state', () => {
         }
         if (!held && element.type === forms.QualificationDecisionGroup) {
           await reviewDecision(container);
+          expect(nonStandardSpelling(container.textContent ?? '')).toBeNull();
+        }
+        if (
+          !held &&
+          (element.type === forms.SuspendSupplierForm ||
+            element.type === forms.ReinstateSupplierForm)
+        ) {
+          await reviewSuspension(container);
           expect(nonStandardSpelling(container.textContent ?? '')).toBeNull();
         }
         await act(async () => {
