@@ -523,6 +523,154 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     expect(attempts.createMany).toHaveBeenCalledTimes(1);
   });
 
+  type SaleAlternative = { token: string; recoveryKey: string; adapterBinding: string };
+
+  async function expectReconfirmedAlternative(
+    choose: () => Promise<SaleAlternative>,
+    selected: typeof offer,
+  ): Promise<void> {
+    const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
+    const { token, recoveryKey, adapterBinding } = await choose();
+    const fresh = await reviewToken(token, selected);
+    expect(posts).toHaveLength(0);
+    await expectIdempotentSimulation(fresh.confirmation, {}, adapterBinding, selected);
+    expect(audit).toHaveBeenCalledWith(simulationAudit);
+    const key = z.uuid().parse(posts[0]?.key);
+    const { reference } = z.object({ reference: z.string().min(1) }).parse(replies[0]);
+    const saved = await attempts.findMany({ where: saleAttemptScope });
+    expect(saved).toMatchObject([
+      { key: hashRequest({ organizationId: session.organizationId, key }), state: 'COMPLETED' },
+    ]);
+    expect(saved[0]?.responseBody).toEqual({ status: 'SIMULATED', reference });
+    expectNotDisclosed(
+      [saved, audit.mock.calls],
+      [
+        key,
+        ...bindings,
+        highPremium.premiumMinor,
+        selected.premiumMinor,
+        selected.deductibleMinor,
+        session.accessToken,
+        token,
+        fresh.confirmation,
+        fresh.recoveryReference,
+      ],
+    );
+    jest.setSystemTime(tomorrow);
+    await expect(confirm(fresh.confirmation)).resolves.toEqual({ kind: 'CHANGED' });
+    expect(posts).toHaveLength(2);
+    const reads = bindings.length;
+    const receipt = { ...simulated, offer: selected };
+    await expect(status(fresh.recoveryReference)).resolves.toEqual(receipt);
+    await expect(portal.recoverInsuranceNewSale(session, assetId, recoveryKey)).resolves.toEqual(
+      receipt,
+    );
+    expect(bindings).toHaveLength(reads);
+    expect(sampleA.lookup).not.toHaveBeenCalled();
+    expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    expect(sampleA.simulate).not.toHaveBeenCalled();
+    expect(sampleB.simulate).toHaveBeenCalledTimes(1);
+    expect(policies).toEqual([]);
+  }
+
+  describe('selected sale becomes comparison-only', () => {
+    async function alternative(stage: 'review' | 'confirmation'): Promise<SaleAlternative> {
+      sampleA.quote.mockImplementation(async (window) => ({ window, offer: highPremium }));
+      const offers = { sampleA: highPremium, sampleB: offer };
+      const { tokens, recoveryKey } = await comparison(offers);
+      const original =
+        stage === 'review'
+          ? tokens.sampleA
+          : (await reviewToken(tokens.sampleA, highPremium, 'sampleA')).confirmation;
+      await replace(sampleB, {
+        adapterId: sampleA.adapterId,
+        quote: sampleA.quote,
+        capability: 'COMPARISON_ONLY',
+      });
+      const reads = bindings.length;
+      const changed =
+        stage === 'review'
+          ? await portal.reviewInsuranceQuote(session, assetId, null, original, 'COMPARE')
+          : await portal.confirmInsuranceSimulation(session, assetId, null, original, 'CONFIRM');
+      expect(bindings).toHaveLength(reads + 1);
+      expect(changed).toEqual({
+        kind: 'CHANGED',
+        replacement: {
+          kind: 'COMPARISON',
+          quote: {
+            source: 'FIXTURE',
+            window,
+            offers,
+            saleCapabilities: { sampleA: 'COMPARISON_ONLY', sampleB: 'SIMULATION' },
+          },
+          tokens: { sampleB: expect.any(String) },
+          selections: { sampleB: expect.stringMatching(opaqueSelection) },
+          saleDrafts: { sampleB: expect.stringMatching(sealedDraft) },
+        },
+      });
+      expectNotDisclosed(changed, [
+        ...firstBindings.slice(0, reads),
+        ...bindings,
+        sampleA.adapterId,
+        sampleB.adapterId,
+        session.accessToken,
+        original,
+      ]);
+      const { replacement } = z
+        .object({
+          replacement: z.object({ tokens: z.strictObject({ sampleB: z.string().min(1) }) }),
+        })
+        .parse(changed);
+      const token = replacement.tokens.sampleB;
+      const adapterBinding = z.string().min(1).parse(bindings.at(-1));
+      await expect(confirm(token)).resolves.toBeUndefined();
+      expect(posts).toHaveLength(0);
+      noDispatch();
+      return { token, recoveryKey, adapterBinding };
+    }
+
+    it.each(['review', 'confirmation'] as const)(
+      'requires reselection after %s and stores only the reconfirmed local receipt',
+      async (stage) => {
+        await expectReconfirmedAlternative(() => alternative(stage), offer);
+      },
+    );
+
+    it('rejects another tenant before reading or dispatching the alternative', async () => {
+      const { token } = await alternative('review');
+      const fresh = await reviewToken(token, offer);
+      const foreign = { ...portalSession('ORG_2'), csrfToken: session.csrfToken };
+      const reads = bindings.length;
+      await expect(
+        portal.reviewInsuranceQuote(foreign, assetId, null, token, 'COMPARE'),
+      ).resolves.toBeUndefined();
+      await expect(
+        portal.confirmInsuranceSimulation(foreign, assetId, null, fresh.confirmation, 'CONFIRM'),
+      ).resolves.toBeUndefined();
+      expect(bindings).toHaveLength(reads);
+      expect(posts).toHaveLength(0);
+      noDispatch();
+      expect(policies).toEqual([]);
+    });
+
+    it('refuses the replacement and its confirmation after an ownership change at the same price', async () => {
+      const { token, adapterBinding } = await alternative('confirmation');
+      const fresh = await reviewToken(token, offer);
+      transferAwayAndBack();
+      await expect(
+        portal.reviewInsuranceQuote(session, assetId, null, token, 'COMPARE'),
+      ).resolves.toEqual({ kind: 'CHANGED' });
+      expect(bindings.at(-1)).not.toBe(adapterBinding);
+      await expect(
+        portal.confirmInsuranceSimulation(session, assetId, null, fresh.confirmation, 'CONFIRM'),
+      ).resolves.toEqual({ kind: 'CHANGED' });
+      expect(posts).toHaveLength(0);
+      noDispatch();
+      expect(await attempts.findMany({ where: saleAttemptScope })).toEqual([]);
+      expect(policies).toEqual([]);
+    });
+  });
+
   describe('two available local sale offers', () => {
     const first = { ...fixtureOffers.sampleA, premiumMinor: '9007199254740992' };
     const second = { ...highPremium, deductibleMinor: '1000001' };
@@ -1181,41 +1329,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     }
 
     it('persists only the explicitly reviewed and confirmed alternative and recovers it after UTC rollover', async () => {
-      const audit = jest.spyOn(Logger.prototype, 'log').mockImplementation(() => undefined);
-      const { token, recoveryKey, adapterBinding } = await alternative();
-      const fresh = await reviewToken(token, highPremium);
-      expect(posts).toHaveLength(0);
-      await expectIdempotentSimulation(fresh.confirmation, {}, adapterBinding, highPremium);
-      expect(audit).toHaveBeenCalledWith(simulationAudit);
-      const key = z.uuid().parse(posts[0]?.key);
-      const { reference } = z.object({ reference: z.string().min(1) }).parse(replies[0]);
-      const saved = await attempts.findMany({ where: saleAttemptScope });
-      expect(saved).toMatchObject([
-        { key: hashRequest({ organizationId: session.organizationId, key }), state: 'COMPLETED' },
-      ]);
-      expect(saved[0]?.responseBody).toEqual({ status: 'SIMULATED', reference });
-      expectNotDisclosed(
-        [saved, audit.mock.calls],
-        [
-          key,
-          ...bindings,
-          highPremium.premiumMinor,
-          token,
-          fresh.confirmation,
-          fresh.recoveryReference,
-        ],
-      );
-      jest.setSystemTime(tomorrow);
-      await expect(confirm(fresh.confirmation)).resolves.toEqual({ kind: 'CHANGED' });
-      const receipt = { ...simulated, offer: highPremium };
-      await expect(status(fresh.recoveryReference)).resolves.toEqual(receipt);
-      await expect(portal.recoverInsuranceNewSale(session, assetId, recoveryKey)).resolves.toEqual(
-        receipt,
-      );
-      expect(attempts.createMany).toHaveBeenCalledTimes(1);
-      expect(sampleA.simulate).not.toHaveBeenCalled();
-      expect(sampleB.simulate).toHaveBeenCalledTimes(1);
-      expect(policies).toEqual([]);
+      await expectReconfirmedAlternative(alternative, highPremium);
     });
 
     it('refuses another tenant or asset before reading the alternative', async () => {
