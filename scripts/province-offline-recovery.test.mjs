@@ -1,6 +1,6 @@
 // @ts-check
 import assert from 'node:assert/strict';
-import { spawnSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import {
   closeSync,
@@ -18,15 +18,102 @@ import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { fixtureGitEnv } from './fixture-git-env.mjs';
 import { prepareBundle } from './province-bundle-plan.mjs';
 import { createPreviousProfile, createReverseSelection } from './province-change-plan.mjs';
-import { createReviewedPreviousProfile } from './province-offline-recovery.mjs';
+import { createReviewedPreviousProfile, offlineRecovery } from './province-offline-recovery.mjs';
+import { provinceRestoreFailure } from './province-restore-drill.mjs';
 
 const script = fileURLToPath(new URL('./province-offline-recovery.mjs', import.meta.url));
 const planner = fileURLToPath(new URL('./province-change-plan.mjs', import.meta.url));
 const previous = { provinceId: 'private-province', modules: ['inventory', 'parts'] };
 const active = { ...previous, modules: ['parts', 'procurement', 'rfq'] };
 const privateFile = { mode: 0o600 };
+
+test('offline recheck binds both tenants’ private attachments without replaying or repairing them', async (t) => {
+  const root = mkdtempSync(join(process.cwd(), '.synthetic-private-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const profile = JSON.stringify(active);
+  const bundle = await prepareBundle({ RASTA_PROVINCE_PROFILE: profile });
+  assert.ok(!('error' in bundle));
+  const revision = execFileSync('git', ['rev-parse', 'HEAD'], {
+    cwd: fileURLToPath(new URL('../', import.meta.url)),
+    env: fixtureGitEnv(),
+    encoding: 'utf8',
+  }).trim();
+  const adapter = await offlineRecovery(root, profile, revision);
+  const restored = await adapter.restore({
+    binding: { revision, pin: 'a'.repeat(64), profileDigest: bundle.digest },
+    requiredRestores: bundle.plan.services.map((service) => ({
+      service,
+      database: 'rasta_' + service.replaceAll('-', '_'),
+    })),
+  });
+  await restored.recheck();
+  const file = join(root, 'restored', 'rasta_supplier', 'rows.json');
+  const original = readFileSync(file, 'utf8');
+  const {
+    rows,
+    records: [a, b],
+  } = JSON.parse(original);
+  assert.deepEqual([a[1].state, b[1].state], ['APPROVED', 'REJECTED']);
+  for (const [, submission] of [a, b]) {
+    assert.equal(submission.evidence.length, 2);
+    const [labelled, unlabelled] = submission.evidence;
+    assert.ok(labelled.label);
+    assert.equal(unlabelled.label, null);
+    for (const row of submission.evidence) {
+      assert.ok(row.documentId);
+      assert.equal(row.organizationId, submission.organizationId);
+      assert.equal(row.qualificationId, submission.id);
+      assert.equal(row.attachedBy, submission.submittedBy);
+      assert.equal(row.attachedAt, submission.submittedAt);
+    }
+  }
+  const privateDetails =
+    /attachment-[01]|private-document-|برچسب خصوصی|documentId|qualificationId|attachedBy|attachedAt/;
+  assert.doesNotMatch(JSON.stringify(restored), privateDetails);
+  const [left, right] = a[1].evidence;
+  const [foreign, other] = b[1].evidence;
+  // Keep all other rows and the pinned source intact. Swap just the opaque
+  // references as well as entire attachment sets across tenant boundaries.
+  for (const [first, second] of [
+    [undefined, b[1].evidence],
+    [[], b[1].evidence],
+    [[left], b[1].evidence],
+    [a[1].evidence, [other]],
+    [b[1].evidence, a[1].evidence],
+    [[left, { ...right, organizationId: foreign.organizationId }], b[1].evidence],
+    [[left, { ...right, qualificationId: foreign.qualificationId }], b[1].evidence],
+    [[{ ...left, label: foreign.label }, right], b[1].evidence],
+    [
+      [{ ...left, documentId: foreign.documentId }, right],
+      [{ ...foreign, documentId: left.documentId }, other],
+    ],
+  ]) {
+    const damaged = JSON.stringify({
+      rows,
+      records: [a.with(1, { ...a[1], evidence: first }), b.with(1, { ...b[1], evidence: second })],
+    });
+    writeFileSync(file, damaged);
+    await assert.rejects(restored.recheck(), (error) => {
+      assert.ok(error instanceof Error && 'provinceFailure' in error);
+      assert.equal(error.message, 'Province restore drill failed during transaction check.');
+      assert.deepEqual(
+        error.provinceFailure,
+        provinceRestoreFailure({
+          phase: 'transaction check',
+          database: 'rasta_supplier',
+        }),
+      );
+      assert.doesNotMatch(String(error.stack) + JSON.stringify(error), privateDetails);
+      return true;
+    });
+    assert.ok(readFileSync(file, 'utf8') === damaged);
+  }
+  writeFileSync(file, original);
+  await restored.recheck();
+});
 
 /** @param {string | Buffer} value */
 function sha(value) {

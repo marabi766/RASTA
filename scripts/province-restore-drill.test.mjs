@@ -291,7 +291,12 @@ function fingerprints(rows) {
         .update(JSON.stringify([order]))
         .update(JSON.stringify(tables.slice(2)))
         .digest('hex');
-      return [org, supplierPin, hash([qualification]), hash([decision])];
+      const { evidence: attachments, ...submission } = qualification;
+      const submissionPin = createHash('sha256')
+        .update(JSON.stringify([submission]))
+        .update(JSON.stringify(attachments))
+        .digest('hex');
+      return [org, supplierPin, submissionPin, hash([decision])];
     } else if (refund?.sourceType === 'RETURN_REQUEST') {
       const { transaction, settlement } = /** @type {typeof journeys[number]['refund']} */ (refund);
       evidence.push(
@@ -759,6 +764,7 @@ test('supplier profiles refuse marker-only or incomplete tenant decision pins be
     pins.toReversed(),
     pins.map((row) => row.slice(0, 3)),
     [pins[0].with(1, ''), pins[1]],
+    [pins[0].with(2, ''), pins[1]],
     pins.map((row) => [...row, row[1]]),
     [pins[0], pins[1].with(3, '')],
   ]) {
@@ -794,6 +800,7 @@ function supplierReadback(sql, rows, additionalSubmissions = []) {
       .replaceAll('::text ||', ' ||')
       .replaceAll("::text, 'UTF8')), 'hex')", ')')
       .replaceAll("to_jsonb(e) - 'next_start'", 'json(e.original)')
+      .replaceAll('to_jsonb(e)', 'json(e.original)')
       .replaceAll('jsonb_agg(', 'json_group_array(')
       .replaceAll('jsonb_build_array(', 'json_array(')
       .replaceAll('to_jsonb(t)', 'json(t.original)')
@@ -822,7 +829,7 @@ function supplierReadback(sql, rows, additionalSubmissions = []) {
              FROM json_each($episodes)
            ),
            qualification AS (
-             SELECT value AS original, value ->> 'id' AS id, value ->> 'organizationId' AS organization_id,
+             SELECT json_remove(value, '$.evidence') AS original, value ->> 'id' AS id, value ->> 'organizationId' AS organization_id,
                     value ->> 'supplierId' AS supplier_id, value ->> 'capability' AS capability,
                     value ->> 'state' AS state, value ->> 'submittedBy' AS submitted_by,
                     value ->> 'submittedAt' AS submitted_at, value ->> 'submittedCorrelationId' AS submitted_correlation_id,
@@ -830,6 +837,13 @@ function supplierReadback(sql, rows, additionalSubmissions = []) {
                     value ->> 'decidedCorrelationId' AS decided_correlation_id,
                     value ->> 'decisionNote' AS decision_note, value ->> 'rejectionReason' AS rejection_reason
              FROM json_each($qualifications)
+           ),
+           qualification_evidence AS (
+             SELECT e.value AS original, e.value ->> 'id' AS id, e.value ->> 'organizationId' AS organization_id,
+                    e.value ->> 'qualificationId' AS qualification_id, e.value ->> 'documentId' AS document_id,
+                    e.value ->> 'label' AS label, e.value ->> 'attachedBy' AS attached_by,
+                    e.value ->> 'attachedAt' AS attached_at
+             FROM json_each($qualifications) q, json_each(q.value, '$.evidence') e
            )
       SELECT json_array(tenant, ${columns}) AS evidence FROM tenants ORDER BY tenant`);
     return query
@@ -856,9 +870,13 @@ test('supplier SQL pins all submissions and only complete decisions linked to th
   const [[supplier, submission, ...episodes], other] = records.rasta_supplier;
   const [firstPin, otherPin] = transactions.rasta_supplier;
   assert.deepEqual(supplierReadback(check.sql, records.rasta_supplier), [firstPin, otherPin]);
+  const [left, right] = /** @type {TestRow[]} */ (submission.evidence);
   const pending = {
     ...submission,
     id: 'pending',
+    evidence: [
+      { ...left, id: 'pending-attachment', qualificationId: 'pending', documentId: 'pending-doc' },
+    ],
     state: 'SUBMITTED',
     decidedBy: null,
     decidedAt: null,
@@ -870,6 +888,21 @@ test('supplier SQL pins all submissions and only complete decisions linked to th
   assert.notEqual(mixed[2], null);
   assert.notEqual(mixed[2], firstPin[2]);
   assert.equal(mixed[3], firstPin[3]);
+  const [missing] = supplierReadback(check.sql, records.rasta_supplier, [
+    { ...pending, evidence: [] },
+  ]);
+  assert.equal(missing[2], null);
+  // Both submissions still have evidence from the same actor and time.
+  // Moving just the parent link must change the submission fingerprint.
+  const moved = { ...submission, evidence: [left, { ...right, qualificationId: pending.id }] };
+  const [relinked] = supplierReadback(
+    check.sql,
+    [[supplier, moved, ...episodes], other],
+    [pending],
+  );
+  assert.ok(relinked[2]);
+  assert.notEqual(relinked[2], mixed[2]);
+  assert.equal(relinked[3], mixed[3]);
   assert.equal(supplierReadback(check.sql, [[supplier, pending, ...episodes], other])[0][3], null);
   for (const change of [
     { supplierId: other[0].id },
@@ -887,6 +920,57 @@ test('supplier SQL pins all submissions and only complete decisions linked to th
     ]);
     assert.equal(invalid[1], firstPin[1]);
     assert.equal(invalid[2], null);
+  }
+});
+
+test('supplier SQL binds private attachment rows to the tenant and submission in stable order', () => {
+  const check = TRANSACTION_CHECKS.get('rasta_supplier');
+  assert.ok(check);
+  const [a, b] = records.rasta_supplier;
+  const [first, second] = transactions.rasta_supplier;
+  const [left, right] = /** @type {TestRow[]} */ (a[1].evidence);
+  const [foreign] = /** @type {TestRow[]} */ (b[1].evidence);
+  /** @param {TestRow[]} evidence */
+  const read = (evidence) => supplierReadback(check.sql, [a.with(1, { ...a[1], evidence }), b]);
+  assert.deepEqual(read([right, left]), [first, second]);
+
+  for (const evidence of [
+    [],
+    [left, { ...right, id: ' ' }],
+    [left, { ...right, id: left.id }],
+    [left, { ...right, documentId: left.documentId }],
+    [left, { ...right, documentId: null }],
+    [left, { ...right, documentId: ' ' }],
+    [left, { ...right, label: ' ' }],
+    [left, { ...right, qualificationId: 'orphan' }],
+    [left, { ...right, qualificationId: b[1].id }],
+    [left, { ...right, attachedBy: foreign.attachedBy }],
+    [left, { ...right, attachedAt: a[1].decidedAt }],
+  ]) {
+    assert.deepEqual(read(evidence), [[first[0], first[1], null, first[3]], second]);
+  }
+  const [lost, orphan] = read([left, { ...right, organizationId: tenants[1] }]);
+  assert.notEqual(lost[2], first[2]);
+  assert.equal(orphan[2], null);
+
+  // These rows satisfy the local constraints. Only a comparison with the
+  // independently pinned source can detect the changed private contents.
+  for (const evidence of [
+    [left],
+    [left, { ...right, documentId: foreign.documentId }],
+    [
+      { ...left, documentId: right.documentId },
+      { ...right, documentId: left.documentId },
+    ],
+    [{ ...left, label: foreign.label }, right],
+    [left, { ...right, id: 'replacement' }],
+    [left, right, { ...right, id: 'extra', documentId: 'extra-doc' }],
+  ]) {
+    const [changed, unaffected] = read(evidence);
+    assert.ok(changed[2]);
+    assert.notEqual(changed[2], first[2]);
+    assert.deepEqual(changed.with(2, first[2]), first);
+    assert.deepEqual(unaffected, second);
   }
 });
 
@@ -2717,11 +2801,33 @@ async function offlineRestore(t, source, targets = requiredRestores) {
 }
 
 const privateSupplierEvidence =
-  /reviewer-[01]|applicant-[01]|qualification-[01]|یادداشت خصوصی|نقص مدرک|decisionNote|decidedBy|suspension-[01]|suspender-[01]|reinstater-[01]|دلیل خصوصی|توضیح خصوصی|suspendedBy|reinstatedBy|reinstatementNote/;
+  /reviewer-[01]|applicant-[01]|qualification-[01]|یادداشت خصوصی|نقص مدرک|decisionNote|decidedBy|attachment-[01]|private-document-|برچسب خصوصی|documentId|attachedBy|attachedAt|suspension-[01]|suspender-[01]|reinstater-[01]|دلیل خصوصی|توضیح خصوصی|suspendedBy|reinstatedBy|reinstatementNote/;
 
 // Corrupt the source before any trusted digest exists. A checksum mismatch
-// during readback alone would not prove that the episode checks ran.
+// during readback alone would not prove that the relationship checks ran.
 for (const [fault, change] of [
+  ['missing attachments', 'records[0][1].evidence = []'],
+  [
+    'swapped attachments',
+    '[records[0][1].evidence, records[1][1].evidence] = [records[1][1].evidence, records[0][1].evidence]',
+  ],
+  [
+    'another tenant’s attachment',
+    'records[0][1].evidence[0].organizationId = records[1][1].organizationId',
+  ],
+  ['a different submission', 'records[0][1].evidence[1].qualificationId = records[1][1].id'],
+  ['a repeated attachment', 'records[0][1].evidence[0].id = records[1][1].evidence[0].id'],
+  [
+    'a repeated document',
+    'records[0][1].evidence[0].documentId = records[0][1].evidence[1].documentId',
+  ],
+  ['a blank document reference', "records[0][1].evidence[0].documentId = ' '"],
+  ['a blank attachment label', "records[0][1].evidence[0].label = ' '"],
+  ['an unrelated attacher', 'records[0][1].evidence[0].attachedBy = records[0][1].decidedBy'],
+  [
+    'an unrelated attachment time',
+    'records[0][1].evidence[0].attachedAt = records[0][1].decidedAt',
+  ],
   ['a missing reinstatement cycle', 'records[0].splice(2, 1)'],
   ['swapped episodes', '[records[0][2], records[1][2]] = [records[1][2], records[0][2]]'],
   ['suspended status without an open episode', "records[1][0].status = 'SUSPENDED'"],
@@ -5576,6 +5682,7 @@ for (const fault of ['missing dump', 'different profile', 'wrong-owner']) {
 
 for (const { evidence, column } of [
   { evidence: 'decision', column: 3 },
+  { evidence: 'submission and attachments', column: 2 },
   { evidence: 'suspension history', column: 1 },
 ]) {
   test(`guarded snapshot CLI rejects another tenant’s supplier ${evidence} before selection`, (t) => {
@@ -5589,6 +5696,7 @@ for (const { evidence, column } of [
     const steps = verifySnapshotFailure(result, 'transaction check', 'rasta_supplier');
     assert.match(steps, /supplier and qualification against the pinned submission and decision/);
     assert.match(steps, /Never replay registration, submission or review/);
+    assert.match(steps, /Keep document identifiers and labels private/);
     assert.match(steps, /supplier status with the pinned suspension and reinstatement history/);
     assert.doesNotMatch(
       JSON.stringify(result.report) + result.stdout + result.stderr,
