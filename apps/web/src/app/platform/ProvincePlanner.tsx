@@ -521,8 +521,10 @@ function serviceNames(services: ServiceMap): string[] {
 // Representative API paths only. No user identifiers, requests or role decisions.
 const paymentReconciliation = '/v1/payment-intents/sample/reconciliation';
 const paymentResolution = `${paymentReconciliation}/resolutions/sample` as const;
-const supplierDirectoryPath = '/v1/suppliers';
-const supplierDetailPath = `${supplierDirectoryPath}/sample` as const;
+const suppliersPath = '/v1/suppliers';
+const supplierDirectoryMethod = 'GET';
+const supplierDirectoryId = `${supplierDirectoryMethod} ${suppliersPath}` as const;
+const supplierDetailPath = `${suppliersPath}/sample` as const;
 const ownerIssuancePath = '/v1/rewards/me/issuance';
 const ownerPurchasePath = '/v1/rewards/me/purchase';
 // The profile can preserve the module prerequisites. The server checks the fixture and owner.
@@ -580,10 +582,11 @@ const apiRoutes = [
   [`${ownerIssuancePath}/revoked-outcomes`, 'economic', 'همهٔ ابطال‌های صدور بیمه‌نامه‌های من'],
   [`${ownerIssuancePath}/revocations`, 'economic', 'فهرست ابطال‌های پیش از ثبت امتیاز صدور'],
   [`${ownerIssuancePath}/revocation`, 'economic', 'پیگیری یک ابطال پیش از ثبت امتیاز صدور'],
-  [supplierDirectoryPath, 'supplier', 'مشاهدهٔ فهرست تأمین‌کنندگان'],
+  [suppliersPath, 'supplier', 'مشاهدهٔ فهرست تأمین‌کنندگان', supplierDirectoryMethod],
+  [suppliersPath, 'supplier', 'ثبت تأمین‌کننده', 'POST'],
   [supplierDetailPath, 'supplier', 'مشاهدهٔ جزئیات تأمین‌کننده'],
   ['/v1/suppliers/sample/performance', 'supplier', 'مشاهدهٔ عملکرد تأمین‌کنندهٔ سازمان خود'],
-  ['/v1/suppliers/registrations/lookup', 'supplier', 'پیگیری رسید ثبت تأمین‌کننده'],
+  [`${suppliersPath}/registrations/lookup`, 'supplier', 'پیگیری رسید ثبت تأمین‌کننده', 'POST'],
   ['/v1/suppliers/qualifications', 'supplier', 'مشاهدهٔ صف بررسی صلاحیت تأمین‌کنندگان'],
   ['/v1/suppliers/sample/qualifications', 'supplier', 'ثبت یا اصلاح درخواست صلاحیت تأمین‌کننده'],
   ['/v1/suppliers/sample/qualifications/lookup', 'supplier', 'پیگیری درخواست صلاحیت تأمین‌کننده'],
@@ -726,7 +729,7 @@ function effectiveApiAccess(
     enabled.add(id);
   }
   if (
-    enabled.has(supplierDirectoryPath) &&
+    enabled.has(supplierDirectoryId) &&
     enabled.has(supplierDetailPath) &&
     provinceApiAvailable('/v1/documents', hasModule, hasService)
   ) {
