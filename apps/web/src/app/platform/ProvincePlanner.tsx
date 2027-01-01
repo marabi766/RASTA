@@ -530,6 +530,8 @@ const apiOperations = [
   ['/v1/rewards/me', 'economic', 'مشاهدهٔ پاداش‌ها'],
   ['/v1/suppliers', 'supplier', 'مشاهدهٔ فهرست تأمین‌کنندگان'],
   ['/v1/suppliers/registrations/lookup', 'supplier', 'پیگیری رسید ثبت تأمین‌کننده'],
+  ['/v1/suppliers/qualifications', 'supplier', 'مشاهدهٔ صف بررسی صلاحیت تأمین‌کنندگان'],
+  ['/v1/suppliers/sample/qualifications', 'supplier', 'ثبت یا اصلاح درخواست صلاحیت تأمین‌کننده'],
   ['/v1/suppliers/sample/qualifications/lookup', 'supplier', 'پیگیری درخواست صلاحیت تأمین‌کننده'],
   ['/v1/suppliers/sample/qualifications/sample/approve', 'supplier', 'تأیید صلاحیت تأمین‌کننده'],
   ['/v1/suppliers/sample/qualifications/sample/reject', 'supplier', 'رد صلاحیت تأمین‌کننده'],
