@@ -3266,14 +3266,20 @@ export function receiptSelectionHint(session: WebSession, raw: unknown): string 
     : 'invalid';
 }
 
-// The service has no simulation-to-policy relation. Discover independent
-// records without inferring issuance from a date or price.
-export async function fetchReceiptPolicies(
+async function readReceiptMatches(
   session: WebSession,
   assetId: string,
   renewalPolicyId: string | null,
   token: string,
-): Promise<ReceiptPolicies | undefined> {
+  purpose: 'discovery' | 'recovery',
+): Promise<
+  | {
+      sourceBinding: z.infer<typeof receiptBinding> | undefined;
+      window: z.infer<typeof receiptWindow>;
+      matches: ReturnType<typeof receiptMatches>;
+    }
+  | undefined
+> {
   const organizationId = actingOrganizationId(session);
   if (
     !organizationId ||
@@ -3289,7 +3295,13 @@ export async function fetchReceiptPolicies(
     (renewalPolicyId !== null) !== (selection.source !== undefined)
   )
     return;
-  const result = await readPolicyList(session, assetId, scopedPolicies(organizationId, assetId));
+  const result = await readPolicyList(
+    session,
+    assetId,
+    purpose === 'recovery'
+      ? policyCheckSchema(organizationId, assetId)
+      : scopedPolicies(organizationId, assetId),
+  );
   if (result.kind !== 'OK') return;
   const { coverage, validFrom, validTo } = selection.window;
   const start = Date.parse(validFrom);
@@ -3311,10 +3323,6 @@ export async function fetchReceiptPolicies(
       terms: selection.source,
     };
   }
-  // Force a fresh page read even if the buyer is already on this history fragment.
-  const path = `/assets/${encodeURIComponent(assetId)}`;
-  const policyRetry = randomUUID();
-  const canSelect = canReadPolicyIssuance(session, assetId);
   const window = {
     exact: receiptPeriodDigest(session, assetId, coverage, start, end),
     form:
@@ -3323,6 +3331,24 @@ export async function fetchReceiptPolicies(
         : undefined,
   };
   const matches = receiptMatches(session, assetId, result.data, renewalPolicyId, window);
+  return { sourceBinding, window, matches };
+}
+
+// The service has no simulation-to-policy relation. Discover independent
+// records without inferring issuance from a date or price.
+export async function fetchReceiptPolicies(
+  session: WebSession,
+  assetId: string,
+  renewalPolicyId: string | null,
+  token: string,
+): Promise<ReceiptPolicies | undefined> {
+  const found = await readReceiptMatches(session, assetId, renewalPolicyId, token, 'discovery');
+  if (!found) return;
+  const { sourceBinding, window, matches } = found;
+  // Force a fresh page read even if the buyer is already on this history fragment.
+  const path = `/assets/${encodeURIComponent(assetId)}`;
+  const policyRetry = randomUUID();
+  const canSelect = canReadPolicyIssuance(session, assetId);
   const canResume = canSelect && matches.length === 1;
   return {
     kind: 'POLICIES',
@@ -3371,27 +3397,48 @@ const verificationSelection = z.object({
   view: z.string().uuid(),
 });
 
-function verificationSnapshot(
+function verificationFacts(
   session: WebSession,
   assetId: string,
   row: InsurancePolicySummary,
 ): string {
   // The owned asset API can match this exact row before consulting either adapter.
   // Keep the original rial strings, including the distinction between null and zero.
+  return JSON.stringify([
+    'rasta:insurance-policy:v1',
+    actingOrganizationId(session),
+    assetId,
+    row.id,
+    row.status,
+    ...POLICY_COMPARISON_FIELDS.map((field) => row[field]),
+    row.premiumMinor,
+    row.insuredValueMinor,
+  ]);
+}
+
+function verificationSnapshot(
+  session: WebSession,
+  assetId: string,
+  row: InsurancePolicySummary,
+): string {
   return createHmac('sha256', session.accessToken)
-    .update(
-      JSON.stringify([
-        'rasta:insurance-policy:v1',
-        actingOrganizationId(session),
-        assetId,
-        row.id,
-        row.status,
-        ...POLICY_COMPARISON_FIELDS.map((field) => row[field]),
-        row.premiumMinor,
-        row.insuredValueMinor,
-      ]),
-    )
+    .update(verificationFacts(session, assetId, row))
     .digest('base64url');
+}
+
+// Keep the receipt binding stable across access-token rotation within this login.
+// The actual verification challenge always uses the current access token.
+function receiptSnapshot(
+  session: WebSession,
+  assetId: string,
+  row: InsurancePolicySummary,
+): string {
+  return insuranceDigest(
+    'verification',
+    session,
+    assetId,
+    verificationFacts(session, assetId, row),
+  ).toString('base64url');
 }
 
 // Both history and receipt discovery sign the exact current-owner row they display.
@@ -3407,13 +3454,7 @@ function verificationRefresh(
     policyId: row.id,
     csrfToken: session.csrfToken,
     // Match receipt views without reusing their distinct signed action tokens.
-    ...(view === 'receipt'
-      ? {
-          receiptSnapshot: insuranceDigest('verification', session, assetId, snapshot).toString(
-            'base64url',
-          ),
-        }
-      : {}),
+    ...(view === 'receipt' ? { receiptSnapshot: receiptSnapshot(session, assetId, row) } : {}),
     token: signPayload(
       session,
       VERIFICATION_PURPOSE,
@@ -3426,6 +3467,27 @@ function verificationRefresh(
       webServerEnv().WEB_SESSION_MAX_AGE_SECONDS,
     ),
   };
+}
+
+const receiptVerificationTarget = z.strictObject({ policyId, receiptSnapshot: opaqueBinding });
+export type ReceiptVerificationTarget = z.infer<typeof receiptVerificationTarget>;
+
+// An expired check grants no authority. Re-open only the same current-owner row
+// in the signed receipt's exact interval and leave the verdict to a separate read.
+export async function recoverReceiptPolicyVerification(
+  session: WebSession,
+  assetId: string,
+  renewalPolicyId: string | null,
+  token: string,
+  target: ReceiptVerificationTarget,
+): Promise<NonNullable<InsurancePolicySummary['verificationRefresh']> | undefined> {
+  const parsed = receiptVerificationTarget.safeParse(target);
+  if (!parsed.success || parsed.data.policyId === renewalPolicyId) return;
+  const found = await readReceiptMatches(session, assetId, renewalPolicyId, token, 'recovery');
+  const match = found?.matches.find(({ exact, row }) => exact && row.id === parsed.data.policyId);
+  if (!match || receiptSnapshot(session, assetId, match.row) !== parsed.data.receiptSnapshot)
+    return;
+  return verificationRefresh(session, assetId, match.row, 'receipt');
 }
 
 const verificationTarget = z.strictObject({ policyId, token: z.string() });

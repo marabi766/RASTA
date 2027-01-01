@@ -35,6 +35,7 @@ import {
   submitPolicyVerification,
   submitPolicyVerifications,
   submitReceiptPolicies,
+  submitReceiptPolicyRecovery,
   submitRenewalRecovery,
   submitReviewedNewSaleRecovery,
   submitReviewedRenewalRecovery,
@@ -53,6 +54,7 @@ jest.mock('./insurance-actions', () => ({
   submitPolicyVerification: jest.fn(),
   submitPolicyVerifications: jest.fn(),
   submitReceiptPolicies: jest.fn(),
+  submitReceiptPolicyRecovery: jest.fn(),
   submitRenewalRecovery: jest.fn(),
   submitReviewedNewSaleRecovery: jest.fn(),
   submitReviewedRenewalRecovery: jest.fn(),
@@ -98,6 +100,7 @@ jest.mock('@/server/page-context', () => ({
 
 const action = jest.mocked(submitInsuranceReview);
 const readPolicies = jest.mocked(submitReceiptPolicies);
+const recoverPolicy = jest.mocked(submitReceiptPolicyRecovery);
 const policyLookup = { name: 'بررسی سوابق و مدرک صدور' };
 const policyHistory = { name: 'مشاهدهٔ همهٔ سوابق بیمهٔ این دارایی' };
 const firstPeriod = { name: 'سوابق بیمه برای دورهٔ رسید شمارهٔ ۱' };
@@ -307,6 +310,7 @@ beforeEach(() => {
   verifyPolicy.mockReset();
   verifyPolicies.mockReset();
   readPolicies.mockReset();
+  recoverPolicy.mockReset();
   jest.mocked(submitNewSaleRecovery).mockReset();
   jest.mocked(submitNewSaleChoice).mockReset();
   jest.mocked(submitRenewalRecovery).mockReset();
@@ -13979,6 +13983,9 @@ describe('saved new-sale simulation in policy history', () => {
     const secondView = { ...firstView, token: 'signed-other-receipt-view' };
     const firstMatch = { ...matchedPolicy, verificationRefresh: firstView };
     const secondMatch = { ...matchedPolicy, verificationRefresh: secondView };
+    const recoverMatch = { name: 'بازیابی امکان بررسی از رسید برای بیمه‌نامهٔ POL-15' };
+    const recovered = 'امکان بررسی بازیابی شد. برای دیدن نتیجه، صدور را دوباره بررسی کنید.';
+    const freshView = { ...firstView, token: 'signed-fresh-check' };
     const first = () => within(history().getByRole('group', firstPeriod));
     const second = () => within(history().getByRole('group', secondPeriod));
 
@@ -14008,6 +14015,146 @@ describe('saved new-sale simulation in policy history', () => {
       await second().findByRole('link', policyHistory);
       return view;
     }
+
+    it('restores only the saved receipt check and waits for an explicit recheck of local evidence', async () => {
+      let finish!: (value: InsuranceActions.ReceiptVerificationState) => void;
+      recoverPolicy.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+      verifyPolicy
+        .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
+        .mockResolvedValueOnce({ ...datedMatch, issuance: 'ISSUED' });
+      const view = await openPair();
+      expect(first().queryByRole('button', recoverMatch)).toBeNull();
+      fireEvent.click(first().getByRole('button', checkMatch));
+      fireEvent.click(await first().findByRole('button', recoverMatch));
+      expect(first().getByRole('button', checkMatch)).toBeDisabled();
+      expect(second().getByRole('button', checkMatch)).toBeDisabled();
+      expect(second().getByRole('button', recoverMatch)).toBeDisabled();
+      expect(first().getByText('در حال بازیابی امکان بررسی از روی رسید…')).toBeVisible();
+      expect(recoverPolicy).toHaveBeenCalledTimes(1);
+      expect(recoverPolicy).toHaveBeenCalledWith(
+        scope.assetId,
+        null,
+        'signed-first-window',
+        { policyId: firstView.policyId, receiptSnapshot: snapshot },
+        expect.any(FormData),
+      );
+      expect([...recoverPolicy.mock.calls[0]![4].entries()]).toEqual([
+        [CSRF_FIELD, scope.csrfToken],
+      ]);
+      await act(async () => finish({ kind: 'READY', refresh: freshView }));
+      expect(first().getByText(recovered)).toBeVisible();
+      expect(first().getByText(/رسید شبیه‌سازی، مدرک صدور نیست/)).toBeVisible();
+      expect(first().queryByRole('button', recoverMatch)).toBeNull();
+      expect(second().queryByText(recovered)).toBeNull();
+      expect(second().getByRole('button', checkMatch)).toBeEnabled();
+      expect(history().queryByText(issued)).toBeNull();
+      expect(verifyPolicy).toHaveBeenCalledTimes(1);
+      fireEvent.click(first().getByRole('button', checkMatch));
+      await first().findByText(issued);
+      expect(second().getByText(issued)).toBeVisible();
+      expect(first().queryByText(recovered)).toBeNull();
+      expect(verifyPolicy.mock.calls.map(([, , token]) => token)).toEqual([
+        firstView.token,
+        freshView.token,
+      ]);
+      expect(readPolicies).toHaveBeenCalledTimes(2);
+      expect(action).toHaveBeenCalledTimes(3);
+      expect(view.container.innerHTML).not.toMatch(/scoped-policy-snapshot|signed-/);
+      expect({ ...sessionStorage }).toEqual({ [saved]: twoReferences });
+    });
+
+    it('uses the restored token in an explicit batch and never offers recovery for form-only dates', async () => {
+      const formDates = {
+        ...receiptMatch(1),
+        verificationRefresh: {
+          ...firstView,
+          ...receiptTarget(1),
+          receiptSnapshot: 'other-snapshot',
+        },
+        period: {
+          kind: 'FORM_DATES' as const,
+          validFrom: '2027-01-10T20:30:00Z',
+          validTo: '2028-01-10T20:30:00Z',
+        },
+      };
+      verifyPolicies.mockResolvedValueOnce({ kind: 'UNAVAILABLE' }).mockResolvedValueOnce({
+        kind: 'RESULTS',
+        checks: [
+          { policyId, state: { ...datedMatch, issuance: 'ISSUED' } },
+          { policyId: receiptTarget(1).policyId, state: { kind: 'UNAVAILABLE' } },
+        ],
+      });
+      recoverPolicy.mockResolvedValueOnce({ kind: 'READY', refresh: freshView });
+      await openPair([firstMatch, formDates]);
+      fireEvent.click(first().getByRole('button', checkMatches));
+      await first().findByRole('button', recoverMatch);
+      expect(first().getAllByRole('button', { name: /بازیابی امکان بررسی از رسید/ })).toHaveLength(
+        1,
+      );
+      fireEvent.click(first().getByRole('button', recoverMatch));
+      await first().findByText(recovered);
+      expect(verifyPolicies).toHaveBeenCalledTimes(1);
+      fireEvent.click(first().getByRole('button', checkMatches));
+      await first().findByText(issued);
+      expect(verifyPolicies.mock.calls[1]![1]).toEqual([
+        { policyId, token: freshView.token },
+        receiptTarget(1),
+      ]);
+      expect(verifyPolicy).not.toHaveBeenCalled();
+      expect(action).toHaveBeenCalledTimes(3);
+    });
+
+    it('fails closed on denied ownership, a changed snapshot or a refused session', async () => {
+      verifyPolicy.mockResolvedValueOnce({ kind: 'UNAVAILABLE' });
+      recoverPolicy
+        .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
+        .mockResolvedValueOnce({
+          kind: 'READY',
+          refresh: { ...freshView, receiptSnapshot: 'changed' },
+        })
+        .mockResolvedValueOnce({ kind: 'REFUSED', reason: 'CSRF' });
+      await openPair();
+      fireEvent.click(first().getByRole('button', checkMatch));
+      for (let attempt = 0; attempt < 2; attempt++) {
+        fireEvent.click(await first().findByRole('button', recoverMatch));
+        await first().findByText(/بازیابی ممکن نشد/);
+        expect(first().queryByText(recovered)).toBeNull();
+      }
+      fireEvent.click(first().getByRole('button', recoverMatch));
+      await first().findByText('بررسی دوبارهٔ صدور ممکن نشد. صفحه را تازه کنید.');
+      expect(first().queryByRole('button', recoverMatch)).toBeNull();
+      expect(history().queryByText(issued)).toBeNull();
+      expect(verifyPolicy).toHaveBeenCalledTimes(1);
+      expect(action).toHaveBeenCalledTimes(3);
+    });
+
+    it('discards a late recovery after the owner replaces the lookup, even for the same row', async () => {
+      let finish!: (value: InsuranceActions.ReceiptVerificationState) => void;
+      recoverPolicy.mockReturnValueOnce(
+        new Promise((resolve) => {
+          finish = resolve;
+        }),
+      );
+      verifyPolicy.mockResolvedValue({ kind: 'UNAVAILABLE' });
+      await openPair();
+      fireEvent.click(first().getByRole('button', checkMatch));
+      fireEvent.click(await first().findByRole('button', recoverMatch));
+      readPolicies.mockResolvedValueOnce({ ...foundPolicies, policies: [firstMatch] });
+      fireEvent.click(first().getByRole('button', policyLookup));
+      await first().findByRole('link', policyHistory);
+      await act(async () => finish({ kind: 'READY', refresh: freshView }));
+      expect(first().queryByText(recovered)).toBeNull();
+      fireEvent.click(first().getByRole('button', checkMatch));
+      await first().findByRole('button', recoverMatch);
+      expect(verifyPolicy.mock.calls.map(([, , token]) => token)).toEqual([
+        firstView.token,
+        firstView.token,
+      ]);
+    });
 
     it('shares one in-flight check and its dated verdict only with the matching policy', async () => {
       let finish!: (value: InsuranceActions.VerificationState) => void;

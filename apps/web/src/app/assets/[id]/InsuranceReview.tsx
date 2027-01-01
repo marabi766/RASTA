@@ -2089,7 +2089,11 @@ function ReceiptPolicyLookup({
                       </p>
                     )}
                     <p>وضعیت ثبت‌شده در سامانه «{recordStatus[policy.status]}»</p>
-                    <MatchedPolicyVerification review={review} policy={policy} />
+                    <MatchedPolicyVerification
+                      review={review}
+                      policy={policy}
+                      receiptToken={token}
+                    />
                   </li>
                 ))}
               </ul>

@@ -58,10 +58,12 @@ import {
   submitPolicyVerification,
   submitPolicyVerifications,
   submitReceiptPolicies,
+  submitReceiptPolicyRecovery,
   submitRenewalRecovery,
   submitReviewedNewSaleRecovery,
   submitReviewedRenewalRecovery,
   type InsuranceReviewState,
+  type ReceiptPolicyMatch,
 } from '@/app/assets/[id]/insurance-actions';
 import { pageContext, pageParamsWithContext } from './page-context';
 import { currentSession } from './current-session';
@@ -2360,6 +2362,14 @@ describe('reading', () => {
                   },
                 ],
               });
+              const refresh = result.kind === 'POLICIES' && result.policies[0]?.verificationRefresh;
+              if (!refresh || !refresh.receiptSnapshot) throw new Error('Missing local selection');
+              const target = { policyId: local.id, receiptSnapshot: refresh.receiptSnapshot };
+              expect(
+                await withFetch(get, () =>
+                  submitReceiptPolicyRecovery(ASSET, source, token, target, csrf()),
+                ),
+              ).toEqual({ kind: 'UNAVAILABLE' });
             },
           );
 
@@ -2414,6 +2424,186 @@ describe('reading', () => {
             expect(second.receiptSnapshot).toBe(first.receiptSnapshot);
             expect(changed.receiptSnapshot).not.toBe(first.receiptSnapshot);
             expect(repriced.receiptSnapshot).not.toBe(first.receiptSnapshot);
+          });
+
+          async function selectReceiptMatch(lookup: string): Promise<{
+            refresh: NonNullable<ReceiptPolicyMatch['verificationRefresh']>;
+            target: { policyId: string; receiptSnapshot: string };
+          }> {
+            const result = await withFetch(answering([candidate]).impl, () =>
+              submitReceiptPolicies(ASSET, null, lookup, csrf()),
+            );
+            const refresh = result.kind === 'POLICIES' && result.policies[0]?.verificationRefresh;
+            if (!refresh || !refresh.receiptSnapshot) throw new Error('Missing exact selection');
+            const { policyId, receiptSnapshot } = refresh;
+            return { refresh, target: { policyId, receiptSnapshot } };
+          }
+
+          it('recovers an expired check across access rotation and waits for an explicit recheck', async () => {
+            const lookup = await lookupFor(null);
+            const { refresh, target } = await selectReceiptMatch(lookup);
+            const expired = signPayload(
+              manager,
+              'insurance-fixture-status',
+              JSON.parse(Buffer.from(refresh.token.split('.')[0]!, 'base64url').toString()),
+              -1,
+            );
+            const rotated = {
+              ...manager,
+              accessToken: actingAccessToken(manager.organizationId, ['FLEET_MANAGER'], {
+                jti: 'rotated',
+              }),
+            };
+            jest.mocked(currentSession).mockResolvedValueOnce(rotated);
+            expect(
+              await withFetch(answering([candidate]).impl, () =>
+                submitPolicyVerification(ASSET, candidate.id, refresh.token, csrf()),
+              ),
+            ).toEqual({ kind: 'UNAVAILABLE' });
+            const reply = answering([candidate]);
+            const get = jest.fn(reply.impl);
+            await withFetch(get, async () => {
+              expect(await submitPolicyVerification(ASSET, candidate.id, expired, csrf())).toEqual({
+                kind: 'UNAVAILABLE',
+              });
+              expect(get).not.toHaveBeenCalled();
+              jest.mocked(currentSession).mockResolvedValueOnce(rotated);
+              const recovery = await submitReceiptPolicyRecovery(
+                ASSET,
+                null,
+                lookup,
+                target,
+                csrf(),
+              );
+              expect(recovery).toStrictEqual({
+                kind: 'READY',
+                refresh: { ...refresh, token: expect.any(String) },
+              });
+              if (recovery.kind !== 'READY') throw new Error('Recovery failed');
+              expect(recovery.refresh.token).not.toBe(refresh.token);
+              expect(reply.urls).toEqual([endpoint + '/insurance-policies']);
+              jest.mocked(currentSession).mockResolvedValueOnce(rotated);
+              expect(
+                await submitPolicyVerification(ASSET, candidate.id, recovery.refresh.token, csrf()),
+              ).toMatchObject({ kind: 'CHECKED', issuance: 'ISSUED' });
+            });
+            expectVerificationUrl(reply.urls[1]!, rotated, [candidate]);
+            expect(get.mock.calls.map(([, init]) => init?.method)).toEqual(['GET', 'GET']);
+          });
+
+          it('revalidates the renewal source and reads the latest offline verdict only on recheck', async () => {
+            const lookup = await lookupFor(renewal.id);
+            const row = { ...candidate, ...renewing.window };
+            const records = [renewal, row];
+            const result = await withFetch(answering(records).impl, () =>
+              submitReceiptPolicies(ASSET, renewal.id, lookup, csrf()),
+            );
+            const refresh = result.kind === 'POLICIES' && result.policies[0]?.verificationRefresh;
+            if (!refresh || !refresh.receiptSnapshot) throw new Error('Missing renewal selection');
+            const target = { policyId: refresh.policyId, receiptSnapshot: refresh.receiptSnapshot };
+            const recover = () =>
+              submitReceiptPolicyRecovery(ASSET, renewal.id, lookup, target, csrf());
+            for (const rows of [[row], [{ ...renewal, policyNumber: 'CHANGED' }, row]]) {
+              expect(await withFetch(answering(rows).impl, recover)).toEqual({
+                kind: 'UNAVAILABLE',
+              });
+            }
+            const recovery = await withFetch(answering(records).impl, recover);
+            if (recovery.kind !== 'READY') throw new Error('Missing renewal recovery');
+            const revoked = { ...row, issuance: { ...issuance, status: 'REVOKED' } };
+            expect(
+              await withFetch(answering([renewal, revoked]).impl, () =>
+                submitPolicyVerification(ASSET, row.id, recovery.refresh.token, csrf()),
+              ),
+            ).toMatchObject({ kind: 'CHECKED', issuance: 'REVOKED' });
+          });
+
+          it('refuses substituted receipt rows, ownership loss and invalid recovery authority', async () => {
+            const lookup = await lookupFor(null);
+            const { refresh, target } = await selectReceiptMatch(lookup);
+            const denied = { kind: 'UNAVAILABLE' };
+            const recover = (form = csrf()) =>
+              submitReceiptPolicyRecovery(ASSET, null, lookup, target, form);
+            const get = jest.fn(answering([candidate]).impl);
+            await withFetch(get, async () => {
+              const duplicate = csrf();
+              duplicate.append(CSRF_FIELD, manager.csrfToken);
+              expect(await recover(duplicate)).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+              const extra = csrf();
+              extra.set('premiumMinor', '0');
+              expect(await recover(extra)).toEqual(denied);
+              expect(
+                await submitReceiptPolicyRecovery(anotherAsset, null, lookup, target, csrf()),
+              ).toEqual(denied);
+              expect(
+                await submitReceiptPolicyRecovery(ASSET, null, refresh.token, target, csrf()),
+              ).toEqual(denied);
+              const expiredLookup = signPayload(
+                manager,
+                'insurance-receipt-policies',
+                JSON.parse(Buffer.from(lookup.split('.')[0]!, 'base64url').toString()),
+                -1,
+              );
+              expect(
+                await submitReceiptPolicyRecovery(ASSET, null, expiredLookup, target, csrf()),
+              ).toEqual(denied);
+              expect(
+                await submitReceiptPolicyRecovery(ASSET, renewal.id, lookup, target, csrf()),
+              ).toEqual(denied);
+              const injected = { ...target, premiumMinor: '0' };
+              expect(
+                await submitReceiptPolicyRecovery(ASSET, null, lookup, injected, csrf()),
+              ).toEqual(denied);
+              jest.mocked(currentSession).mockResolvedValueOnce({
+                ...manager,
+                organizationId: 'ORG_2',
+                accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+              });
+              expect(await recover()).toEqual(denied);
+              jest
+                .mocked(currentSession)
+                .mockResolvedValueOnce({ ...manager, subject: 'other-owner' });
+              expect(await recover()).toEqual(denied);
+              jest.mocked(currentSession).mockResolvedValueOnce({
+                ...manager,
+                accessToken: actingAccessToken(manager.organizationId, ['OPERATOR']),
+              });
+              expect(await recover()).toEqual(denied);
+            });
+            expect(get).not.toHaveBeenCalled();
+            expect(await withFetch(answering({}, 403).impl, recover)).toEqual(denied);
+            expect(await withFetch(answering([candidate, candidate]).impl, recover)).toEqual(
+              denied,
+            );
+            const other = { ...candidate, id: renewal.id, issuance: undefined };
+            expect(
+              await withFetch(answering([candidate, other]).impl, () =>
+                submitReceiptPolicyRecovery(
+                  ASSET,
+                  null,
+                  lookup,
+                  { ...target, policyId: other.id },
+                  csrf(),
+                ),
+              ),
+            ).toEqual(denied);
+            for (const changed of [
+              { id: renewal.id, issuance: undefined },
+              { assetId: anotherAsset },
+              { organizationId: 'ORG_2' },
+              { coverage: 'BODY' },
+              { validFrom: candidate.validFrom.replace('Z', '.001Z') },
+              { validTo: candidate.validTo.replace('Z', '.001Z') },
+              { policyNumber: 'OTHER' },
+              { insuredValueMinor: '0' },
+              { premiumMinor: '234561' },
+              { premiumMinor: undefined },
+              { verification: undefined },
+            ]) {
+              expect(
+                await withFetch(answering([{ ...candidate, ...changed }]).impl, recover),
+              ).toEqual(denied);
+            }
           });
 
           it('binds a receipt match to a fresh read of the same owner, policy and session', async () => {

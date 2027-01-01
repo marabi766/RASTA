@@ -8,11 +8,13 @@ import type { UnconfirmedWriteState } from '@/lib/unconfirmed-write';
 import {
   comparisonMessage,
   fetchReceiptPolicies,
+  recoverReceiptPolicyVerification,
   refreshPolicyVerifications,
   type PolicyComparisonResult,
   type PolicyComparisonScope,
   type PolicyIssuanceStatus,
   type ReceiptPolicies,
+  type ReceiptVerificationTarget,
   type VerificationTarget,
   confirmInsuranceSimulation,
   freshInsuranceComparison,
@@ -99,6 +101,9 @@ type ReceiptReadFailure =
 export type InsuranceRecoveryState = InsuranceRecoveryResult | ReceiptReadFailure;
 export type ReceiptPolicyMatch = ReceiptPolicies['policies'][number];
 export type ReceiptPoliciesState = ReceiptPolicies | ReceiptReadFailure;
+export type ReceiptVerificationState =
+  | ReceiptReadFailure
+  | { kind: 'READY'; refresh: NonNullable<ReceiptPolicyMatch['verificationRefresh']> };
 
 export async function submitReceiptPolicies(
   assetId: string,
@@ -109,6 +114,25 @@ export async function submitReceiptPolicies(
   return submitReceiptRead(form, (session) =>
     fetchReceiptPolicies(session, assetId, renewalPolicyId, token),
   );
+}
+
+export async function submitReceiptPolicyRecovery(
+  assetId: string,
+  renewalPolicyId: string | null,
+  token: string,
+  target: ReceiptVerificationTarget,
+  form: FormData,
+): Promise<ReceiptVerificationState> {
+  return submitReceiptRead(form, async (session) => {
+    const refresh = await recoverReceiptPolicyVerification(
+      session,
+      assetId,
+      renewalPolicyId,
+      token,
+      target,
+    );
+    return refresh ? { kind: 'READY' as const, refresh } : undefined;
+  });
 }
 
 export async function submitRenewalRecovery(
