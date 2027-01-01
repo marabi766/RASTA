@@ -114,9 +114,14 @@ const SUPPLIER_QUALIFICATION_READ = actionKey(
   'apps/web/src/app/suppliers/supplier-actions.ts',
   'readQualificationSubmission',
 );
+const SUPPLIER_DECISION_READ = actionKey(
+  'apps/web/src/app/suppliers/supplier-actions.ts',
+  'readQualificationDecision',
+);
 const NO_SESSION_READS = new Map<string, unknown>([
   [SUPPLIER_CREDENTIAL_READ, { kind: 'FORBIDDEN' }],
   [SUPPLIER_QUALIFICATION_READ, { kind: 'UNAVAILABLE' }],
+  [SUPPLIER_DECISION_READ, { kind: 'UNAVAILABLE' }],
   [PROVINCE_PLAN, false],
   [PROVINCE_DESTINATION, null],
   [REQUEUE_STATUS, { kind: 'UNAVAILABLE' }],
@@ -243,6 +248,7 @@ function actionArgs(key: string, action: Action): unknown[] {
   if (key === ORDER_REWARD_READ) return [{ kind: 'READY' }, form];
   if (key === SUPPLIER_CREDENTIAL_READ || key === SUPPLIER_QUALIFICATION_READ)
     return ['SUP_TEST', 'held-reference', form];
+  if (key === SUPPLIER_DECISION_READ) return ['SUP_TEST', 'A'.repeat(43), form];
   if (key === actionKey(INSURANCE_ACTIONS, 'submitInsuranceReview'))
     return ['ID_1', null, { kind: 'IDLE' }, form];
   const direct = directFormArgs(key, form);
