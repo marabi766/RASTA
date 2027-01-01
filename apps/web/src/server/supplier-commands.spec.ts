@@ -27,6 +27,7 @@ import {
   openSuspensionIdOf,
   provenUnwritten,
   recoverQualificationSubmission,
+  recoverSupplierRegistration,
   registerSupplier,
   rejectQualification,
   reinstateSupplier,
@@ -406,6 +407,12 @@ describe('private recovery of an unresolved supplier registration', () => {
   const lookupUrl = 'http://gateway.test:3000/v1/suppliers/registrations/lookup';
   const unavailable = { kind: 'UNAVAILABLE' };
 
+  beforeEach(() => {
+    lookupEntries.clear();
+    mockRedis.set.mockClear();
+    mockRedis.get.mockClear();
+  });
+
   function tryReserve(): Promise<ReserveOutcome> {
     return reserveUnresolved(S, scope, {
       key: 'registration-form',
@@ -423,7 +430,7 @@ describe('private recovery of an unresolved supplier registration', () => {
     return reservation.attempt;
   }
 
-  async function lostResponse(): Promise<{ token: string; correlationId: string }> {
+  async function lostResponse(): Promise<{ token: string; correlationId: string; holdId: string }> {
     const attempt = await reserve();
     const write = gateway(201, profile);
     const result = await registerSupplier(S, body, async (url, init) => {
@@ -440,7 +447,7 @@ describe('private recovery of an unresolved supplier registration', () => {
     expect(result.correlationId).toBe(write.seen[0]!.headers.get('x-correlation-id'));
     if (!result.recoveryToken) throw new Error('Missing registration recovery token');
     expect(await settleUnresolved(attempt, 'UNRESOLVED')).toBe(true);
-    return { token: result.recoveryToken, correlationId: result.correlationId };
+    return { token: result.recoveryToken, correlationId: result.correlationId, holdId: attempt.id };
   }
 
   it('does not send a registration when the token no longer grants the pinned organization', async () => {
@@ -490,8 +497,126 @@ describe('private recovery of an unresolved supplier registration', () => {
     });
   });
 
+  it('reloads just the pending hold after a lost browser reply and reads the live receipt each time', async () => {
+    const start = Date.now();
+    const expiresAt = (Math.floor(start / 1000) + 30 * 60) * 1000;
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(start);
+    try {
+      const { correlationId, token } = await lostResponse();
+      const held = await readUnresolved(S, scope);
+      if (held.kind !== 'PENDING') throw new Error(held.kind);
+      const { id } = held.request;
+      expect(held.request.ref).toBeNull();
+      expect(mockRedis.set).toHaveBeenCalledTimes(1);
+      expect(mockRedis.set).toHaveBeenCalledWith(
+        expect.stringMatching(/^rasta:web:supplier-registration-lookup:v1:[\w-]{43}$/),
+        expect.any(String),
+        'PXAT',
+        expiresAt,
+        'NX',
+      );
+      const stored = mockRedis.set.mock.calls[0]!.join(' ');
+      for (const value of [
+        S.subject,
+        S.organizationId!,
+        S.csrfToken,
+        S.accessToken,
+        APPLICANT_ID,
+        body.displayName,
+        receipt.supplierId,
+        correlationId,
+        token,
+        id,
+      ])
+        expect(stored).not.toContain(value);
+
+      const refreshed = {
+        ...session(tokenFor('ORG-A', ['SUPPLIER'])),
+        accessTokenExpiresAt: expiresAt / 1000 + 600,
+      };
+      clock.mockReturnValue(expiresAt - 1);
+      for (const supplierStatus of ['ACTIVE', 'SUSPENDED']) {
+        const current = { ...receipt, supplierStatus };
+        const { impl, seen } = gateway(200, current);
+        expect(await recoverSupplierRegistration(refreshed, id, impl)).toEqual({
+          kind: 'FOUND',
+          receipt: current,
+        });
+        expect(seen).toMatchObject([
+          {
+            method: 'POST',
+            url: lookupUrl,
+            body: { correlationId },
+            cache: 'no-store',
+            redirect: 'manual',
+          },
+        ]);
+        expect(seen[0]!.body).toEqual({ correlationId });
+        const { headers } = seen[0]!;
+        expect(headers.get('authorization')).toBe(`Bearer ${refreshed.accessToken}`);
+        expect(headers.get('x-organization-id')).toBe(S.organizationId);
+        expect(headers.get('x-correlation-id')).not.toBe(correlationId);
+        expect(headers.has('idempotency-key')).toBe(false);
+      }
+      clock.mockReturnValue(expiresAt);
+      const { impl, seen } = gateway(200, receipt);
+      expect(await recoverSupplierRegistration(refreshed, id, impl)).toEqual(unavailable);
+      expect(await lookupSupplierRegistration(refreshed, token, impl)).toEqual(unavailable);
+      expect(seen).toEqual([]);
+      expect(await readUnresolved(refreshed, scope)).toEqual({ ...held, now: expect.any(Number) });
+      expect(mockRedis.set).toHaveBeenCalledTimes(1);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('can reload an in-progress registration after access expires during dispatch and is renewed', async () => {
+    const start = Math.floor(Date.now() / 1000) * 1000;
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(start);
+    try {
+      const attempt = await reserve();
+      const caller = { ...S, accessTokenExpiresAt: start / 1000 + 1 };
+      const write = gateway(409, problem('CONFLICT', 'waiting'), { 'retry-after': '1' });
+      const result = await registerSupplier(caller, body, async (url, init) => {
+        clock.mockReturnValue(start + 1000);
+        return write.impl(url, init);
+      });
+      expect(result.kind).toBe('IN_PROGRESS');
+      expect(result.recoveryToken).toEqual(expect.any(String));
+      expect(await settleUnresolved(attempt, 'UNRESOLVED')).toBe(true);
+      const { impl, seen } = gateway(200, receipt);
+      expect(await recoverSupplierRegistration(caller, attempt.id, impl)).toEqual(unavailable);
+      expect(seen).toEqual([]);
+      expect(await recoverSupplierRegistration(S, attempt.id, impl)).toEqual({
+        kind: 'FOUND',
+        receipt,
+      });
+      expect(seen).toMatchObject([
+        { url: lookupUrl, body: { correlationId: result.correlationId } },
+      ]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it('does not save a dispatched registration under a replacement actor', async () => {
+    await reserve();
+    const caller = { ...S };
+    const write = gateway(504, {});
+    const result = await registerSupplier(caller, body, async (url, init) => {
+      caller.accessToken = tokenFor('ORG-A', ['SUPPLIER'], undefined, {
+        sub: S.subject,
+        rasta_uid: 'USR_2',
+      });
+      return write.impl(url, init);
+    });
+    expect(result.kind).toBe('UNKNOWN_OUTCOME');
+    expect(result).not.toHaveProperty('recoveryToken');
+    expect(mockRedis.set).not.toHaveBeenCalled();
+  });
+
   it('rejects altered correlations, other actors, logins, tenants and lost authority before dispatch', async () => {
-    const { token, correlationId } = await lostResponse();
+    const { token, correlationId, holdId } = await lostResponse();
     const { impl, seen } = gateway(200, receipt);
     const [payload, signature] = token.split('.');
     const altered = Buffer.from(payload!, 'base64url')
@@ -500,7 +625,9 @@ describe('private recovery of an unresolved supplier registration', () => {
     const tampered = `${Buffer.from(altered).toString('base64url')}.${signature}`;
     for (const bad of [tampered, correlationId, { correlationId }, 'registration-form', null]) {
       expect(await lookupSupplierRegistration(S, bad, impl)).toEqual(unavailable);
+      expect(await recoverSupplierRegistration(S, bad, impl)).toEqual(unavailable);
     }
+    expect(mockRedis.get).not.toHaveBeenCalled();
     for (const caller of [
       { ...S, subject: 'user-2' },
       { ...S, csrfToken: 'another-login' },
@@ -513,8 +640,33 @@ describe('private recovery of an unresolved supplier registration', () => {
       { ...S, accessTokenExpiresAt: Math.floor(Date.now() / 1000) },
     ]) {
       expect(await lookupSupplierRegistration(caller, token, impl)).toEqual(unavailable);
+      expect(await recoverSupplierRegistration(caller, holdId, impl)).toEqual(unavailable);
     }
     expect(seen).toEqual([]);
+  });
+
+  it('keeps the signed fallback and hold when saving the reload reference fails', async () => {
+    mockRedis.set.mockRejectedValueOnce(new Error('store unavailable'));
+    const { token, holdId } = await lostResponse();
+    const { impl, seen } = gateway(200, receipt);
+    expect(await recoverSupplierRegistration(S, holdId, impl)).toEqual(unavailable);
+    expect(seen).toEqual([]);
+    expect(await lookupSupplierRegistration(S, token, impl)).toEqual({ kind: 'FOUND', receipt });
+    expect(await tryReserve()).toMatchObject({ kind: 'HELD', reason: 'RECONCILE_ONLY' });
+  });
+
+  it('refuses a forged, corrupt or unreadable stored reference without falling back to a search', async () => {
+    const { holdId, token } = await lostResponse();
+    const { impl, seen } = gateway(200, receipt);
+    const [, raw] = mockRedis.set.mock.calls[0]!;
+    for (const bad of [token, 'x'.repeat(513), raw.slice(1), `${raw}!`, null]) {
+      mockRedis.get.mockResolvedValueOnce(bad);
+      expect(await recoverSupplierRegistration(S, holdId, impl)).toEqual(unavailable);
+    }
+    mockRedis.get.mockRejectedValueOnce(new Error('store unavailable'));
+    expect(await recoverSupplierRegistration(S, holdId, impl)).toEqual(unavailable);
+    expect(seen).toEqual([]);
+    expect(await tryReserve()).toMatchObject({ kind: 'HELD', reason: 'RECONCILE_ONLY' });
   });
 
   it.each([
@@ -588,6 +740,7 @@ describe('private recovery of an unresolved supplier registration', () => {
     const result = await registerSupplier(S, body, gateway(status, answer).impl);
     expect(result.kind).toBe(kind);
     expect(result).not.toHaveProperty('recoveryToken');
+    expect(mockRedis.set).not.toHaveBeenCalled();
   });
 
   it('requires a matching in-flight reservation to issue a token and a settled hold to use it', async () => {
@@ -596,10 +749,12 @@ describe('private recovery of an unresolved supplier registration', () => {
     const attempt = await reserve();
     const changed = { ...body, displayName: 'نام دیگر' };
     expect(await registerSupplier(S, changed, failed)).not.toHaveProperty('recoveryToken');
+    expect(mockRedis.set).not.toHaveBeenCalled();
     const { recoveryToken } = await registerSupplier(S, body, failed);
     expect(recoveryToken).toEqual(expect.any(String));
     const { impl, seen } = gateway(200, receipt);
     expect(await lookupSupplierRegistration(S, recoveryToken, impl)).toEqual(unavailable);
+    expect(await recoverSupplierRegistration(S, attempt.id, impl)).toEqual(unavailable);
     await settleUnresolved(attempt, 'UNRESOLVED');
     const later = Date.now() + 31 * 60_000;
     const renewed = { ...S, accessTokenExpiresAt: Math.floor(later / 1000) + 600 };
@@ -625,10 +780,13 @@ describe('private recovery of an unresolved supplier registration', () => {
     [200, { ...receipt, eligible: true }],
     [200, { ...receipt, displayName: body.displayName }],
   ] as const)('discloses nothing on a refusal or unsafe receipt #%#', async (status, answer) => {
-    const { token } = await lostResponse();
+    const { token, holdId } = await lostResponse();
     const { impl, seen } = gateway(status, answer);
     expect(await lookupSupplierRegistration(S, token, impl)).toEqual(unavailable);
     expect(seen.map((call) => call.url)).toEqual([lookupUrl]);
+    const reload = gateway(status, answer);
+    expect(await recoverSupplierRegistration(S, holdId, reload.impl)).toEqual(unavailable);
+    expect(reload.seen.map((call) => call.url)).toEqual([lookupUrl]);
     expect(await tryReserve()).toMatchObject({ kind: 'HELD', reason: 'RECONCILE_ONLY' });
   });
 
@@ -662,6 +820,44 @@ describe('private recovery of an unresolved supplier registration', () => {
     };
     expect(await lookupSupplierRegistration(S, token, late)).toEqual(unavailable);
     expect(await lookupSupplierRegistration(S, token, impl)).toEqual(unavailable);
+    expect(seen).toHaveLength(1);
+  });
+
+  it('rejects a replaced hold, a late receipt and a reference copied to an identical new form', async () => {
+    const { holdId } = await lostResponse();
+    const held = await readUnresolved(S, scope);
+    if (held.kind !== 'PENDING') throw new Error(held.kind);
+    const [, raw] = mockRedis.set.mock.calls[0]!;
+    const { impl, seen } = gateway(200, receipt);
+    const late: typeof fetch = async (url, init) => {
+      await releaseUnresolved(S, scope, releaseToken(S, scope, held.request));
+      await settleUnresolved(await reserve(), 'UNRESOLVED');
+      return impl(url, init);
+    };
+    expect(await recoverSupplierRegistration(S, holdId, late)).toEqual(unavailable);
+    const next = await readUnresolved(S, scope);
+    if (next.kind !== 'PENDING') throw new Error(next.kind);
+    expect(next.request.id).not.toBe(holdId);
+    expect(await recoverSupplierRegistration(S, holdId, impl)).toEqual(unavailable);
+    expect(await recoverSupplierRegistration(S, next.request.id, impl)).toEqual(unavailable);
+    mockRedis.get.mockResolvedValueOnce(raw);
+    expect(await recoverSupplierRegistration(S, next.request.id, impl)).toEqual(unavailable);
+    expect(seen).toHaveLength(1);
+    expect(await readUnresolved(S, scope)).toEqual({ ...next, now: expect.any(Number) });
+  });
+
+  it('discards the receipt if the platform actor changes during reload', async () => {
+    const { holdId } = await lostResponse();
+    const caller = { ...S };
+    const { impl, seen } = gateway(200, receipt);
+    const late: typeof fetch = async (url, init) => {
+      caller.accessToken = tokenFor('ORG-A', ['SUPPLIER'], undefined, {
+        sub: S.subject,
+        rasta_uid: 'USR_2',
+      });
+      return impl(url, init);
+    };
+    expect(await recoverSupplierRegistration(caller, holdId, late)).toEqual(unavailable);
     expect(seen).toHaveLength(1);
   });
 });
