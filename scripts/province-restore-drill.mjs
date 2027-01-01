@@ -99,7 +99,7 @@ const DATABASE_CHECKS = new Map([
   ],
   [
     INSURANCE_CHECK,
-    'Check both tenants for missing or swapped insurance policy and claim fingerprints against the pinned snapshot. Check sale and renewal idempotency records and recovery bindings included in each policy fingerprint. Keep unfinished sales unresolved. They do not prove issuance. Keep unfinished renewals unresolved as well. Require completed evidence for both endpoints in each tenant. Check the claim submission receipts retained at snapshot time in each claim fingerprint. Never resubmit a request, even after a timeout. Check claim document fingerprints, including removal timestamps. Check referenced asset fingerprints, owners and ownership generations. Verify each claim links to a policy and each document to a claim for the same tenant and asset. Never rebuild evidence from the restored database.',
+    'Check both tenants for missing or swapped insurance policy and claim fingerprints against the pinned snapshot. Check sale and renewal idempotency records and recovery bindings included in each policy fingerprint. Keep unfinished sales unresolved. They do not prove issuance. Keep unfinished renewals unresolved as well. Require completed evidence for both endpoints in each tenant. Check the claim submission receipts retained at snapshot time in each claim fingerprint. Never resubmit a request, even after a timeout. Check claim document fingerprints, including removal timestamps. Check referenced asset fingerprints, owners and ownership generations. Include all tenant assets, even those without a policy. Verify each claim links to a policy and each document to a claim for the same tenant and asset. Never rebuild evidence from the restored database.',
   ],
 ]);
 const RECOVERY_CHECKS = new Map([
@@ -565,8 +565,9 @@ const COMPLETED_PRICED_CLAIM = PRICED_CLAIM_PREFIX + '[0-9a-f]{64}$';
 const UNFINISHED_PRICED_CLAIM =
   PRICED_CLAIM_PREFIX + '[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$';
 
-// Ownership never transfers in this fixture. Check every policy against its
-// asset, then hash each referenced asset once even if multiple policies use it.
+// Check every policy against its asset and ownership generation. A pending
+// first sale has no policy and its recovery tag hides the asset ID, so pin
+// every asset in the tenant once, including its ownership generation.
 // A broken link invalidates the entire child digest. Include document_removed_at
 // on retained references to deleted files.
 // Both fixture endpoints need completed evidence per tenant. An unfinished
@@ -637,11 +638,7 @@ SELECT json_build_array(current_database(), json_agg(json_build_array(tenant,
      )) THEN encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex') END
      FROM public.insurance_claim_document t WHERE t.organization_id = tenant),
   (SELECT encode(sha256(convert_to(jsonb_agg(to_jsonb(t) ORDER BY t.id COLLATE "C")::text, 'UTF8')), 'hex')
-     FROM public.asset t WHERE t.organization_id = tenant
-       AND EXISTS (
-         SELECT 1 FROM public.insurance_policy p
-         WHERE p.organization_id = t.organization_id AND p.asset_id = t.id
-       ))
+     FROM public.asset t WHERE t.organization_id = tenant)
 ) ORDER BY tenant COLLATE "C"))
 FROM (VALUES ('ORG-DRILL-A'), ('ORG-DRILL-B')) AS tenants(tenant);`;
 
