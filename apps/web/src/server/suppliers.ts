@@ -1,9 +1,12 @@
 import { z } from 'zod';
+import { plainText } from '@rasta/contracts';
 
+import { MAX_REASON_LENGTH, MIN_REASON_LENGTH } from '@/lib/supplier-commands';
 import { callGateway, GatewayRequestError } from './gateway';
+import { tokenPerson } from './realm-roles';
 import { tenantCredential } from './session-organization';
 import { webServerEnv } from './env';
-import { canActAsSupplier, supplierActor } from './supplier-commands';
+import { canActAsSupplier, supplierActor, type QualificationLookup } from './supplier-commands';
 import { utcInstant } from './instant';
 import type { WebSession } from './session';
 import type { ReadResult } from './assets';
@@ -199,11 +202,104 @@ export function fetchSuppliers(
   return read(session, `/v1/suppliers?${search.toString()}`, supplierPageSchema);
 }
 
+const supplierPath = (supplierId: string): string =>
+  `/v1/suppliers/${encodeURIComponent(supplierId)}`;
+
 export function fetchSupplier(
   session: WebSession,
   supplierId: string,
 ): Promise<ReadResult<SupplierDetail>> {
-  return read(session, `/v1/suppliers/${encodeURIComponent(supplierId)}`, supplierDetailSchema);
+  return read(session, supplierPath(supplierId), supplierDetailSchema);
+}
+
+// Keep the applicant identity internal to this read. The page's SupplierDetail
+// continues to strip every actor identifier.
+const correctionDetailSchema = supplierDetailSchema.extend({
+  qualifications: z.array(rawQualificationSchema.extend({ submittedBy: z.string() })),
+});
+const correctionReason = plainText().min(MIN_REASON_LENGTH).max(MAX_REASON_LENGTH);
+// Match the supplier and qualification identifiers accepted by the recovery lookup.
+const LOOKUP_ID = /^[A-Za-z0-9_-]{1,64}$/;
+const MILLISECONDS_PER_SECOND = 1_000;
+
+function compareInstants(left: string, right: string): number {
+  const millis = Date.parse(left) - Date.parse(right);
+  if (millis !== 0 || left === right) return millis;
+  // utcInstant allows offsets and fractions finer than Date.parse retains.
+  const a = /\.(\d+)/.exec(left)?.[1] ?? '';
+  const b = /\.(\d+)/.exec(right)?.[1] ?? '';
+  const precision = Math.max(a.length, b.length);
+  const x = a.padEnd(precision, '0');
+  const y = b.padEnd(precision, '0');
+  if (x === y) return 0;
+  return x > y ? 1 : -1;
+}
+
+/**
+ * Pass the server's signed-reference or held-submission lookup directly.
+ * A missing explanation leaves that receipt and the submission hold unchanged.
+ * Only the supplier-facing reason may leave this read (docs/04 § 4.10).
+ */
+export async function fetchQualificationCorrectionReason(
+  session: WebSession,
+  supplierId: string,
+  lookup: QualificationLookup,
+): Promise<string | null> {
+  if (lookup.kind !== 'FOUND') return null;
+  const { receipt } = lookup;
+  if (
+    receipt.state !== 'REJECTED' ||
+    receipt.current !== false ||
+    receipt.supplierId !== supplierId ||
+    !LOOKUP_ID.test(supplierId) ||
+    !LOOKUP_ID.test(receipt.id)
+  )
+    return null;
+
+  const actor = supplierActor(session);
+  const applicant = tokenPerson(session.accessToken)?.actorId;
+  const organizationId = session.organizationId;
+  const expiresAt = session.accessTokenExpiresAt * MILLISECONDS_PER_SECOND;
+  if (
+    !actor ||
+    !organizationId ||
+    !canActAsSupplier(actor, organizationId) ||
+    !applicant ||
+    applicant !== applicant.trim() ||
+    !Number.isSafeInteger(session.accessTokenExpiresAt) ||
+    Date.now() >= expiresAt
+  )
+    return null;
+
+  const detail = await read(session, supplierPath(supplierId), correctionDetailSchema);
+  if (
+    detail.kind !== 'OK' ||
+    Date.now() >= expiresAt ||
+    detail.data.id !== supplierId ||
+    detail.data.organizationId !== organizationId ||
+    detail.data.status !== receipt.supplierStatus
+  )
+    return null;
+
+  // Count by identity first. A conflicting duplicate must never be filtered
+  // away by checking the applicant, capability or decision first.
+  const matches = detail.data.qualifications.filter((row) => row.id === receipt.id);
+  const [submission] = matches;
+  if (
+    matches.length !== 1 ||
+    !submission ||
+    submission.submittedBy !== applicant ||
+    submission.capability !== receipt.capability ||
+    compareInstants(submission.submittedAt, receipt.submittedAt) !== 0 ||
+    submission.state !== 'REJECTED' ||
+    submission.current ||
+    !submission.decidedAt ||
+    compareInstants(submission.decidedAt, submission.submittedAt) < 0
+  )
+    return null;
+
+  const reason = correctionReason.safeParse(submission.rejectionReason);
+  return reason.success ? reason.data : null;
 }
 
 const WEIGHT_TOTAL_BP = 10_000;

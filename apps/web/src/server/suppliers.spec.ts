@@ -1,7 +1,8 @@
 /**
  * @jest-environment node
  */
-import { fetchSupplier, fetchSuppliers } from './suppliers';
+import { fetchQualificationCorrectionReason, fetchSupplier, fetchSuppliers } from './suppliers';
+import type { QualificationLookup } from './supplier-commands';
 import type { WebSession } from './session';
 import { actingAccessToken } from '@/test/session-token';
 
@@ -111,6 +112,183 @@ function omit<T extends object>(value: T, field: keyof T): unknown {
 
 const QUALIFICATION = SUPPLIER_DETAIL.qualifications[0]!;
 const SUSPENSION = SUPPLIER_DETAIL.suspensions[0]!;
+
+describe('an applicant recovering a rejected qualification', () => {
+  const claims = { sub: SESSION.subject, rasta_uid: 'USR_APPLICANT' };
+  const applicant = {
+    ...SESSION,
+    accessToken: actingAccessToken('ORG_OWNER', ['SUPPLIER'], claims),
+  };
+  const first = {
+    ...QUALIFICATION,
+    capability: 'WORKSHOP_SERVICE',
+    submittedBy: claims.rasta_uid,
+    state: 'REJECTED',
+    current: false,
+    rejectionReason: 'پروانه منقضی شده است',
+  } as const;
+  const later = {
+    ...first,
+    id: 'QUAL_2',
+    submittedAt: '2026-08-04T08:00:00Z',
+    decidedAt: '2026-08-05T08:00:00Z',
+    rejectionReason: 'تصویر پروانه خوانا نیست',
+  };
+  const detail = {
+    ...SUPPLIER_DETAIL,
+    qualifiedFor: [],
+    suspensions: [],
+    qualifications: [omit(later, 'decisionNote'), first],
+  };
+  const receipt = {
+    id: first.id,
+    supplierId: detail.id,
+    capability: first.capability,
+    submittedAt: first.submittedAt,
+    state: first.state,
+    current: first.current,
+    supplierStatus: 'ACTIVE',
+  } as const;
+  const found = { kind: 'FOUND', receipt } as const satisfies QualificationLookup;
+
+  function resolve(
+    lookup: QualificationLookup = found,
+    session: WebSession = applicant,
+  ): Promise<string | null> {
+    return fetchQualificationCorrectionReason(session, detail.id, lookup);
+  }
+
+  it('reads only authenticated detail and returns just the reason for each exact receipt', async () => {
+    const { impl, urls } = answering(detail);
+    const request = jest.fn(impl);
+    const second = { ...receipt, id: later.id, submittedAt: later.submittedAt };
+    const reasons = await withFetch(request, async () => [
+      await resolve(),
+      await resolve({ kind: 'FOUND', receipt: second }),
+    ]);
+    // The original rejection carries a private note. Both carry evidence and actor ids.
+    expect(reasons).toStrictEqual([first.rejectionReason, later.rejectionReason]);
+    const url = `${ENV.API_GATEWAY_URL}/v1/suppliers/${detail.id}`;
+    expect(urls).toEqual([url, url]);
+    for (const [, init] of request.mock.calls) {
+      expect(init).toMatchObject({ method: 'GET', cache: 'no-store', body: undefined });
+      const headers = new Headers(init?.headers);
+      expect(headers.get('authorization')).toBe(`Bearer ${applicant.accessToken}`);
+      expect(headers.get('x-organization-id')).toBe(detail.organizationId);
+      expect(headers.has('idempotency-key')).toBe(false);
+    }
+  });
+
+  it('distinguishes two submissions even when the capability, actor and instant coincide', async () => {
+    const other = { ...later, submittedAt: first.submittedAt };
+    const { impl } = answering({ ...detail, qualifications: [other, first] });
+    expect(await withFetch(impl, () => resolve())).toBe(first.rejectionReason);
+  });
+
+  it('keeps a suspended applicant’s historical reason separate from eligibility', async () => {
+    const { impl } = answering({
+      ...detail,
+      status: 'SUSPENDED',
+      suspensions: [SUSPENSION],
+      qualifications: [{ ...first, submittedAt: '2026-08-02T11:30:00+03:30' }],
+    });
+    const suspended = { ...receipt, supplierStatus: 'SUSPENDED' } as const;
+    expect(await withFetch(impl, () => resolve({ kind: 'FOUND', receipt: suspended }))).toBe(
+      first.rejectionReason,
+    );
+  });
+
+  it.each<[string, unknown]>([
+    ['a foreign organization', { ...detail, organizationId: 'ORG_OTHER' }],
+    ['a different supplier', { ...detail, id: 'SUP_2' }],
+    ['contradictory standing', { ...detail, status: 'SUSPENDED' }],
+    ['a directory summary', SUPPLIER_SUMMARY],
+    ['only a newer rejection', { ...detail, qualifications: [later] }],
+    ['identical duplicates', { ...detail, qualifications: [first, first] }],
+    ['a conflicting duplicate', { ...detail, qualifications: [first, { ...later, id: first.id }] }],
+    [
+      'a duplicate from another actor',
+      {
+        ...detail,
+        qualifications: [{ ...first, submittedBy: 'USR_OTHER' }, first],
+      },
+    ],
+  ])('withholds a reason for %s', async (_, body) => {
+    expect(await withFetch(answering(body).impl, () => resolve())).toBeNull();
+  });
+
+  it.each([
+    { id: 'QUAL_OTHER' },
+    { submittedBy: SESSION.subject },
+    { submittedBy: undefined },
+    { capability: 'GOODS_SUPPLY' },
+    { submittedAt: '2026-08-02T08:00:00.0001Z' },
+    { submittedAt: '2026-08-02T09:00:00Z' },
+    { state: 'SUBMITTED' },
+    { state: 'APPROVED' },
+    { current: true },
+    { decidedAt: null },
+    { decidedAt: '2026-08-02T07:59:59Z' },
+    { rejectionReason: null },
+    { rejectionReason: '   ' },
+    { rejectionReason: undefined },
+    { rejectionReason: 'پروانه منقضی\u202e شده است' },
+  ])(
+    'never substitutes a private note, evidence or another rejection on mismatch %#',
+    async (patch) => {
+      const { impl } = answering({ ...detail, qualifications: [{ ...first, ...patch }, later] });
+      expect(await withFetch(impl, () => resolve())).toBeNull();
+    },
+  );
+
+  it.each([401, 403, 404, 503])('discloses nothing on a %i detail response', async (status) => {
+    const { impl, urls } = answering(detail, status);
+    expect(await withFetch(impl, () => resolve())).toBeNull();
+    expect(urls).toHaveLength(1);
+  });
+
+  it.each<QualificationLookup>([
+    { kind: 'UNAVAILABLE' },
+    { kind: 'FOUND', receipt: { ...receipt, id: '' } },
+    { kind: 'FOUND', receipt: { ...receipt, supplierId: 'SUP_OTHER' } },
+    { kind: 'FOUND', receipt: { ...receipt, state: 'SUBMITTED' } },
+    { kind: 'FOUND', receipt: { ...receipt, state: 'APPROVED', current: true } },
+    { kind: 'FOUND', receipt: { ...receipt, current: true } },
+  ])('does not request detail for an inapplicable lookup %#', async (lookup) => {
+    const { impl, urls } = answering(detail);
+    expect(await withFetch(impl, () => resolve(lookup))).toBeNull();
+    expect(urls).toEqual([]);
+  });
+
+  it.each([
+    { accessToken: actingAccessToken('ORG_OWNER', ['SYSTEM_ADMIN'], claims) },
+    { accessToken: actingAccessToken('ORG_OWNER', ['SUPPLIER', 'AUDITOR'], claims) },
+    { accessToken: actingAccessToken('ORG_OWNER', ['SUPPLIER']) },
+    { organizationId: 'ORG_OTHER' },
+    { organizationId: null },
+    { accessTokenExpiresAt: 1 },
+  ])('does not send a detail request without applicant authority %#', async (patch) => {
+    const { impl, urls } = answering(detail);
+    expect(await withFetch(impl, () => resolve(found, { ...applicant, ...patch }))).toBeNull();
+    expect(urls).toEqual([]);
+  });
+
+  it('withholds the reason when the access token expires during the read', async () => {
+    const expiry = applicant.accessTokenExpiresAt * 1_000;
+    const now = jest.spyOn(Date, 'now').mockReturnValue(expiry - 1);
+    const { impl, urls } = answering(detail);
+    const delayed: typeof fetch = async (url, init) => {
+      now.mockReturnValue(expiry);
+      return impl(url, init);
+    };
+    try {
+      expect(await withFetch(delayed, () => resolve())).toBeNull();
+      expect(urls).toHaveLength(1);
+    } finally {
+      now.mockRestore();
+    }
+  });
+});
 
 describe('reading suppliers', () => {
   it('reads the directory with a page size and the filters that were set, and only those', async () => {
