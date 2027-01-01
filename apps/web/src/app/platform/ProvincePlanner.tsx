@@ -538,6 +538,7 @@ const purchaseFixtureRoutes = [
   ],
 ] as const;
 const purchaseReversalsPath = `${ownerPurchasePath}/reversals` as const;
+const assetPoliciesPath = '/v1/assets/sample/insurance-policies';
 const claimsPath = '/v1/assets/sample/insurance-claims';
 const claimDetailPath = `${claimsPath}/sample` as const;
 const claimDecisionPath = `${claimDetailPath}/decision` as const;
@@ -620,7 +621,8 @@ const apiRoutes = [
   [`${paymentResolution}/reject`, 'economic', 'رد پیشنهاد تعیین تکلیف بازپرداخت'],
   [`${paymentResolution}/reject/receipt`, 'economic', 'پیگیری رسید رد پیشنهاد بازپرداخت'],
   ['/v1/insurance-policies', 'asset', 'فهرست بیمه‌نامه‌ها'],
-  ['/v1/assets/sample/insurance-policies', 'asset', 'بیمه‌نامه‌های دارایی'],
+  [assetPoliciesPath, 'asset', 'بیمه‌نامه‌های دارایی', 'GET'],
+  [assetPoliciesPath, 'asset', 'ثبت بیمه‌نامهٔ موجود برای دارایی', 'POST'],
   [claimsPath, 'asset', 'پیگیری خسارت بیمه', 'GET'],
   [claimsPath, 'asset', 'ثبت درخواست خسارت بیمه', 'POST'],
   [claimDetailPath, 'asset', 'مشاهدهٔ جزئیات پروندهٔ خسارت بیمه', 'GET'],
@@ -628,7 +630,7 @@ const apiRoutes = [
   [claimDecisionPath, 'asset', 'تأیید یا رد خسارت بیمه', claimDecisionMethod],
   ['/v1/assets/sample/insurance-quotes', 'asset', 'مقایسهٔ پیشنهادهای بیمه'],
   ['/v1/assets/sample/insurance-simulations', 'asset', 'شبیه‌سازی خرید و تمدید بیمه‌نامه'],
-  ['/v1/assets/sample/insurance-policies/issuance', 'asset', 'بررسی وضعیت صدور بیمه‌نامه'],
+  [`${assetPoliciesPath}/issuance`, 'asset', 'بررسی وضعیت صدور بیمه‌نامه'],
   ['/v1/assets/sample', 'asset', 'مشاهدهٔ مشخصات دارایی'],
 ] as const satisfies readonly ApiRoute[];
 
