@@ -4784,6 +4784,234 @@ it('stops at renewal review when eligibility expires after adjustment, even with
   expect(sessionStorage.length).toBe(0);
 });
 
+describe('selected new sale blocked by session storage before dispatch', () => {
+  const slot = 'rasta:insurance:sale-scope';
+  const sale = {
+    ...review,
+    recoveryKey: 'sale-scope',
+    renewalPolicyId: null,
+    selections: { sampleA: 'a'.repeat(43), sampleB: 'b'.repeat(43) },
+  };
+  const page = <InsuranceReview {...choiceProps} requireSelection review={sale} />;
+  const renewed = {
+    ...freshSecond,
+    confirmation: 'reviewed-again',
+    recoveryReference: 'new-status',
+  };
+
+  async function selectSale(): Promise<void> {
+    action.mockResolvedValueOnce(freshSecond);
+    fireEvent.click(screen.getByRole('radio', { name: samples.sampleB }));
+    fireEvent.click(screen.getByRole('button', reviewSecond));
+    await screen.findByRole('button', confirm);
+  }
+
+  async function blockSale(): Promise<void> {
+    const storage = jest.spyOn(Storage.prototype, 'setItem').mockImplementationOnce(() => {
+      throw new Error('full');
+    });
+    try {
+      fireEvent.click(screen.getByRole('button', confirm));
+      await screen.findByRole('button', retrySecond);
+    } finally {
+      storage.mockRestore();
+    }
+  }
+
+  it.each(['throws', 'drops the write'])(
+    'blocks persistent refusal (%s), then persists only the explicitly reconfirmed sale',
+    async (failure) => {
+      const view = render(page);
+      await selectSale();
+      const storage = jest.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+        if (failure === 'throws') throw new Error('full');
+      });
+      try {
+        fireEvent.click(screen.getByRole('button', confirm));
+        expect(await screen.findByText(/ذخیرهٔ شناسهٔ پیگیری/)).toHaveTextContent(
+          /درخواستی برای شبیه‌سازی ارسال نشد/,
+        );
+        await act(async () => {
+          fireEvent.click(screen.getByRole('button', retrySecond));
+        });
+        expect(screen.getByRole('button', retrySecond)).toBeEnabled();
+        expect(screen.queryByRole('button', confirm)).toBeNull();
+        expect(view.container.querySelector(`input[name="${SUBMISSION_FIELD}"]`)).toBeNull();
+        expect(action).toHaveBeenCalledTimes(1);
+        expect(sessionStorage.getItem(slot)).toBeNull();
+        expect(sessionStorage.getItem(slot + ':selection')).toBe(sale.selections.sampleB);
+      } finally {
+        storage.mockRestore();
+      }
+      action.mockResolvedValueOnce(renewed);
+      fireEvent.click(screen.getByRole('button', retrySecond));
+      const consent = await screen.findByRole('button', confirm);
+      expect([...reviewCall(1)[3]]).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [BASELINE_FIELD, review.tokens.sampleB],
+      ]);
+      expect(reviewCall(1)[4]).toBe('REVIEW_SALE');
+      expect(action).toHaveBeenCalledTimes(2);
+      expect(sessionStorage.getItem(slot)).toBeNull();
+      expect(sessionStorage).toHaveLength(1);
+      action.mockImplementationOnce(async () => {
+        expect(sessionStorage.getItem(slot)).toBe(renewed.recoveryReference);
+        return {
+          kind: 'SIMULATED',
+          sample: 'sampleB',
+          window: coverageWindow,
+          offer: renewed.offer,
+          policyLookup: 'verified-lookup',
+        };
+      });
+      fireEvent.click(consent);
+      expect(
+        await screen.findByRole('heading', { name: 'رسید شبیه‌سازی ' + samples.sampleB }),
+      ).toBeVisible();
+      expect([...reviewCall(2)[3]]).toEqual([
+        [CSRF_FIELD, review.csrfToken],
+        [SUBMISSION_FIELD, renewed.confirmation],
+      ]);
+      expect(sessionStorage.getItem(slot)).toBeNull();
+      expect(sessionStorage.getItem(slot + ':selection')).toBeNull();
+      expect(JSON.parse(sessionStorage.getItem(slot + ':receipt')!)).toEqual([
+        renewed.recoveryReference,
+      ]);
+      view.unmount();
+      render(page);
+      expect(screen.getByRole('button', reopen)).toBeEnabled();
+      expect(screen.queryByRole('button', confirm)).toBeNull();
+      expect(action).toHaveBeenCalledTimes(3);
+    },
+  );
+
+  it.each([false, true])(
+    'recovers a direct sale when reading the write fails, preserving a different pending request (%s)',
+    async (replaced) => {
+      render(<InsuranceReview {...choiceProps} requireSelection={false} review={sale} />);
+      action.mockResolvedValueOnce(freshSecond);
+      fireEvent.click(screen.getByRole('button', reviewSecond));
+      const consent = await screen.findByRole('button', confirm);
+      const read = Storage.prototype.getItem;
+      const denied = jest.spyOn(Storage.prototype, 'getItem').mockImplementation(function (
+        this: Storage,
+        key: string,
+      ) {
+        const value = read.call(this, key);
+        if (key === slot && value) throw new Error('read refused');
+        return value;
+      });
+      try {
+        fireEvent.click(consent);
+        await screen.findByRole('button', retrySecond);
+        await act(async () => {
+          fireEvent.click(screen.getByRole('button', retrySecond));
+        });
+        expect(action).toHaveBeenCalledTimes(1);
+        expect(screen.queryByRole('button', confirm)).toBeNull();
+      } finally {
+        denied.mockRestore();
+      }
+      expect(sessionStorage.getItem(slot)).toBe(freshSecond.recoveryReference);
+      if (replaced) sessionStorage.setItem(slot, 'another-request');
+      else action.mockResolvedValueOnce(renewed);
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', retrySecond));
+      });
+      expect(sessionStorage.getItem(slot)).toBe(replaced ? 'another-request' : null);
+      expect(action).toHaveBeenCalledTimes(replaced ? 1 : 2);
+      if (replaced) expect(screen.queryByRole('button', confirm)).toBeNull();
+      else expect(screen.getByRole('button', confirm)).toBeEnabled();
+    },
+  );
+
+  it('keeps a failed re-read retryable and yields to a pending sale arriving during the read', async () => {
+    render(page);
+    await selectSale();
+    await blockSale();
+    action.mockRejectedValueOnce(new Error('lost review')).mockImplementationOnce(async () => {
+      sessionStorage.setItem(slot, 'newer-pending');
+      return renewed;
+    });
+    fireEvent.click(screen.getByRole('button', retrySecond));
+    expect(await screen.findByText(/پاسخ بررسی پیشنهاد دریافت نشد/)).toBeVisible();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', retrySecond));
+    });
+    expect(action).toHaveBeenCalledTimes(3);
+    expect(action.mock.calls.every(([, , , form]) => !form.has(SUBMISSION_FIELD))).toBe(true);
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(screen.queryByRole('button', retrySecond)).toBeNull();
+    expect(sessionStorage.getItem(slot)).toBe('newer-pending');
+  });
+
+  it.each([
+    { ...renewed, sample: 'sampleA' as const },
+    { ...renewed, window: shiftedWindow },
+    { ...renewed, offer: { ...renewed.offer, premiumMinor: '510001' } },
+    { ...renewed, offer: { ...renewed.offer, deductibleMinor: '35001' } },
+  ])('does not accept a mismatched re-review %#', async (result) => {
+    render(page);
+    await selectSale();
+    await blockSale();
+    action.mockResolvedValueOnce(result);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', retrySecond));
+    });
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(sessionStorage.getItem(slot)).toBeNull();
+    expect(action).toHaveBeenCalledTimes(2);
+  });
+
+  it('gives an intervening pending sale priority over the retry', async () => {
+    render(page);
+    await selectSale();
+    await blockSale();
+    sessionStorage.setItem(slot, 'other-pending');
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', retrySecond));
+    });
+    expect(screen.queryByRole('button', retrySecond)).toBeNull();
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(sessionStorage.getItem(slot)).toBe('other-pending');
+    expect(action).toHaveBeenCalledTimes(1);
+  });
+
+  it('requires explicit review of a changed price and retains that baseline on a second failure', async () => {
+    render(page);
+    await selectSale();
+    await blockSale();
+    const revised = { ...renewed, offer: { ...renewed.offer, premiumMinor: '510001' } };
+    action.mockResolvedValueOnce({
+      kind: 'CHANGED',
+      restartToken: 'revised-b',
+      restartSelection: 'c'.repeat(43),
+      repricing: { sample: 'sampleB', original: freshSecond.offer, fresh: revised.offer },
+    });
+    fireEvent.click(screen.getByRole('button', retrySecond));
+    const restart = await screen.findByRole('button', {
+      name: `بررسی دوبارهٔ پیشنهاد ${samples.sampleB} با مبالغ تازه`,
+    });
+    expect(screen.queryByRole('button', confirm)).toBeNull();
+    expect(screen.getByRole('table', { name: /تغییر مبالغ پیشنهادی/ })).toHaveTextContent(
+      '۵۱۰٬۰۰۱',
+    );
+    action.mockResolvedValueOnce(revised);
+    fireEvent.click(restart);
+    await screen.findByRole('button', confirm);
+    await blockSale();
+    action.mockResolvedValueOnce({ ...revised, confirmation: 'consent-after-repricing' });
+    fireEvent.click(screen.getByRole('button', retrySecond));
+    expect(await screen.findByRole('button', confirm)).toBeEnabled();
+    expect(reviewCall(2)[3].get(BASELINE_FIELD)).toBe('revised-b');
+    expect(reviewCall(3)[3].get(BASELINE_FIELD)).toBe('revised-b');
+    expect(action.mock.calls.every(([, , , form]) => !form.has(SUBMISSION_FIELD))).toBe(true);
+    expect(sessionStorage.getItem(slot)).toBeNull();
+    expect(sessionStorage.getItem(slot + ':selection')).toBe('c'.repeat(43));
+  });
+});
+
 describe('same-offer repricing', () => {
   const restart = { name: `بررسی دوبارهٔ پیشنهاد ${samples.sampleB} با مبالغ تازه` };
   const changed = {

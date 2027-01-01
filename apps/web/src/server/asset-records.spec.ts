@@ -5941,6 +5941,101 @@ describe('reading', () => {
           expect(withdrawn.urls).toEqual([endpoint + '/insurance-quotes?includeOverlap=true']);
         });
 
+        describe('sale review after a local storage failure', () => {
+          const retry = (
+            form: FormData,
+            asset = ASSET,
+            policy: string | null = null,
+          ): Promise<InsuranceReviewState> =>
+            submitInsuranceReview(asset, policy, { kind: 'IDLE' }, form, 'REVIEW_SALE');
+
+          it('accepts only a clean signed selection for the same authorized buyer and asset', async () => {
+            const form = await selection();
+            const command = await confirmationForm();
+            const renewalForm = await selection(true);
+            const gateway = answering(paired);
+            const unavailable = { kind: 'UNAVAILABLE' };
+            await withFetch(gateway.impl, async () => {
+              expect(await retry(command)).toEqual(unavailable);
+              command.delete(SUBMISSION_FIELD);
+              command.set(NEW_SALE_STATUS_FIELD, command.recoveryReference);
+              expect(await retry(command)).toEqual(unavailable);
+              expect(await retry(renewalForm, ASSET, renewal.id)).toEqual(unavailable);
+              expect(await retry(renewalForm)).toEqual(unavailable);
+              expect(await retry(form, 'AST_01J00000000000000000000001')).toEqual(unavailable);
+              jest.mocked(currentSession).mockResolvedValueOnce(SESSION);
+              expect(await retry(form)).toEqual(unavailable);
+              jest.mocked(currentSession).mockResolvedValueOnce({
+                ...manager,
+                organizationId: 'ORG_2',
+                accessToken: actingAccessToken('ORG_2', ['FLEET_MANAGER']),
+              });
+              expect(await retry(form)).toEqual(unavailable);
+              for (const field of [
+                SUBMISSION_FIELD,
+                NEW_SALE_STATUS_FIELD,
+                RENEWAL_STATUS_FIELD,
+                'premiumMinor',
+                'adapterBinding',
+              ]) {
+                form.set(field, 'injected');
+                expect(await retry(form)).toEqual(unavailable);
+                form.delete(field);
+              }
+              form.append(CSRF_FIELD, manager.csrfToken);
+              expect(await retry(form)).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+              form.delete(CSRF_FIELD);
+              expect(await retry(form)).toEqual({ kind: 'REFUSED', reason: 'CSRF' });
+              form.set(CSRF_FIELD, manager.csrfToken);
+              form.append(BASELINE_FIELD, 'duplicate');
+              expect(await retry(form)).toEqual(unavailable);
+            });
+            expect(gateway.urls).toEqual([]);
+          });
+
+          it('rereads the exact quote and issues a fresh confirmation without submitting', async () => {
+            const form = await selection();
+            const gateway = answering(paired);
+            const first = await withFetch(gateway.impl, () => submit(form));
+            const result = await withFetch(gateway.impl, () => retry(form));
+            if (first.kind !== 'REVIEWED' || result.kind !== 'REVIEWED')
+              throw new Error('Missing sale review');
+            expect(result).toMatchObject({
+              sample: 'sampleB',
+              offer: selected,
+              window: both.window,
+              confirmation: expect.any(String),
+              recoveryReference: expect.any(String),
+            });
+            expect(result.confirmation).not.toBe(first.confirmation);
+            expect(result.recoveryReference).not.toBe(first.recoveryReference);
+            expect(gateway.urls).toEqual(
+              Array(2).fill(endpoint + '/insurance-quotes?includeOverlap=true'),
+            );
+          });
+
+          it('requires explicit repricing and rejects a changed adapter or coverage period', async () => {
+            const form = await selection();
+            const repricing = await withFetch(answering(repricedSale).impl, () => retry(form));
+            expect(repricing).toEqual({
+              kind: 'CHANGED',
+              comparisonHref: expect.any(String),
+              restartToken: expect.any(String),
+              restartSelection: opaqueSelection,
+              repricing: { sample: 'sampleB', original, fresh },
+            });
+            const changed = answering({
+              ...paired,
+              saleBindings: { ...saleBindings, sampleB: 'C'.repeat(43) },
+            });
+            expectRecovery(await withFetch(changed.impl, () => retry(form)), 'CHANGED');
+            jest.setSystemTime(new Date('2027-01-11T00:00:00Z'));
+            const moved = answering({ ...repricedRenewal, saleBindings });
+            expectRecovery(await withFetch(moved.impl, () => retry(form)), 'CHANGED');
+            expect(moved.urls).toEqual([endpoint + '/insurance-quotes?includeOverlap=true']);
+          });
+        });
+
         it('accepts a refusal check only for a clean, CSRF-verified pending sale lookup', async () => {
           const form = await confirmationForm();
           const check = (policyId: string | null = null) =>
