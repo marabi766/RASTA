@@ -20,6 +20,11 @@ import { actingOrganizationId, tenantCredential } from './session-organization';
 
 const INBOX_LIMIT = 100;
 export const REWARD_RULES_PATH = '/rewards/rules';
+const REWARD_RULE_SUBJECTS: ReadonlyMap<string, string> = new Map([
+  ['reward.rule-changed', 'RewardRule'],
+  ['reward.participation-rule-changed', 'ParticipationRule'],
+  ['reward.recognition-rule-changed', 'RecognitionRule'],
+]);
 export const notificationId = z.string().regex(/^[A-Za-z0-9_-]{1,64}$/);
 const message = z.object({
   id: notificationId,
@@ -94,20 +99,18 @@ function inboxItem({
       ? { ...item, paymentHistory: true }
       : item;
   }
-  if (ruleKey === 'reward.rule-changed') {
-    return subjectType === 'RewardRule' &&
-      actionPath === REWARD_RULES_PATH &&
-      subjectDigest.safeParse(subjectId).success
-      ? { ...item, rewardRules: true }
-      : item;
-  }
-  if (ruleKey === 'reward.granted' || ruleKey === 'reward.level-changed') {
-    const expected = ruleKey === 'reward.granted' ? 'Reward' : 'RewardBalance';
+  if (typeof ruleKey === 'string' && ruleKey.startsWith('reward.')) {
     // The subject is a private recipient digest. Only the destination flag reaches the UI.
-    return subjectType === expected &&
-      actionPath === '/rewards' &&
-      subjectDigest.safeParse(subjectId).success
-      ? { ...item, reward: true }
+    if (!subjectDigest.safeParse(subjectId).success) return item;
+    if (ruleKey === 'reward.granted' || ruleKey === 'reward.level-changed') {
+      const expected = ruleKey === 'reward.granted' ? 'Reward' : 'RewardBalance';
+      return subjectType === expected && actionPath === '/rewards'
+        ? { ...item, reward: true }
+        : item;
+    }
+    const expected = REWARD_RULE_SUBJECTS.get(ruleKey);
+    return expected !== undefined && subjectType === expected && actionPath === REWARD_RULES_PATH
+      ? { ...item, rewardRules: true }
       : item;
   }
   if (typeof ruleKey === 'string' && ruleKey.startsWith('rfq.')) {
