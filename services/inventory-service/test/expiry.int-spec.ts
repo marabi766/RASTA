@@ -10,7 +10,13 @@ import { transactionNow } from '../src/shared/clock';
 import { commandKeyHash } from '../src/shared/command';
 import { StockRepository, type StockItemRow } from '../src/stock/stock.repository';
 import { actor, client, key, orgAdmin, seedStock, startApi, type ApiHarness } from './api-helpers';
-import { cleanup, expectReconciled, newOrganizationId, runtimeClient } from './helpers';
+import {
+  cleanup,
+  expectReconciled,
+  newOrderReference,
+  newOrganizationId,
+  runtimeClient,
+} from './helpers';
 
 /** INVENTORY_RESERVATION_EXPIRY_BATCH_SIZE for this suite: small, so a backlog is cheap to build. */
 const BATCH = 10;
@@ -230,6 +236,23 @@ describe('reservation expiry', () => {
     // A second sweep finds nothing left of this owner's.
     await sweeper.runOnce();
     expect(await releasedEvents(a)).toHaveLength(1);
+    await expectReconciled(raw, [a]);
+  });
+
+  it('a due hold does not block a new full-order hold before the sweeper runs', async () => {
+    const a = org();
+    const owner = client(api, orgAdmin(a));
+    const { stockItemId } = await seedStock(api, a, 5);
+    const lines = [{ stockItemId, quantity: 5 }];
+    const fullOrder = { orderReference: newOrderReference(), requireUnreservedOrder: true };
+    await owner.reserve(lines, { ...fullOrder, expiresAt: inASecond() }).expect(201);
+    await pastDue();
+    await owner.reserve(lines, fullOrder).expect(201);
+    expect(await releasedEvents(a)).toEqual([expect.objectContaining({ reason: 'EXPIRED' })]);
+    expect((await owner.stockItem(stockItemId)).body).toMatchObject({
+      reservedQuantity: 5,
+      version: 4,
+    });
     await expectReconciled(raw, [a]);
   });
 

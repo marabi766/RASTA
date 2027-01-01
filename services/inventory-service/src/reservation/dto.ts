@@ -28,6 +28,14 @@ export const reserveStockSchema = z
     orderReference: orderReferenceSchema
       .optional()
       .describe('Optional opaque `ORD_`/`PO_` reference of the order the stock is held for.'),
+    requireUnreservedOrder: z
+      .literal(true)
+      .optional()
+      .describe(
+        'Full-order action only. Requires orderReference. An active hold by this owner for ' +
+          'that order on any requested item rejects every line (409 ORDER_ALREADY_RESERVED). ' +
+          'Omit for split reservations.',
+      ),
     expiresAt: z
       .string()
       .check(isoDateTime({ offset: true }))
@@ -52,7 +60,11 @@ export const reserveStockSchema = z
           '(422 INSUFFICIENT_AVAILABLE_STOCK). One reservation per line.',
       ),
   })
-  .strict();
+  .strict()
+  .refine((dto) => !dto.requireUnreservedOrder || dto.orderReference !== undefined, {
+    path: ['orderReference'],
+    message: 'A full-order reservation requires an order reference',
+  });
 export type ReserveStockDto = z.infer<typeof reserveStockSchema>;
 
 /** `POST /v1/stock/reservations/{id}/release` and `…/issue`. */

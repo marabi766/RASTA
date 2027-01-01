@@ -57,6 +57,24 @@ describe('the committed OpenAPI document', () => {
     expect(field.safeParse('   ').success).toBe(false);
   });
 
+  it('requires an order reference when opting into a full-order hold', () => {
+    const operation = buildInventoryOpenApiDocument(app).paths['/v1/stock/reservations']!.post!;
+    expect(operation.requestBody).toMatchObject({
+      content: {
+        'application/json': {
+          schema: {
+            properties: { requireUnreservedOrder: { type: 'boolean', enum: [true] } },
+            required: ['lines'],
+            anyOf: [
+              { not: { required: ['requireUnreservedOrder'] } },
+              { required: ['orderReference'] },
+            ],
+          },
+        },
+      },
+    });
+  });
+
   const committedPath = join(
     __dirname,
     '..',
@@ -161,6 +179,10 @@ describe('the committed OpenAPI document', () => {
       'LINES_SPAN_WAREHOUSES',
       'EXPIRY_OUT_OF_RANGE',
       'HOLDER_NOT_OWNER',
+    ]);
+    expect(codesOf('POST /v1/stock/reservations', '409')).toEqual(['ORDER_ALREADY_RESERVED']);
+    expect(codesOf('POST /v1/stock/reservations/{id}/release', '409')).toEqual([
+      'RESERVATION_NOT_ACTIVE',
     ]);
     expect(codesOf('POST /v1/stock/reservations/{id}/issue', '409')).toEqual([
       'RESERVATION_NOT_ACTIVE',

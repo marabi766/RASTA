@@ -315,12 +315,37 @@ const RETRY_AFTER_HEADER = {
   schema: { type: 'integer', minimum: RETRY_AFTER_MIN_SECONDS, maximum: RETRY_AFTER_MAX_SECONDS },
 };
 
-/** One status of a command: `details[]` typed by area, with the closed codes answered with it. */
-function refusalErrorSchema(area: RefusalArea, status: number): z.ZodTypeAny | undefined {
-  const codes = Object.entries(REFUSAL_REASONS[area])
+/** OpenAPI 3.0 expresses a true-only flag as an enum and its conditional requirement as anyOf. */
+function commandBodySchema(body: z.ZodTypeAny): Record<string, unknown> {
+  const schema = toJsonSchema(body);
+  if (body !== reserveStockSchema) return schema;
+  return {
+    ...schema,
+    properties: {
+      ...(schema.properties as Record<string, unknown>),
+      requireUnreservedOrder: {
+        type: 'boolean',
+        enum: [true],
+        description: reserveStockSchema.shape.requireUnreservedOrder.description,
+      },
+    },
+    anyOf: [{ not: { required: ['requireUnreservedOrder'] } }, { required: ['orderReference'] }],
+  };
+}
+
+function refusalCodes(area: RefusalArea, status: number, body?: z.ZodTypeAny): string[] {
+  return Object.entries(REFUSAL_REASONS[area])
     .filter(([, answered]) => answered === status)
-    .map(([code]) => code);
-  if (codes.length === 0) return undefined;
+    .map(([code]) => code)
+    .filter((code) => {
+      if (code === 'ORDER_ALREADY_RESERVED') return body === reserveStockSchema;
+      if (code === 'RESERVATION_NOT_ACTIVE') return body === endReservationSchema;
+      return true;
+    });
+}
+
+/** One status of a command: `details[]` typed by area, with the closed codes answered with it. */
+function refusalErrorSchema(area: RefusalArea, codes: string[]): z.ZodTypeAny {
   return publishedApiErrorSchema.extend({
     details: z
       .array(
@@ -452,7 +477,7 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
       if (body) {
         operation.requestBody = {
           required: true,
-          content: { 'application/json': { schema: toJsonSchema(body) } },
+          content: { 'application/json': { schema: commandBodySchema(body) } },
         };
         // Nest's `@ApiHeader` has no schema; replaced with the truth: required, bounded.
         operation.parameters = operation.parameters.filter(
@@ -512,17 +537,15 @@ export function enrichOpenApiDocument(document: OpenAPIObject): OpenAPIObject {
       const area = REFUSAL_AREA_OF[key];
       if (area) {
         for (const status of [409, 422]) {
-          const typed = refusalErrorSchema(area, status);
-          if (!typed) continue;
+          const codes = refusalCodes(area, status, body);
+          if (codes.length === 0) continue;
           const existing = operation.responses[String(status)] as
             { description?: string } | undefined;
           // A command that cannot answer this status (inspecting a return shipment breaks no 422
           // rule) has nothing to type.
           if (!existing) continue;
-          const listed = Object.entries(REFUSAL_REASONS[area])
-            .filter(([, answered]) => answered === status)
-            .map(([code]) => code)
-            .join(', ');
+          const typed = refusalErrorSchema(area, codes);
+          const listed = codes.join(', ');
           operation.responses[String(status)] = {
             ...existing,
             description: `${existing.description ?? ''}${REFUSAL_DETAILS_NOTE} (${area}: ${listed})`,

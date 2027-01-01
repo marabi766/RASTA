@@ -1,10 +1,11 @@
 import { ulid } from 'ulid';
 import type { PrismaClient } from '../src/generated/prisma';
 import { StockRepository } from '../src/stock/stock.repository';
-import { client, orgAdmin, seedStock, startApi, type ApiHarness } from './api-helpers';
+import { client, key, orgAdmin, seedStock, startApi, type ApiHarness } from './api-helpers';
 import {
   cleanup,
   expectReconciled,
+  newOrderReference,
   newOrganizationId,
   newProductId,
   reconcile,
@@ -96,6 +97,112 @@ describe('concurrency (ADR-056 § 3)', () => {
     expect(item).toMatchObject({ onHandQuantity: 10, reservedQuantity: 10, availableQuantity: 0 });
     expect(item.version).toBe(11);
     await expectReconciled(raw, [a]);
+  });
+
+  it('two full-order keys for 5 of 10 units produce one hold, replayable even after release', async () => {
+    const a = org();
+    const owner = client(api, orgAdmin(a));
+    const { stockItemId } = await seedStock(api, a, 10);
+    const lines = [{ stockItemId, quantity: 5 }];
+    const orderReference = newOrderReference();
+    const fullOrder = { orderReference, requireUnreservedOrder: true };
+    const firstKey = key();
+    const secondKey = key();
+    const [first, second] = await Promise.all([
+      owner.reserve(lines, fullOrder, firstKey),
+      owner.reserve(lines, fullOrder, secondKey),
+    ]);
+    expect([first.status, second.status].sort()).toEqual([201, 409]);
+    const [winner, loser, winningKey, refusedKey] =
+      first.status === 201
+        ? ([first, second, firstKey, secondKey] as const)
+        : ([second, first, secondKey, firstKey] as const);
+    expect(loser.body).toMatchObject({
+      code: 'INVALID_STATE_TRANSITION',
+      details: [{ path: 'reservation', code: 'ORDER_ALREADY_RESERVED' }],
+    });
+    const replay = await owner.reserve(lines, fullOrder, winningKey).expect(201);
+    expect(replay.body).toEqual(winner.body);
+    const changed = await owner.reserve(lines, { orderReference }, winningKey).expect(409);
+    expect(changed.body.code).toBe('IDEMPOTENCY_KEY_REUSED');
+    expect((await owner.stockItem(stockItemId)).body).toMatchObject({
+      reservedQuantity: 5,
+      availableQuantity: 5,
+      version: 2,
+    });
+    expect(await raw.stockReservation.count({ where: { organizationId: a, orderReference } })).toBe(
+      1,
+    );
+
+    const id = winner.body.reservations[0].id as string;
+    await owner.release(id).expect(200);
+    expect((await owner.reserve(lines, fullOrder, winningKey).expect(201)).body).toEqual(
+      winner.body,
+    );
+    // A refusal leaves no claim. The previously refused form can now place a fresh hold.
+    const replacement = await owner.reserve(lines, fullOrder, refusedKey).expect(201);
+    expect(replacement.body.reservations[0].id).not.toBe(id);
+    expect((await owner.stockItem(stockItemId)).body).toMatchObject({
+      reservedQuantity: 5,
+      version: 4,
+    });
+    await expectReconciled(raw, [a]);
+  });
+
+  it('concurrent full orders overlapping on one line leave the losing order’s other item untouched', async () => {
+    const a = org();
+    const owner = client(api, orgAdmin(a));
+    const { warehouseId, stockItemId: shared } = await seedStock(api, a, 10);
+    const { stockItemId: left } = await seedStock(api, a, 10, { warehouseId });
+    const { stockItemId: right } = await seedStock(api, a, 10, { warehouseId });
+    const fullOrder = { orderReference: newOrderReference(), requireUnreservedOrder: true };
+    const commonLine = { stockItemId: shared, quantity: 5 };
+    const [first, second] = await Promise.all([
+      owner.reserve([{ stockItemId: left, quantity: 2 }, commonLine], fullOrder, key()),
+      owner.reserve([commonLine, { stockItemId: right, quantity: 2 }], fullOrder, key()),
+    ]);
+    expect([first.status, second.status].sort()).toEqual([201, 409]);
+    const refused = first.status === 409 ? first : second;
+    expect(refused.body.details).toEqual([
+      expect.objectContaining({ code: 'ORDER_ALREADY_RESERVED' }),
+    ]);
+    const untouched = first.status === 409 ? left : right;
+    expect((await owner.stockItem(untouched)).body).toMatchObject({
+      reservedQuantity: 0,
+      version: 1,
+    });
+    expect((await owner.stockItem(shared)).body).toMatchObject({ reservedQuantity: 5, version: 2 });
+    expect(await raw.stockReservation.count({ where: { organizationId: a } })).toBe(2);
+    await expectReconciled(raw, [a]);
+  });
+
+  it('guards against existing split holds only on overlapping items of the same owner and order', async () => {
+    const a = org();
+    const b = org();
+    const owner = client(api, orgAdmin(a));
+    const other = client(api, orgAdmin(b));
+    const { warehouseId, stockItemId } = await seedStock(api, a, 10);
+    const free = await seedStock(api, a, 10, { warehouseId });
+    const foreign = await seedStock(api, b, 10);
+    const orderReference = newOrderReference();
+    const fullOrder = { orderReference, requireUnreservedOrder: true };
+    const lines = [{ stockItemId, quantity: 1 }];
+    const freeLine = { stockItemId: free.stockItemId, quantity: 1 };
+    await owner.reserve(lines, { orderReference }).expect(201);
+    const refused = await owner.reserve([freeLine, ...lines], fullOrder).expect(409);
+    expect(refused.body.details).toEqual([
+      expect.objectContaining({ code: 'ORDER_ALREADY_RESERVED' }),
+    ]);
+    expect((await owner.stockItem(free.stockItemId)).body).toMatchObject({
+      reservedQuantity: 0,
+      version: 1,
+    });
+    await owner.reserve([freeLine], fullOrder).expect(201);
+    await owner.reserve(lines, { ...fullOrder, orderReference: newOrderReference() }).expect(201);
+    await owner.reserve(lines, { orderReference }).expect(201);
+    await other.reserve(lines, fullOrder).expect(404);
+    await other.reserve([{ stockItemId: foreign.stockItemId, quantity: 1 }], fullOrder).expect(201);
+    await expectReconciled(raw, [a, b]);
   });
 
   it('20 parallel receipts of one product, the first creating its stock item: the exact sum, one item, twenty positions', async () => {

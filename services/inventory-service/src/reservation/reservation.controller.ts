@@ -80,6 +80,10 @@ export class ReservationController {
       'of two warehouses are 422 `LINES_SPAN_WAREHOUSES`; an `expiresAt` not in the future or ' +
       'past the longest reservation allowed is 422 `EXPIRY_OUT_OF_RANGE`; a holder other than ' +
       'the owner is 422 `HOLDER_NOT_OWNER` (Q-104). A stock item of another organization is 404. ' +
+      'For a full order send `requireUnreservedOrder: true` and `orderReference`. An active ' +
+      'reservation by this owner for that order on any requested item refuses the entire ' +
+      'request (409 `ORDER_ALREADY_RESERVED`). Replaying the same command returns its original ' +
+      'result. Omit the flag to allow split reservations. ' +
       'Under any number of concurrent requests the stock is never over-reserved: available ' +
       'never falls below zero. ' +
       STOCK_COMMAND_NOTE +

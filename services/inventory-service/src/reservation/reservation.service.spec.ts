@@ -47,9 +47,15 @@ const request = reserveStockSchema.parse({
     { stockItemId: first.id, quantity: 2 },
   ],
 });
+const fullOrder = reserveStockSchema.parse({
+  ...request,
+  orderReference: 'ORD_00000000000000000000000001',
+  requireUnreservedOrder: true,
+});
 
 function setup(rows: StockItemRow[]) {
   const tx = {
+    stockReservation: { findFirst: jest.fn().mockResolvedValue(null) },
     $queryRaw: jest.fn().mockResolvedValue([]),
     $queryRawUnsafe: jest.fn().mockResolvedValue([{ now }]),
   };
@@ -125,8 +131,8 @@ function setup(rows: StockItemRow[]) {
     hold: jest.fn(),
     complete: jest.fn(async (_tx: unknown, result: ReservationBatchView) => result),
   };
-  const reserve = (): Promise<ReservationBatchView> =>
-    runWithContext(context, () => service.reserve(request, { fence, keyHash: 'test-hash' }));
+  const reserve = (dto = request): Promise<ReservationBatchView> =>
+    runWithContext(context, () => service.reserve(dto, { fence, keyHash: 'test-hash' }));
   return {
     service,
     access,
@@ -147,6 +153,65 @@ function setup(rows: StockItemRow[]) {
 }
 
 describe('ReservationService.reserve under stock locks', () => {
+  it.each([
+    { orderReference: undefined },
+    { orderReference: 'ORD_invalid' },
+    { requireUnreservedOrder: false },
+    { requireUnreservedOrder: 'true' },
+    { requireUnreservedOrder: null },
+  ])('rejects an invalid full-order request %j', (change) => {
+    expect(reserveStockSchema.safeParse({ ...fullOrder, ...change }).success).toBe(false);
+  });
+
+  it('checks all locked items for a live hold in the owner transaction before any effect', async () => {
+    const p = setup([first, second]);
+    const lookup = p.tx.stockReservation.findFirst.mockResolvedValue({ id: 'existing' });
+    await expect(p.reserve(fullOrder)).rejects.toMatchObject({
+      status: 409,
+      code: 'INVALID_STATE_TRANSITION',
+      details: [{ path: 'reservation', code: 'ORDER_ALREADY_RESERVED' }],
+    });
+    expect(p.candidates.mock.invocationCallOrder[1]).toBeLessThan(
+      lookup.mock.invocationCallOrder[0]!,
+    );
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(lookup).toHaveBeenCalledWith({
+      where: {
+        organizationId: acting.organizationId,
+        orderReference: fullOrder.orderReference,
+        stockItemId: { in: [first.id, second.id] },
+        status: 'ACTIVE',
+        OR: [{ expiresAt: null }, { expiresAt: { gt: now } }],
+      },
+      select: { id: true },
+    });
+    expect(p.expire).not.toHaveBeenCalled();
+    expect(p.move).not.toHaveBeenCalled();
+    expect(p.insert).not.toHaveBeenCalled();
+    expect(p.movement).not.toHaveBeenCalled();
+    expect(p.enqueue).not.toHaveBeenCalled();
+    expect(p.fence.complete).not.toHaveBeenCalled();
+  });
+
+  it('allows both lines of an unreserved order and skips the check for split holds', async () => {
+    const p = setup([first, second]);
+    const lookup = p.tx.stockReservation.findFirst;
+    const result = await p.reserve(fullOrder);
+    expect(result.reservations).toMatchObject(
+      request.lines.map((line) => ({ ...line, orderReference: fullOrder.orderReference })),
+    );
+    expect(lookup).toHaveBeenCalledTimes(1);
+    lookup.mockResolvedValue({ id: 'existing' });
+    await p.reserve({ ...request, orderReference: fullOrder.orderReference });
+    expect(lookup).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not look up an order if a lock belongs to a different owner', async () => {
+    const p = setup([first, { ...second, organizationId: 'ORG-B' }]);
+    await expect(p.reserve(fullOrder)).rejects.toMatchObject({ status: 404 });
+    expect(p.tx.stockReservation.findFirst).not.toHaveBeenCalled();
+  });
+
   it.each([
     { reason: 'duplicate', rows: [first, { ...first }] },
     { reason: 'substituted', rows: [first, other] },
