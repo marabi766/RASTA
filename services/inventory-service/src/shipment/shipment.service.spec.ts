@@ -6,7 +6,12 @@ import type { EventPublisher } from '../events/publisher';
 import type { ExtendedPrismaClient, PrismaService } from '../prisma/prisma.service';
 import { CommandRunner } from '../shared/command-runner';
 import type { WarehouseRepository } from '../warehouse/warehouse.repository';
-import type { CreateShipmentDto, ShipmentView, TrackingView } from './dto';
+import {
+  listShipmentsQuerySchema,
+  type CreateShipmentDto,
+  type ShipmentView,
+  type TrackingView,
+} from './dto';
 import type { ShipmentRepository, ShipmentRow, TrackingEventRow } from './shipment.repository';
 import { ShipmentService } from './shipment.service';
 
@@ -133,6 +138,72 @@ function setupService(repository: Partial<ShipmentRepository>, keyHash: string) 
     tx,
   };
 }
+
+describe('ShipmentService.list by order reference', () => {
+  const orderReference = `ORD_${ULID}`;
+  const consignee = CREATED.consigneeOrganizationId;
+
+  it.each([
+    { side: 'origin', organizationId: OWNER, role: OPERATOR },
+    { side: 'consignee', organizationId: consignee, role: CONSIGNEE_READER },
+  ])(
+    'passes the exact reference and the authorized $side to the repository',
+    async ({ side, organizationId, role }) => {
+      const dispatched = {
+        ...CREATED,
+        status: 'DISPATCHED',
+        version: 2,
+        dispatchedAt: AT,
+        updatedAt: AT,
+      };
+      const listVisible = jest.fn().mockResolvedValue([dispatched]);
+      const p = setupService({ listVisible }, 'sample-list');
+      const query = listShipmentsQuerySchema.parse({
+        side,
+        orderReference,
+        status: 'DISPATCHED',
+        cursor: 'next',
+        limit: '20',
+      });
+      const result = await runWithContext(
+        { ...p.context, organizationId, organizationIds: [OWNER, consignee], roles: [role] },
+        () => p.service.list(query),
+      );
+      expect(listVisible).toHaveBeenCalledWith(
+        { organizationId, asOrigin: side === 'origin', asConsignee: side === 'consignee' },
+        { side, orderReference, status: 'DISPATCHED', cursor: 'next', limit: 20 },
+      );
+      expect(result.items).toEqual([
+        expect.objectContaining({ id: ID, orderReference, status: 'DISPATCHED' }),
+      ]);
+    },
+  );
+
+  it('accepts the same opaque purchase order references as creation', () => {
+    const reference = `PO_${ULID}`;
+    expect(listShipmentsQuerySchema.parse({ orderReference: reference }).orderReference).toBe(
+      reference,
+    );
+  });
+
+  it.each([
+    '',
+    ID,
+    orderReference.slice(1),
+    orderReference + '%',
+    [orderReference, orderReference],
+  ])('rejects malformed or repeated references (%p)', (reference) => {
+    expect(listShipmentsQuerySchema.safeParse({ orderReference: reference }).success).toBe(false);
+  });
+
+  it('does not turn a failed lookup into an empty page', async () => {
+    const failure = new Error('inventory unavailable');
+    const p = setupService({ listVisible: jest.fn().mockRejectedValue(failure) }, 'sample-list');
+    const query = listShipmentsQuerySchema.parse({ orderReference });
+    await expect(runWithContext(p.context, () => p.service.list(query))).rejects.toBe(failure);
+    p.expectNoEffects();
+  });
+});
 
 describe('ShipmentService.tracking', () => {
   const dispatched: ShipmentRow = {

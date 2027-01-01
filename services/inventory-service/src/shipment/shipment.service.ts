@@ -444,6 +444,7 @@ export class ShipmentService {
     const reader = this.access.assertShipmentReader();
     const rows = await this.shipments.listVisible(reader, {
       ...(query.side === undefined ? {} : { side: query.side }),
+      ...(query.orderReference === undefined ? {} : { orderReference: query.orderReference }),
       ...(query.status === undefined ? {} : { status: query.status }),
       ...(query.cursor === undefined ? {} : { cursor: query.cursor }),
       limit: query.limit,
