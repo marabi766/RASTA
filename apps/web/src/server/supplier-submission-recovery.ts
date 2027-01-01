@@ -175,3 +175,53 @@ export async function readDecisionLookup(
     return null;
   }
 }
+
+const SUSPENSION_KEY_PREFIX = 'rasta:web:supplier-suspension-lookup:v1:';
+const SUSPENSION_RECORD_PURPOSE = 'supplier-suspension-lookup-record';
+export const suspensionLookupFields = z.strictObject({
+  correlationId: qualificationLookupFields.shape.correlationId,
+  command: z.enum(['SUSPEND', 'REINSTATE']),
+  // SUSPEND is based on the previous episode, REINSTATE on the open one.
+  suspensionId: supplierLookupId.nullable(),
+});
+const suspensionMetadata = suspensionLookupFields.extend({ expiresAt: metadata.shape.expiresAt });
+
+// Keep only the fields needed to recreate the original signed reference. Bind
+// the ciphertext to this hold so even a copied record cannot follow a replacement.
+export async function rememberSuspensionLookup(
+  session: WebSession,
+  binding: string,
+  reference: Target & z.infer<typeof suspensionLookupFields>,
+  expiresAt: number,
+): Promise<void> {
+  try {
+    if (expiresAt <= Date.now()) return;
+    const key = lookupKey(session, binding, reference, SUSPENSION_KEY_PREFIX);
+    const { command, suspensionId, correlationId } = reference;
+    const fields = suspensionMetadata.parse({ command, suspensionId, correlationId, expiresAt });
+    const value = seal(fields, requestDigest(session, SUSPENSION_RECORD_PURPOSE, { key }));
+    await lookupStore()?.putOnce(key, value, expiresAt);
+  } catch {
+    // The signed response remains usable if this optional index is unavailable.
+  }
+}
+
+export async function readSuspensionLookup(
+  session: WebSession,
+  binding: string,
+  target: Target,
+): Promise<z.infer<typeof suspensionMetadata> | null> {
+  try {
+    const key = lookupKey(session, binding, target, SUSPENSION_KEY_PREFIX);
+    const raw = await lookupStore()?.get(key);
+    if (!raw || raw.length > MAX_RECORD_LENGTH) return null;
+    const fields = open(
+      raw,
+      requestDigest(session, SUSPENSION_RECORD_PURPOSE, { key }),
+      suspensionMetadata,
+    );
+    return fields && fields.expiresAt > Date.now() ? fields : null;
+  } catch {
+    return null;
+  }
+}

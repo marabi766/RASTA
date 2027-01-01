@@ -1,10 +1,17 @@
 /**
  * @jest-environment node
  */
+import { z } from 'zod';
+
 import { actingAccessToken } from '@/test/session-token';
 
-import type { WebSession } from './session';
-import { lookupSupplierSuspension, reinstateSupplier, suspendSupplier } from './supplier-commands';
+import { open, type WebSession } from './session';
+import {
+  lookupSupplierSuspension,
+  recoverSupplierSuspension,
+  reinstateSupplier,
+  suspendSupplier,
+} from './supplier-commands';
 import { SUPPLIER_WRITE_PURPOSE, supplierWriteScope } from './supplier-unresolved';
 import {
   readUnresolved,
@@ -17,6 +24,25 @@ import {
   type UnresolvedAttempt,
 } from './unresolved-request';
 import { memoryUnresolvedStore } from './unresolved-request-store';
+
+// Keep the lookup index independent of the hold. Ignore Redis expiry so the
+// adapter has to enforce the original deadline even with a stale entry.
+const lookupEntries = new Map<string, string>();
+const mockRedis = {
+  on: jest.fn(),
+  set: jest.fn(async (key: string, value: string) => {
+    if (!lookupEntries.has(key)) lookupEntries.set(key, value);
+  }),
+  get: jest.fn(async (key: string) => lookupEntries.get(key) ?? null),
+};
+jest.mock('ioredis', () => jest.fn(() => mockRedis));
+jest.mock('./env', () => {
+  const actual = jest.requireActual<typeof import('./env')>('./env');
+  return {
+    ...actual,
+    webServerEnv: () => ({ ...actual.webServerEnv(), WEB_REDIS_URL: 'redis://store.invalid' }),
+  };
+});
 
 Object.assign(process.env, {
   API_GATEWAY_URL: 'http://gateway.test:3000',
@@ -80,6 +106,7 @@ const lifted = {
   open: false,
 };
 const unavailable = { kind: 'UNAVAILABLE' };
+const lookupLifetimeMs = 30 * 60_000;
 const problem = (code: string) => ({
   code,
   message: 'private',
@@ -87,7 +114,12 @@ const problem = (code: string) => ({
   timestamp: receipt.occurredAt,
 });
 
-beforeEach(() => useUnresolvedStore(memoryUnresolvedStore()));
+beforeEach(() => {
+  lookupEntries.clear();
+  mockRedis.set.mockClear();
+  mockRedis.get.mockClear();
+  useUnresolvedStore(memoryUnresolvedStore(() => Date.now()));
+});
 afterEach(() => {
   useUnresolvedStore();
   jest.restoreAllMocks();
@@ -160,8 +192,87 @@ async function loseReply(
     recoveryToken: expect.any(String),
   });
   expect(await settleUnresolved(attempt, 'UNRESOLVED')).toBe(true);
-  return { token: result.recoveryToken, correlationId: result.correlationId };
+  return { token: result.recoveryToken, correlationId: result.correlationId, holdId: attempt.id };
 }
+
+it.each([
+  ['SUSPEND', null],
+  ['SUSPEND', 'SSP_0'],
+  ['REINSTATE', 'SSP_1'],
+] as const)(
+  'recovers %s on %s from the hold alone, without renewing or replaying',
+  async (command, baseline) => {
+    const start = Math.floor(Date.now() / 1000) * 1000;
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(start + 731);
+    const write = gateway(0, null);
+    const { token, correlationId } = await loseReply(command, baseline, {
+      calls: write.calls,
+      impl: (url, init) => {
+        clock.mockReturnValue(start + 5_000);
+        return write.impl(url, init);
+      },
+    });
+    const expiresAt = start + lookupLifetimeMs;
+    expect(mockRedis.set).toHaveBeenCalledWith(
+      expect.stringMatching(/^rasta:web:supplier-suspension-lookup:v1:[\w-]{43}$/),
+      expect.any(String),
+      'PXAT',
+      expiresAt,
+      'NX',
+    );
+    const [key, sealed] = mockRedis.set.mock.calls[0]!;
+    expect(sealed).toMatch(/^[\w-]{1,512}$/);
+    expect(
+      open(
+        sealed,
+        requestDigest(session, 'supplier-suspension-lookup-record', { key }),
+        z.unknown(),
+      ),
+    ).toEqual({ command, suspensionId: baseline, correlationId, expiresAt });
+    clock.mockReturnValue(expiresAt - 1);
+    const refreshed = reviewer(['OPERATOR'], { realm_access: { roles: ['SYSTEM_ADMIN'] } });
+    const held = await readUnresolved(refreshed, scope);
+    if (held.kind !== 'PENDING') throw new Error(held.kind);
+    const id = held.request.id;
+    expect(held.request.ref).toBeNull();
+    const answer = {
+      ...receipt,
+      command,
+      supplierStatus: command === 'SUSPEND' ? 'ACTIVE' : 'SUSPENDED',
+    };
+    const read = gateway(200, answer);
+    const supplier = { supplierId, supplierOrganizationId };
+    expect(await recoverSupplierSuspension(refreshed, supplier, id, read.impl)).toEqual({
+      kind: 'FOUND',
+      receipt: answer,
+    });
+    expect(read.calls[0]).toMatchObject({
+      url: `${path}/suspensions/lookup`,
+      init: { method: 'POST', cache: 'no-store', redirect: 'manual' },
+    });
+    const { init } = read.calls[0]!;
+    expect(JSON.parse(String(init?.body))).toEqual({
+      supplierOrganizationId,
+      command,
+      correlationId,
+    });
+    const headers = new Headers(init?.headers);
+    expect(headers.get('authorization')).toBe(`Bearer ${refreshed.accessToken}`);
+    expect(headers.get('x-organization-id')).toBe('ORG-A');
+    expect(headers.has('idempotency-key')).toBe(false);
+    expect(await readUnresolved(refreshed, scope)).toEqual(held);
+    clock.mockReturnValue(expiresAt);
+    expect(await recoverSupplierSuspension(refreshed, supplier, id, read.impl)).toEqual(
+      unavailable,
+    );
+    expect(
+      await lookupSupplierSuspension(refreshed, { ...target, command }, token, read.impl),
+    ).toEqual(unavailable);
+    expect(mockRedis.set).toHaveBeenCalledTimes(1);
+    expect(read.calls).toHaveLength(1);
+    expect(write.calls).toHaveLength(1);
+  },
+);
 
 it.each([
   ['SUSPEND', null, 'ACTIVE', 'lost reply', undefined],
@@ -245,7 +356,7 @@ it('requires a receipt when a successful suspension reply already shows reinstat
 
 it('rejects a newer episode in place of the original reinstatement', async () => {
   const command = 'REINSTATE';
-  const { token } = await loseReply(command);
+  const { token, holdId } = await loseReply(command);
   const read = gateway(200, {
     ...receipt,
     command,
@@ -256,16 +367,21 @@ it('rejects a newer episode in place of the original reinstatement', async () =>
     unavailable,
   );
   expect(read.calls).toHaveLength(1);
+  expect(
+    await recoverSupplierSuspension(session, { ...target, command }, holdId, read.impl),
+  ).toEqual(unavailable);
+  expect(read.calls).toHaveLength(2);
 });
 
 it('allows a refreshed reviewer and refuses changed reviewers, logins, tenants and lost authority before sending', async () => {
-  const { token } = await loseReply();
+  const { token, holdId } = await loseReply();
   const read = gateway(200, receipt);
   for (const caller of [
     reviewer(undefined, { rasta_uid: 'USR_OTHER' }),
     reviewer(undefined, { rasta_uid: undefined }),
     { ...session, subject: 'someone-else' },
     { ...session, csrfToken: 'new-login' },
+    { ...session, accessTokenExpiresAt: Math.floor(Date.now() / 1000) },
     reviewer(undefined, {}, 'ORG-B'),
     { ...session, organizationId: 'ORG-B' },
     reviewer(['SUPPLIER']),
@@ -273,6 +389,7 @@ it('allows a refreshed reviewer and refuses changed reviewers, logins, tenants a
     reviewer(undefined, { org_ids: ['ORG-A', supplierOrganizationId] }),
   ]) {
     expect(await lookupSupplierSuspension(caller, target, token, read.impl)).toEqual(unavailable);
+    expect(await recoverSupplierSuspension(caller, target, holdId, read.impl)).toEqual(unavailable);
   }
   expect(read.calls).toHaveLength(0);
   const refreshed = reviewer(['OPERATOR'], { realm_access: { roles: ['SYSTEM_ADMIN'] } });
@@ -286,7 +403,7 @@ it('allows a refreshed reviewer and refuses changed reviewers, logins, tenants a
 });
 
 it('refuses sibling targets, own cases, malformed tenants and invalid or expired references locally', async () => {
-  const { token, correlationId } = await loseReply();
+  const { token, correlationId, holdId } = await loseReply();
   const read = gateway(200, receipt);
   for (const change of [
     { supplierId: 'SUP_2' },
@@ -301,9 +418,15 @@ it('refuses sibling targets, own cases, malformed tenants and invalid or expired
     expect(
       await lookupSupplierSuspension(session, { ...target, ...change }, token, read.impl),
     ).toEqual(unavailable);
+    expect(
+      await recoverSupplierSuspension(session, { ...target, ...change }, holdId, read.impl),
+    ).toEqual(unavailable);
   }
   for (const invalid of [null, correlationId, token + 'x']) {
     expect(await lookupSupplierSuspension(session, target, invalid, read.impl)).toEqual(
+      unavailable,
+    );
+    expect(await recoverSupplierSuspension(session, target, invalid, read.impl)).toEqual(
       unavailable,
     );
   }
@@ -340,28 +463,88 @@ it.each([
   [503, {}],
   [0, null],
 ] as const)('keeps an unverifiable answer unavailable and private #%#', async (status, data) => {
-  const { token } = await loseReply();
+  const { token, holdId } = await loseReply();
   const before = await readUnresolved(session, scope);
   const read = gateway(status, data);
   expect(await lookupSupplierSuspension(session, target, token, read.impl)).toEqual(unavailable);
   expect(read.calls).toHaveLength(1);
+  const reload = gateway(status, data);
+  expect(await recoverSupplierSuspension(session, target, holdId, reload.impl)).toEqual(
+    unavailable,
+  );
+  expect(reload.calls).toHaveLength(1);
   expect(await readUnresolved(session, scope)).toEqual({ ...before, now: expect.any(Number) });
 });
 
-it('discards a late receipt if a new hold replaces the original during lookup', async () => {
-  const { token } = await loseReply();
-  const held = await readUnresolved(session, scope);
-  if (held.kind !== 'PENDING') throw new Error(held.kind);
-  const release = releaseToken(session, scope, held.request);
+it.each(['token', 'hold'])(
+  'discards a late receipt if a new hold replaces the original during %s lookup',
+  async (source) => {
+    const { token } = await loseReply();
+    const held = await readUnresolved(session, scope);
+    if (held.kind !== 'PENDING') throw new Error(held.kind);
+    const release = releaseToken(session, scope, held.request);
+    const read = gateway(200, receipt);
+    const late: typeof fetch = async (url, init) => {
+      await releaseUnresolved(session, scope, release);
+      await settleUnresolved(await begin(), 'UNRESOLVED');
+      return read.impl(url, init);
+    };
+    const result =
+      source === 'token'
+        ? await lookupSupplierSuspension(session, target, token, late)
+        : await recoverSupplierSuspension(session, target, held.request.id, late);
+    expect(result).toEqual(unavailable);
+    expect(await lookupSupplierSuspension(session, target, token, read.impl)).toEqual(unavailable);
+    expect(await recoverSupplierSuspension(session, target, held.request.id, read.impl)).toEqual(
+      unavailable,
+    );
+    const replacement = await readUnresolved(session, scope);
+    if (replacement.kind !== 'PENDING') throw new Error(replacement.kind);
+    expect(replacement.request.id).not.toBe(held.request.id);
+    // Even a copy of the old record under the new slot must be useless.
+    mockRedis.get.mockResolvedValueOnce(mockRedis.set.mock.calls[0]![1]);
+    expect(
+      await recoverSupplierSuspension(session, target, replacement.request.id, read.impl),
+    ).toEqual(unavailable);
+    expect(read.calls).toHaveLength(1);
+  },
+);
+
+it.each(['a reviewer change', 'the original expiry'])(
+  'does not disclose a late receipt after %s',
+  async (change) => {
+    const start = Math.floor(Date.now() / 1000) * 1000;
+    const clock = jest.spyOn(Date, 'now').mockReturnValue(start);
+    const { holdId } = await loseReply();
+    const expiresAt = start + lookupLifetimeMs;
+    clock.mockReturnValue(expiresAt - 1);
+    const caller = reviewer();
+    const read = gateway(200, receipt);
+    const late: typeof fetch = async (url, init) => {
+      if (change === 'the original expiry') clock.mockReturnValue(expiresAt);
+      else Object.assign(caller, reviewer(undefined, { rasta_uid: 'USR_OTHER' }));
+      return read.impl(url, init);
+    };
+    expect(await recoverSupplierSuspension(caller, target, holdId, late)).toEqual(unavailable);
+    expect(read.calls).toHaveLength(1);
+  },
+);
+
+it('keeps the signed fallback when the index fails and never guesses a missing or damaged reference', async () => {
+  mockRedis.set.mockRejectedValueOnce(new Error('unavailable'));
+  const { token, holdId } = await loseReply();
   const read = gateway(200, receipt);
-  const late: typeof fetch = async (url, init) => {
-    await releaseUnresolved(session, scope, release);
-    await settleUnresolved(await begin(), 'UNRESOLVED');
-    return read.impl(url, init);
-  };
-  expect(await lookupSupplierSuspension(session, target, token, late)).toEqual(unavailable);
-  expect(await lookupSupplierSuspension(session, target, token, read.impl)).toEqual(unavailable);
-  expect(read.calls).toHaveLength(1);
+  const recover = () => recoverSupplierSuspension(session, target, holdId, read.impl);
+  mockRedis.get.mockRejectedValueOnce(new Error('unavailable'));
+  expect(await recover()).toEqual(unavailable);
+  mockRedis.get.mockResolvedValueOnce('corrupt');
+  expect(await recover()).toEqual(unavailable);
+  expect(await recover()).toEqual(unavailable);
+  expect(read.calls).toHaveLength(0);
+  expect(await lookupSupplierSuspension(session, target, token, read.impl)).toEqual({
+    kind: 'FOUND',
+    receipt,
+  });
 });
 
 it('uses the sent correlation even on a conflict and waits for the runner to mark the write unresolved', async () => {
@@ -378,6 +561,9 @@ it('uses the sent correlation even on a conflict and waits for the runner to mar
   expect(await lookupSupplierSuspension(session, target, result.recoveryToken, read.impl)).toEqual(
     unavailable,
   );
+  expect(await recoverSupplierSuspension(session, target, attempt.id, read.impl)).toEqual(
+    unavailable,
+  );
   expect(read.calls).toHaveLength(0);
   await settleUnresolved(attempt, 'UNRESOLVED');
   expect(await lookupSupplierSuspension(session, target, result.recoveryToken, read.impl)).toEqual({
@@ -390,6 +576,12 @@ it('uses the sent correlation even on a conflict and waits for the runner to mar
     command: target.command,
     correlationId,
   });
+  expect(await recoverSupplierSuspension(session, target, attempt.id, read.impl)).toEqual({
+    kind: 'FOUND',
+    receipt,
+  });
+  expect(read.calls[1]!.init?.body).toBe(read.calls[0]!.init?.body);
+  expect(write.calls).toHaveLength(1);
 });
 
 it.each([
@@ -406,6 +598,7 @@ it.each([
     gateway(504, {}).impl,
   );
   expect(result).toEqual({ kind: 'UNKNOWN_OUTCOME', correlationId: expect.any(String) });
+  expect(mockRedis.set).not.toHaveBeenCalled();
 });
 
 it.each([
@@ -432,6 +625,7 @@ it.each([
             write.impl,
           );
     expect(write.calls).toHaveLength(1);
+    expect(mockRedis.set).not.toHaveBeenCalled();
     expect(result).toEqual({
       kind,
       correlationId: expect.any(String),
