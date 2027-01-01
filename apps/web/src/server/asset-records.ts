@@ -4486,12 +4486,12 @@ export async function reviewInsuranceClaim(
     dossier.data.documents,
     'submit',
   );
-  const rejecting = command.operation === 'decision' && command.body.decision === 'REJECTED';
+  const approving = command.operation === 'decision' && command.body.decision === 'APPROVED';
   if (
     !target ||
     target.status !== status ||
     target.version !== version ||
-    (!rejecting &&
+    (approving &&
       target.facts.documents.some(({ documentRemovedAt }) => documentRemovedAt !== null))
   )
     return refused;

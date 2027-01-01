@@ -1755,21 +1755,47 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       { stage: 'removal', evidence: [removedReplay], dossier: [] },
       { stage: 'replacement', evidence: [removedReplay, sameTime], dossier: [photo] },
     ])(
-      'allows one reasoned rejection after $stage and reopens correction',
+      'starts review after $stage, allows only reasoned rejection and reopens correction',
       async ({ evidence, dossier }) => {
+        const submittedVersion = 'c'.repeat(43);
+        serve({ ...receipt, documentSetVersion: submittedVersion }, evidence, dossier);
+        const view = render(await records(focused));
+        const initiation = reviewForm(start);
+        expect(within(initiation).getByRole('button', { name: start })).toBeEnabled();
+        expect(
+          screen.getByText(/حتی با افزودن مدرک جایگزین، تأیید این پرونده ممکن نیست/),
+        ).toBeVisible();
+        expect(screen.getByText(/برای رد خسارت، ابتدا بررسی را آغاز کنید/)).toBeVisible();
+        expect(screen.queryByRole('form', { name: decide })).toBeNull();
+        expect(view.container.innerHTML).not.toContain(submittedVersion);
+        expect(view.container.innerHTML).not.toMatch(
+          /CLD-ONE|DOC-ONE|CLM-TWO|PRIV-CLAIM-TEST|محرمانه|9007199254740993/,
+        );
+        const request = new FormData(initiation);
+        sent.mockResolvedValueOnce({ data: review, correlationId: 'started' });
+        await expect(submitClaimReview(null, request)).rejects.toThrow('test redirect');
+        expect(sent.mock.calls[0]?.[0]).toMatchObject({
+          path: path + '/review',
+          method: 'POST',
+          credential,
+        });
+        expect(sent.mock.calls[0]?.[0].body).toEqual({ documentSetVersion: submittedVersion });
+
         const documentSetVersion = 'd'.repeat(43);
         serve({ ...authorized, documentSetVersion }, evidence, dossier);
-        const view = render(await records(focused));
+        await expect(submitClaimReview(null, request)).resolves.toMatchObject({ kind: 'REFUSED' });
+        view.rerender(await records(refresh()));
         const form = reviewForm(decide);
         const ui = within(form);
         expect(ui.getByRole('combobox')).toBeEnabled();
         expect(ui.queryByRole('option', { name: 'تأیید خسارت' })).toBeNull();
+        expect(ui.queryByLabelText(/مبلغ تأییدشده/)).toBeNull();
         expect(view.container.innerHTML).not.toContain(documentSetVersion);
         expect(view.container.innerHTML).not.toContain(filingBody.description);
         await expect(submitClaimReview(null, approval())).resolves.toMatchObject({
           kind: 'REFUSED',
         });
-        expect(sent).not.toHaveBeenCalled();
+        expect(sent).toHaveBeenCalledTimes(1);
         fireEvent.change(ui.getByRole('combobox'), { target: { value: 'REJECTED' } });
         const reason = ui.getByLabelText(/یادداشت تصمیم/);
         expect(reason).toBeRequired();
@@ -1784,12 +1810,12 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
         };
         sent.mockResolvedValueOnce({ data: result, correlationId: 'rejected' });
         await expect(submitClaimReview(null, data)).rejects.toThrow('test redirect');
-        expect(sent.mock.calls[0]?.[0]).toMatchObject({
+        expect(sent.mock.calls[1]?.[0]).toMatchObject({
           path: path + '/decision',
           method: 'POST',
           credential,
         });
-        expect(sent.mock.calls[0]?.[0].body).toEqual({
+        expect(sent.mock.calls[1]?.[0].body).toEqual({
           decision: 'REJECTED',
           notes,
           documentSetVersion,
@@ -1799,8 +1825,15 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
         await expect(submitClaimReview(null, data)).resolves.toMatchObject({ kind: 'REFUSED' });
         view.rerender(await records(query));
         expect(screen.queryByRole('form', { name: decide })).toBeNull();
-        expect(screen.getByRole('link', { name: 'ثبت درخواست اصلاح‌شده' })).toBeVisible();
-        expect(sent).toHaveBeenCalledTimes(1);
+        const correction = link('ثبت درخواست اصلاح‌شده');
+        expect(correction.searchParams.get('claimCorrection')).toBe(focus);
+        view.rerender(await records(Object.fromEntries(correction.searchParams)));
+        const fresh = screen.getByRole<HTMLFormElement>('form', { name: title });
+        expect(within(fresh).getByText(/پروندهٔ ردشده در سوابق می‌ماند/)).toBeVisible();
+        const draft = new FormData(fresh);
+        for (const field of ['description', 'claimNumber', 'claimedAmountMinor', 'claimDocument'])
+          expect(draft.get(field)).toBe('');
+        expect(sent).toHaveBeenCalledTimes(2);
       },
     );
 
@@ -1828,16 +1861,36 @@ describe('filing, attaching evidence and reviewing a claim on the dossier', () =
       expect(sent).not.toHaveBeenCalled();
     });
 
-    it('keeps starting review blocked after removal even if the disabled fieldset is bypassed', async () => {
-      serve(receipt, [removedReplay]);
+    it('refuses stale review starts when the version or replacement changes after removal', async () => {
+      serve(receipt, [removedReplay], []);
       render(await records(focused));
-      const form = reviewForm(start);
-      expect(within(form).getByRole('button', { name: start })).toBeDisabled();
-      form.closest('fieldset')?.removeAttribute('disabled');
-      await expect(submitClaimReview(null, new FormData(form))).resolves.toMatchObject({
-        kind: 'REFUSED',
-      });
+      const request = new FormData(reviewForm(start));
+      serve({ ...receipt, documentSetVersion: 'e'.repeat(43) }, [removedReplay], []);
+      await expect(submitClaimReview(null, request)).resolves.toMatchObject({ kind: 'REFUSED' });
+      serve(receipt, [removedReplay, sameTime], [photo]);
+      await expect(submitClaimReview(null, request)).resolves.toMatchObject({ kind: 'REFUSED' });
       expect(sent).not.toHaveBeenCalled();
+      expect(redirect).not.toHaveBeenCalled();
+    });
+
+    it('requires start-review authority even after a removed document is replaced', async () => {
+      serve(receipt, [removedReplay, sameTime], [photo]);
+      const view = render(await records(focused));
+      const request = new FormData(reviewForm(start));
+      gateway.mockClear();
+      jest.mocked(currentSession).mockResolvedValue(session);
+      await expect(submitClaimReview(null, request)).resolves.toMatchObject({ kind: 'REFUSED' });
+      expect(gateway).not.toHaveBeenCalled();
+      view.rerender(
+        await records({
+          ctx: pageContext(session),
+          claimFocus: claimHistoryAnchor(session, assetId, selected.id),
+        }),
+      );
+      expect(screen.queryByRole('form', { name: start })).toBeNull();
+      expect(screen.queryByRole('form', { name: decide })).toBeNull();
+      expect(sent).not.toHaveBeenCalled();
+      expect(redirect).not.toHaveBeenCalled();
     });
 
     it('uses the owner decision grant even for a role outside the fixed start-review roles', async () => {

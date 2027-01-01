@@ -588,6 +588,40 @@ describe('ClaimService', () => {
       });
     });
 
+    it.each([
+      { stage: 'removal', additions: [] },
+      { stage: 'replacement', additions: [{ ...reference, id: 'CLD_2', documentId: 'DOC_B' }] },
+    ])(
+      'requires the current set to start review after $stage and still bars approval',
+      async ({ additions }) => {
+        const h = harness();
+        h.documents.push(
+          { ...reference, documentRemovedAt: new Date('2026-01-11T10:00:00Z') },
+          ...additions,
+        );
+        const { documentSetVersion } = await read(h);
+        await expect(
+          run(() => h.service.startReview(ASSET_ID, CLAIM_ID, {})),
+        ).rejects.toMatchObject({
+          code: 'OPTIMISTIC_LOCK_FAILED',
+        });
+        expectNoTransition(h);
+
+        await expect(
+          run(() => h.service.startReview(ASSET_ID, CLAIM_ID, { documentSetVersion })),
+        ).resolves.toMatchObject({ status: 'UNDER_REVIEW' });
+        const reviewed = await read(h);
+        await expect(approve(h, reviewed.documentSetVersion)).rejects.toMatchObject({
+          code: 'INVALID_STATE_TRANSITION',
+        });
+        expect(h.row()?.status).toBe('UNDER_REVIEW');
+        expect(h.updates).toHaveLength(1);
+        expect(h.appended).toHaveLength(1);
+        expect(h.enqueued).toHaveLength(1);
+        expect(h.enqueued[0]?.eventName).toBe(INSURANCE_EVENTS.INSURANCE_CLAIM_REVIEW_STARTED);
+      },
+    );
+
     it('allows only one fresh, authorized rejection after removal and replacement', async () => {
       const h = harness({ claim: claimRow({ status: 'UNDER_REVIEW' }) });
       h.documents.push({ ...reference, documentRemovedAt: new Date('2026-01-11T10:00:00Z') });
