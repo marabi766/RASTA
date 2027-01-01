@@ -13,6 +13,8 @@ import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
 import { provinceApiAvailable } from '@/lib/province-api';
 import { provinceProfile } from '@/server/province';
+import { mayReadRefundQueue } from '@/server/refund-reconciliation';
+import { actingAccessToken } from '@/test/session-token';
 import activation from '../../../../../packages/config/province-activation.fixture.json';
 import { MAX_LIST_BYTES } from './province-backup';
 import { ProvinceConfiguration } from './ProvinceConfiguration';
@@ -778,6 +780,211 @@ it('previews supplier access through RFQ prerequisites without granting it', asy
     expect(JSON.parse(download()).modules).toEqual(['insurance', 'procurement', 'rfq']);
     expect(provinceProfile()).toBe(running);
     expect(running.modules).toEqual(modules);
+  });
+});
+
+const requeueReceipt = [
+  '/v1/payment-intents/sample/reconciliation/requeue/receipt',
+  'پیگیری رسید بازگشت پروندهٔ پرداخت به صف',
+] as const;
+const reconciliationOperations = [
+  ['/v1/payment-intents/reconciliation/escalated', 'مشاهدهٔ صف رسیدگی به بازپرداخت‌ها'],
+  ['/v1/payment-intents/sample/reconciliation', 'مشاهدهٔ پروندهٔ تطبیق پرداخت'],
+  ['/v1/payment-intents/sample/reconciliation/requeue', 'بازگرداندن پروندهٔ پرداخت به صف بررسی'],
+  requeueReceipt,
+  ['/v1/payment-intents/sample/reconciliation/resolutions', 'ثبت پیشنهاد تعیین تکلیف بازپرداخت'],
+  [
+    '/v1/payment-intents/sample/reconciliation/resolutions/receipt',
+    'پیگیری رسید ثبت پیشنهاد بازپرداخت',
+  ],
+  [
+    '/v1/payment-intents/sample/reconciliation/resolutions/sample/approve',
+    'تأیید پیشنهاد تعیین تکلیف بازپرداخت',
+  ],
+  [
+    '/v1/payment-intents/sample/reconciliation/resolutions/sample/approve/receipt',
+    'پیگیری رسید تأیید پیشنهاد بازپرداخت',
+  ],
+  [
+    '/v1/payment-intents/sample/reconciliation/resolutions/sample/reject',
+    'رد پیشنهاد تعیین تکلیف بازپرداخت',
+  ],
+  [
+    '/v1/payment-intents/sample/reconciliation/resolutions/sample/reject/receipt',
+    'پیگیری رسید رد پیشنهاد بازپرداخت',
+  ],
+] as const;
+
+it('round-trips required payment reconciliation routes through a validated change of provider', async () => {
+  const modules: ProvinceModule[] = ['parts', 'procurement', 'rewards', 'rfq'];
+  boot(modules);
+  const running = provinceProfile();
+  await expectLocalOnly(async () => {
+    toggle('سفارش مستقیم قطعات');
+    toggle('پاداش‌ها');
+    const throughRfq = screen.getByText('عملیاتی که فعال می‌مانند').nextElementSibling;
+    expect(throughRfq).toHaveTextContent(requiredRfq);
+    for (const [, label] of reconciliationOperations) expect(throughRfq).toHaveTextContent(label);
+
+    jest.mocked(provinceApiAvailable).mockClear();
+    toggle('استعلام محرمانهٔ قیمت');
+    const blocked = screen.getByText('عملیاتی که مسدود می‌شوند').nextElementSibling;
+    expect(blocked).toHaveTextContent(requiredRfq);
+    expect(screen.getByText('عملیاتی که فعال می‌مانند').nextElementSibling).toHaveTextContent(
+      requiredDemands,
+    );
+    for (const [path, label] of reconciliationOperations) {
+      expect(provinceApiAvailable).toHaveBeenCalledWith(
+        path,
+        expect.any(Function),
+        expect.any(Function),
+      );
+      expect(blocked).toHaveTextContent(label);
+    }
+    const stripped = download();
+    const removed = JSON.parse(stripped).modules;
+    expect(removed).toEqual(['procurement']);
+    withDeploymentGates(JSON.stringify({ provinceId, modules: removed }), (gates) => {
+      for (const [path] of reconciliationOperations)
+        expect(gates.provinceApiEnabled(path)).toBe(false);
+    });
+    for (const [, label] of reconciliationOperations) toggle(label);
+    expect(getPlan()).toBeNull();
+    for (const [, label] of reconciliationOperations)
+      expect(screen.getByRole('alert')).toHaveTextContent(label);
+
+    toggle('سفارش مستقیم قطعات');
+    expect(JSON.parse(download()).modules).toEqual(['parts', 'procurement']);
+    reset();
+    pick(file(stripped));
+    await fileReview().findByText(fileConflict);
+    for (const [, label] of reconciliationOperations)
+      expect(fileReview().getByRole('alert')).toHaveTextContent(label);
+    fireEvent.click(fileReview().getByRole('button', { name: keepCurrentName }));
+    toggle('حفظ پاداش‌ها');
+    expect(fileReview().queryByText(fileConflict)).toBeNull();
+    confirmReplacement();
+    const exported = download();
+    const retained = ['procurement', 'rewards'];
+    expect(JSON.parse(exported)).toEqual({
+      format: 'province-change-v1',
+      source: createHash('sha256')
+        .update(JSON.stringify([provinceId, modules]))
+        .digest('hex'),
+      modules: retained,
+    });
+    const result = JSON.parse(
+      runPlannerCli([changePlan], Buffer.from(exported), {
+        RASTA_PROVINCE_PROFILE: JSON.stringify({ provinceId, modules }),
+      }),
+    );
+    expect(result).toMatchObject({
+      kind: 'change-preview',
+      target: { modules: retained, services: expect.arrayContaining(['economic']) },
+    });
+    withDeploymentGates(JSON.stringify({ provinceId, modules: result.target.modules }), (gates) => {
+      for (const [path] of reconciliationOperations)
+        expect(gates.provinceApiEnabled(path)).toBe(true);
+    });
+    reset();
+    await applyFile(exported);
+    expect(download()).toBe(exported);
+    const required = requiredOperations();
+    for (const [, label] of reconciliationOperations)
+      expect(required.getByRole('checkbox', { name: label })).toBeChecked();
+    expect(provinceProfile()).toBe(running);
+    expect(running.modules).toEqual(modules);
+  });
+});
+
+it('blocks a lost payment reconciliation receipt even when the wallet and requeue remain available', async () => {
+  // Today's economic gate is shared. Simulate a narrower gate for just this receipt.
+  const gate = jest.mocked(provinceApiAvailable);
+  const { provinceApiAvailable: available } =
+    jest.requireActual<typeof import('@/lib/province-api')>('@/lib/province-api');
+  const [receiptPath, receipt] = requeueReceipt;
+  gate.mockImplementation(
+    (path, hasModule, hasService) =>
+      available(path, hasModule, hasService) && (path !== receiptPath || hasModule('parts')),
+  );
+  try {
+    boot(['parts', 'procurement', 'rewards']);
+    await expectLocalOnly(async () => {
+      toggle(receipt);
+      toggle('سفارش مستقیم قطعات');
+      const retained = screen.getByText('عملیاتی که فعال می‌مانند').nextElementSibling;
+      expect(retained).toHaveTextContent('مشاهدهٔ کیف پول');
+      expect(retained).toHaveTextContent('بازگرداندن پروندهٔ پرداخت به صف بررسی');
+      expect(retained).not.toHaveTextContent(receipt);
+      expect(screen.getByText('عملیاتی که مسدود می‌شوند').nextElementSibling).toHaveTextContent(
+        receipt,
+      );
+      expect(screen.getByRole('alert')).toHaveTextContent(receipt);
+      expect(getPlan()).toBeNull();
+      const parts = 'سفارش مستقیم قطعات';
+      fireEvent.click(within(screen.getByRole('alert')).getByRole('link', { name: parts }));
+      expect(screen.getByRole('checkbox', { name: parts })).toHaveFocus();
+      expect(getPlan()).toBeNull();
+      toggle('سفارش مستقیم قطعات');
+      toggle('پاداش‌ها');
+      expect(JSON.parse(download()).modules).toEqual(['parts', 'procurement']);
+      expect(requiredOperations().getByRole('checkbox', { name: receipt })).toBeChecked();
+    });
+  } finally {
+    gate.mockImplementation(available);
+  }
+});
+
+it('previews payment reconciliation access without changing server role or organization checks', async () => {
+  const modules: ProvinceModule[] = ['procurement'];
+  boot(modules);
+  const running = provinceProfile();
+  const session = {
+    subject: 'USR-1',
+    username: 'resolver',
+    organizationId: 'ORG-A',
+    accessToken: actingAccessToken('ORG-A', ['UNION_ADMIN']),
+    accessTokenExpiresAt: 2_000_000_000,
+    refreshToken: 'fixture',
+    csrfToken: 'csrf',
+    issuedAt: 1_900_000_000,
+  };
+  function checkRoles(): void {
+    expect(mayReadRefundQueue(session)).toBe(true);
+    const admin = actingAccessToken('ORG-A', ['OPERATOR'], {
+      realm_access: { roles: ['SYSTEM_ADMIN'] },
+    });
+    expect(mayReadRefundQueue({ ...session, accessToken: admin })).toBe(true);
+    expect(
+      mayReadRefundQueue({ ...session, accessToken: actingAccessToken('ORG-A', ['SYSTEM_ADMIN']) }),
+    ).toBe(false);
+    expect(
+      mayReadRefundQueue({ ...session, accessToken: actingAccessToken('ORG-A', ['OPERATOR']) }),
+    ).toBe(false);
+    expect(
+      mayReadRefundQueue({
+        ...session,
+        accessToken: actingAccessToken('ORG-A', ['AUDITOR', 'UNION_ADMIN']),
+      }),
+    ).toBe(false);
+    expect(mayReadRefundQueue({ ...session, organizationId: 'ORG-B' })).toBe(false);
+  }
+  await expectLocalOnly(async () => {
+    checkRoles();
+    toggle('استعلام محرمانهٔ قیمت');
+    const review = screen.getByRole('group', { name: 'اثر طرح بر عملیات استان' });
+    expect(review).toHaveTextContent('مجوز هر کاربر همچنان به نقش و سازمان او بستگی دارد.');
+    expect(review).toHaveTextContent(
+      'این بررسی هیچ پرداخت یا بازپرداختی را اجرا یا تأیید نمی‌کند.',
+    );
+    const added = within(review).getByText('عملیاتی که فعال می‌شوند').nextElementSibling;
+    for (const [, label] of reconciliationOperations) {
+      expect(added).toHaveTextContent(label);
+      expect(requiredOperations().queryByRole('checkbox', { name: label })).toBeNull();
+    }
+    expect(JSON.parse(download()).modules).toEqual(['procurement', 'rfq']);
+    expect(provinceProfile()).toBe(running);
+    checkRoles();
   });
 });
 

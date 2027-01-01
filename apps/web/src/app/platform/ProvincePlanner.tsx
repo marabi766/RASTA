@@ -519,6 +519,8 @@ function serviceNames(services: ServiceMap): string[] {
 }
 
 // Representative API paths only. No user identifiers, requests or role decisions.
+const paymentReconciliation = '/v1/payment-intents/sample/reconciliation';
+const paymentResolution = `${paymentReconciliation}/resolutions/sample` as const;
 const apiOperations = [
   ['/v1/orders', 'marketplace', 'ثبت سفارش مستقیم قطعات'],
   ['/v1/aggregations', 'procurement', 'تجمیع نیازهای خرید گروهی'],
@@ -544,6 +546,20 @@ const apiOperations = [
     'پیگیری رسید تعلیق یا رفع تعلیق تأمین‌کننده',
   ],
   ['/v1/wallets/me', 'economic', 'مشاهدهٔ کیف پول'],
+  ['/v1/payment-intents/reconciliation/escalated', 'economic', 'مشاهدهٔ صف رسیدگی به بازپرداخت‌ها'],
+  [paymentReconciliation, 'economic', 'مشاهدهٔ پروندهٔ تطبیق پرداخت'],
+  [`${paymentReconciliation}/requeue`, 'economic', 'بازگرداندن پروندهٔ پرداخت به صف بررسی'],
+  [
+    `${paymentReconciliation}/requeue/receipt`,
+    'economic',
+    'پیگیری رسید بازگشت پروندهٔ پرداخت به صف',
+  ],
+  [`${paymentReconciliation}/resolutions`, 'economic', 'ثبت پیشنهاد تعیین تکلیف بازپرداخت'],
+  [`${paymentReconciliation}/resolutions/receipt`, 'economic', 'پیگیری رسید ثبت پیشنهاد بازپرداخت'],
+  [`${paymentResolution}/approve`, 'economic', 'تأیید پیشنهاد تعیین تکلیف بازپرداخت'],
+  [`${paymentResolution}/approve/receipt`, 'economic', 'پیگیری رسید تأیید پیشنهاد بازپرداخت'],
+  [`${paymentResolution}/reject`, 'economic', 'رد پیشنهاد تعیین تکلیف بازپرداخت'],
+  [`${paymentResolution}/reject/receipt`, 'economic', 'پیگیری رسید رد پیشنهاد بازپرداخت'],
   ['/v1/insurance-policies', 'asset', 'فهرست بیمه‌نامه‌ها'],
   ['/v1/assets/sample/insurance-policies', 'asset', 'بیمه‌نامه‌های دارایی'],
   ['/v1/assets/sample/insurance-claims', 'asset', 'پیگیری خسارت بیمه'],
@@ -3471,7 +3487,8 @@ function PlannerEditor({
                     <h3 className="font-semibold text-content">اثر طرح بر عملیات استان</h3>
                     <p className="text-sm leading-6 text-content-muted">
                       این نمونه‌ها فقط بر اساس تنظیمات استان بررسی شده‌اند. مجوز هر کاربر همچنان به
-                      نقش و سازمان او بستگی دارد.
+                      نقش و سازمان او بستگی دارد. این بررسی هیچ پرداخت یا بازپرداختی را اجرا یا
+                      تأیید نمی‌کند.
                     </p>
                     <dl>
                       {changes(
