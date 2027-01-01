@@ -41,6 +41,8 @@ export const REFUSAL_REASONS = {
     HOLDER_NOT_OWNER: 422,
     /** Released, issued or expired already: a reservation ends once. */
     RESERVATION_NOT_ACTIVE: 409,
+    /** A full-order attempt overlaps this owner's active reservation for the order. */
+    ORDER_ALREADY_RESERVED: 409,
   },
   shipment: {
     /** Dispatched or delivered already: a shipment is dispatched once, from CREATED. */

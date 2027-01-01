@@ -128,6 +128,28 @@ export class ReservationService {
         const beyond = locked.find((item) => asked(item) > item.onHandQuantity);
         if (beyond) throw insufficientStock(beyond.id);
 
+        if (dto.requireUnreservedOrder) {
+          if (dto.orderReference === undefined) {
+            throw RastaError.validation([
+              { path: 'orderReference', code: 'required', message: 'Order reference is required' },
+            ]);
+          }
+          const held = await this.reservations.hasActiveOrderHold(
+            tx,
+            acting.organizationId,
+            dto.orderReference,
+            locked.map((item) => item.id),
+            at,
+          );
+          if (held) {
+            throw refusal(
+              'reservation',
+              'ORDER_ALREADY_RESERVED',
+              'This order already holds a requested stock item',
+            );
+          }
+        }
+
         const batches: ExpiryBatch[] = [];
         for (const item of locked) {
           const due = candidates.get(item.id);

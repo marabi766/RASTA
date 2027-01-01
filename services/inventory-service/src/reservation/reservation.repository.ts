@@ -216,6 +216,31 @@ export class ReservationRepository {
     return this.prisma.client.stockReservation.findFirst({ where: { organizationId, id } });
   }
 
+  /**
+   * All requested items are already locked. Their writers take the same locks, so this
+   * transaction sees the preceding command and needs no extra lock after the clock sample.
+   * A due reservation no longer holds the order, even if it lies beyond the expiry batch.
+   */
+  async hasActiveOrderHold(
+    tx: ExtendedPrismaClient,
+    organizationId: string,
+    orderReference: string,
+    stockItemIds: string[],
+    at: Date,
+  ): Promise<boolean> {
+    const hold = await tx.stockReservation.findFirst({
+      where: {
+        organizationId,
+        orderReference,
+        stockItemId: { in: stockItemIds },
+        status: 'ACTIVE',
+        OR: [{ expiresAt: null }, { expiresAt: { gt: at } }],
+      },
+      select: { id: true },
+    });
+    return hold !== null;
+  }
+
   async reservedBy(
     organizationId: string,
     commandKeyHash: string,
