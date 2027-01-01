@@ -19,6 +19,7 @@ import { SuppliersScreen } from './SuppliersScreen';
 import { reviewsHref, supplierReviewsAvailable } from './reviews/review-navigation';
 import { supplierDirectoryParams } from './supplier-directory';
 import { supplierRecordScope, type SupplierRecordScope } from './supplier-record-link';
+import { registrationNoticeTag } from './supplier-registration-notice';
 import { actingScope } from '@/server/session-organization';
 import { SupplierPendingNotices } from './UnresolvedSupplierNotice';
 import { pageContext, pageParams } from '@/server/page-context';
@@ -114,6 +115,7 @@ export default async function SuppliersPage({
     supplierReviewsAvailable();
   const registrationReview = reviewRegistration
     ? {
+        pendingTag: registrationNoticeTag(session, unresolved.request),
         recordHref: ownerPath ? contextHref(context, ownerPath, query, { bindPath: true }) : null,
         retryHref: contextHref(context, '/suppliers', query, { bindPath: true }),
       }

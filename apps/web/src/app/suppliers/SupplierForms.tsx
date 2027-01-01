@@ -359,10 +359,7 @@ function RegistrationSteps(identity: SupplierIdentity): ReactNode {
         <Alert tone="warning">
           <SupplierWriteWarning correlationId={reply.correlationId} lookup="registration" />
         </Alert>
-        <RegistrationReceiptLookup
-          csrfToken={identity.csrfToken}
-          recoveryToken={reply.recoveryToken}
-        />
+        <RegistrationReceiptLookup csrfToken={identity.csrfToken} reference={reply.recoveryToken} />
       </div>
     );
   }

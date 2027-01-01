@@ -75,6 +75,11 @@ const mockCallGateway = jest.fn();
 const mockCallGatewayWrite = jest.fn();
 const mockCurrentSession = jest.fn();
 const mockReadUnresolved = jest.fn();
+const mockRecoverRegistration = jest.fn();
+jest.mock('@/server/supplier-commands', () => ({
+  ...jest.requireActual<typeof import('@/server/supplier-commands')>('@/server/supplier-commands'),
+  recoverSupplierRegistration: (...args: unknown[]) => mockRecoverRegistration(...args),
+}));
 jest.mock('@/app/inventory/inventory-actions', () => ({ submitInventoryCommand: jest.fn() }));
 jest.mock('./supplier-actions', () => ({
   ...jest.requireActual<typeof import('./supplier-actions')>('./supplier-actions'),
@@ -1367,6 +1372,13 @@ describe('supplier reads from the response to the page', () => {
       }
 
       describe('a held registration', () => {
+        const applicant = {
+          ...owner,
+          accessToken: actingAccessToken(owner.organizationId, ['SUPPLIER'], {
+            sub: owner.subject,
+          }),
+        };
+        const receiptLabel = 'بررسی رسید ثبت تأمین‌کننده';
         const unresolved = jest.requireActual<typeof import('@/server/unresolved-request')>(
           '@/server/unresolved-request',
         );
@@ -1375,6 +1387,7 @@ describe('supplier reads from the response to the page', () => {
         const retry = 'جست‌وجوی دوبارهٔ پروندهٔ سازمان شما';
 
         beforeEach(async () => {
+          mockRecoverRegistration.mockReset();
           unresolved.useUnresolvedStore(memoryUnresolvedStore());
           const reservation = await unresolved.reserveUnresolved(owner, scope, {
             key: 'sub_held',
@@ -1402,6 +1415,101 @@ describe('supplier reads from the response to the page', () => {
           expect(screen.getByRole('button', { name: 'بازبینی اطلاعات' })).toBeDisabled();
           return within(notice);
         }
+
+        async function reloadRegistration(): Promise<HTMLButtonElement> {
+          queueDirectory([]);
+          queueDirectory([]);
+          render(await readDirectory('/suppliers', applicant));
+          expect(mockRecoverRegistration).not.toHaveBeenCalled();
+          return heldNotice().getByRole<HTMLButtonElement>('button', { name: receiptLabel });
+        }
+
+        it.each([1280, 360])(
+          'recovers the exact registration after reload at %ipx',
+          async (width) => {
+            const viewport = jest.replaceProperty(window, 'innerWidth', width);
+            try {
+              const before = await unresolved.readUnresolved(applicant, scope);
+              if (before.kind !== 'PENDING') throw new Error(before.kind);
+              const button = await reloadRegistration();
+              expect(button.form).toBeNull();
+              expect(button.closest('[dir="rtl"]')).not.toBeNull();
+              expect(document.body.innerHTML).not.toContain(before.request.id);
+              mockRecoverRegistration.mockResolvedValueOnce({
+                kind: 'FOUND',
+                receipt: {
+                  supplierId: 'SUP_RECOVERED',
+                  registeredAt: '2026-09-18T21:30:00.000Z',
+                  supplierStatus: 'ACTIVE',
+                },
+              });
+              mockCurrentSession.mockResolvedValueOnce(applicant);
+              await act(async () => {
+                fireEvent.click(button);
+              });
+              expect(mockRecoverRegistration).toHaveBeenCalledTimes(1);
+              expect(mockRecoverRegistration).toHaveBeenCalledWith(applicant, before.request.id);
+              const notice = heldNotice();
+              expect(notice.getByText('SUP_RECOVERED')).toHaveAttribute('dir', 'ltr');
+              expect(notice.getByText('وضعیت تأمین‌کننده: فعال')).toBeVisible();
+              expect(notice.getByText('این رسید به معنی تأیید صلاحیت نیست.')).toBeVisible();
+              expect(await unresolved.readUnresolved(applicant, scope)).toMatchObject({
+                kind: 'PENDING',
+                request: before.request,
+              });
+            } finally {
+              viewport.restore();
+            }
+          },
+        );
+
+        it('refuses a changed actor and keeps the hold through unavailable receipt reads', async () => {
+          const before = await unresolved.readUnresolved(applicant, scope);
+          if (before.kind !== 'PENDING') throw new Error(before.kind);
+          const button = await reloadRegistration();
+          mockCurrentSession.mockResolvedValueOnce({
+            ...applicant,
+            accessToken: actingAccessToken(owner.organizationId, ['SUPPLIER'], {
+              sub: owner.subject,
+              rasta_uid: 'USR_OTHER',
+            }),
+          });
+          await act(async () => {
+            fireEvent.click(button);
+          });
+          expect(mockRecoverRegistration).not.toHaveBeenCalled();
+          const unavailable = /نتوانستیم رسید ثبت را تأیید کنیم/;
+          expect(heldNotice().getByText(unavailable)).toBeVisible();
+          mockCurrentSession.mockResolvedValueOnce(applicant);
+          mockRecoverRegistration.mockRejectedValueOnce(new Error('private details'));
+          await act(async () => {
+            fireEvent.click(button);
+          });
+          expect(mockRecoverRegistration).toHaveBeenCalledTimes(1);
+          expect(heldNotice().getByText(unavailable)).toBeVisible();
+          expect(document.body).not.toHaveTextContent('private details');
+          expect(button).toBeEnabled();
+          expect(await unresolved.readUnresolved(applicant, scope)).toMatchObject({
+            kind: 'PENDING',
+            request: before.request,
+          });
+        });
+
+        it('never follows a stale notice to a newer hold for identical registration details', async () => {
+          const before = await unresolved.readUnresolved(applicant, scope);
+          if (before.kind !== 'PENDING') throw new Error(before.kind);
+          const button = await reloadRegistration();
+          mockReadUnresolved.mockResolvedValueOnce({
+            ...before,
+            request: { ...before.request, id: 'b'.repeat(32) },
+          });
+          mockCurrentSession.mockResolvedValueOnce(applicant);
+          await act(async () => {
+            fireEvent.click(button);
+          });
+          expect(mockRecoverRegistration).not.toHaveBeenCalled();
+          expect(heldNotice().getByText(/نتوانستیم رسید ثبت را تأیید کنیم/)).toBeVisible();
+        });
 
         it('visits the hidden record and returns to the same filtered page with the same hold', async () => {
           const directory = `/suppliers?${thirdPosition}&ctx=${pageContext(owner)}`;
@@ -1530,8 +1638,9 @@ describe('supplier reads from the response to the page', () => {
             request: { ...held.request, former: true },
           });
           queueDirectory([]);
-          render(await readDirectory('/suppliers'));
+          render(await readDirectory('/suppliers', applicant));
           expect(heldNotice().queryByRole('link')).toBeNull();
+          expect(heldNotice().queryByRole('button', { name: receiptLabel })).toBeNull();
           expectOwnerReads(directoryPath);
         });
       });
