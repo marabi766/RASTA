@@ -2350,8 +2350,14 @@ export async function recoverInsuranceNewSale(
   session: WebSession,
   assetId: string,
   recoveryKey: string,
+  mode: 'PRICE_CHOICES' | 'SAVED_CHOICES' = 'PRICE_CHOICES',
 ): Promise<InsuranceRecoveryResult | undefined> {
-  return recoverInsuranceReceipt(session, assetId, { operation: 'NEW_SALE_RECOVERY', recoveryKey });
+  if (mode !== 'PRICE_CHOICES' && mode !== 'SAVED_CHOICES') return { kind: 'UNVERIFIED' };
+  return recoverInsuranceReceipt(session, assetId, {
+    operation: 'NEW_SALE_RECOVERY',
+    recoveryKey,
+    ...(mode === 'SAVED_CHOICES' && { savedOnly: true }),
+  });
 }
 
 export async function recoverInsuranceSaleChoice(
@@ -2419,7 +2425,7 @@ async function recoverInsuranceReceipt(
         savedOnly?: true;
         reconcileUnresolved?: true;
       }
-    | { operation: 'NEW_SALE_RECOVERY'; recoveryKey: string; choice?: unknown }
+    | { operation: 'NEW_SALE_RECOVERY'; recoveryKey: string; choice?: unknown; savedOnly?: true }
     | {
         operation: 'NEW_SALE_REVIEW_RECOVERY';
         recoveryKey: string;
@@ -2507,7 +2513,7 @@ async function recoverInsuranceReceipt(
           source: priceChoices ? opaqueBinding : z.never().optional(),
           unresolved: pendingAction
             ? z.literal(true)
-            : renewal
+            : renewal || target.operation === 'NEW_SALE_RECOVERY'
               ? z.boolean().optional()
               : z.never().optional(),
           pending: pendingAction === 'RECONCILE' ? pendingRenewalTerms : z.never().optional(),
@@ -2518,13 +2524,17 @@ async function recoverInsuranceReceipt(
     }
   }
   if (pendingAction && !selected) return { kind: 'UNVERIFIED' };
+  // Only an authenticated choice may carry the saved-only scope into a selection.
+  const savedOnly =
+    !pendingAction &&
+    (('savedOnly' in target && target.savedOnly === true) || selected?.unresolved !== undefined);
   // Neither the policy read nor the owner lookup may extend either lifetime.
   const expired = (): boolean =>
     (review !== undefined && Date.now() >= review.exp * MILLISECONDS_PER_SECOND) ||
     (selected !== undefined && Date.now() >= selected.exp * MILLISECONDS_PER_SECOND);
   const fresh = await freshReviewContext(session, assetId, renewalPolicyId, 'RECEIPT');
   if (expired()) return { kind: 'EXPIRED' };
-  if ((review || priceChoices) && !fresh) return { kind: 'DENIED' };
+  if ((review || priceChoices || savedOnly) && !fresh) return { kind: 'DENIED' };
   if (fresh?.kind !== 'OK' || (renewal && !fresh.renewal)) return { kind: 'UNAVAILABLE' };
   // Eligibility can roll over between listing and selection. Policy identity,
   // dates and monetary terms must still match the owner's original list.
@@ -2585,9 +2595,6 @@ async function recoverInsuranceReceipt(
           .update(JSON.stringify({ key: review.submissionId, organizationId }))
           .digest('hex')
       : undefined;
-  // Only an authenticated choice may carry the saved-only scope into a selection.
-  const savedOnly =
-    renewal && !pendingAction && (target.savedOnly || selected?.unresolved !== undefined);
   const submissionId = randomUUID();
   const result = await writeThroughGateway(session, {
     path: `/v1/assets/${encodeURIComponent(assetId)}/insurance-simulations`,
@@ -2631,7 +2638,10 @@ async function recoverInsuranceReceipt(
     mapping: { paths: {} },
   });
   if (expired()) return { kind: 'EXPIRED' };
-  if ((review || priceChoices) && (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND'))
+  if (
+    (review || priceChoices || savedOnly) &&
+    (result.kind === 'FORBIDDEN' || result.kind === 'NOT_FOUND')
+  )
     return { kind: 'DENIED' };
   if (result.kind !== 'CREATED') return { kind: 'UNAVAILABLE' };
   if (result.data.status === 'UNVERIFIED') return { kind: 'UNVERIFIED' };
