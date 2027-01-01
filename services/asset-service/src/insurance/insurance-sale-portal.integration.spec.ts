@@ -376,7 +376,7 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
     ]);
   });
 
-  it('refuses an individual sale when the only available adapter becomes comparison-only', async () => {
+  it('refuses stale and unsigned terms during a comparison-only outage and hands off only the recovered sale', async () => {
     sampleA.quote.mockResolvedValue({ window, offer: highPremium });
     sampleB.quote.mockRejectedValue(new Error('private outage'));
     const offers = { sampleA: highPremium, sampleB: { status: 'UNAVAILABLE' } } as const;
@@ -409,9 +409,34 @@ describe('new insurance sale through the portal and asset HTTP API', () => {
       kind: 'CHANGED',
     });
     await expect(confirm(confirmation)).resolves.toEqual({ kind: 'CHANGED' });
+    await expect(
+      portal.reviewInsuranceQuote(session, assetId, null, JSON.stringify(highPremium)),
+    ).resolves.toBeUndefined();
     expect(posts).toHaveLength(0);
     noDispatch();
     expect(await attempts.findMany({ where: saleAttemptScope })).toEqual([]);
+    expect(policies).toEqual([]);
+
+    sampleB.quote.mockResolvedValue({ window, offer });
+    const recovered = await portal.fetchInsuranceQuotes(session, assetId);
+    expect(recovered).toMatchObject({
+      kind: 'OK',
+      data: {
+        window,
+        offers: { sampleA: highPremium, sampleB: offer },
+        saleCapabilities: { sampleA: 'COMPARISON_ONLY', sampleB: 'SIMULATION' },
+      },
+    });
+    const { tokens: fresh } = z
+      .object({
+        review: z.object({
+          tokens: z.strictObject({ sampleB: z.string().min(1) }),
+          selections: z.strictObject({ sampleB: z.string().regex(opaqueSelection) }),
+        }),
+      })
+      .parse(recovered).review;
+    const signed = await reviewToken(fresh.sampleB, offer);
+    await expectIdempotentSimulation(signed.confirmation, {}, bindings.at(-1));
     expect(policies).toEqual([]);
   });
 
