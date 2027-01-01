@@ -29,6 +29,7 @@ import {
   FixtureNewSaleProvider,
   fixtureCommandSchema,
   insuranceSimulationBodySchema,
+  maxReceiptChoices,
   offerProtection,
   restoreOffer,
   saleChoiceSchema,
@@ -53,7 +54,6 @@ const reviewedRenewal = boundRenewalSchema
   .extend({
     attemptReference: attemptReferenceSchema.optional(),
   });
-const maxRenewalChoices = 20;
 const renewalChoiceSchema = z.string().regex(/^rc1_[a-f0-9]{64}$/);
 const renewalChoiceFields = {
   includeChoices: z.literal(true).optional(),
@@ -264,7 +264,7 @@ export class RenewalIssuanceAdapter extends FixtureIssuanceAdapter<
               .filter((review) => renewalHash(key, userId, review) === requestHash);
           },
         },
-        allowChoices ? maxRenewalChoices : 1,
+        allowChoices ? maxReceiptChoices : 1,
       );
     const candidates = await match();
     if (!candidates?.[0]) return { status: 'UNVERIFIED' };
@@ -580,12 +580,15 @@ export const simulationRequestSchema = z.union([
     receipt: z.literal('BOUND_V1'),
     includeRefusal: z.literal(true).optional(),
   }),
-  z.strictObject({
-    operation: z.literal('NEW_SALE_RECOVERY'),
-    choice: saleChoiceSchema.optional(),
-    includePriceChoices: z.literal(true).optional(),
-    receipt: z.literal('BOUND_V1'),
-  }),
+  z
+    .strictObject({
+      operation: z.literal('NEW_SALE_RECOVERY'),
+      choice: saleChoiceSchema.optional(),
+      includePriceChoices: z.literal(true).optional(),
+      savedOnly: z.literal(true).optional(),
+      receipt: z.literal('BOUND_V1'),
+    })
+    .refine(({ savedOnly, includePriceChoices }) => !savedOnly || includePriceChoices === true),
   renewalBody,
   renewalBody.omit({ ownershipGeneration: true }).extend({
     ownershipBinding: ownershipBindingSchema,
@@ -655,20 +658,23 @@ export const simulationResponseSchema = z.union([
   z
     .strictObject({
       status: z.literal('CHOICES'),
-      choices: z.array(renewalChoiceSchema).min(1).max(maxRenewalChoices),
+      choices: z.union([
+        z.array(saleChoiceSchema).min(1).max(maxReceiptChoices),
+        z.array(renewalChoiceSchema).min(1).max(maxReceiptChoices),
+      ]),
       unresolved: z.boolean(),
       choicesProof: receiptProofSchema,
     })
     .refine(
       ({ choices, unresolved }) =>
         new Set(choices).size === choices.length &&
-        (!unresolved || choices.length < maxRenewalChoices),
+        (!unresolved || choices.length < maxReceiptChoices),
     ),
   z.strictObject({
     status: z.literal('CHOICES'),
     choices: z.union([
       saleChoicesSchema,
-      z.array(renewalChoiceSchema).min(2).max(maxRenewalChoices),
+      z.array(renewalChoiceSchema).min(2).max(maxReceiptChoices),
     ]),
     choicesProof: receiptProofSchema,
   }),
@@ -729,6 +735,7 @@ export class InsuranceSimulations {
               body.operation === 'NEW_SALE_REVIEW_RECOVERY' ? body.review : undefined,
               body.choice,
               body.operation === 'NEW_SALE_RECOVERY' ? body.includePriceChoices : undefined,
+              body.operation === 'NEW_SALE_RECOVERY' ? body.savedOnly : undefined,
             )
           : await this.insurance.simulateNewSale(
               assetId,

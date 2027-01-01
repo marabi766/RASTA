@@ -533,6 +533,8 @@ describe('claim review session at decision time', () => {
 
 describe('new sale after losing the tab receipt', () => {
   const lookup = { name: 'پیگیری خرید بیمهٔ جدید بدون رسید' };
+  const savedSales = { name: 'فقط رسیدهای ثبت‌شدهٔ خرید بیمه، بدون استعلام' };
+  const unanswered = /یک درخواست خرید بیمه آزمایشی هنوز بی‌پاسخ است/;
   const sale = { ...review, recoveryKey: 'sale-scope', renewalPolicyId: null };
   const saleProps = { ...choiceProps, requireSelection: true };
   const recovery = jest.mocked(submitNewSaleRecovery);
@@ -604,6 +606,115 @@ describe('new sale after losing the tab receipt', () => {
     expect(sessionStorage).toHaveLength(0);
     expect(localStorage).toHaveLength(0);
   });
+
+  it('opens only the selected saved sale and its policy evidence while a repriced purchase stays unanswered', async () => {
+    const choice = 'sealed-saved-sale';
+    const selected = {
+      ...receipt,
+      unresolved: true,
+      offer: { ...receipt.offer, deductibleMinor: '37001' },
+    } as const;
+    const choose = jest.mocked(submitNewSaleChoice).mockResolvedValueOnce(selected);
+    recovery.mockResolvedValueOnce({ kind: 'CHOICES', choices: [choice], unresolved: true });
+    const page = render(salePage(preview.offers, false));
+    fireEvent.click(screen.getByText('رسید خرید قبلی بیمه را ندارم'));
+    fireEvent.click(await screen.findByRole('button', savedSales));
+    const group = await screen.findByRole('group', { name: 'انتخاب رسید خرید بیمه' });
+    expect(group.closest('[dir]')).toHaveAttribute('dir', 'rtl');
+    expect(group).toHaveTextContent('یک رسید خرید آزمایشی برای همین دارایی و دوره ثبت شده است');
+    expect(screen.getByText(unanswered)).toBeVisible();
+    expect(screen.queryByRole('heading', heading)).toBeNull();
+    expect(screen.queryByRole('button', policyLookup)).toBeNull();
+    expect(screen.queryByRole('button', { name: /تمدید بی‌پاسخ/ })).toBeNull();
+    expect(page.container).not.toHaveTextContent(formatMoney(selected.offer.premiumMinor));
+    expect(page.container).not.toHaveTextContent(formatMoney(selected.offer.deductibleMinor));
+    expect(page.container.innerHTML).not.toContain(choice);
+    expect(choose).not.toHaveBeenCalled();
+    expect(recovery).toHaveBeenCalledTimes(1);
+    const [asset, slot, form, mode] = recovery.mock.calls[0]!;
+    expect([asset, slot, ...form.entries(), mode]).toEqual([
+      sale.assetId,
+      sale.recoveryKey,
+      [CSRF_FIELD, review.csrfToken],
+      'SAVED_CHOICES',
+    ]);
+
+    fireEvent.click(screen.getByRole('button', { name: 'نمایش رسید خرید شمارهٔ ۱' }));
+    expect(await screen.findByRole('heading', heading)).toBeVisible();
+    expect(screen.getByText('رسید خرید آزمایشی شمارهٔ ۱')).toBeVisible();
+    expect(screen.getByText(unanswered)).toBeVisible();
+    expect(
+      screen.getByText('حق بیمهٔ نمونه ' + formatMoney(selected.offer.premiumMinor)),
+    ).toBeVisible();
+    expect(
+      screen.getByText('فرانشیز نمونه ' + formatMoney(selected.offer.deductibleMinor)),
+    ).toBeVisible();
+    expect(
+      screen.getByText(/هیچ پرداختی انجام نشد، بیمه‌نامه‌ای صادر نشد و پوششی ایجاد نشد/),
+    ).toBeVisible();
+    expect(choose).toHaveBeenCalledTimes(1);
+    const [ownerAsset, key, token, reference, selection] = choose.mock.calls[0]!;
+    expect([ownerAsset, key, token, reference, ...selection.entries()]).toEqual([
+      sale.assetId,
+      sale.recoveryKey,
+      choice,
+      null,
+      [CSRF_FIELD, review.csrfToken],
+    ]);
+    expect(page.container.innerHTML).not.toContain(receipt.policyLookup);
+    expect(readPolicies).not.toHaveBeenCalled();
+    readPolicies.mockResolvedValueOnce(foundPolicies);
+    fireEvent.click(screen.getByRole('button', policyLookup));
+    expect(await screen.findByRole('link', { name: /POL-15/ })).toHaveAttribute(
+      'href',
+      foundPolicy.href,
+    );
+    expect(readPolicies).toHaveBeenCalledWith(
+      sale.assetId,
+      null,
+      receipt.policyLookup,
+      expect.any(FormData),
+    );
+    expect(screen.getByText(unanswered)).toBeVisible();
+    expect(submitReviewedNewSaleRecovery).not.toHaveBeenCalled();
+    expect(submitRenewalRecovery).not.toHaveBeenCalled();
+    expect(action).not.toHaveBeenCalled();
+    expect(sessionStorage).toHaveLength(0);
+    expect(localStorage).toHaveLength(0);
+  });
+
+  it.each([
+    ['UNVERIFIED', /رسید خرید انتخاب‌شده تأیید نشد/],
+    ['EXPIRED', /مهلت انتخاب این رسید تمام شده است/],
+    ['DENIED', /اجازهٔ پیگیری این درخواست خرید بیمه را ندارید/],
+    ['TERMS_CHANGED', /شرایط یا مبالغ بیمه‌نامه تغییر کرده است/],
+    ['UNAVAILABLE', /نتیجهٔ خرید آزمایشی مشخص نیست/],
+  ] as const)(
+    'drops a saved purchase on %s without opening another receipt',
+    async (kind, message) => {
+      recovery.mockResolvedValueOnce({
+        kind: 'CHOICES',
+        choices: ['sealed-saved-sale'],
+        unresolved: true,
+      });
+      const choose = jest.mocked(submitNewSaleChoice).mockResolvedValueOnce({ kind });
+      render(<InsuranceReview {...saleProps} review={sale} />);
+      fireEvent.click(screen.getByRole('button', savedSales));
+      fireEvent.click(await screen.findByRole('button', { name: 'نمایش رسید خرید شمارهٔ ۱' }));
+      expect(await screen.findByText(message)).toBeVisible();
+      expect(screen.queryByRole('heading', heading)).toBeNull();
+      expect(screen.queryByRole('group', { name: 'انتخاب رسید خرید بیمه' })).toBeNull();
+      expect(screen.queryByRole('button', policyLookup)).toBeNull();
+      expect(screen.queryByText(unanswered)).toBeNull();
+      if (kind === 'EXPIRED' || kind === 'UNVERIFIED')
+        expect(screen.getByRole('button', savedSales)).toBeVisible();
+      expect(choose).toHaveBeenCalledTimes(1);
+      expect(recovery).toHaveBeenCalledTimes(1);
+      expect(readPolicies).not.toHaveBeenCalled();
+      expect(submitReviewedNewSaleRecovery).not.toHaveBeenCalled();
+      expect(action).not.toHaveBeenCalled();
+    },
+  );
 
   it('pins a choice to the reviewed terms and never falls back to confirmation on refusal', async () => {
     action.mockResolvedValueOnce(freshSecond);

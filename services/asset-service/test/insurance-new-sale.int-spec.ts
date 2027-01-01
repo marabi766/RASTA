@@ -580,6 +580,11 @@ describe('durable fixture issuance', () => {
     expect(sealed).toMatchObject({ status: 'SIMULATED' });
 
     // Same UTC day, adapter and premium. Only the original deductible differs.
+    const initial = await asActor(actor, () =>
+      live.recoverNewSale(assetId, undefined, undefined, true, true),
+    );
+    if (initial.status !== 'CHOICES') throw new Error('Missing initial sale choice');
+    expect(initial.unresolved).toBe(false);
     const offer = { ...reviewed.offer, deductibleMinor: '3456790' };
     sampleB.quote.mockResolvedValue({ window: reviewed.window, offer });
     const lost = new FixtureNewSaleProvider(acknowledgements, 'LOSE_REPLY_AFTER_ACCEPTANCE');
@@ -620,6 +625,32 @@ describe('durable fixture issuance', () => {
     await expect(
       asActor(actor, () => replica.recoverNewSale(assetId, undefined, undefined, true)),
     ).resolves.toEqual(refused);
+    const saved = await asActor(actor, () =>
+      replica.recoverNewSale(assetId, undefined, undefined, true, true),
+    );
+    if (saved.status !== 'CHOICES') throw new Error('Missing saved sale');
+    expect(saved).toEqual({
+      status: 'CHOICES',
+      choices: [expect.stringMatching(/^sc1_/)],
+      unresolved: true,
+    });
+    const selectSaved = () => live.recoverNewSale(assetId, undefined, saved.choices[0], true, true);
+    await expect(
+      asActor(actor, () => cold.recoverNewSale(assetId, undefined, initial.choices[0], true, true)),
+    ).resolves.toEqual(refused);
+    await expect(asActor({ ...actor, roles: ['DRIVER'] }, selectSaved)).rejects.toMatchObject({
+      status: 403,
+    });
+    await expect(asActor({ ...actor, organizationId: org.b }, selectSaved)).rejects.toMatchObject({
+      status: 404,
+    });
+    await expect(asActor({ ...actor, userId: id('USR') }, selectSaved)).resolves.toEqual(refused);
+    await expect(asActor(actor, selectSaved)).resolves.toEqual({
+      ...sealed,
+      status: 'RECOVERED',
+      selection: reviewed,
+      ownershipBinding,
+    });
     await expect(
       asActor(actor, () =>
         replica.recoverNewSale(assetId, { selection: reviewed, attemptReference: pendingKey }),
@@ -654,6 +685,7 @@ describe('durable fixture issuance', () => {
     await transferAndReturn(saleServices(first));
     await expect(asActor(actor, recover)).resolves.toEqual(refused);
     await expect(asActor(actor, recoverRetired)).resolves.toEqual(refused);
+    await expect(asActor(actor, selectSaved)).resolves.toEqual(refused);
     await expect(attempts()).resolves.toEqual(before);
     expect(sampleA.simulate).not.toHaveBeenCalled();
     expect(sampleB.simulate).toHaveBeenCalledTimes(2);

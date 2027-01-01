@@ -3041,9 +3041,15 @@ describe('reading', () => {
             );
           });
 
-          it.each([false, true])(
-            'binds choices and selected receipt to the owner, challenge and review (%s)',
-            async (reviewed) => {
+          it.each([
+            { reviewed: false, unresolved: undefined },
+            { reviewed: true, unresolved: undefined },
+            { reviewed: false, unresolved: true },
+            { reviewed: false, unresolved: false },
+          ])(
+            'binds choices and selected receipt to the owner, challenge and review ($reviewed, unresolved $unresolved)',
+            async ({ reviewed, unresolved }) => {
+              const savedOnly = unresolved !== undefined;
               const slot = await saleSlot();
               const reference = reviewed ? (await confirmationForm()).recoveryReference : null;
               const form = new FormData();
@@ -3051,22 +3057,40 @@ describe('reading', () => {
               const list = () =>
                 reference
                   ? submitReviewedNewSaleRecovery(ASSET, slot, reference, form)
-                  : submitNewSaleRecovery(ASSET, slot, form);
+                  : submitNewSaleRecovery(
+                      ASSET,
+                      slot,
+                      form,
+                      savedOnly ? 'SAVED_CHOICES' : 'PRICE_CHOICES',
+                    );
               const operation = reviewed ? 'NEW_SALE_REVIEW_RECOVERY' : 'NEW_SALE_RECOVERY';
               const choices = ['sc1_' + '1'.repeat(64), 'sc1_' + '2'.repeat(64)];
+              const listed = unresolved ? choices.slice(1) : choices;
               const request = {
                 operation,
                 receipt: 'BOUND_V1',
                 ...(!reviewed && { includePriceChoices: true }),
+                ...(savedOnly && { savedOnly: true }),
                 ...(reviewed && {
                   review: { selection: { ...selection, adapterBinding: saleBindings.sampleB } },
                 }),
               };
               const calls: unknown[] = [];
-              for (const variant of ['replayed', 'reordered', 'duplicate', 'extra', 'valid']) {
+              const variants = [
+                'replayed',
+                'reordered',
+                'duplicate',
+                'extra',
+                'swapped status',
+                'wrong scope',
+                'valid',
+              ];
+              for (const variant of variants) {
                 const result = await withFetch(async (url, init) => {
                   calls.push([String(url), JSON.parse(String(init?.body))]);
-                  const offered = variant === 'duplicate' ? [choices[0], choices[0]] : choices;
+                  const offered = variant === 'duplicate' ? [choices[0], choices[0]] : listed;
+                  const signedStatus =
+                    variant === 'wrong scope' ? (savedOnly ? undefined : true) : unresolved;
                   const proof = createHmac('sha256', manager.accessToken)
                     .update(
                       JSON.stringify([
@@ -3091,14 +3115,16 @@ describe('reading', () => {
                               false,
                             ]
                           : []),
+                        ...(signedStatus !== undefined ? [signedStatus] : []),
                         offered,
                       ]),
                     )
                     .digest('base64url');
                   return answering({
                     status: 'CHOICES',
-                    choices: variant === 'reordered' ? [...offered].reverse() : offered,
+                    choices: variant === 'reordered' ? [...choices].reverse() : offered,
                     choicesProof: proof,
+                    unresolved: variant === 'swapped status' ? !unresolved : signedStatus,
                     ...(variant === 'extra' && { reference: receipt.reference }),
                   }).impl(url, init);
                 }, list);
@@ -3109,7 +3135,8 @@ describe('reading', () => {
                 if (result.kind !== 'CHOICES') throw new Error('Missing sealed choices');
                 expect(result).toEqual({
                   kind: 'CHOICES',
-                  choices: [expect.any(String), expect.any(String)],
+                  choices: listed.map(() => expect.any(String)),
+                  ...(savedOnly && { unresolved }),
                 });
                 for (const value of [
                   ...choices,
@@ -3118,7 +3145,7 @@ describe('reading', () => {
                   saleBindings.sampleB,
                 ])
                   expect(JSON.stringify(result)).not.toContain(value);
-                const choice = result.choices[1]!;
+                const choice = result.choices[listed.length - 1]!;
                 const choose = (token = choice) =>
                   submitNewSaleChoice(ASSET, slot, token, reference, form);
                 const denied = answering([]);
@@ -3183,6 +3210,7 @@ describe('reading', () => {
                           sample: 'sampleB',
                           window: both.window,
                           offer: selected,
+                          ...(unresolved && { unresolved: true }),
                         }
                       : { kind: 'UNAVAILABLE' },
                   );
@@ -3193,11 +3221,46 @@ describe('reading', () => {
               }
               const path = endpoint + '/insurance-simulations';
               expect(calls).toEqual([
-                ...Array(5).fill([path, request]),
+                ...Array(variants.length).fill([path, request]),
                 ...Array(3).fill([path, { ...request, choice: choices[1] }]),
               ]);
             },
           );
+
+          it('keeps a saved sale list private until selection and distinguishes denial from missing evidence', async () => {
+            const slot = await saleSlot();
+            const form = new FormData();
+            form.set(CSRF_FIELD, manager.csrfToken);
+            const list = () => submitNewSaleRecovery(ASSET, slot, form, 'SAVED_CHOICES');
+            const path = endpoint + '/insurance-simulations';
+            const blocked = answering({}, 503);
+            expect(
+              await withFetch(blocked.impl, () =>
+                // @ts-expect-error A caller can supply an invalid action argument at runtime.
+                submitNewSaleRecovery(ASSET, slot, form, 'RECONCILE'),
+              ),
+            ).toEqual({ kind: 'UNVERIFIED' });
+            expect(blocked.urls).toEqual([]);
+            for (const [status, code] of [
+              [403, 'FORBIDDEN'],
+              [404, 'NOT_FOUND'],
+            ] as const) {
+              const denied = answering({ code, message: 'Denied' }, status);
+              expect(await withFetch(denied.impl, list)).toEqual({ kind: 'DENIED' });
+              expect(denied.urls).toEqual([path]);
+            }
+            expect(await withFetch(blocked.impl, list)).toEqual({ kind: 'UNAVAILABLE' });
+            expect(blocked.urls).toEqual([path]);
+            expect(await withFetch(answering({ status: 'UNVERIFIED' }).impl, list)).toEqual({
+              kind: 'UNVERIFIED',
+            });
+            expect(
+              await withFetch(async (url, init) => {
+                const receiptProof = proof(new Headers(init?.headers));
+                return answering({ ...recovered, receiptProof }).impl(url, init);
+              }, list),
+            ).toEqual({ kind: 'UNAVAILABLE' });
+          });
 
           it('authenticates a status-only retry with a new proof key and discloses only verified terms', async () => {
             const slot = await saleSlot();

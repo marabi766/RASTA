@@ -435,15 +435,21 @@ export class InsuranceService {
     review?: NewSaleReview,
     choice?: string,
     includePriceChoices?: true,
+    savedOnly?: true,
   ): Promise<NewSaleRecovery> {
     if (review === undefined)
       return this.auditNewSale(assetId, 'NEW_SALE_RECOVERY', () =>
-        this.newSales.recover(assetId, undefined, choice, includePriceChoices),
+        this.newSales.recover(assetId, undefined, choice, includePriceChoices, savedOnly),
       );
 
     return this.auditNewSale<NewSaleRecovery>(assetId, 'NEW_SALE_REVIEW_RECOVERY', async () => {
       const target = newSaleReviewSchema.safeParse(review);
-      if (includePriceChoices || !target.success || !target.data.selection.adapterBinding)
+      if (
+        savedOnly ||
+        includePriceChoices ||
+        !target.success ||
+        !target.data.selection.adapterBinding
+      )
         throw RastaError.validation([], 'Invalid new-sale review');
       const { selection, attemptReference } = target.data;
       const { ownershipBinding, saleBindings } = await this.newSaleStatusAccess(assetId);
