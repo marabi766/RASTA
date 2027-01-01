@@ -60,7 +60,9 @@ import { ProvinceDrillComparison } from './ProvinceDrillComparison';
 const fa = new Intl.NumberFormat('fa-IR');
 type Result = Awaited<ReturnType<typeof inspectFiles>>['result'] | { kind: 'reading' } | null;
 type InventoryRead = () => ReturnType<typeof inspectFiles>;
-type SourceProfileCheck = { status: PinComparison | 'reading' | 'choose-one' };
+type SourceProfileCheck =
+  | { status: Exclude<PinComparison, 'match'> | 'reading' | 'choose-one' }
+  | { status: 'match'; reference: string };
 const sourceProfileMessages: Record<SourceProfileCheck['status'], string> = {
   reading: 'در حال بررسی نمایهٔ مبدأ…',
   'choose-one': 'فقط یک فایل نمایهٔ مبدأ انتخاب کنید.',
@@ -316,18 +318,19 @@ const dumpMessages: Record<DumpCheck | 'reading' | 'choose-one' | 'name-mismatch
 
 const reviewOnly =
   'این چک‌لیست فقط برای بازبینی شواهد تمرین آفلاین است و مجوز بازیابی، راه‌اندازی یا استقرار نیست.';
+const sourceReferenceLabel = 'شناسهٔ تطبیق فایل نمایهٔ مبدأ با فهرست پشتیبان (SHA-256)';
 
 const reviewCopy = {
   rollback: {
     label: 'انتخاب گزارش قبلی تطبیق بازگشت',
     retryLabel: 'تلاش دوباره برای خواندن گزارش تطبیق بازگشت',
-    hint: 'پس از تطبیق فایل نمایهٔ مقصد و چکیده‌های هر دو ساخت با هر دو گزارش، فایل متنی تطبیق بازگشت را بدون ویرایش انتخاب کنید.',
+    hint: 'پس از تطبیق نمایهٔ مبدأ با فهرست پشتیبان و تطبیق نمایهٔ پیشنهادی و چکیده‌های هر دو ساخت با هر دو گزارش، فایل متنی تطبیق بازگشت را بدون ویرایش انتخاب کنید.',
     messages: {
       reading: 'در حال تطبیق گزارش قبلی بازگشت…',
       'choose-one': 'فقط یک فایل گزارش تطبیق بازگشت انتخاب کنید.',
       unreadable: 'خواندن گزارش تطبیق بازگشت ممکن نشد.',
       mismatch:
-        'گزارش قبلی تطبیق بازگشت با شواهد فعلی یکسان نیست. هر دو فهرست، گزارش‌های اصلی، فایل نمایهٔ مقصد و فایل‌های چکیدهٔ همان دو ساخت را بررسی کنید.',
+        'گزارش قبلی تطبیق بازگشت با شواهد فعلی یکسان نیست. هر دو فهرست، گزارش‌های اصلی، فایل‌های نمایهٔ مبدأ و پیشنهادی و فایل‌های چکیدهٔ همان دو ساخت را بررسی کنید.',
       match:
         'تمام محتوای گزارش قبلی تطبیق بازگشت با نتیجهٔ فعلی یکسان است. این تطبیق اصالت یا تازگی شواهد و آمادگی بازیابی را ثابت نمی‌کند.',
     },
@@ -475,12 +478,12 @@ function ReviewImport({
 function RecoveryChecklist({
   drill: { kind, reference, comparisons },
   count,
-  sourceMatched,
+  sourceReference,
   complete,
 }: {
   drill: MatchedDrill & Selection;
   count: number | null;
-  sourceMatched: boolean;
+  sourceReference: string | null;
   complete: boolean;
 }): ReactElement {
   const hint = useId();
@@ -490,7 +493,7 @@ function RecoveryChecklist({
     pending.push(
       'شناسهٔ بسته محاسبه نشد. هر دو فهرست و گزارش اصلی را با کدگذاری UTF-8 دوباره انتخاب کنید.',
     );
-  if (!sourceMatched) pending.push('فایل نمایهٔ مبدأ را با فهرست پشتیبان تطبیق دهید.');
+  if (!sourceReference) pending.push('فایل نمایهٔ مبدأ را با فهرست پشتیبان تطبیق دهید.');
   if (!complete) pending.push('یکپارچگی مجموعهٔ کامل فایل‌های پشتیبان را بررسی کنید.');
   if (comparisons.comparePreviousPin !== 'build-file-match')
     pending.push('با انتخاب فایل چکیده، شناسهٔ ساخت قبلی را تطبیق دهید.');
@@ -498,7 +501,7 @@ function RecoveryChecklist({
     pending.push(`با انتخاب فایل چکیده، شناسهٔ ${candidateBuildLabel(kind)} را تطبیق دهید.`);
   if (comparisons.compareCandidateProfileDigest !== 'match')
     pending.push('اثر انگشت نمایهٔ مقصد را تطبیق دهید.');
-  if (pending.length || count === null || !reference)
+  if (pending.length || count === null || !reference || !sourceReference)
     return (
       <div role="status" className="space-y-1">
         <p className="font-semibold">موارد باقی‌مانده برای دریافت یا تطبیق چک‌لیست بازبینی</p>
@@ -510,12 +513,14 @@ function RecoveryChecklist({
       </div>
     );
 
-  // Only closed outcome text, a verified count and an opaque bundle reference leave the page.
+  // Only closed outcome text, a verified count and opaque references leave the page.
   const contents = [
-    'چک‌لیست بازبینی بازیابی رستا — نسخهٔ ۲',
+    'چک‌لیست بازبینی بازیابی رستا — نسخهٔ ۳',
     reviewOnly,
     'شناسهٔ بسته برای مقایسه پس از بررسی دوبارهٔ همین فایل‌ها (SHA-256)',
     reference,
+    sourceReferenceLabel,
+    sourceReference,
     '',
     'تطبیق‌های محلی',
     `هر دو فهرست با نمایهٔ فعال و هر ${fa.format(count)} پایگاه داده هم‌خوان‌اند. اندازه و اثر انگشت SHA-256 همهٔ فایل‌های پشتیبان با فهرست مطابقت دارد.`,
@@ -529,6 +534,7 @@ function RecoveryChecklist({
     '',
     'موارد باز پیش از ادامه',
     '□ هنگام ادامه، هر دو فهرست، گزارش، فایل‌های پشتیبان، هر دو فایل چکیدهٔ ساخت و نمایهٔ مقصد را دوباره بررسی کنید. اگر شناسهٔ بسته متفاوت است، ادامه ندهید.',
+    '□ همان فایل نمایهٔ مبدأ را بدون تغییر انتخاب کنید. اگر شناسهٔ تطبیق آن با فهرست پشتیبان متفاوت است، ادامه ندهید.',
     ...(kind === 'planned'
       ? []
       : ['□ ساخت ردشده را به کار نبرید. پس از رفع علت رد، تمرین را تکرار کنید.']),
@@ -552,7 +558,7 @@ function RecoveryChecklist({
         <Download size={17} aria-hidden />
         دریافت چک‌لیست بازبینی بازیابی
       </a>
-      <ReviewImport key={reference} scope="checklist" contents={contents} />
+      <ReviewImport key={reference + sourceReference} scope="checklist" contents={contents} />
     </div>
   );
 }
@@ -601,7 +607,8 @@ function SourceProfilePicker({
       <p id={picker + '-hint'}>
         پیش از تمرین، فایل نمایهٔ مبدأ را انتخاب کنید. شناسهٔ استان و فهرست ماژول‌ها فقط در همین
         مرورگر با محدودهٔ مجاز و اثر انگشت نمایه در فهرست پشتیبان سنجیده می‌شوند. فایل JSON تا ۴
-        کیلوبایت پذیرفته می‌شود. ترتیب ماژول‌ها و فاصله‌گذاری JSON در این سنجش اثری ندارند.
+        کیلوبایت پذیرفته می‌شود. ترتیب ماژول‌ها و فاصله‌گذاری JSON در این سنجش اثری ندارند، اما
+        شناسهٔ تطبیق در فایل بازبینی با هر تغییر در فایل نمایه یا فهرست پشتیبان عوض می‌شود.
       </p>
       <label htmlFor={picker} className={pickerStyle}>
         <Files size={17} aria-hidden />
@@ -1409,6 +1416,7 @@ function BackupView({ services, source }: Props): ReactElement {
   });
   const reportSource = result?.kind === 'listed' || result?.kind === 'dump' ? result : null;
   const manifestSource = result?.kind === 'waiting' && pair.dumps ? result : reportSource;
+  const sourceReference = sourceProfile?.status === 'match' ? sourceProfile.reference : null;
   const choosingPartner = result?.kind === 'waiting' || result?.kind === 'dump';
   const missingOwners = missingTransactionOwners(services);
   const needsOwners = missingOwners.length > 0;
@@ -1506,19 +1514,26 @@ function BackupView({ services, source }: Props): ReactElement {
   }
   async function checkSourceProfile(file: File | undefined): Promise<void> {
     // inspectFiles supplies entries only after the manifest's profileDigest matches this scope.
-    // Keep only this selection's status. Replacing a file or either list revokes an in-flight check.
+    const manifestHash = manifestSource?.manifestHash;
+    if (!manifestHash || !entries) return;
+    // Replacing a file or either list revokes the reference and any in-flight check.
     const request: SourceProfileCheck = { status: file ? 'reading' : 'choose-one' };
     setSelection((current) =>
       current.entries === entries ? { ...current, sourceProfile: request } : current,
     );
     if (!file) return;
-    const { status } = await compareTargetFile(
+    const { status, profileReference } = await compareTargetFile(
       file,
       (digest) => (digest === source ? 'match' : 'mismatch'),
       'profile',
+      { manifestHash },
     );
+    const checked: SourceProfileCheck =
+      status === 'match' && profileReference
+        ? { status, reference: profileReference }
+        : { status: status === 'mismatch' ? 'mismatch' : 'invalid' };
     setSelection((current) =>
-      current.sourceProfile === request ? { ...current, sourceProfile: { status } } : current,
+      current.sourceProfile === request ? { ...current, sourceProfile: checked } : current,
     );
   }
   function retryLists(): void {
@@ -1805,7 +1820,7 @@ function BackupView({ services, source }: Props): ReactElement {
               <RecoveryChecklist
                 drill={evidence}
                 count={reportSource.kind === 'listed' ? reportSource.count : null}
-                sourceMatched={sourceProfile?.status === 'match'}
+                sourceReference={sourceReference}
                 complete={batch?.kind === 'match'}
               />
             )}
@@ -1820,6 +1835,7 @@ function BackupView({ services, source }: Props): ReactElement {
       <StandaloneReview
         report={standalone}
         services={services}
+        sourceReference={sourceReference}
         entries={reportSource?.manifestHash ? entries : undefined}
         drill={evidence && 'requiredRestores' in evidence ? evidence : null}
         compareDrill={report.compareShared}
@@ -2048,9 +2064,11 @@ function checkedBuilds({ comparisons }: Selection): boolean {
 function RollbackReview({
   drill,
   rollback,
+  sourceReference,
 }: {
   drill: MatchedDrill & Selection;
   rollback: StandaloneRollback & Selection;
+  sourceReference: string | null;
 }): ReactElement {
   const hint = useId();
   const candidate = candidateBuildLabel(rollback.kind);
@@ -2073,11 +2091,19 @@ function RollbackReview({
     pending.push('تطبیق فایل‌های چکیدهٔ هر دو ساخت با گزارش تمرین محلی هنوز کامل نیست.');
   if (!checkedBuilds(rollback))
     pending.push('تطبیق فایل‌های چکیدهٔ هر دو ساخت با گزارش مستقل بازگشت هنوز کامل نیست.');
+  if (!sourceReference)
+    pending.push('در بخش «بررسی پوشش پشتیبان»، فایل نمایهٔ مبدأ را با فهرست پشتیبان تطبیق دهید.');
   if (!profileReference)
     pending.push(
       'پس از انتخاب هر دو گزارش، فایل نمایهٔ پیشنهادی را در بخش «بررسی پوشش پشتیبان» انتخاب کنید. ورود دستی اثر انگشت یا فایل تطبیق مقصد برای این گزارش کافی نیست.',
     );
-  if (pending.length || !drill.reference || !rollback.reference || !profileReference)
+  if (
+    pending.length ||
+    !drill.reference ||
+    !rollback.reference ||
+    !sourceReference ||
+    !profileReference
+  )
     return (
       <div role="status" className="space-y-1">
         <p className="font-semibold">برای دریافت یا بازبینی گزارش تطبیق بازگشت</p>
@@ -2092,7 +2118,7 @@ function RollbackReview({
   const limit =
     'این گزارش فقط برای بازبینی تمرین با داده‌های ساختگی است. در این بررسی هیچ بازیابی‌ای انجام نمی‌شود و نتیجه مجوز راه‌اندازی یا استقرار نیست.';
   const contents = [
-    'گزارش تطبیق بازگشت مستقل با تمرین محلی رستا — نسخهٔ ۲',
+    'گزارش تطبیق بازگشت مستقل با تمرین محلی رستا — نسخهٔ ۳',
     limit,
     rollback.kind === 'offline-rollback'
       ? 'طبق هر دو گزارش، بازگشت به ساخت قبلی برنامه‌ریزی‌شده بود.'
@@ -2105,14 +2131,19 @@ function RollbackReview({
     drill.reference,
     'شناسهٔ گزارش مستقل بازگشت (SHA-256)',
     rollback.reference,
+    sourceReferenceLabel,
+    sourceReference,
     'شناسهٔ تطبیق فایل نمایهٔ پیشنهادی با هر دو گزارش (SHA-256)',
     profileReference,
-    'برای بازبینی، هر دو فهرست و هر دو گزارش اصلی را انتخاب کنید. همان فایل نمایهٔ پیشنهادی را بدون تغییر در بخش «بررسی پوشش پشتیبان» انتخاب کنید. فایل‌های چکیدهٔ هر دو ساخت را با هر دو گزارش بسنجید و سپس این فایل را بدون ویرایش انتخاب کنید.',
+    'برای بازبینی، هر دو فهرست و هر دو گزارش اصلی را انتخاب کنید. همان فایل‌های نمایهٔ مبدأ و پیشنهادی را بدون تغییر در بخش «بررسی پوشش پشتیبان» انتخاب کنید. فایل‌های چکیدهٔ هر دو ساخت را با هر دو گزارش بسنجید و سپس این فایل را بدون ویرایش انتخاب کنید.',
     'فایل‌های پشتیبان، اصالت و تازگی شواهد و مجوزها را جداگانه بررسی کنید.',
   ].join('\n');
   return (
     <div className="space-y-2 border-t border-border pt-3">
-      <p>فایل نمایهٔ پیشنهادی با اثر انگشت مقصد در هر دو گزارش مطابقت دارد.</p>
+      <p>
+        فایل نمایهٔ مبدأ با فهرست پشتیبان و فایل نمایهٔ پیشنهادی با اثر انگشت مقصد در هر دو گزارش
+        مطابقت دارند.
+      </p>
       <p id={hint}>{limit}</p>
       <ButtonLink
         tone="secondary"
@@ -2123,7 +2154,7 @@ function RollbackReview({
         <Download size={17} aria-hidden />
         دریافت گزارش تطبیق بازگشت
       </ButtonLink>
-      <ReviewImport key={profileReference} scope="rollback" contents={contents} />
+      <ReviewImport key={sourceReference + profileReference} scope="rollback" contents={contents} />
     </div>
   );
 }
@@ -2194,12 +2225,14 @@ function StandaloneReview({
   compareDrill,
   services,
   entries,
+  sourceReference,
 }: {
   report: ReportController<ReturnType<typeof inspectStandaloneRollback>>;
   drill: (BoundDrill & Selection) | null;
   compareDrill: CompareShared;
   services: readonly BackupTarget[];
   entries: readonly DumpEntry[] | undefined;
+  sourceReference: string | null;
 }): ReactElement {
   const hint = useId();
   const picker = useId();
@@ -2269,6 +2302,7 @@ function StandaloneReview({
             drill={drill}
             services={services}
             blocked={comparisonBlocked(evidence) || (!!drill && comparisonBlocked(drill))}
+            sourceVerified={sourceReference !== null}
             restoreFiles={
               drill &&
               drill.kind !== 'incomplete' &&
@@ -2295,7 +2329,7 @@ function StandaloneReview({
             }
           >
             {drill && drill.kind !== 'incomplete' && (
-              <RollbackReview drill={drill} rollback={evidence} />
+              <RollbackReview drill={drill} rollback={evidence} sourceReference={sourceReference} />
             )}
           </ProvinceDrillComparison>
         )}

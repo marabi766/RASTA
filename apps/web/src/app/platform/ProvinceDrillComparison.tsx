@@ -17,6 +17,7 @@ type Props = {
   drill: BoundDrill | null;
   services: readonly BackupTarget[];
   blocked: boolean;
+  sourceVerified: boolean;
   buildFiles: ReactNode;
   restoreFiles: ReactNode;
   children: ReactNode;
@@ -27,6 +28,7 @@ export function ProvinceDrillComparison({
   drill,
   services,
   blocked,
+  sourceVerified,
   buildFiles,
   restoreFiles,
   children,
@@ -95,6 +97,12 @@ export function ProvinceDrillComparison({
         این تطبیق فقط محتوای دو گزارش را بررسی می‌کند. اصالت فایل‌ها یا آمادگی بازیابی را تأیید
         نمی‌کند و هیچ بازیابی‌ای اجرا نمی‌شود.
       </p>
+      {matches && sourceVerified && (
+        <p>
+          فایل نمایهٔ مبدأ با فهرست پشتیبان تمرین محلی تطبیق داده شد. برای بازبینی دوبارهٔ گزارش
+          ذخیره‌شده، همین دو فایل را بدون تغییر انتخاب کنید.
+        </p>
+      )}
     </div>
   );
   return (
