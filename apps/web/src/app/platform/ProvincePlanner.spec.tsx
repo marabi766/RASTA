@@ -11,7 +11,9 @@ import {
 } from '@rasta/config';
 import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import { axe } from 'jest-axe';
+import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { provinceApiAvailable } from '@/lib/province-api';
+import type { ClaimFollowUp } from '@/server/asset-records';
 import { moduleEnabled, provinceProfile } from '@/server/province';
 import { mayReadRefundQueue } from '@/server/refund-reconciliation';
 import {
@@ -295,7 +297,14 @@ it('binds the unchanged planner download to its source before exporting a depend
   }
 });
 
+const claimOperations = [
+  ['/v1/assets/sample/insurance-claims', 'پیگیری خسارت بیمه', 'GET'],
+  ['/v1/assets/sample/insurance-claims/sample', 'مشاهدهٔ جزئیات پروندهٔ خسارت بیمه', 'GET'],
+  ['/v1/assets/sample/insurance-claims/sample/decision', 'تأیید یا رد خسارت بیمه', 'POST'],
+] as const;
+
 const insuranceOperations = [
+  ...claimOperations,
   ['/v1/assets/sample/insurance-quotes', 'مقایسهٔ پیشنهادهای بیمه'],
   ['/v1/assets/sample/insurance-simulations', 'شبیه‌سازی خرید و تمدید بیمه‌نامه'],
   ['/v1/assets/sample/insurance-policies/issuance', 'بررسی وضعیت صدور بیمه‌نامه'],
@@ -314,6 +323,7 @@ it('reviews insurance operations even when removing insurance retires no service
     const blocked = review.getByText('عملیاتی که مسدود می‌شوند').nextElementSibling;
     expect(blocked).toHaveTextContent('فهرست بیمه‌نامه‌ها، بیمه‌نامه‌های دارایی');
     expect(blocked).toHaveTextContent('پیگیری خسارت بیمه');
+    expect(review.getByText(/مجوز تصمیم‌گیری برای هر پرونده/)).toBeVisible();
     const retained = review.getByText('عملیاتی که فعال می‌مانند').nextElementSibling;
     for (const [path, label] of insuranceOperations) {
       expect(provinceApiAvailable).toHaveBeenCalledWith(
@@ -392,6 +402,12 @@ it('restores required insurance routes only when the plan retains insurance', as
     expect(removed).toEqual(targetModules);
     expectProjectedVisibility(JSON.stringify({ provinceId, modules: removed }), false);
 
+    for (const [path, label, method] of claimOperations) {
+      expect(requiredOperations().getByRole('checkbox', { name: label })).toHaveAttribute(
+        'value',
+        `${method} ${path}`,
+      );
+    }
     for (const [, label] of insuranceOperations) toggle(label);
     expect(getPlan()).toBeNull();
     const missing = within(screen.getByRole('alert')).getAllByRole('listitem');
@@ -423,6 +439,214 @@ it('restores required insurance routes only when the plan retains insurance', as
     expect(running.modules).toEqual(modules);
   });
 });
+
+it('adds claim routes only to the projection and preserves case-specific decision authority', async () => {
+  boot(targetModules);
+  await expectLocalOnly(async () => {
+    toggle('بیمه');
+    const review = operationsReview();
+    const added = review.getByText('عملیاتی که فعال می‌شوند').nextElementSibling;
+    for (const [, label] of claimOperations) {
+      expect(added).toHaveTextContent(label);
+      expect(requiredOperations().queryByRole('checkbox', { name: label })).toBeNull();
+    }
+    expect(review.getByText('عملیاتی که فعال می‌مانند').nextElementSibling).toHaveTextContent(
+      'مشاهدهٔ مشخصات دارایی',
+    );
+    const profile = JSON.stringify({ provinceId, modules: JSON.parse(download()).modules });
+    expectProjectedVisibility(profile, true);
+    await expectClaimAuthority(profile);
+    expect(provinceProfile().modules).toEqual(targetModules);
+  });
+});
+
+async function expectClaimAuthority(profile: string): Promise<void> {
+  // Run the real web adapter against the projected gates. Only the transport and test
+  // session configuration are substituted. A decision never receives a success receipt.
+  withDeploymentGates(profile, (gates) => {
+    // Initialize the cached deployment while the projected settings are still in scope.
+    expect(gates.moduleEnabled('insurance')).toBe(true);
+    jest.mocked(moduleEnabled).mockImplementation(gates.moduleEnabled);
+  });
+  jest.doMock('@/server/env', () => ({
+    webServerEnv: () => ({
+      API_GATEWAY_URL: 'http://gateway.test:3000',
+      WEB_SESSION_SECRET: 'test-only'.repeat(5),
+      WEB_SESSION_MAX_AGE_SECONDS: 3600,
+    }),
+  }));
+  jest.doMock('@/server/gateway', () => ({
+    ...jest.requireActual<typeof import('@/server/gateway')>('@/server/gateway'),
+    callGateway: jest.fn(),
+    callGatewayWrite: jest.fn(),
+  }));
+  try {
+    await jest.isolateModulesAsync(checkClaimDecisions);
+    expect(moduleEnabled).toHaveBeenCalledWith('insurance');
+  } finally {
+    jest.dontMock('@/server/gateway');
+    jest.dontMock('@/server/env');
+    jest.mocked(moduleEnabled).mockReset();
+  }
+}
+
+async function checkClaimDecisions(): Promise<void> {
+  const { callGateway, callGatewayWrite, GatewayRequestError } =
+    jest.requireMock<typeof import('@/server/gateway')>('@/server/gateway');
+  const { fetchInsurancePolicies, fetchInsuranceClaims, claimHistoryAnchor, reviewInsuranceClaim } =
+    jest.requireActual<typeof import('@/server/asset-records')>('@/server/asset-records');
+  const { mintSubmissionId } =
+    jest.requireActual<typeof import('@/server/submission')>('@/server/submission');
+  const organizationId = 'ORG-A';
+  const assetId = 'AST-1';
+  const manager: WebSession = {
+    subject: 'USR-1',
+    username: 'manager',
+    organizationId,
+    accessToken: actingAccessToken(organizationId, ['FLEET_MANAGER']),
+    accessTokenExpiresAt: 2_000_000_000,
+    refreshToken: 'fixture',
+    csrfToken: 'csrf',
+    issuedAt: 1_900_000_000,
+  };
+  const reader = {
+    ...manager,
+    subject: 'USR-2',
+    accessToken: actingAccessToken(organizationId, ['OPERATOR']),
+  };
+  const foreign = {
+    ...manager,
+    organizationId: 'ORG-B',
+    accessToken: actingAccessToken('ORG-B', ['FLEET_MANAGER']),
+  };
+  const coveragePeriod = {
+    validFrom: '2026-01-01T00:00:00.000Z',
+    validTo: '2027-01-01T00:00:00.000Z',
+  };
+  const policy = {
+    ...coveragePeriod,
+    assetId,
+    organizationId,
+    id: 'INS-1',
+    policyNumber: 'POL-1',
+    insurerName: 'بیمه نمونه',
+    coverage: 'COMPREHENSIVE',
+    status: 'ACTIVE',
+    premiumMinor: '120000000',
+    insuredValueMinor: '10000000000000000',
+    daysUntilExpiry: 10,
+  };
+  const claim = {
+    id: 'CLM-1',
+    assetId,
+    organizationId,
+    policyId: policy.id,
+    incidentAt: '2026-06-01T00:00:00.000Z',
+    status: 'UNDER_REVIEW',
+  };
+  const detail = {
+    ...claim,
+    coveragePeriod,
+    documents: [],
+    documentSetVersion: 'b'.repeat(43),
+    description: 'شرح محرمانهٔ حادثه',
+    claimNumber: null,
+    claimedAmountMinor: '9007199254740993',
+    submittedBy: manager.subject,
+    approvedAmountMinor: null,
+    decidedAt: null,
+    decidedBy: null,
+    decisionNotes: null,
+    settledAt: null,
+    settlementReference: null,
+    createdAt: claim.incidentAt,
+    updatedAt: claim.incidentAt,
+  };
+  const root = `/v1/assets/${assetId}`;
+  const collection = `${root}/insurance-claims`;
+  const resource = `${collection}/${claim.id}`;
+  const responses = new Map<string, unknown>([
+    [
+      `${root}/dossier`,
+      { asset: { id: assetId, organizationId, status: 'ACTIVE' }, documents: [] },
+    ],
+    [`${root}/insurance-policies`, [policy]],
+    [collection, [claim]],
+    [resource, detail],
+  ]);
+  const read = jest.mocked(callGateway);
+  const write = jest.mocked(callGatewayWrite);
+  read.mockImplementation(async ({ path }) => {
+    if (!responses.has(path)) throw new Error('Unexpected claim read');
+    return { data: responses.get(path), correlationId: 'read' };
+  });
+  write.mockRejectedValue(
+    new GatewayRequestError(403, 'denied', { code: 'INSUFFICIENT_ROLE', message: 'Denied' }),
+  );
+  async function focusedClaim(session: WebSession): Promise<ClaimFollowUp> {
+    const policies = await fetchInsurancePolicies(session, assetId);
+    if (policies?.kind !== 'OK') throw new Error('Expected policy history');
+    const claims = await fetchInsuranceClaims(
+      session,
+      assetId,
+      policies.data,
+      claimHistoryAnchor(session, assetId, claim.id),
+      undefined,
+      mintSubmissionId(session),
+    );
+    if (claims?.kind !== 'OK' || !claims.data[0]) throw new Error('Expected claim detail');
+    return claims.data[0];
+  }
+  const visible = await focusedClaim(reader);
+  expect(visible.evidence?.kind).toBe('OK');
+  expect(visible.reviewForm).toBeUndefined();
+  expect(JSON.stringify(visible)).not.toContain(detail.description);
+  expect(JSON.stringify(visible)).not.toContain(detail.claimedAmountMinor);
+  const routes = claimOperations.map(([path, , method]) => ({
+    method,
+    path: path.replace('sample', assetId).replace('sample', claim.id),
+  }));
+  expect(
+    read.mock.calls
+      .filter(([{ path }]) => path.startsWith(collection))
+      .map(([{ method = 'GET', path }]) => ({ method, path })),
+  ).toEqual(routes.slice(0, 2));
+
+  for (const decision of ['APPROVED', 'REJECTED']) {
+    write.mockClear();
+    responses.set(resource, { ...detail, canDecide: true });
+    const form = (await focusedClaim(manager)).reviewForm;
+    if (!form) throw new Error('Expected the delegated decision form');
+    const data = new FormData();
+    data.set(BASELINE_FIELD, form.baseline);
+    data.set(CSRF_FIELD, form.csrfToken);
+    data.set(SUBMISSION_FIELD, form.submissionId);
+    data.set('decision', decision);
+    data.set('notes', 'مستندات بررسی شد');
+    data.set('approvedAmountMinor', decision === 'APPROVED' ? detail.claimedAmountMinor : '');
+    read.mockClear();
+    await expect(reviewInsuranceClaim(reader, data)).resolves.toMatchObject({ kind: 'REFUSED' });
+    await expect(reviewInsuranceClaim(foreign, data)).resolves.toMatchObject({ kind: 'REFUSED' });
+    data.set(CSRF_FIELD, 'invalid');
+    await expect(reviewInsuranceClaim(manager, data)).resolves.toMatchObject({ kind: 'REFUSED' });
+    data.set(CSRF_FIELD, form.csrfToken);
+    expect(read).not.toHaveBeenCalled();
+    // Reopening a previously delegated form cannot override a withdrawal by the owner.
+    responses.set(resource, { ...detail, canDecide: false });
+    await expect(reviewInsuranceClaim(manager, data)).resolves.toMatchObject({ kind: 'REFUSED' });
+    expect(write).not.toHaveBeenCalled();
+    responses.set(resource, { ...detail, canDecide: true });
+    await expect(reviewInsuranceClaim(manager, data)).resolves.toMatchObject({ kind: 'REFUSED' });
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write.mock.calls[0]?.[0]).toMatchObject(routes[2]);
+    expect(write.mock.calls[0]?.[0].body).toStrictEqual({
+      decision,
+      documentSetVersion: detail.documentSetVersion,
+      notes: 'مستندات بررسی شد',
+      ...(decision === 'APPROVED' ? { approvedAmountMinor: detail.claimedAmountMinor } : {}),
+    });
+  }
+}
 
 it('revalidates required wallet history after restoring RFQ without changing live access', async () => {
   const modules: ProvinceModule[] = ['parts', 'procurement', 'rfq'];
