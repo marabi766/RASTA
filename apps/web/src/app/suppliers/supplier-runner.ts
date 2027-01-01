@@ -32,6 +32,7 @@ import {
 } from '@/server/unresolved-request';
 import type { WriteResult } from '@/server/write';
 
+import { rememberDecision } from './supplier-decision-recovery';
 import type { SupplierFormState } from './supplier-form-state';
 import { pageContext } from '@/server/page-context';
 import { withContext } from '@/lib/page-context';
@@ -164,7 +165,7 @@ function outcomeOf(result: WriteResult<WrittenSupplier, string>): SettleOutcome 
 
 type Sent<F extends string> =
   | { readonly sent: false; readonly state: SupplierFormState<never, never> }
-  | { readonly sent: true; readonly result: SupplierWrite<F> };
+  | { readonly sent: true; readonly result: SupplierWrite<F>; readonly holdId: string };
 
 /**
  * Reserves the slot, sends, and settles — in that order, so that a response
@@ -217,7 +218,7 @@ async function sendReserved<F extends string>(
     throw error;
   }
   await settleUnresolved(attempt, outcomeOf(result));
-  return { sent: true, result };
+  return { sent: true, result, holdId: attempt.id };
 }
 
 /** Everything a failed write can still say, once success (a redirect) is out of the way. */
@@ -385,15 +386,27 @@ export async function runOnSupplier<V, B, F extends string>(
     );
   }
   if (
-    command.command === 'SUBMIT_QUALIFICATION' &&
     (result.kind === 'UNKNOWN_OUTCOME' || result.kind === 'IN_PROGRESS') &&
     result.recoveryToken
   ) {
-    return {
-      kind: 'UNCONFIRMED',
-      correlationId: result.correlationId,
-      recoveryToken: result.recoveryToken,
-    };
+    if (command.command === 'SUBMIT_QUALIFICATION') {
+      return {
+        kind: 'UNCONFIRMED',
+        correlationId: result.correlationId,
+        recoveryToken: result.recoveryToken,
+      };
+    }
+    if (decides && baseline.qualificationId) {
+      // The cookie refreshes the server-rendered notice. Keep the editor closed
+      // even when the browser never receives that update.
+      await rememberDecision(
+        session,
+        supplierId,
+        sent.holdId,
+        baseline.qualificationId,
+        result.recoveryToken,
+      );
+    }
   }
   return failure(result, submissionId, values);
 }

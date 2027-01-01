@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 
 import { CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import type { SupplierFormState } from './supplier-form-state';
@@ -19,6 +19,7 @@ import { nonStandardSpelling } from '@/test/orthography';
 const act_ = jest.fn<Promise<SupplierFormState<unknown, string>>, [string]>();
 const reconcile = jest.fn();
 const lookup = jest.fn();
+const readDecision = jest.fn();
 jest.mock('./supplier-actions', () => ({
   submitRegisterSupplier: (...args: unknown[]) => act_('register', ...(args as [])),
   submitQualificationRequest: (...args: unknown[]) => act_('submit', ...(args as [])),
@@ -28,6 +29,7 @@ jest.mock('./supplier-actions', () => ({
   submitReinstateSupplier: (...args: unknown[]) => act_('reinstate', ...(args as [])),
   reconcileSupplierWrite: (...args: unknown[]) => reconcile(...args),
   readQualificationSubmission: (...args: unknown[]) => lookup(...args),
+  readQualificationDecision: (...args: unknown[]) => readDecision(...args),
 }));
 
 Object.assign(process.env, {
@@ -244,6 +246,148 @@ describe('the notice', () => {
       releaseToken="signed-release-token"
     />
   );
+
+  const decisionButton = 'بررسی رسید تصمیم صلاحیت';
+  const retry = 'بررسی دوبارهٔ رسید تصمیم';
+  const tag = 'a'.repeat(43);
+  const heldDecision = (reference = tag, flags: { inFlight?: boolean; former?: true } = {}) => (
+    <div dir="rtl">
+      <UnresolvedSupplierNotice
+        request={{ ...request, ref: null, ...flags }}
+        supplierId={BOUND.supplierId}
+        csrfToken={BOUND.csrfToken}
+        releaseToken="signed-release-token"
+        decision={{ tag: reference, correlationId: 'corr-review' }}
+      />
+      {FORMS.approve(true)}
+      {FORMS.reject(true)}
+    </div>
+  );
+
+  it.each([{ inFlight: true }, { former: true } as const])(
+    'does not offer a reviewer lookup when the hold is %o',
+    (flags) => {
+      render(heldDecision(tag, flags));
+      expect(screen.queryByRole('button', { name: decisionButton })).toBeNull();
+      expect(screen.queryByText('corr-review')).toBeNull();
+    },
+  );
+
+  describe.each([390, 1280])('reviewer receipt at %ipx', (width) => {
+    async function check(name: string): Promise<void> {
+      const control = screen.getByRole('button', { name });
+      expect(control).toHaveAttribute('type', 'button');
+      expect(control.closest('form')).toBeNull();
+      await act(async () => {
+        if (width === 390) {
+          fireEvent.touchStart(control);
+          fireEvent.touchEnd(control);
+          fireEvent.click(control);
+        } else {
+          control.focus();
+          expect(control).toHaveFocus();
+          control.click();
+        }
+      });
+    }
+
+    it.each(['APPROVED', 'REJECTED'])(
+      'keeps the original %s separate on retry and ignores a reply for a previous hold',
+      async (state) => {
+        const viewport = jest.replaceProperty(window, 'innerWidth', width);
+        try {
+          const receipt = {
+            id: 'QUA_' + 'X'.repeat(60),
+            supplierId: BOUND.supplierId,
+            capability: 'GOODS_SUPPLY',
+            state,
+            decidedAt: '2026-10-22T09:00:00.000Z',
+            supplierStatus: state === 'APPROVED' ? 'SUSPENDED' : 'ACTIVE',
+            current: false,
+          };
+          const found = {
+            kind: 'FOUND',
+            receipt,
+            newer: {
+              id: 'QUA_NEW',
+              state: state === 'APPROVED' ? 'SUBMITTED' : 'APPROVED',
+              submittedAt: '2026-10-23T08:00:00.000Z',
+            },
+          };
+          const { container, rerender } = render(heldDecision());
+          const notice = within(screen.getByTestId('unresolved-supplier-write'));
+          expect(notice.getByText('corr-review')).toHaveAttribute('dir', 'ltr');
+          expect(readDecision).not.toHaveBeenCalled();
+          readDecision
+            .mockResolvedValueOnce({ kind: 'UNAVAILABLE' })
+            .mockRejectedValueOnce(new Error('private transport detail'))
+            .mockResolvedValueOnce(found);
+          await check(decisionButton);
+          const [id, reference, proof] = readDecision.mock.calls[0]!;
+          expect([id, reference, ...proof.entries()]).toEqual([
+            BOUND.supplierId,
+            tag,
+            [CSRF_FIELD, BOUND.csrfToken],
+          ]);
+          const status = notice.getByRole('status');
+          const warning = status.textContent;
+          expect(warning).toContain('نتوانستیم رسید این تصمیم را تأیید کنیم');
+          await check(retry);
+          expect(status.textContent).toBe(warning);
+          expect(container.innerHTML).not.toContain('private transport detail');
+          await check(retry);
+          const original = within(status).getByText(
+            'رسید تصمیم شما برای درخواست اصلی',
+          ).parentElement!;
+          const newer = within(status).getByText('آخرین درخواست همین صلاحیت').parentElement!;
+          expect(within(original).getByText(receipt.id)).toHaveAttribute('dir', 'ltr');
+          expect(within(original).getByText(receipt.id)).toHaveClass('break-all');
+          expect(original).toHaveTextContent(state === 'APPROVED' ? 'تأییدشده' : 'ردشده');
+          expect(original).not.toHaveTextContent(found.newer.id);
+          expect(newer).toHaveTextContent(found.newer.id);
+          expect(newer).toHaveTextContent(state === 'APPROVED' ? 'ارسال‌شده' : 'تأییدشده');
+          if (state === 'APPROVED') {
+            expect(original).toHaveTextContent('این تأیید اکنون معتبر نیست');
+            expect(original).toHaveTextContent('معلق');
+          }
+          expect(status.textContent).not.toContain(receipt.decidedAt);
+          expect(status.textContent).not.toContain(found.newer.submittedAt);
+          expect(nonStandardSpelling(container.textContent ?? '')).toBeNull();
+          expect(notice.getByRole('checkbox')).not.toBeChecked();
+          expect(notice.getByRole('checkbox')).toBeRequired();
+          const submits = container.querySelectorAll(
+            'form:not(:has([name="release"])) button[type="submit"]',
+          );
+          expect(submits).toHaveLength(2);
+          submits.forEach((control) => expect(control).toBeDisabled());
+
+          let finish!: (result: typeof found) => void;
+          readDecision.mockReturnValueOnce(
+            new Promise<typeof found>((resolve) => {
+              finish = resolve;
+            }),
+          );
+          await check(retry);
+          expect(status).toHaveAttribute('aria-busy', 'true');
+          expect(status).not.toHaveTextContent(receipt.id);
+          const busy = notice.getByRole('button', { name: 'در حال بررسی رسید…' });
+          expect(busy).toBeDisabled();
+          fireEvent.click(busy);
+          expect(readDecision).toHaveBeenCalledTimes(4);
+          rerender(heldDecision('b'.repeat(43)));
+          await act(async () => finish(found));
+          expect(screen.getByRole('button', { name: decisionButton })).toBeEnabled();
+          expect(container.textContent).not.toContain(receipt.id);
+          expect(container.textContent).not.toContain(found.newer.id);
+          expect(lookup).not.toHaveBeenCalled();
+          expect(reconcile).not.toHaveBeenCalled();
+          expect(act_).not.toHaveBeenCalled();
+        } finally {
+          viewport.restore();
+        }
+      },
+    );
+  });
 
   it('names the correlation id, offers no resend, and asks for the confirmation', () => {
     const { container } = render(notice());

@@ -28,6 +28,8 @@ import {
 } from '@/lib/supplier-commands';
 import { verifyCsrf } from '@/server/csrf';
 import { currentSession } from '@/server/current-session';
+import { lookupQualificationDecision } from '@/server/supplier-decision-receipt';
+import { fetchSupplier } from '@/server/suppliers';
 import {
   fetchSupplierCredentialOptions,
   type SupplierCredentialOptionsResult,
@@ -51,6 +53,13 @@ import {
   type QualificationLookup,
 } from '@/server/supplier-commands';
 
+import {
+  decisionSelection,
+  newerApplication,
+  pendingDecision,
+  reviewedApplication,
+  type DecisionRead,
+} from './supplier-decision-recovery';
 import type { SupplierFormState } from './supplier-form-state';
 import { runOnSupplier, runRegister } from './supplier-runner';
 
@@ -88,6 +97,50 @@ export async function readQualificationSubmission(
     return await lookupQualificationSubmission(session, supplierId, recoveryToken);
   } catch {
     return { kind: 'UNAVAILABLE' };
+  }
+}
+
+/** The original decision and a later application are different facts. Neither releases a hold. */
+export async function readQualificationDecision(
+  supplierId: string,
+  tag: string,
+  proof: FormData,
+): Promise<DecisionRead> {
+  const unavailable = { kind: 'UNAVAILABLE' } as const;
+  try {
+    const session = await currentSession();
+    if (
+      !session ||
+      !(proof instanceof FormData) ||
+      !verifyCsrf(session, proof).ok ||
+      !decisionSelection.safeParse({ supplierId, tag }).success
+    )
+      return unavailable;
+
+    const pending = await readUnresolved(session, supplierWriteScope(supplierId));
+    if (pending.kind !== 'PENDING') return unavailable;
+    const saved = await pendingDecision(session, supplierId, pending.request, tag);
+    if (!saved) return unavailable;
+
+    const record = await fetchSupplier(session, supplierId);
+    if (record.kind !== 'OK' || record.data.id !== supplierId) return unavailable;
+    const original = reviewedApplication(session, record.data, saved.qualificationId);
+    if (!original) return unavailable;
+    const result = await lookupQualificationDecision(
+      session,
+      {
+        supplierId,
+        qualificationId: original.id,
+        supplierOrganizationId: record.data.organizationId,
+        capability: original.capability,
+      },
+      saved.token,
+    );
+    if (result.kind !== 'FOUND') return unavailable;
+    const newer = newerApplication(record.data, original);
+    return newer ? { ...result, newer } : result;
+  } catch {
+    return unavailable;
   }
 }
 
