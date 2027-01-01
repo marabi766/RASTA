@@ -82,7 +82,10 @@ describe('D-2 — self-judgement cannot be reached by selecting another tenant',
   });
 
   /** Registers a profile for a fresh organization and submits it for qualification. */
-  async function registerAndSubmit(submitterId = newUserId()): Promise<{
+  async function registerAndSubmit(
+    submitterId = newUserId(),
+    subjectOnly = false,
+  ): Promise<{
     supplierId: string;
     qualificationId: string;
     supplierOrg: string;
@@ -98,7 +101,7 @@ describe('D-2 — self-judgement cannot be reached by selecting another tenant',
 
     const submitter = bearer({
       sub: `sub-${submitterId}`,
-      rastaUserId: submitterId,
+      ...(subjectOnly ? {} : { rastaUserId: submitterId }),
       organizationId: supplierOrg,
       organizationIds: [supplierOrg],
       roles: ['SUPPLIER'],
@@ -118,6 +121,53 @@ describe('D-2 — self-judgement cannot be reached by selecting another tenant',
     );
     return row.state;
   };
+
+  it('pages past memberships and both submitter identities while enforcing direct decisions', async () => {
+    const reviewerId = newUserId();
+    // Anchor this page after any earlier submissions in the shared test database.
+    const anchor = await registerAndSubmit();
+    const selected = await registerAndSubmit();
+    const secondary = await registerAndSubmit();
+    const byId = await registerAndSubmit(reviewerId);
+    const bySubject = await registerAndSubmit(reviewerId, true);
+    const first = await registerAndSubmit();
+    const last = await registerAndSubmit();
+    const reviewer = bearer({
+      sub: `sub-${reviewerId}`,
+      rastaUserId: reviewerId,
+      organizationId: selected.supplierOrg,
+      organizationIds: [selected.supplierOrg, secondary.supplierOrg],
+      roles: ['UNION_ADMIN'],
+    });
+    const queue = (cursor: string) =>
+      request(api.app.getHttpServer())
+        .get('/v1/suppliers/qualifications')
+        .query({ actionable: 'true', capability: 'WORKSHOP_SERVICE', limit: 1, cursor })
+        .set('authorization', `Bearer ${reviewer}`)
+        .expect(200);
+    const page = await queue(anchor.qualificationId);
+    expect(page.body).toMatchObject({
+      items: [{ id: first.qualificationId }],
+      hasMore: true,
+      nextCursor: first.qualificationId,
+    });
+    expect((await queue(page.body.nextCursor)).body).toMatchObject({
+      items: [{ id: last.qualificationId }],
+      hasMore: false,
+      nextCursor: null,
+    });
+    const approve = ({ supplierId, qualificationId }: typeof first) =>
+      request(api.app.getHttpServer())
+        .post(`/v1/suppliers/${supplierId}/qualifications/${qualificationId}/approve`)
+        .set('authorization', `Bearer ${reviewer}`)
+        .send({});
+    for (const conflict of [selected, secondary, byId, bySubject]) {
+      await approve(conflict).expect(403);
+      expect(await stateOf(conflict.qualificationId)).toBe('SUBMITTED');
+    }
+    await approve(first).expect(200);
+    expect(await stateOf(first.qualificationId)).toBe('APPROVED');
+  });
 
   // -------------------------------------------------------------------------
   // The bypass itself

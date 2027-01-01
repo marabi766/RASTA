@@ -195,6 +195,7 @@ export interface DirectoryFilter {
 export interface ReviewQueueFilter {
   state: QualificationStateName;
   capability?: SupplierCapability;
+  exclude?: { organizationIds: string[]; submitters: [string, ...string[]] };
   cursor?: string;
   limit: number;
 }
@@ -888,13 +889,21 @@ export class SupplierRepository {
    * which is why the role check in front of it is the narrow one.
    */
   async listForReview(filter: ReviewQueueFilter) {
+    // Exclude conflicts before the limit + 1 lookahead, including the owning
+    // supplier checked by decide() as well as the qualification's tenant.
+    const { exclude } = filter;
+    const organizationId = exclude?.organizationIds.length
+      ? { notIn: exclude.organizationIds }
+      : undefined;
     return runUnscoped(
-      'a platform reviewer has no tenant of the supplier and must see every submission ' +
+      'a platform reviewer may review submissions across supplier organizations ' +
         '(docs/09 § 9.3 platform scope); restricted to SYSTEM_ADMIN and UNION_ADMIN',
       () =>
         this.prisma.client.qualification.findMany({
           where: {
             state: filter.state,
+            ...(organizationId ? { organizationId, supplier: { organizationId } } : {}),
+            ...(exclude ? { submittedBy: { notIn: exclude.submitters } } : {}),
             ...(filter.capability ? { capability: filter.capability } : {}),
             ...(filter.cursor ? { id: { gt: filter.cursor } } : {}),
           },
