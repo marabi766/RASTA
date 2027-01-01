@@ -525,6 +525,16 @@ const supplierDirectoryPath = '/v1/suppliers';
 const supplierDetailPath = `${supplierDirectoryPath}/sample` as const;
 const ownerIssuancePath = '/v1/rewards/me/issuance';
 const ownerPurchasePath = '/v1/rewards/me/purchase';
+// The profile can preserve the module prerequisites. The server checks the fixture and owner.
+const purchaseFixtureRoutes = [
+  [`${ownerPurchasePath}/history`, 'economic', 'سابقهٔ آزمایشی خریدهای من'],
+  [`${ownerPurchasePath}/statements`, 'economic', 'صورت‌حساب‌های آزمایشی خریدهای من'],
+  [
+    `${ownerPurchasePath}/compensation-receipts`,
+    'economic',
+    'رسیدهای آزمایشی کسر امتیاز بابت برگشت خریدهای من',
+  ],
+] as const;
 const purchaseReversalsPath = `${ownerPurchasePath}/reversals` as const;
 const claimsPath = '/v1/assets/sample/insurance-claims';
 const claimDetailPath = `${claimsPath}/sample` as const;
@@ -540,6 +550,13 @@ function ownerReadModule(id: string): 'insurance' | 'parts' | undefined {
   return undefined;
 }
 
+type ApiRoute = readonly [
+  path: string,
+  owner: ProvinceService,
+  label: string,
+  method?: 'GET' | 'POST',
+];
+
 const apiRoutes = [
   ['/v1/orders', 'marketplace', 'ثبت سفارش مستقیم قطعات'],
   ['/v1/aggregations', 'procurement', 'تجمیع نیازهای خرید گروهی'],
@@ -550,6 +567,7 @@ const apiRoutes = [
   [`${ownerPurchasePath}/lookup`, 'economic', 'پیگیری امتیاز خرید من از صفحهٔ سفارش'],
   [`${ownerPurchasePath}/lookups`, 'economic', 'بررسی گروهی ارزیابی‌های خرید من'],
   [`${ownerPurchasePath}/details`, 'economic', 'جزئیات امتیاز خریدهای من'],
+  ...purchaseFixtureRoutes,
   [`${purchaseReversalsPath}/lookup`, 'economic', 'پیگیری یک برگشت خرید من'],
   [`${purchaseReversalsPath}/lookups`, 'economic', 'بررسی گروهی برگشت‌های خرید من'],
   [`${purchaseReversalsPath}/details`, 'economic', 'جزئیات برگشت‌های خرید من'],
@@ -608,7 +626,7 @@ const apiRoutes = [
   ['/v1/assets/sample/insurance-simulations', 'asset', 'شبیه‌سازی خرید و تمدید بیمه‌نامه'],
   ['/v1/assets/sample/insurance-policies/issuance', 'asset', 'بررسی وضعیت صدور بیمه‌نامه'],
   ['/v1/assets/sample', 'asset', 'مشاهدهٔ مشخصات دارایی'],
-] as const satisfies readonly [string, ProvinceService, string, ('GET' | 'POST')?][];
+] as const satisfies readonly ApiRoute[];
 
 // Compare method-specific operations while the province gate receives only the pathname.
 const apiOperations = apiRoutes.map(([path, owner, label, method]) => ({
@@ -665,6 +683,7 @@ interface ApiImpact {
   readonly missing: Operation[];
   readonly includesCredentialPicker: boolean;
   readonly includesClaimDecision: boolean;
+  readonly includesPurchaseFixture: boolean;
 }
 
 function missingCompanionModules(
@@ -732,6 +751,9 @@ function reviewApiAccess(
     missing: operations.filter(({ id }) => required.has(id) && !after.has(id)),
     includesCredentialPicker: before.has(credentialPicker.id) || after.has(credentialPicker.id),
     includesClaimDecision: before.has(claimDecisionId) || after.has(claimDecisionId),
+    includesPurchaseFixture: purchaseFixtureRoutes.some(
+      ([path]) => before.has(path) || after.has(path),
+    ),
   };
   for (const operation of operations) {
     const { id, label, history } = operation;
@@ -3577,6 +3599,13 @@ function PlannerEditor({
                       نقش و سازمان او بستگی دارد. این بررسی هیچ پرداخت یا بازپرداختی را اجرا یا
                       تأیید نمی‌کند.
                     </p>
+                    {access.includesPurchaseFixture && (
+                      <p className="text-sm leading-6 text-content-muted">
+                        مشاهدهٔ سابقه، صورت‌حساب‌ها و رسیدهای کسر امتیاز خرید فقط برای دارندهٔ مجاز
+                        حساب در سازمان فعال و با فعال بودن حالت آزمایشی خرید در سرور ممکن است. تغییر
+                        ماژول‌ها حالت آزمایشی خرید را فعال نمی‌کند.
+                      </p>
+                    )}
                     {access.includesClaimDecision && (
                       <p className="text-sm leading-6 text-content-muted">
                         تأیید و رد خسارت یک مسیر مشترک دارند. مجوز تصمیم‌گیری برای هر پرونده جداگانه

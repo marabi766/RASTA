@@ -14,6 +14,7 @@ import { axe } from 'jest-axe';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { provinceApiAvailable } from '@/lib/province-api';
 import type { ClaimFollowUp } from '@/server/asset-records';
+import { currentSession } from '@/server/current-session';
 import { moduleEnabled, provinceProfile } from '@/server/province';
 import { mayReadRefundQueue } from '@/server/refund-reconciliation';
 import {
@@ -25,9 +26,14 @@ import {
   lookupPurchaseReversals,
   orderPurchaseLookupEnabled,
   purchaseReversalLookupEnabled,
+  purchaseStatementsEnabled,
   readPendingRefund,
   readPostedRefund,
+  readPurchaseHistory,
+  readPurchaseReceipts,
+  readPurchaseReversalReceipts,
   readUnpostedRefund,
+  refreshHistoryStatements,
 } from '@/server/rewards';
 import type { WebSession } from '@/server/session';
 import { actingAccessToken } from '@/test/session-token';
@@ -43,6 +49,7 @@ jest.mock('./ReviewedPlanDownload', () => {
   return { ReviewedPlanDownload: jest.fn(actual.ReviewedPlanDownload) };
 });
 
+jest.mock('@/server/current-session', () => ({ currentSession: jest.fn() }));
 jest.mock('@/server/province', () => ({ provinceProfile: jest.fn(), moduleEnabled: jest.fn() }));
 // Record the paths passed to the actual gate even when several operations share a service.
 jest.mock('@/lib/province-api', () => {
@@ -916,10 +923,20 @@ it('keeps owner issuance blocked until both modules return even when generic rew
   });
 });
 
+const purchaseFixtureOperations = [
+  ['/v1/rewards/me/purchase/history', 'سابقهٔ آزمایشی خریدهای من'],
+  ['/v1/rewards/me/purchase/statements', 'صورت‌حساب‌های آزمایشی خریدهای من'],
+  [
+    '/v1/rewards/me/purchase/compensation-receipts',
+    'رسیدهای آزمایشی کسر امتیاز بابت برگشت خریدهای من',
+  ],
+] as const;
+const purchaseFixtureNotice = 'تغییر ماژول‌ها حالت آزمایشی خرید را فعال نمی‌کند';
 const ownerPurchaseOperations = [
   ['/v1/rewards/me/purchase/lookup', 'پیگیری امتیاز خرید من از صفحهٔ سفارش'],
   ['/v1/rewards/me/purchase/lookups', 'بررسی گروهی ارزیابی‌های خرید من'],
   ['/v1/rewards/me/purchase/details', 'جزئیات امتیاز خریدهای من'],
+  ...purchaseFixtureOperations,
   ['/v1/rewards/me/purchase/reversals/lookup', 'پیگیری یک برگشت خرید من'],
   ['/v1/rewards/me/purchase/reversals/lookups', 'بررسی گروهی برگشت‌های خرید من'],
   ['/v1/rewards/me/purchase/reversals/details', 'جزئیات برگشت‌های خرید من'],
@@ -929,6 +946,13 @@ const ownerPurchaseOperations = [
 ] as const;
 const restorePurchaseParts = 'بازگرداندن «سفارش مستقیم قطعات» برای حفظ سوابق خرید و برگشت';
 const restorePurchaseRewards = 'بازگرداندن «پاداش‌ها» برای حفظ سوابق خرید و برگشت';
+
+function purchaseCheckbox(choices: readonly HTMLElement[], label: string): HTMLElement {
+  const matches = choices.filter((choice) => choice.getAttribute('aria-label') === label);
+  expect(matches).toHaveLength(1);
+  expect(matches[0]).toHaveAccessibleName(label);
+  return matches[0];
+}
 
 async function expectPersonalReads(session: WebSession, enabled: boolean): Promise<void> {
   // Empty references stop the real readers before any request or signed link is needed.
@@ -945,6 +969,17 @@ async function expectPersonalReads(session: WebSession, enabled: boolean): Promi
   expect(await readUnpostedRefund(session, '')).toEqual(page);
 }
 
+async function expectPurchaseFixtureReads(session: WebSession, enabled: boolean): Promise<void> {
+  expect(purchaseStatementsEnabled(session)).toBe(enabled);
+  const receipt = { kind: enabled ? 'invalid' : 'forbidden' };
+  expect(await readPurchaseReceipts(session, '', [])).toEqual(receipt);
+  expect(await readPurchaseReversalReceipts(session, '')).toEqual(receipt);
+  // Even a fixture owner cannot submit history or statement forms without CSRF and binding.
+  jest.mocked(currentSession).mockResolvedValueOnce(session);
+  expect(await readPurchaseHistory(new FormData())).toEqual({ kind: 'forbidden' });
+  expect(await refreshHistoryStatements(session, new FormData())).toEqual({ kind: 'forbidden' });
+}
+
 async function expectPurchaseGates(modules: ProvinceModule[]): Promise<void> {
   const rewards = modules.includes('rewards');
   const enabled = rewards && modules.includes('parts');
@@ -956,6 +991,7 @@ async function expectPurchaseGates(modules: ProvinceModule[]): Promise<void> {
   });
   const { session, denied, subjectOnly } = rewardOwnerSessions();
   const orderId = 'ORD_' + '1'.repeat(26);
+  const settings = jest.replaceProperty(process, 'env', { NODE_ENV: 'test' });
   try {
     expect(orderPurchaseLookupEnabled(session, orderId)).toBe(enabled);
     await expectPersonalReads(session, enabled);
@@ -964,7 +1000,16 @@ async function expectPurchaseGates(modules: ProvinceModule[]): Promise<void> {
       expect(orderPurchaseLookupEnabled(other, orderId)).toBe(false);
       await expectPersonalReads(other, false);
     }
+    await expectPurchaseFixtureReads(session, false);
+    settings.replaceValue({ NODE_ENV: 'test', WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE: 'false' });
+    await expectPurchaseFixtureReads(session, false);
+    settings.replaceValue({ NODE_ENV: 'test', WEB_REWARDS_PURCHASE_STATEMENT_FIXTURE: 'true' });
+    await expectPurchaseFixtureReads(session, enabled);
+    await expectPurchaseFixtureReads(subjectOnly, false);
+    for (const other of denied) await expectPurchaseFixtureReads(other, false);
   } finally {
+    settings.restore();
+    jest.mocked(currentSession).mockReset();
     jest.mocked(moduleEnabled).mockReset();
   }
 }
@@ -989,6 +1034,10 @@ it('revalidates personal purchase lookups and reversals when parts returns to a 
     expect(retained).toHaveTextContent(requiredRfq);
     expect(review.getByText(/صاحب حساب/)).toHaveTextContent('در سازمان فعال');
     expect(review.getByText(/مجوز هر کاربر/)).toHaveTextContent('هیچ پرداخت یا بازپرداختی');
+    expect(review.getByText(/دارندهٔ مجاز حساب در سازمان فعال/)).toHaveTextContent(
+      purchaseFixtureNotice,
+    );
+    const choices = requiredOperations().getAllByRole('checkbox');
     for (const [path, label] of ownerPurchaseOperations) {
       expect(provinceApiAvailable).toHaveBeenCalledWith(
         path,
@@ -997,7 +1046,9 @@ it('revalidates personal purchase lookups and reversals when parts returns to a 
       );
       expect(blocked).toHaveTextContent(label);
       expect(retained).not.toHaveTextContent(label);
-      toggle(label);
+      const checkbox = purchaseCheckbox(choices, label);
+      expect(checkbox).toHaveAttribute('value', path);
+      fireEvent.click(checkbox);
     }
     expect(getPlan()).toBeNull();
     const links = within(screen.getByRole('alert')).getAllByRole('link');
@@ -1008,9 +1059,13 @@ it('revalidates personal purchase lookups and reversals when parts returns to a 
     expect(screen.queryByRole('alert')).toBeNull();
     expect(review.queryByRole('button')).toBeNull();
     const restored = review.getByText('عملیاتی که فعال می‌مانند').nextElementSibling;
+    expect(review.getByText(/دارندهٔ مجاز حساب در سازمان فعال/)).toHaveTextContent(
+      purchaseFixtureNotice,
+    );
+    const restoredChoices = requiredOperations().getAllByRole('checkbox');
     for (const [, label] of ownerPurchaseOperations) {
       expect(restored).toHaveTextContent(label);
-      expect(requiredOperations().getByRole('checkbox', { name: label })).toBeChecked();
+      expect(purchaseCheckbox(restoredChoices, label)).toBeChecked();
     }
     const plan = JSON.parse(download());
     expect(plan).toEqual({
@@ -1028,6 +1083,53 @@ it('revalidates personal purchase lookups and reversals when parts returns to a 
     expect(await axe(container)).toHaveNoViolations();
   });
 });
+
+it.each(purchaseFixtureOperations)(
+  'restores only validated parts dependencies for %s when rewards remains enabled',
+  async (path, label) => {
+    const options = catalogWithServices([
+      { id: 'parts', selected: true, requires: ['procurement'], label: 'سفارش مستقیم قطعات' },
+      { id: 'procurement', selected: true, requires: [], label: 'تجمیع تقاضاها' },
+      { id: 'rewards', selected: true, requires: [], label: 'پاداش‌ها' },
+      { id: 'inventory', selected: true, requires: [], label: 'مدیریت موجودی انبار' },
+    ]);
+    const source = createHash('sha256')
+      .update(JSON.stringify([provinceId, options.map(({ id }) => id).sort()]))
+      .digest('hex');
+    render(
+      <ProvincePlanner source={source} options={options}>
+        وضعیت فعلی
+      </ProvincePlanner>,
+    );
+    await expectLocalOnly(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'بررسی تغییر ماژول‌ها' }));
+      toggle('مدیریت موجودی انبار');
+      toggle('سفارش مستقیم قطعات');
+      toggle('تجمیع تقاضاها');
+      expect(JSON.parse(download()).modules).toEqual(['rewards']);
+      toggle(label);
+      expect(getPlan()).toBeNull();
+      expect(within(screen.getByRole('alert')).getByRole('link')).toHaveAccessibleName(
+        'سفارش مستقیم قطعات',
+      );
+      const before = checkedModules();
+      const restore = operationsReview().getByRole('button');
+      expect(restore).toHaveAccessibleName('پیش‌نمایش ' + restorePurchaseParts);
+      fireEvent.click(restore);
+      expect(checkedModules()).toEqual(before);
+      expect(getPlan()).toBeNull();
+      fireEvent.click(screen.getByRole('button', { name: confirmAddition }));
+      expect(JSON.parse(download()).modules).toEqual(['parts', 'procurement', 'rewards']);
+      expect(requiredOperations().getByRole('checkbox', { checked: true })).toHaveAttribute(
+        'value',
+        path,
+      );
+      fireEvent.click(screen.getByRole('button', { name: undoAddition }));
+      expect(checkedModules()).toEqual(before);
+      expect(getPlan()).toBeNull();
+    });
+  },
+);
 
 it('requires both parts and rewards for purchase reversals even with another economic provider', async () => {
   boot(['insurance', 'rewards', ...targetModules]);
@@ -1068,6 +1170,9 @@ it('shows newly available purchase reads only in the projection when parts is ad
     toggle('سفارش مستقیم قطعات');
     const review = operationsReview();
     const added = review.getByText('عملیاتی که فعال می‌شوند').nextElementSibling;
+    expect(review.getByText(/دارندهٔ مجاز حساب در سازمان فعال/)).toHaveTextContent(
+      purchaseFixtureNotice,
+    );
     for (const [, label] of ownerPurchaseOperations) {
       expect(added).toHaveTextContent(label);
       expect(requiredOperations().queryByRole('checkbox', { name: label })).toBeNull();
