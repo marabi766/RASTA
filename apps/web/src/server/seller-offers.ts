@@ -17,6 +17,7 @@ import { sessionAuthority, tenantCredential } from './session-organization';
 
 // Mirror the catalogue's read/write permission and auditor veto. The service authorizes every read.
 const SELLER_ROLES = new Set(['SUPPLIER', 'ORGANIZATION_ADMIN', 'UNION_ADMIN', 'SYSTEM_ADMIN']);
+const EDITABLE_STATUSES = new Set<SellerOffer['status']>(['DRAFT', 'PUBLISHED']);
 const INITIAL_OFFER_VERSION = 1;
 const MAX_DECLARED_QUANTITY = 10_000_000;
 const MAX_LEAD_DAYS = 365;
@@ -52,10 +53,16 @@ export function parseSellerOfferQuery(value: unknown): z.ZodSafeParseResult<stri
 }
 
 const MAX_PAGE_SIZE = 100;
+// plainText trims display text. A SKU must agree exactly before that transform.
+const exactSku = z
+  .string()
+  .max(MAX_ID_LENGTH)
+  .refine((value) => value === value.trim() && !/\p{Cc}/u.test(value))
+  .pipe(plainText().min(1));
 const sellerProduct = z.object({
   id: catalogueId,
   name: catalogueQuery,
-  sku: plainText().min(1).max(MAX_ID_LENGTH),
+  sku: exactSku,
   status: z.literal('ACTIVE'),
 });
 const sellerPage = z
@@ -206,7 +213,7 @@ const savedOfferCursor = savedOfferLink.pick({ offerId: true, productId: true })
 });
 
 // Product names and SKUs can match every row. Bound each request, not the search.
-const MAX_SAVED_OFFER_PAGES = 3;
+const MAX_SELLER_OFFER_PAGES = 3;
 export async function findSavedOffer(
   session: WebSession,
   { offerId, productId }: SavedOfferLink,
@@ -221,7 +228,7 @@ export async function findSavedOffer(
     cursor = anchor.cursor;
   }
   const seen = new Set<string>();
-  for (let page = 0; page < MAX_SAVED_OFFER_PAGES; page++) {
+  for (let page = 0; page < MAX_SELLER_OFFER_PAGES; page++) {
     if (cursor) seen.add(cursor);
     const result = await listSellerOffers(session, cursor, undefined, offerId, productId);
     if (result.kind !== 'OK') return result;
@@ -242,9 +249,11 @@ export async function findSavedOffer(
   };
 }
 
+const reviewedTerms = sellerOffer.pick({ unitPriceMinor: true, availableQuantity: true });
 const baseline = z.object({
   submissionId: z.string(),
   offer: sellerOffer.nullable(),
+  reviewed: reviewedTerms.optional(),
   // Keep the signed field name for outstanding low-stock forms and retries.
   worklist: sellerOfferFilters.optional(),
 });
@@ -253,6 +262,7 @@ export function mintSellerForm(
   session: WebSession,
   offer: SellerOffer | null = null,
   filters?: SellerOfferFilters,
+  reviewed?: z.infer<typeof reviewedTerms>,
 ): {
   submissionId: string;
   stamp: string;
@@ -264,7 +274,12 @@ export function mintSellerForm(
   const submissionId = mintSubmissionId(session);
   return {
     submissionId,
-    stamp: signPayload(session, PURPOSE, { submissionId, offer, worklist: filters }, FORM_SECONDS),
+    stamp: signPayload(
+      session,
+      PURPOSE,
+      { submissionId, offer, worklist: filters, reviewed },
+      FORM_SECONDS,
+    ),
   };
 }
 
@@ -298,6 +313,132 @@ const edit = (offer: SellerOffer) =>
   });
 const metadata = new Set([CSRF_FIELD, SUBMISSION_FIELD, BASELINE_FIELD]);
 
+export const MAX_SELLER_OFFER_EDITS = MAX_PAGE_SIZE;
+const MAX_REVIEW_CELL = 30; // Decimal digits accepted by amountMinorSchema.
+const reviewCell = z.string().max(MAX_REVIEW_CELL);
+const reviewRow = z
+  .strictObject({
+    sku: exactSku,
+    offerId: catalogueId,
+    unitPriceMinor: reviewCell.pipe(fields.unitPriceMinor).optional(),
+    availableQuantity: reviewCell.pipe(fields.availableQuantity).optional(),
+  })
+  .refine((row) => row.unitPriceMinor !== undefined || row.availableQuantity !== undefined);
+const reviewKeys = z.object({
+  sku: reviewRow.shape.sku.optional().catch(undefined),
+  offerId: catalogueId.optional().catch(undefined),
+});
+export type SellerOfferEditRow = z.input<typeof reviewRow>;
+
+type SellerOfferEdit =
+  | { kind: 'READY'; form: FormData }
+  | {
+      kind:
+        | 'INVALID'
+        | 'DUPLICATE_SKU'
+        | 'DUPLICATE_OFFER'
+        | 'AMBIGUOUS_SKU'
+        | 'NOT_FOUND'
+        | 'NOT_EDITABLE'
+        | 'UNCHANGED';
+    };
+type ReviewFailure = Exclude<SellerOffersResult, { kind: 'OK' }> | { kind: 'INCOMPLETE' };
+
+// Even a malformed row can repeat a SKU or ID. Never pick a winner by row order.
+function checkReviewRows(rows: readonly unknown[]) {
+  const skus = new Map<string, number>();
+  const ids = new Map<string, number>();
+  const parsed = Array.from(rows, (row) => {
+    const result = reviewRow.safeParse(row);
+    const keys = result.data ?? reviewKeys.safeParse(row).data;
+    if (keys?.sku) skus.set(keys.sku, (skus.get(keys.sku) ?? 0) + 1);
+    if (keys?.offerId) ids.set(keys.offerId, (ids.get(keys.offerId) ?? 0) + 1);
+    return result;
+  });
+  return parsed.map((row) => {
+    if (!row.success) return { kind: 'INVALID' } as const;
+    if (skus.get(row.data.sku) !== 1) return { kind: 'DUPLICATE_SKU' } as const;
+    if (ids.get(row.data.offerId) !== 1) return { kind: 'DUPLICATE_OFFER' } as const;
+    return { kind: 'MATCH', data: row.data } as const;
+  });
+}
+
+// Search also matches names and partial SKUs. Only a complete seller list can rule
+// out a second offer with the same SKU, including one on a later page.
+async function reviewCatalogue(
+  session: WebSession,
+): Promise<ReviewFailure | { kind: 'OK'; offers: Map<string, SellerOffer | null> }> {
+  const offers = new Map<string, SellerOffer | null>();
+  const ids = new Set<string>();
+  const labels = new Map<string, string | undefined>();
+  let cursor: string | undefined;
+  for (let page = 0; page < MAX_SELLER_OFFER_PAGES; page++) {
+    const result = await listSellerOffers(session, cursor);
+    if (result.kind !== 'OK') return result;
+    const skus = new Map(result.data.products?.map(({ id, sku }) => [id, sku]));
+    for (const offer of result.data.items) {
+      const sku = skus.get(offer.productId);
+      if (
+        ids.has(offer.id) ||
+        (labels.has(offer.productId) && labels.get(offer.productId) !== sku)
+      ) {
+        return { kind: 'INCOMPLETE' };
+      }
+      ids.add(offer.id);
+      labels.set(offer.productId, sku);
+      if (sku) offers.set(sku, offers.has(sku) ? null : offer);
+    }
+    if (!result.data.nextCursor) return { kind: 'OK', offers };
+    cursor = result.data.nextCursor;
+  }
+  return { kind: 'INCOMPLETE' };
+}
+
+/** One result per input row, in order. Only the existing CSRF-checked action may submit a form. */
+export async function prepareSellerOfferEdits(
+  session: WebSession,
+  rows: unknown,
+): Promise<ReviewFailure | { kind: 'INVALID_BATCH' } | { kind: 'OK'; rows: SellerOfferEdit[] }> {
+  if (!sellerOrganization(session)) return { kind: 'FORBIDDEN' };
+  if (!Array.isArray(rows) || !rows.length || rows.length > MAX_SELLER_OFFER_EDITS)
+    return { kind: 'INVALID_BATCH' };
+
+  const checked = checkReviewRows(rows);
+  if (checked.every((row) => row.kind !== 'MATCH')) return { kind: 'OK', rows: checked };
+  const catalogue = await reviewCatalogue(session);
+  if (catalogue.kind !== 'OK') return catalogue;
+  const edits = checked.map((row): SellerOfferEdit => {
+    if (row.kind !== 'MATCH') return row;
+    const { sku, offerId, unitPriceMinor, availableQuantity } = row.data;
+    const match = catalogue.offers.get(sku);
+    if (match === null) return { kind: 'AMBIGUOUS_SKU' };
+    if (!match || match.id !== offerId) return { kind: 'NOT_FOUND' };
+    // Match the save command's canonical rials even for a quantity-only change.
+    const offer = { ...match, unitPriceMinor: money(match.unitPriceMinor).amountMinor };
+    if (!EDITABLE_STATUSES.has(offer.status) || offer.unitPriceMinor === '0')
+      return { kind: 'NOT_EDITABLE' };
+    const reviewed = {
+      unitPriceMinor:
+        unitPriceMinor === undefined ? offer.unitPriceMinor : money(unitPriceMinor).amountMinor,
+      availableQuantity: availableQuantity ?? offer.availableQuantity,
+    };
+    if (
+      reviewed.unitPriceMinor === offer.unitPriceMinor &&
+      reviewed.availableQuantity === offer.availableQuantity
+    )
+      return { kind: 'UNCHANGED' };
+    const { submissionId, stamp } = mintSellerForm(session, offer, undefined, reviewed);
+    const form = new FormData();
+    form.set(CSRF_FIELD, session.csrfToken);
+    form.set(SUBMISSION_FIELD, submissionId);
+    form.set(BASELINE_FIELD, stamp);
+    form.set('unitPriceMinor', reviewed.unitPriceMinor);
+    form.set('availableQuantity', String(reviewed.availableQuantity));
+    return { kind: 'READY', form };
+  });
+  return { kind: 'OK', rows: edits };
+}
+
 type SaveResult =
   | { kind: 'SAVED'; offerId: string; filters: SellerOfferFilters; linkToken: string }
   | { kind: 'INVALID' | 'STALE' | 'UNCHANGED' | 'FORBIDDEN' | 'UNAVAILABLE' }
@@ -317,8 +458,7 @@ export async function saveSellerOffer(
   const { offer } = drawn;
   if (
     offer &&
-    (offer.supplierOrganizationId !== organizationId ||
-      !['DRAFT', 'PUBLISHED'].includes(offer.status))
+    (offer.supplierOrganizationId !== organizationId || !EDITABLE_STATUSES.has(offer.status))
   )
     return { kind: 'FORBIDDEN' };
 
@@ -329,6 +469,16 @@ export async function saveSellerOffer(
     entries.set(name, value);
   }
   for (const name of metadata) entries.delete(name);
+  // Reviewed forms authorize exactly their two signed terms, never visibility or delivery changes.
+  if (drawn.reviewed) {
+    const terms = Object.entries(drawn.reviewed);
+    if (
+      !offer ||
+      entries.size !== terms.length ||
+      terms.some(([key, value]) => entries.get(key) !== String(value))
+    )
+      return { kind: 'INVALID' };
+  }
   const input = Object.fromEntries(entries);
   let body: Record<string, string | number | boolean>;
   if (offer && entries.has('withdraw')) {
