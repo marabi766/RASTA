@@ -9,7 +9,11 @@ import * as supplierFields from '@/lib/supplier-fields';
 import * as unconfirmed from '@/lib/unconfirmed-write';
 import { SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import type { SupplierFormState } from './supplier-form-state';
-import { reviewQualification, reviewRegistration } from './supplier-registration.fixture';
+import {
+  reviewDecision,
+  reviewQualification,
+  reviewRegistration,
+} from './supplier-registration.fixture';
 import { nonStandardSpelling } from '@/test/orthography';
 import { actingAccessToken } from '@/test/session-token';
 import type { WebSession } from '@/server/session';
@@ -111,18 +115,22 @@ describe('the forms, in every state', () => {
       held={held}
       capabilities={[...supplierFields.SUPPLIER_CAPABILITIES]}
     />,
-    <forms.ApproveQualificationForm
-      key="a"
-      {...BOUND}
-      held={held}
-      capabilityLabel={supplierFields.supplierCapabilityLabel('GOODS_SUPPLY')}
-    />,
-    <forms.RejectQualificationForm
-      key="j"
-      {...BOUND}
-      held={held}
-      capabilityLabel={supplierFields.supplierCapabilityLabel('GOODS_SUPPLY')}
-    />,
+    <forms.QualificationDecisionGroup key="a">
+      <forms.QualificationDecisionForm
+        command="APPROVE_QUALIFICATION"
+        {...BOUND}
+        held={held}
+        capabilityLabel={supplierFields.supplierCapabilityLabel('GOODS_SUPPLY')}
+      />
+    </forms.QualificationDecisionGroup>,
+    <forms.QualificationDecisionGroup key="j">
+      <forms.QualificationDecisionForm
+        command="REJECT_QUALIFICATION"
+        {...BOUND}
+        held={held}
+        capabilityLabel={supplierFields.supplierCapabilityLabel('GOODS_SUPPLY')}
+      />
+    </forms.QualificationDecisionGroup>,
     <forms.SuspendSupplierForm key="u" {...BOUND} held={held} />,
     <forms.ReinstateSupplierForm key="i" {...BOUND} held={held} />,
   ];
@@ -167,6 +175,10 @@ describe('the forms, in every state', () => {
         }
         if (!held && element.type === forms.SubmitQualificationForm) {
           await reviewQualification(container);
+          expect(nonStandardSpelling(container.textContent ?? '')).toBeNull();
+        }
+        if (!held && element.type === forms.QualificationDecisionGroup) {
+          await reviewDecision(container);
           expect(nonStandardSpelling(container.textContent ?? '')).toBeNull();
         }
         await act(async () => {

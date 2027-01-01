@@ -25,3 +25,15 @@ export async function reviewQualification(container: HTMLElement): Promise<void>
   });
   expect(ui.getByRole('button', { name: 'ارسال درخواست صلاحیت' })).toBeEnabled();
 }
+
+export async function reviewDecision(container: HTMLElement): Promise<void> {
+  const ui = within(container);
+  const reason = ui.queryByRole<HTMLTextAreaElement>('textbox', { name: /دلیل رد/ });
+  if (reason && !reason.value) {
+    fireEvent.change(reason, { target: { value: 'پروانه کسب خوانا نیست' } });
+  }
+  await act(async () => {
+    fireEvent.click(ui.getByRole('button', { name: /^بازبینی (رد|تأیید) صلاحیت/ }));
+  });
+  expect(ui.getByRole('button', { name: /^(رد|تأیید) صلاحیت / })).toBeEnabled();
+}

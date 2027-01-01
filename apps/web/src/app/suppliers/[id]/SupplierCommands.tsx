@@ -17,9 +17,9 @@ import {
 import type { SupplierDetail } from '@/server/suppliers';
 
 import {
-  ApproveQualificationForm,
+  QualificationDecisionForm,
+  QualificationDecisionGroup,
   ReinstateSupplierForm,
-  RejectQualificationForm,
   SubmitQualificationForm,
   SuspendSupplierForm,
 } from '../SupplierForms';
@@ -125,25 +125,29 @@ export function supplierCommandsFor(
     for (const qualification of supplier.qualifications) {
       if (qualification.state !== 'SUBMITTED') continue;
       const capabilityLabel = supplierCapabilityLabel(qualification.capability);
+      const approval = identity('APPROVE_QUALIFICATION', { qualificationId: qualification.id });
+      const rejection = identity('REJECT_QUALIFICATION', { qualificationId: qualification.id });
+      // One decision at a time for this application. A fresh read mints a new pair,
+      // retiring the draft even when the qualification id stayed the same.
       setOwn(
         decisions,
         qualification.id,
-        <div className="flex flex-col gap-4">
+        <QualificationDecisionGroup key={approval.submissionId}>
           <Disclosure summary="تأیید صلاحیت…">
-            <ApproveQualificationForm
-              key={formKey}
-              {...identity('APPROVE_QUALIFICATION', { qualificationId: qualification.id })}
+            <QualificationDecisionForm
+              command="APPROVE_QUALIFICATION"
+              {...approval}
               capabilityLabel={capabilityLabel}
             />
           </Disclosure>
           <Disclosure summary="رد صلاحیت…">
-            <RejectQualificationForm
-              key={formKey}
-              {...identity('REJECT_QUALIFICATION', { qualificationId: qualification.id })}
+            <QualificationDecisionForm
+              command="REJECT_QUALIFICATION"
+              {...rejection}
               capabilityLabel={capabilityLabel}
             />
           </Disclosure>
-        </div>,
+        </QualificationDecisionGroup>,
       );
     }
     // Each signed with the episode it was drawn on (Codex review of PR 366,

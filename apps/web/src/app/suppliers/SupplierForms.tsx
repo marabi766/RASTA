@@ -17,7 +17,6 @@ import { UnconfirmedWriteAlert } from '@/app/UnconfirmedWriteAlert';
 import { BASELINE_FIELD, CSRF_FIELD, SUBMISSION_FIELD } from '@/lib/form-fields';
 import { isSessionRefusal, SESSION_REFUSAL_MESSAGES } from '@/lib/session-refusal';
 import {
-  EMPTY_APPROVE_FORM,
   EMPTY_REASON_FORM,
   EMPTY_REGISTER_FORM,
   EMPTY_REJECT_FORM,
@@ -37,18 +36,24 @@ import {
   SUPPLIER_COMMAND_CONSEQUENCES,
   SUPPLIER_FORBIDDEN_MESSAGE,
   SUPPLIER_NOT_FOUND_MESSAGE,
+  approveFormValues,
+  parseApproveForm,
   parseRegisterForm,
+  parseRejectForm,
   parseSubmitForm,
   registerFormValues,
+  rejectFormValues,
   submitFormValues,
   supplierFailureText,
-  type ApproveField,
+  type ApproveBody,
   type ApproveFormValues,
+  type ParsedSupplierForm,
   type ReasonField,
   type ReasonFormValues,
   type RegisterBody,
   type RegisterField,
   type RegisterFormValues,
+  type RejectBody,
   type RejectField,
   type RejectFormValues,
   type SubmitBody,
@@ -81,8 +86,8 @@ import { IDLE_SUPPLIER_FORM, type SupplierFormState } from './supplier-form-stat
 import { QualificationReceiptLookup, SupplierWriteWarning } from './SupplierWriteWarning';
 
 /**
- * The six supplier commands use server actions (docs/16 § ۱۶٫۲). Registration
- * and qualification requests first review a draft locally, without a write.
+ * The six supplier commands use server actions (docs/16 § ۱۶٫۲). Registration,
+ * qualification requests and decisions first review a draft locally, without a write.
  *
  * None of them names its supplier or qualification in a field. A command on an
  * existing supplier carries `baseline`, a token the page signed for this
@@ -950,33 +955,266 @@ function QualificationSteps({
 // Decide a qualification
 // ---------------------------------------------------------------------------
 
-export function ApproveQualificationForm({
+type DecisionCommand = 'APPROVE_QUALIFICATION' | 'REJECT_QUALIFICATION';
+type DecisionValues = ApproveFormValues | RejectFormValues;
+type DecisionReply = SupplierFormState<DecisionValues, RejectField>;
+
+interface DecisionStep {
+  readonly command: DecisionCommand | null;
+  readonly submissionId: string | null;
+  readonly reply: DecisionReply;
+  readonly values: DecisionValues;
+  readonly review: ApproveBody | RejectBody | null;
+}
+
+type DecisionIntent = (ReviewIntent<DecisionStep> | { from: DecisionStep; kind: 'CANCEL' }) & {
+  command: DecisionCommand;
+  identity: SupplierBoundIdentity;
+};
+
+function decisionEditor(
+  command: DecisionCommand | null,
+  reply: DecisionReply = IDLE_SUPPLIER_FORM,
+): DecisionStep {
+  return {
+    command,
+    submissionId: reply.kind === 'INVALID' ? reply.submissionId : null,
+    reply,
+    values: reply.kind === 'INVALID' ? reply.values : EMPTY_REJECT_FORM,
+    review: null,
+  };
+}
+
+function decisionClosed(reply: DecisionReply): boolean {
+  return (
+    reply.kind === 'UNCONFIRMED' ||
+    reply.kind === 'REFUSED' ||
+    reply.kind === 'FORBIDDEN' ||
+    reply.kind === 'NOT_FOUND' ||
+    (reply.kind === 'FAILED' && reply.status === UNAUTHORIZED_STATUS)
+  );
+}
+
+function decisionLocked(
+  step: DecisionStep,
+  command: DecisionCommand,
+  identity: SupplierBoundIdentity,
+): boolean {
+  return (
+    identity.held === true ||
+    decisionClosed(step.reply) ||
+    (step.review !== null && step.command !== command)
+  );
+}
+
+function readDecision(
+  command: DecisionCommand,
+  form: FormData,
+): {
+  values: DecisionValues;
+  parsed: ParsedSupplierForm<ApproveBody | RejectBody, RejectField>;
+} {
+  if (command === 'REJECT_QUALIFICATION') {
+    const values = rejectFormValues(form);
+    return { values, parsed: parseRejectForm(values) };
+  }
+  const values = approveFormValues(form);
+  return { values, parsed: parseApproveForm(values) };
+}
+
+function advanceDecision(
+  current: DecisionStep,
+  intent: DecisionIntent,
+): DecisionStep | Promise<DecisionStep> {
+  const { command, identity } = intent;
+  // Both disclosures share one queue. A second press from the same render can
+  // neither confirm a draft nor send the opposite decision after a failed write.
+  if (intent.from !== current || decisionLocked(current, command, identity)) return current;
+  if (intent.kind === 'CANCEL') return decisionEditor(command);
+  if (intent.kind === 'EDIT') return { ...current, review: null };
+
+  const submissionId =
+    current.command === command
+      ? (current.submissionId ?? identity.submissionId)
+      : identity.submissionId;
+  const reason = proofRefusal(intent.form, identity, submissionId);
+  if (reason) return decisionEditor(command, { kind: 'REFUSED', reason });
+
+  if (!current.review) {
+    const { values, parsed } = readDecision(command, intent.form);
+    if (!parsed.ok) {
+      return decisionEditor(command, {
+        kind: 'INVALID',
+        submissionId,
+        values,
+        fieldErrors: parsed.fieldErrors,
+        message: null,
+      });
+    }
+    return { command, submissionId, reply: IDLE_SUPPLIER_FORM, values, review: parsed.body };
+  }
+
+  // Rebuild the request from the reviewed data. Never take a reason, note or
+  // qualification id from a field added to the confirmation form.
+  const request = new FormData();
+  request.set(CSRF_FIELD, identity.csrfToken);
+  request.set(SUBMISSION_FIELD, submissionId);
+  request.set(BASELINE_FIELD, identity.baseline);
+  if ('reason' in current.review) request.set('reason', current.review.reason);
+  if (current.review.note !== undefined) request.set('note', current.review.note);
+  const send =
+    command === 'REJECT_QUALIFICATION' ? submitRejectQualification : submitApproveQualification;
+  return send(identity.supplierId, IDLE_SUPPLIER_FORM, request).then((result) => {
+    const editor = decisionEditor(command, result);
+    if (result.kind === 'INVALID' || decisionLocked(editor, command, identity)) return editor;
+    // A known unwritten failure requires a new review, even if the draft is unchanged.
+    return { ...editor, submissionId, values: current.values };
+  });
+}
+
+const DecisionContext = createContext<
+  readonly [DecisionStep, (intent: DecisionIntent) => void, boolean] | null
+>(null);
+
+export function QualificationDecisionGroup({ children }: { children: ReactNode }): ReactNode {
+  const state = useActionState(advanceDecision, decisionEditor(null));
+  const { reply } = state[0];
+  return (
+    <DecisionContext.Provider value={state}>
+      <div className="flex flex-col gap-4">
+        {decisionClosed(reply) ? <Banner state={reply} /> : null}
+        {children}
+      </div>
+    </DecisionContext.Provider>
+  );
+}
+
+export function QualificationDecisionForm({
+  command,
   capabilityLabel,
   ...identity
-}: SupplierBoundIdentity & { readonly capabilityLabel: string }) {
-  const [state, action, pending] = useActionState<
-    SupplierFormState<ApproveFormValues, ApproveField>,
-    FormData
-  >(submitApproveQualification.bind(null, identity.supplierId), IDLE_SUPPLIER_FORM);
+}: SupplierBoundIdentity & {
+  readonly command: DecisionCommand;
+  readonly capabilityLabel: string;
+}): ReactNode {
+  const context = useContext(DecisionContext);
+  if (!context) return null;
+  const [step, dispatch, pending] = context;
+  const own = step.command === command ? step : decisionEditor(null);
+  const { reply, values, review } = own;
+  const errors = reply.kind === 'INVALID' ? reply.fieldErrors : {};
+  const disabled = pending || decisionLocked(step, command, identity);
+  const closed = decisionClosed(step.reply);
+  const rejecting = command === 'REJECT_QUALIFICATION';
+  const decision = rejecting ? 'رد صلاحیت' : 'تأیید صلاحیت';
+  const submissionId = own.submissionId ?? identity.submissionId;
 
-  const values = state.kind === 'INVALID' ? state.values : EMPTY_APPROVE_FORM;
-  const errors = state.kind === 'INVALID' ? state.fieldErrors : {};
+  function submit(form: FormData): void {
+    dispatch({ from: step, kind: 'SUBMIT', form, command, identity });
+  }
 
+  function leaveReview(kind: 'EDIT' | 'CANCEL'): void {
+    startTransition(() => dispatch({ from: step, kind, command, identity }));
+  }
+
+  if (review) {
+    return (
+      <form key="review" action={submit} aria-busy={pending} className="flex flex-col gap-4">
+        <Hidden {...identity} submissionId={submissionId} />
+        <h3 ref={focusStep} tabIndex={-1} className="font-bold">
+          بازبینی {decision}
+        </h3>
+        <dl className="flex min-w-0 flex-col gap-3 rounded-md border border-border p-4">
+          <div>
+            <dt className="text-sm text-content-muted">دسته فعالیت</dt>
+            <dd className="font-bold">{capabilityLabel}</dd>
+          </div>
+          {'reason' in review ? (
+            <div>
+              <dt className="text-sm text-content-muted">دلیل رد برای انتشار در پرونده</dt>
+              <dd className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+                <IsolatedText>{review.reason}</IsolatedText>
+              </dd>
+            </div>
+          ) : null}
+          <div>
+            <dt className="text-sm text-content-muted">یادداشت خصوصی بازبین</dt>
+            <dd className="whitespace-pre-wrap [overflow-wrap:anywhere]">
+              <IsolatedText>{review.note ?? 'بدون یادداشت'}</IsolatedText>
+            </dd>
+          </div>
+        </dl>
+        <Consequence command={command} />
+        <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
+          <Button
+            type="button"
+            tone="secondary"
+            disabled={disabled}
+            onClick={() => leaveReview('EDIT')}
+          >
+            ویرایش تصمیم
+          </Button>
+          <Button
+            type="button"
+            tone="secondary"
+            disabled={disabled}
+            onClick={() => leaveReview('CANCEL')}
+          >
+            لغو تصمیم
+          </Button>
+          <Button type="submit" tone={rejecting ? 'secondary' : 'primary'} disabled={disabled}>
+            {pending ? 'در حال ثبت…' : `${decision} ${capabilityLabel}`}
+          </Button>
+        </div>
+      </form>
+    );
+  }
+
+  // Retire both uncontrolled drafts when a refusal or unknown outcome closes the pair.
   return (
-    <form action={action} className="flex flex-col gap-3">
-      <Hidden {...identity} submissionId={submissionOf(state, identity.submissionId)} />
-      <Banner state={state} />
-      <Consequence command="APPROVE_QUALIFICATION" />
+    <form
+      key={closed ? 'closed' : 'editor'}
+      action={submit}
+      aria-busy={pending}
+      className="flex flex-col gap-3"
+    >
+      <Hidden {...identity} submissionId={submissionId} />
+      {!closed ? <Banner state={reply} /> : null}
+      {step.review ? <p role="status">برای تغییر تصمیم، ابتدا بازبینی قبلی را لغو کنید.</p> : null}
+      <Consequence command={command} />
+      {rejecting ? (
+        <Field
+          label={`دلیل رد ${capabilityLabel}`}
+          required
+          error={errors.reason}
+          hint={`دست‌کم ${MIN_REASON_LENGTH} نویسه؛ روی پرونده تأمین‌کننده نمایش داده و منتشر می‌شود.`}
+        >
+          {(control) => (
+            <textarea
+              {...control}
+              ref={step.command === command ? focusStep : undefined}
+              name="reason"
+              rows={2}
+              disabled={disabled}
+              defaultValue={'reason' in values ? values.reason : ''}
+              maxLength={MAX_REASON_LENGTH}
+              className={controlClassName}
+            />
+          )}
+        </Field>
+      ) : null}
       <Field
-        label={`یادداشت تأیید ${capabilityLabel}`}
+        label={rejecting ? 'یادداشت خصوصی بازبین' : `یادداشت تأیید ${capabilityLabel}`}
         error={errors.note}
         hint={REVIEWER_NOTE_HINT}
       >
         {(control) => (
           <textarea
             {...control}
+            ref={!rejecting && step.command === command ? focusStep : undefined}
             name="note"
             rows={2}
+            disabled={disabled}
             defaultValue={values.note}
             maxLength={MAX_NOTE_LENGTH}
             className={controlClassName}
@@ -984,63 +1222,8 @@ export function ApproveQualificationForm({
         )}
       </Field>
       <div>
-        <Button type="submit" disabled={pending || blocked(identity, state)}>
-          {pending ? 'در حال ثبت…' : `تأیید صلاحیت ${capabilityLabel}`}
-        </Button>
-      </div>
-    </form>
-  );
-}
-
-export function RejectQualificationForm({
-  capabilityLabel,
-  ...identity
-}: SupplierBoundIdentity & { readonly capabilityLabel: string }) {
-  const [state, action, pending] = useActionState<
-    SupplierFormState<RejectFormValues, RejectField>,
-    FormData
-  >(submitRejectQualification.bind(null, identity.supplierId), IDLE_SUPPLIER_FORM);
-
-  const values = state.kind === 'INVALID' ? state.values : EMPTY_REJECT_FORM;
-  const errors = state.kind === 'INVALID' ? state.fieldErrors : {};
-
-  return (
-    <form action={action} className="flex flex-col gap-3">
-      <Hidden {...identity} submissionId={submissionOf(state, identity.submissionId)} />
-      <Banner state={state} />
-      <Consequence command="REJECT_QUALIFICATION" />
-      <Field
-        label={`دلیل رد ${capabilityLabel}`}
-        required
-        error={errors.reason}
-        hint={`دست‌کم ${MIN_REASON_LENGTH} نویسه؛ روی پرونده تأمین‌کننده نمایش داده و منتشر می‌شود.`}
-      >
-        {(control) => (
-          <textarea
-            {...control}
-            name="reason"
-            rows={2}
-            defaultValue={values.reason}
-            maxLength={MAX_REASON_LENGTH}
-            className={controlClassName}
-          />
-        )}
-      </Field>
-      <Field label="یادداشت خصوصی بازبین" error={errors.note} hint={REVIEWER_NOTE_HINT}>
-        {(control) => (
-          <textarea
-            {...control}
-            name="note"
-            rows={2}
-            defaultValue={values.note}
-            maxLength={MAX_NOTE_LENGTH}
-            className={controlClassName}
-          />
-        )}
-      </Field>
-      <div>
-        <Button type="submit" tone="secondary" disabled={pending || blocked(identity, state)}>
-          {pending ? 'در حال ثبت…' : `رد صلاحیت ${capabilityLabel}`}
+        <Button type="submit" tone={rejecting ? 'secondary' : 'primary'} disabled={disabled}>
+          بازبینی {decision}
         </Button>
       </div>
     </form>
