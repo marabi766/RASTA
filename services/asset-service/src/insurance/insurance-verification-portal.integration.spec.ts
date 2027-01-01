@@ -1,3 +1,5 @@
+import { mkdtempSync, rmdirSync } from 'node:fs';
+import type { Server } from 'node:http';
 import { Logger, type INestApplication } from '@nestjs/common';
 import { z } from 'zod';
 import * as configModule from '@rasta/config';
@@ -5,6 +7,7 @@ import { expectNotDisclosed } from '@rasta/testing';
 import { attemptDelegate } from '../../test/insurance-attempt-store';
 import { exerciseMismatchRecovery } from '../../test/insurance-mismatch';
 import {
+  actingAccessToken,
   connectInsurancePortal,
   createInsurancePortalApp,
   env,
@@ -173,6 +176,13 @@ describe('portal policy verification through the asset service', () => {
       issuance,
     );
     app = await createInsurancePortalApp(repository, insurance);
+    // Exercise real HTTP in isolated workers without opening a TCP listener.
+    if (process.platform !== 'win32') {
+      const directory = mkdtempSync('.insurance-');
+      const server: Server = app.getHttpServer();
+      server.once('close', () => rmdirSync(directory));
+      await app.listen(`${directory}/portal.sock`);
+    }
 
     connectInsurancePortal(session, assetId, () => app, {
       renewalPolicyId: prior.id,
@@ -808,6 +818,84 @@ describe('portal policy verification through the asset service', () => {
       expect(privateReads).toHaveLength(1);
       expect(posts).toHaveLength(postCount);
       expect(attempts.createMany).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(['NEW_SALE', 'RENEWAL'] as const)(
+    'restores an owner check from the stored %s receipt after token rotation without issuing again',
+    async (kind) => {
+      const { renewalId, policyLookup } = await recoveredReceipt(kind);
+      const postCount = posts.length;
+      const simulate = jest.spyOn(renewalProvider, 'simulate');
+      policies = [selected, sibling, ...policies];
+      verification.lookup.mockImplementation(fixtureVerification.lookup);
+      const selection = target.extend({ receiptSnapshot: z.string().min(1) });
+      const result = await portal.fetchReceiptPolicies(session, assetId, renewalId, policyLookup);
+      const [first] = z
+        .object({
+          policies: z.tuple([
+            z.object({
+              verificationRefresh: selection,
+              period: z.object({ kind: z.literal('EXACT') }),
+            }),
+            candidate,
+          ]),
+        })
+        .parse(result).policies;
+      const { policyId, receiptSnapshot } = first.verificationRefresh;
+      expect(policyId).toBe(selected.id);
+      jest.replaceProperty(
+        session,
+        'accessToken',
+        actingAccessToken(session.organizationId, [session.role], {
+          sub: session.subject,
+          rasta_uid: session.subject,
+          jti: 'renewed-access',
+        }),
+      );
+      const check = (refresh: unknown): Promise<unknown> =>
+        portal.refreshPolicyVerifications(session, assetId, [target.parse(refresh)]);
+      await expect(check(first.verificationRefresh)).resolves.toStrictEqual([]);
+
+      const recover = (): Promise<unknown> =>
+        portal.recoverReceiptPolicyVerification(session, assetId, renewalId, policyLookup, {
+          policyId,
+          receiptSnapshot,
+        });
+      const sources = renewalId ? [prior] : [];
+      policies = [
+        sibling,
+        { ...selected, validTo: new Date(selected.validTo.getTime() + 1) },
+        ...sources,
+      ];
+      await expect(recover()).resolves.toBeUndefined();
+      policies = [sibling, selected, ...sources];
+      issuance.lookupPolicy.mockImplementation(async (key) => proof(key.policyId, kind));
+      const restored = await recover();
+      expect(restored).toStrictEqual({
+        assetId,
+        policyId,
+        csrfToken: session.csrfToken,
+        receiptSnapshot,
+        token: expect.any(String),
+      });
+      expect(selection.parse(restored).token).not.toBe(first.verificationRefresh.token);
+      expectNotDisclosed(restored, ['private-issuance', session.subject, selected.policyNumber]);
+
+      // Only the owner's separate check may display the latest local evidence.
+      issuance.lookupPolicy.mockClear().mockResolvedValue(proof(policyId, kind, window.validFrom));
+      await expect(check(restored)).resolves.toStrictEqual([
+        { policyId, verification: match, issuance: 'REVOKED' },
+      ]);
+      expect(issuance.lookupPolicy.mock.calls).toEqual([[{ ...owner, policyId }]]);
+      generation += 1;
+      await expect(recover()).resolves.toBeUndefined();
+      await expect(check(restored)).resolves.toStrictEqual([]);
+      expect(issuance.lookupPolicy).toHaveBeenCalledTimes(1);
+      expect(privateReads).toHaveLength(0);
+      expect(posts).toHaveLength(postCount);
+      expect(attempts.createMany).toHaveBeenCalledTimes(1);
+      expect(simulate).not.toHaveBeenCalled();
     },
   );
 

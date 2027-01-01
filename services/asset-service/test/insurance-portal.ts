@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import type { Server } from 'node:http';
 import { join } from 'node:path';
 import { VersioningType, type INestApplication } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
@@ -45,7 +46,7 @@ export const env = {
   WEB_SESSION_MAX_AGE_SECONDS: 3600,
 };
 jest.doMock(join(web, 'server/env'), () => ({ webServerEnv: () => env }));
-const { actingAccessToken } = jest.requireActual<{
+export const { actingAccessToken } = jest.requireActual<{
   actingAccessToken: (
     organizationId: string,
     roles: readonly string[],
@@ -92,6 +93,9 @@ export const portal = jest.requireActual<{
   fetchInsurancePolicies: PortalAction<[]>;
   fetchPolicyIssuance: PortalAction<[unknown, string, unknown?]>;
   fetchReceiptPolicies: PortalAction<[string | null, string]>;
+  recoverReceiptPolicyVerification: PortalAction<
+    [string | null, string, { policyId: string; receiptSnapshot: string }]
+  >;
   refreshPolicyVerifications: PortalAction<[readonly { policyId: string; token: string }[]]>;
   fetchInsuranceQuotes: PortalAction<[renewal?: { id: string; renewalEligible: true }]>;
   reviewInsuranceQuote: PortalAction<[string | null, string, 'COMPARE'?]>;
@@ -238,7 +242,11 @@ export function connectInsurancePortal(
     )
       throw new Error('Unexpected portal request');
     if (post) await hooks.beforePost?.();
-    const http = request(currentApp().getHttpServer());
+    const server: Server = currentApp().getHttpServer();
+    const address = server.address();
+    const http = request(
+      typeof address === 'string' ? `http+unix://${encodeURIComponent(address)}` : server,
+    );
     const req = post ? http.post(path) : http.get(path);
     req
       .set(Object.fromEntries(headers.entries()))
