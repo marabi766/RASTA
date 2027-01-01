@@ -23,6 +23,7 @@ import { supplierStockReturn } from '@/app/inventory/InventoryScreen';
 import { supplierOffersReturn } from '@/app/marketplace/offers/offer-navigation';
 
 import { SupplierPendingNotices } from '../UnresolvedSupplierNotice';
+import { decisionNotice } from '../supplier-decision-recovery';
 import { reviewOrigin, reviewsHref, supplierReviewsAvailable } from '../reviews/review-navigation';
 import { supplierDirectoryHref, supplierDirectoryParams } from '../supplier-directory';
 import { verifiedBuyerOrderHref } from '../supplier-order-link';
@@ -281,6 +282,11 @@ export default async function SupplierPage({
             pending={unresolved}
             supplierId={id}
             query={pageQuery}
+            decision={
+              result.kind === 'OK' && unresolved.kind === 'PENDING' && scope?.kind === 'PLATFORM'
+                ? await decisionNotice(session, result.data, unresolved.request)
+                : null
+            }
           />
         </div>
       ) : null}
