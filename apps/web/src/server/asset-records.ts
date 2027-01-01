@@ -526,6 +526,7 @@ function insuranceDigest(
     | 'status'
     | 'sale-draft'
     | 'sale-selection'
+    | 'renewal-selection'
     | 'individual-sale-selection'
     | 'sale-choice'
     | 'sale-pending'
@@ -1662,6 +1663,7 @@ export interface InsuranceReviewForm {
   readonly csrfToken: string;
   readonly tokens: Partial<Record<Sample, string>>;
   readonly selections?: Partial<Record<Sample, string>>;
+  readonly renewalSelections?: Partial<Record<Sample, string>>;
   readonly saleDrafts?: Partial<Record<Sample, string>>;
   readonly preview?: Pick<InsuranceQuoteView, 'window' | 'offers' | 'saleCapabilities'> & {
     current: ReturnType<typeof currentTerms>;
@@ -1829,8 +1831,29 @@ function saleView(data: InsuranceQuoteResponse): 'PAIR' | 'INDIVIDUAL' {
     : 'PAIR';
 }
 
-// Keep readable review tokens out of tab storage. Only an owner- and
-// adapter-bound sale has enough information to recognize the same terms.
+// Keep readable review tokens out of tab storage. A renewal can resume only
+// against the same source policy and owner, even if the quote is unchanged.
+function renewalSelectionHint(
+  session: WebSession,
+  assetId: string,
+  data: InsuranceQuoteResponse,
+  sample: Sample,
+  renewal: InsurancePolicySummary,
+): string | undefined {
+  if (!data.ownershipBinding) return undefined;
+  return insuranceDigest(
+    'renewal-selection',
+    session,
+    assetId,
+    JSON.stringify([
+      renewalSourceDigest(session, assetId, renewal),
+      sample,
+      termsDigest(data, sample, renewal),
+    ]),
+  ).toString('base64url');
+}
+
+// Only an owner- and adapter-bound sale can recognize the same terms.
 function saleSelectionHint(
   session: WebSession,
   assetId: string,
@@ -2015,14 +2038,18 @@ async function presentInsuranceQuotes(
     const token = signReviewSelection(session, assetId, result.data, sample, renewal);
     if (!token) continue;
     review.tokens[sample] = token;
-    const hint = !renewal && saleSelectionHint(session, assetId, result.data, sample);
-    if (hint) {
-      selections[sample] = hint;
+    const hint = renewal
+      ? renewalSelectionHint(session, assetId, result.data, sample, renewal)
+      : saleSelectionHint(session, assetId, result.data, sample);
+    if (!hint) continue;
+    selections[sample] = hint;
+    if (!renewal) {
       const draft = await sealSaleDraft(session, assetId, result.data, sample, hint);
       if (draft) saleDrafts[sample] = draft;
     }
   }
-  if (Object.keys(selections).length)
+  const hasSelections = Object.keys(selections).length > 0;
+  if (!renewal && hasSelections)
     return {
       ...comparison,
       review: { ...review, selections, ...(Object.keys(saleDrafts).length && { saleDrafts }) },
@@ -2030,7 +2057,11 @@ async function presentInsuranceQuotes(
   if (!renewal || !Object.keys(review.tokens).length) return { ...comparison, review };
   return {
     ...comparison,
-    review: { ...review, preview: { current: currentTerms(renewal), ...quote } },
+    review: {
+      ...review,
+      ...(hasSelections && { renewalSelections: selections }),
+      preview: { current: currentTerms(renewal), ...quote },
+    },
   };
 }
 
@@ -2205,6 +2236,7 @@ type FreshComparison = {
   quote: InsuranceQuoteView;
   tokens: InsuranceReviewForm['tokens'];
   selections?: InsuranceReviewForm['selections'];
+  renewalSelections?: InsuranceReviewForm['renewalSelections'];
   saleDrafts?: InsuranceReviewForm['saleDrafts'];
   retrySaleComparison?: true;
   previousSale?: ReviewedTerms;
@@ -2221,6 +2253,7 @@ function comparisonForReview(
     quote: result.data,
     tokens: result.review.tokens,
     ...(result.review.selections && { selections: result.review.selections }),
+    ...(result.review.renewalSelections && { renewalSelections: result.review.renewalSelections }),
     ...(result.review.saleDrafts && { saleDrafts: result.review.saleDrafts }),
     ...(renewal && { current: currentTerms(renewal) }),
   };
