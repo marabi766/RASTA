@@ -1170,6 +1170,8 @@ describe('province recovery evidence', () => {
       const listsPicker = 'انتخاب فهرست‌های پشتیبان و بازیابی مقصد';
       const replaceRestore = 'جایگزینی فهرست بازیابی مقصد';
       const replaceBackup = 'جایگزینی فهرست پشتیبان مقصد';
+      const retryRestore = { name: 'تلاش دوباره برای خواندن فهرست بازیابی مقصد' };
+      const retryBackup = { name: 'تلاش دوباره برای خواندن فهرست پشتیبان مقصد' };
       const destinationPicker = 'انتخاب مجموعهٔ پشتیبان مقصد';
       const repairPicker = 'جایگزینی فایل پشتیبان مقصد';
       const drillPicker = 'انتخاب گزارش تمرین بازیابی مقصد';
@@ -2081,7 +2083,99 @@ describe('province recovery evidence', () => {
         expect(store).not.toHaveBeenCalled();
       });
 
-      it('retries only the unreadable destination restore list and rechecks the pair and all dumps', async () => {
+      it.each(['backup', 'restore'])(
+        'rereads both destination inventories locally after a transient %s read failure',
+        async (role) => {
+          const { container, request, store, href } = await openReverse();
+          const backup = new File([setManifest], 'never-render-dumps.json');
+          const restore = new File([inventory], 'never-render-targets.json');
+          const backupRead = jest.spyOn(backup, 'slice');
+          const restoreRead = jest.spyOn(restore, 'slice');
+          const retry = role === 'backup' ? retryBackup : retryRestore;
+          const failed = role === 'backup' ? backupRead : restoreRead;
+          failed.mockImplementationOnce(() => {
+            throw new Error('never-render-read-failure');
+          });
+          replace(listsPicker, backup, restore);
+          const button = await screen.findByRole('button', retry);
+          expect(button).toHaveAccessibleDescription(/هر دو فهرست دوباره بررسی می‌شوند/);
+          expect(screen.queryByLabelText(destinationPicker)).toBeNull();
+          expect(screen.queryByRole('link', reverse)).toBeNull();
+          expect(container.textContent).not.toMatch(/never-render|rasta_|[a-f0-9]{64}/);
+
+          fireEvent.click(button);
+          expect(screen.getByLabelText(listsPicker)).toHaveFocus();
+          expect(screen.queryByRole('button', retry)).toBeNull();
+          await screen.findByText(unverified);
+          expect(backupRead).toHaveBeenCalledTimes(2);
+          expect(restoreRead).toHaveBeenCalledTimes(2);
+          expect(screen.queryByLabelText(replaceBackup)).toBeNull();
+          expect(screen.queryByLabelText(replaceRestore)).toBeNull();
+          expect(screen.getByRole('link', reverse)).toHaveAccessibleDescription(planning);
+          expect(screen.queryByRole('link', report)).toBeNull();
+          expect(screen.queryByLabelText(drillPicker)).toBeNull();
+          replace(destinationPicker, ...files);
+          await screen.findByRole('link', report);
+          expect(screen.getByRole('link', reverse)).toHaveAttribute('href', href);
+          expect(screen.queryByLabelText(drillPicker)).toBeNull();
+          expect(fetchRequest).not.toHaveBeenCalled();
+          expect(request).not.toHaveBeenCalled();
+          expect(store).not.toHaveBeenCalled();
+        },
+      );
+
+      it('blocks readiness when a retried destination inventory belongs to another profile', async () => {
+        const { container } = await openReverse();
+        const other = setManifest.replace(recovery.profileDigest, hash('other-profile'));
+        const backup = new File([other], 'never-render-other.json');
+        jest.spyOn(backup, 'slice').mockReturnValueOnce(new Blob());
+        replace(listsPicker, new File([inventory], 'never-render-targets.json'), backup);
+        fireEvent.click(await screen.findByRole('button', retryBackup));
+        await screen.findByText(/با نمایهٔ مقصد مطابقت ندارد/);
+        expect(screen.queryByRole('button', retryBackup)).toBeNull();
+        expect(screen.queryByLabelText(destinationPicker)).toBeNull();
+        expect(screen.queryByRole('link', reverse)).toBeNull();
+        expect(screen.queryByRole('link', report)).toBeNull();
+        expect(screen.queryByLabelText(drillPicker)).toBeNull();
+        expect(container.textContent).not.toMatch(/never-render|rasta_|[a-f0-9]{64}/);
+        replace(replaceBackup, new File([setManifest], 'never-render-dumps.json'));
+        await screen.findByText(unverified);
+      });
+
+      it.each(['reset', 'profile change', 'new pair'])(
+        'discards a pending destination retry after a %s',
+        async (change) => {
+          const view = render(destination());
+          const restore = new File([inventory], 'never-render-targets.json');
+          jest.spyOn(restore, 'slice').mockReturnValueOnce(new Blob());
+          replace(listsPicker, restore, new File([setManifest], 'never-render-dumps.json'));
+          const retry = await screen.findByRole('button', retryRestore);
+          const finishPartner = delayNextByteRead();
+          const finishRestore = delayNextByteRead();
+          fireEvent.click(retry);
+          await act(finishPartner);
+          expect(screen.getByText(/در حال بررسی فهرست‌های مقصد/)).toBeVisible();
+          expect(screen.queryByRole('button', retryRestore)).toBeNull();
+          if (change === 'reset') {
+            fireEvent.click(screen.getByRole('button', reset));
+          } else if (change === 'profile change') {
+            view.rerender(destination(hash('another-profile')));
+            view.rerender(destination());
+          } else {
+            chooseLists(setManifest.replace(recovery.profileDigest, hash('other-profile')));
+            await screen.findByLabelText(replaceBackup);
+          }
+          await act(finishRestore);
+          const expected = change === 'new pair' ? /با نمایهٔ مقصد مطابقت ندارد/ : unchecked;
+          expect(screen.getByText(expected)).toBeVisible();
+          expect(screen.queryByRole('button', retryRestore)).toBeNull();
+          expect(screen.queryByLabelText(replaceRestore)).toBeNull();
+          expect(screen.queryByLabelText(destinationPicker)).toBeNull();
+          expect(screen.queryByLabelText(drillPicker)).toBeNull();
+        },
+      );
+
+      it('replaces only the unreadable destination restore list and rechecks the pair and all dumps', async () => {
         const { container, request, store, href } = await openReverse();
         chooseLists();
         await screen.findByLabelText(destinationPicker);
@@ -2151,6 +2245,7 @@ describe('province recovery evidence', () => {
         const bad = new File(['{'], 'never-render-invalid.json');
         replace(listsPicker, backup, bad);
         await screen.findByLabelText(replaceRestore);
+        expect(screen.queryByRole('button', retryRestore)).toBeNull();
         expect(await axe(container)).toHaveNoViolations();
 
         const read = jest.spyOn(FileReader.prototype, 'readAsArrayBuffer');
@@ -2168,6 +2263,12 @@ describe('province recovery evidence', () => {
         expect(screen.queryByLabelText(replaceBackup)).toBeNull();
         expect(screen.queryByLabelText(replaceRestore)).toBeNull();
         expect(screen.queryByLabelText(destinationPicker)).toBeNull();
+
+        const unreadable = new File([Uint8Array.of(0xff)], 'never-render-unreadable.json');
+        replace(listsPicker, unreadable, bad);
+        await screen.findByText(/خواندن فهرست‌های مقصد ممکن نشد/);
+        expect(screen.queryByRole('button', retryBackup)).toBeNull();
+        expect(screen.queryByRole('button', retryRestore)).toBeNull();
       });
 
       it('never trusts a stale partner or carries a destination retry across reset or profile changes', async () => {
@@ -2184,11 +2285,14 @@ describe('province recovery evidence', () => {
         expect(screen.queryByLabelText(destinationPicker)).toBeNull();
         expect(screen.queryByLabelText(replaceRestore)).toBeNull();
         expect(view.container.textContent).not.toContain('never-render');
+        fireEvent.click(screen.getByRole('button', retryBackup));
+        await screen.findByText(unverified);
 
         replace(listsPicker, backup, bad);
         await screen.findByLabelText(replaceRestore);
         fireEvent.click(screen.getByRole('button', reset));
         expect(screen.queryByLabelText(replaceRestore)).toBeNull();
+        expect(screen.queryByRole('button', retryRestore)).toBeNull();
         expect(screen.getByLabelText(listsPicker)).toHaveFocus();
         replace(listsPicker, bad, backup);
         await screen.findByLabelText(replaceRestore);
@@ -2196,6 +2300,7 @@ describe('province recovery evidence', () => {
         expect(screen.getByText(unchecked)).toBeVisible();
         expect(screen.queryByLabelText(replaceRestore)).toBeNull();
         view.rerender(destination());
+        expect(screen.queryByRole('button', retryRestore)).toBeNull();
         expect(screen.queryByLabelText(replaceRestore)).toBeNull();
         expect(screen.queryByLabelText(destinationPicker)).toBeNull();
       });
