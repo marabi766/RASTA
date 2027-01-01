@@ -121,6 +121,7 @@ function sellerGateway() {
   const denied: string[] = [];
   const detailReads: string[] = [];
   const warehouseProducts: string[] = [];
+  const reservationLookups: string[] = [];
 
   function select(membership: Membership): Parameters<typeof signInMember>[3] {
     active = membership;
@@ -184,6 +185,22 @@ function sellerGateway() {
         if (['/v1/returns', '/v1/shipments', '/v1/suppliers'].includes(path)) return list([]);
         if (path === '/v1/warehouses') return list([warehouse]);
         if (path === '/v1/warehouses/' + warehouse.id) return respond(res, 200, warehouse);
+        // Preparation must check every selected warehouse item for a hold on this exact order.
+        // A broader lookup is unexpected, not proof that the order is unreserved.
+        if (path === '/v1/stock/reservations' && order.status === 'CONFIRMED') {
+          const item = stock.find(({ id }) => id === searchParams.get('stockItemId'));
+          if (
+            item &&
+            warehouseProducts.includes(item.productId) &&
+            searchParams.size === 4 &&
+            searchParams.get('status') === 'ACTIVE' &&
+            searchParams.get('orderReference') === ORDER_ID &&
+            searchParams.get('limit') === '20'
+          ) {
+            reservationLookups.push(item.id);
+            return list([]);
+          }
+        }
         if (path === '/v1/stock' && order.status === 'CONFIRMED') {
           // The dispatch queue totals by product. Preparation narrows to the chosen warehouse.
           const item = stock.find(({ productId }) => productId === searchParams.get('productId'));
@@ -261,6 +278,7 @@ function sellerGateway() {
     membershipReads,
     detailReads,
     warehouseProducts,
+    reservationLookups,
     currentOrder: () => order,
     denied,
     expectSubmission(id: string): void {
@@ -592,9 +610,14 @@ test('the active provincial seller can confirm and prepare shipment without carr
     expect(fixture.commands).toEqual(['POST ' + confirmPath]);
     expect(fixture.currentOrder()).toEqual(expectedOrder);
 
+    expect(fixture.reservationLookups).toEqual([]);
     const beforePreparation = fixture.detailReads.length;
     const inventory = await prepareShipment(page, tag, secret);
     expect(fixture.detailReads.slice(beforePreparation)).toContain('CONFIRMED');
+    expect(new Set(fixture.reservationLookups)).toEqual(new Set(stock.map(({ id }) => id)));
+    await expect(
+      page.getByRole('button', { name: 'رزرو همهٔ اقلام سفارش', exact: true }),
+    ).toBeEnabled();
     expect(new Set(fixture.warehouseProducts)).toEqual(
       new Set(held.lines.map((line) => line.productId)),
     );
